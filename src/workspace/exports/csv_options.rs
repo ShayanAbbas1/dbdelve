@@ -357,7 +357,7 @@ impl Workspace {
         // stays in force if nothing is stored.
         let mut saved = None;
         let stored = self.remember_profiles_after(
-            |workspace| {
+            |workspace, _| {
                 let held = saved.insert(workspace.settings.csv_export.clone());
                 let options = merged(&opened, draft, held);
                 options.check().map_err(|_| {

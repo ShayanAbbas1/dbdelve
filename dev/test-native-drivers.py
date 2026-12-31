@@ -51,9 +51,11 @@ class Worker:
         self.process.stdin.flush()
 
     def call(self, method, *args, session=0, stream=False, limit=None, error=False,
-             cancel=False):
+             cancel=False, typed_turso=True):
         options = dict(stream=stream, limit=limit, reads_only=limit is not None,
                        skip_edit_target=False)
+        if typed_turso:
+            options["typed_turso"] = True
         ident = next(self.ids)
         start = time.perf_counter()
         # Databricks and Snowflake open directly from a config.
@@ -233,6 +235,51 @@ def turso(worker, tmp):
     assert worker.call("query", "SELECT 7")["rows"] == [["7"]]
 
 
+def remote_file(worker, tmp, engine):
+    path = tmp / f"{engine} data '☃.db"
+    worker.call("open_file", engine, str(path), 15, False, error=True)
+    assert not path.exists()
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE links (item INTEGER REFERENCES items(id));
+            INSERT INTO items VALUES (1, 'before');
+        """)
+    session = worker.call("open_file", engine, str(path), 15, False)
+    if engine == "turso":
+        worker.call("require_typed_verified_edits", session=session)
+        preview = "SELECT * FROM main.ITEMS"
+        legacy = worker.call("query", preview, session=session, typed_turso=False)
+        assert not legacy["cell_types"] and not legacy["edit"]
+        assert worker.call("query", preview, session=session)["edit"]["keys"] == [0]
+    readonly = worker.call("open_file", engine, str(path), 15, True)
+    worker.call("query", "UPDATE items SET name = 'x' WHERE id = 1", session=readonly, error=True)
+    worker.send(readonly, CLOSE)
+    graph = worker.call("schema_graph", ["main"], session=session)
+    assert {table["name"] for table in graph["tables"]} == {"items", "links"}
+    assert len(graph["keys"]) == 1
+    assert worker.call("references", "main", "items", session=session)[0]["table"] == "links"
+    assert len(worker.call("structure", "main", "items", session=session)["columns"]) == 2
+    assert "items" in worker.call("ddl", "main", "items", session=session)
+    read = 'SELECT * FROM "main"."items" WHERE "id" = \'1\''
+    result = worker.call("query", read, session=session)
+    assert result["rows"] == [["1", "before"]]
+    assert result["edit"]["keys"] == [0]
+    types = result["cell_types"][0] if engine == "turso" else [None, None]
+    step = dict(sql='UPDATE "main"."items" SET "name" = \'after\' WHERE "id" = \'1\'',
+                kind="Update", reread=read + " LIMIT 2", read_back=read, by_key=True,
+                before=[dict(column=name, text=value, cell_type=tag, column_type=None)
+                        for name, value, tag in zip(("id", "name"), result["rows"][0], types, strict=True)])
+    outcome = worker.call("apply_verified", [step], session=session)["Applied"]
+    assert outcome["affected"] == 1
+    assert outcome["read_backs"][0][1]["rows"] == [["1", "after"]]
+    assert "Drifted" in worker.call("apply_verified", [step], session=session)
+    other = worker.call("alongside", session=session)
+    assert worker.call("query", read, session=other)["rows"] == [["1", "after"]]
+    worker.send(other, CLOSE)
+    worker.send(session, CLOSE)
+
+
 def check(path):
     driver = subprocess.check_output([path, "--driver-check"], text=True, timeout=10).strip()
     if "-linux-" in path.name:
@@ -250,6 +297,8 @@ def check(path):
                 redis(worker, tmp)
             elif driver == "turso":
                 turso(worker, Path(tmp))
+                for engine in ("sqlite", "turso"):
+                    remote_file(worker, Path(tmp), engine)
             else:
                 # Hold the port without listening. ClickHouse can't reach an
                 # existing server. Mongo and Snowflake fail before dialing.

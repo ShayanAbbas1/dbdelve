@@ -14,6 +14,7 @@ use crate::db::{
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
+pub(crate) mod chats;
 pub(crate) mod driver_migrations;
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
@@ -245,6 +246,8 @@ pub struct StoredProfile {
     /// so it comes before `ssh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reconnect: bool,
     /// Whole minutes without use after which this profile closes its
     /// sessions. Absent is off, which is every profile written
     /// before the setting existed; 0 reads as off. The unit is in the name so a
@@ -279,11 +282,24 @@ pub struct StoredProfile {
     pub kubernetes: Option<crate::db::K8sTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_files: bool,
+    /// Read-only file grants, explicit even when the profile is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_grants: Vec<FileGrant>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
     #[serde(default)]
     pub open_objects: Vec<StoredObject>,
+    /// The saved dashboards left open. A list of their own, since a build
+    /// that does not know it would open one among the objects as a table.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_entries"
+    )]
+    pub open_boards: Vec<StoredBoard>,
     /// The explorer's folders and pins, both after the tables above. Left out
     /// when empty, so a profile without any is written as it always was.
     #[serde(
@@ -316,6 +332,8 @@ pub struct StoredProfile {
 #[serde(untagged, deny_unknown_fields)]
 pub enum StoredEngine {
     Plain(String),
+    // A string tag would let older builds open a server path on this machine.
+    SshFile { ssh_file: String },
     Ssm { ssm: GuardedEngine },
     Proxy { proxy: GuardedEngine },
     Kubernetes { kubernetes: GuardedEngine },
@@ -333,7 +351,7 @@ impl std::ops::Deref for StoredEngine {
 
     fn deref(&self) -> &str {
         match self {
-            Self::Plain(engine) => engine,
+            Self::Plain(engine) | Self::SshFile { ssh_file: engine } => engine,
             Self::Ssm { ssm: guarded }
             | Self::Proxy { proxy: guarded }
             | Self::Kubernetes {
@@ -389,6 +407,9 @@ impl StoredEngine {
 
 impl StoredProfile {
     fn persisted_engine(&self) -> Option<StoredEngine> {
+        if matches!(self.engine, Some(StoredEngine::SshFile { .. })) {
+            return self.engine.clone();
+        }
         StoredEngine::guarded(
             self.engine.as_deref(),
             self.ssm.is_some(),
@@ -547,6 +568,14 @@ pub struct StoredShortcut {
     pub kind: Option<String>,
 }
 
+/// A chat attachment has no query tab. A tab grant ends with that tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileGrant {
+    pub path: PathBuf,
+    pub stamp: String,
+    pub tab: Option<u64>,
+}
+
 /// One query buffer in the strip. The SQL itself is not here: a file tab's
 /// is in its file, an untitled one's in its scratch file, and a file tab's
 /// unsaved text in its scratch file too.
@@ -561,6 +590,12 @@ pub struct StoredQueryTab {
     /// The file this tab is bound to, or absent for an untitled one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// For a reconnect prompt only. Never a SQL file binding or a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_hint: Option<PathBuf>,
+    /// Reconnect an unchanged local file without granting agent access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_stamp: Option<String>,
     #[serde(default)]
     pub active: bool,
     /// How many of this buffer's queued results are on disk, under
@@ -664,6 +699,15 @@ pub struct StoredObject {
     /// cannot read costs only itself, and the diagram opens fitted.
     #[serde(default, deserialize_with = "readable_or_none")]
     pub diagram_view: Option<StoredDiagram>,
+}
+
+/// An open dashboard, by the name it was saved under. Its rows stay in the
+/// connection's saved boards and are read when the tab is first shown.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StoredBoard {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
 }
 
 /// How a diagram tab was being looked at. Where its cards were moved and
@@ -1104,6 +1148,8 @@ impl StoredSettings {
 /// project.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredProject {
+    /// Unique, and where it is nested: `Clients/Acme` sits in a project called
+    /// `Clients` if there is one.
     pub name: String,
     /// Profile ids, in the order they were added.
     #[serde(default)]
@@ -1160,6 +1206,18 @@ pub struct UnavailableProfile {
 }
 
 impl UnavailableProfile {
+    /// Removing a preceding profile can move this entry without changing
+    /// it. Compare everything it stores, including keys we cannot read.
+    pub(crate) fn same_entry(&self, other: &Self) -> bool {
+        // Saving a legacy transport can add its downgrade guard to
+        // `engine`. Compare the two tables as they would be saved now.
+        self.table == other.table
+            || matches!(
+                (toml::Table::try_from(self), toml::Table::try_from(other)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+
     fn from_table(table: toml::Table, follows: Vec<(String, usize)>) -> Result<Self, String> {
         let text = |key: &str| {
             table
@@ -1537,14 +1595,16 @@ fn decode_mixed(text: &str, unavailable: &[bool]) -> Result<ProfileList, String>
 /// Each supported profile above an unavailable one, as its id and how many
 /// above it share that id: where [`interleaved`] puts it back.
 fn follows<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
-    let ids = ids.collect::<Vec<_>>();
-    ids.iter()
-        .enumerate()
-        .map(|(at, id)| {
-            let before = ids[..at].iter().filter(|earlier| *earlier == id).count();
-            (id.to_string(), before)
-        })
-        .collect()
+    // A missing plugin can leave many profiles to place. Count each id as
+    // it passes rather than searching the whole prefix for every occurrence.
+    let mut seen = HashMap::with_capacity(ids.size_hint().0);
+    ids.map(|id| {
+        let count = seen.entry(id).or_insert(0);
+        let before = *count;
+        *count += 1;
+        (id.to_owned(), before)
+    })
+    .collect()
 }
 
 /// The profile file the way `ProfileFile`'s derive reads it, but with its
@@ -2905,6 +2965,15 @@ fn query_path(profile_id: &str, name: &str) -> Result<PathBuf, String> {
     Ok(query_directory(profile_id)?.join(format!("{name}.sql")))
 }
 
+/// A profile's queries and dashboards share a lifecycle. Removing a
+/// profile removes both, even when its ID is reused on the next launch.
+pub(crate) fn dashboard_path(
+    profile_id: &str,
+    config: &crate::db::ConnectionConfig,
+) -> Result<PathBuf, String> {
+    Ok(query_directory(profile_id)?.join(format!(".dashboard-{}.json", config.snapshot_key())))
+}
+
 fn grids_directory(profile_id: &str) -> Result<PathBuf, String> {
     if let Some(reason) = unsafe_component(profile_id) {
         return Err(format!("Profile id {reason}."));
@@ -2989,7 +3058,7 @@ pub(crate) fn write_file(path: &Path, contents: &str) -> Result<(), String> {
     )
 }
 
-fn write_file_with(
+pub(crate) fn write_file_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
@@ -4649,6 +4718,8 @@ user = "shayan"
                 next_query_id: Some(1),
                 color: None,
                 mode: Some("full".into()),
+                chat_files: false,
+                file_grants: Vec::new(),
                 agent_visible: false,
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
@@ -4666,11 +4737,13 @@ user = "shayan"
                 introspection_depth: None,
                 startup_script: None,
                 keep_alive_seconds: None,
+                auto_reconnect: false,
                 idle_timeout_minutes: None,
                 time_zone: None,
                 driver_properties: Vec::new(),
                 ssh: None,
                 open_queries: Vec::new(),
+                open_boards: Vec::new(),
                 open_objects: Vec::new(),
                 folders: Vec::new(),
                 pins: Vec::new(),
@@ -4729,6 +4802,8 @@ user = "shayan"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -4746,11 +4821,13 @@ user = "shayan"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -4990,6 +5067,8 @@ open_objects = []
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -5007,11 +5086,13 @@ open_objects = []
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -5326,6 +5407,7 @@ open_objects = []
     fn the_keep_alive_round_trips_before_ssh() {
         let mut profile = a_stored_profile();
         profile.keep_alive_seconds = Some(120);
+        profile.auto_reconnect = true;
         profile.ssh = Some(SshTunnel {
             host: "bastion".into(),
             ..Default::default()
@@ -5341,6 +5423,7 @@ open_objects = []
         );
         let decoded = decode_profiles(&text, &[]).expect("the file loads");
         assert_eq!(decoded.profiles[0].keep_alive_seconds, Some(120));
+        assert!(decoded.profiles[0].auto_reconnect);
         assert_eq!(
             written_alone(decoded.profiles[0].clone()),
             text,
@@ -5349,7 +5432,7 @@ open_objects = []
 
         let bare = written_alone(a_stored_profile());
         assert!(
-            !bare.contains("keep_alive"),
+            !bare.contains("keep_alive") && !bare.contains("auto_reconnect"),
             "a profile with none is written as it always was:\n{bare}"
         );
         let golden = include_str!("testdata/every-engine.resaved.toml");
@@ -5467,6 +5550,7 @@ open_objects = []
             ..StoredShortcut::default()
         };
         let profile = StoredProfile {
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -5721,6 +5805,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let original: toml::Table = toml::from_str(&text).unwrap();
         let written: toml::Table = toml::from_str(&saved).unwrap();
         let mut guarded = written["profiles"][0].as_table().unwrap().clone();
@@ -5874,6 +5960,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let written: toml::Table = toml::from_str(&saved).unwrap();
         assert!(written["profiles"][0]["engine"]["proxy"].is_table());
         let plugins = [odbc_plugin()];
@@ -5925,6 +6013,7 @@ folder = "Hot"
                 passphrase: String::new(),
                 password: String::new(),
             }),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 schema: "public".into(),
                 name: "accounts".into(),
@@ -6355,6 +6444,8 @@ folder = "Hot"
             next_query_id: Some(0),
             color: Some(ConnectionColor::Purple.slug().to_string()),
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6372,11 +6463,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -6462,6 +6555,8 @@ folder = "Hot"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6479,11 +6574,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6555,6 +6652,8 @@ folder = "Hot"
             next_query_id: Some(1),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6572,11 +6671,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -6694,6 +6795,8 @@ open_objects = []
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6711,11 +6814,13 @@ open_objects = []
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6882,6 +6987,8 @@ open_objects = []
                     next_query_id: Some(2),
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -6899,11 +7006,13 @@ open_objects = []
                     introspection_depth: None,
                     startup_script: None,
                     keep_alive_seconds: None,
+                    auto_reconnect: false,
                     idle_timeout_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -6942,6 +7051,8 @@ open_objects = []
                     next_query_id: None,
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -6959,11 +7070,13 @@ open_objects = []
                     introspection_depth: None,
                     startup_script: None,
                     keep_alive_seconds: None,
+                    auto_reconnect: false,
                     idle_timeout_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -7958,6 +8071,8 @@ active = true
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -7975,6 +8090,7 @@ active = true
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
@@ -7990,6 +8106,8 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 },
                 StoredQueryTab {
@@ -8002,9 +8120,12 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 },
             ],
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -8623,6 +8744,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -8640,11 +8763,13 @@ name = \"accounts\"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -8772,6 +8897,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -8789,11 +8916,13 @@ name = \"accounts\"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![object],
             folders: Vec::new(),
             pins: Vec::new(),

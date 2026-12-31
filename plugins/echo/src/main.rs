@@ -251,6 +251,7 @@ fn structure(schema: &str, relation: &str) -> wire::Structure {
             columns: columns
                 .iter()
                 .map(|(name, data_type)| wire::Column {
+                    comment: None,
                     name: (*name).into(),
                     data_type: (*data_type).into(),
                     nullable: true,
@@ -267,6 +268,7 @@ fn structure(schema: &str, relation: &str) -> wire::Structure {
 /// a foreign key.
 fn accounts(schema: &str, relation: &str) -> wire::Structure {
     let column = |name: &str, data_type: &str, nullable, default: Option<&str>| wire::Column {
+        comment: None,
         name: name.into(),
         data_type: data_type.into(),
         nullable,
@@ -306,6 +308,7 @@ fn accounts(schema: &str, relation: &str) -> wire::Structure {
 /// key into another schema.
 fn graph() -> wire::Graph {
     let column = |name: &str, data_type: &str, nullable| wire::Column {
+        comment: None,
         name: name.into(),
         data_type: data_type.into(),
         nullable,

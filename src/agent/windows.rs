@@ -6,7 +6,7 @@
 use std::{
     ffi::CStr,
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     net::Shutdown,
     os::windows::fs::OpenOptionsExt,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -193,14 +193,18 @@ impl Client {
         .await?
     }
 
-    pub(super) async fn read_frame(&mut self) -> Option<String> {
+    pub(super) async fn read_line(&mut self, limit: u64) -> Option<Vec<u8>> {
         let stream = self.0.try_clone().ok()?;
         tokio::task::spawn_blocking(move || {
-            super::wire::read_frame(&mut io::BufReader::new(&stream), super::wire::REPLY_LIMIT)
+            let mut line = Vec::new();
+            io::BufReader::new(&stream)
+                .take(limit)
+                .read_until(b'\n', &mut line)?;
+            Ok::<_, io::Error>(line)
         })
         .await
         .ok()?
-        .ok()?
+        .ok()
     }
 }
 

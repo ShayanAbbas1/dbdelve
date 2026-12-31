@@ -476,6 +476,7 @@ impl Workspace {
             PaletteMode::MoveToProject(index) => self.profiles.get(index).and_then(|profile| {
                 crate::palette::current_project_row(index, &profile.id, &self.projects)
             }),
+            PaletteMode::NestProject(at) => crate::palette::current_parent_row(at, &self.projects),
             PaletteMode::Database => self.profile().and_then(|profile| {
                 let databases = &profile.databases;
                 databases
@@ -503,7 +504,8 @@ impl Workspace {
         // it would take the first key typed after it closes.
         self.cancel_rebind(cx);
         if let Some(current) = self.current_group().map(str::to_string) {
-            self.collapsed_projects.remove(&current);
+            self.collapsed_projects
+                .retain(|folded| *folded != current && !projects::within(&current, folded));
         }
         let handle = cx.weak_entity();
         let palette = cx.new(|cx| Palette::new(mode, self, handle, window, cx));
@@ -813,6 +815,8 @@ impl Workspace {
         let percent = opacity_percent(theme::theme(cx).opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_open = false;
         self.settings_search_needs_focus = false;
         self.rebinding = None;
@@ -831,7 +835,9 @@ impl Workspace {
         self.settings_tab = tab;
         self.rebinding = None;
         self.clear_settings_search(window, cx);
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -847,7 +853,9 @@ impl Workspace {
             self.settings_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
-            crate::scroller::scroll_to("settings-body", "", 0, cx);
+            self.shortcut_cursor = None;
+            self.shortcut_error = None;
+            self.settings_list.reset(0);
             cx.notify();
         }
         typed
@@ -858,7 +866,9 @@ impl Workspace {
     pub(crate) fn search_settings(&mut self, cx: &mut Context<Self>) {
         self.refilter_settings(cx);
         self.rebinding = None;
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -883,6 +893,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.rebinding = Some(Rebinding {
             id,
             prefix: String::new(),
@@ -907,49 +919,90 @@ impl Workspace {
         let context = keybindings::available_registry()
             .find(|spec| spec.id == id)
             .and_then(|spec| spec.context);
-        if let Some(owner) =
-            keybindings::conflict(&chord, context, id, &self.settings.custom_keybindings)
-        {
-            self.note(format!("\"{chord}\" is already bound to {owner}."), cx);
+        if !self.save_keybinding(id, Some(&chord), context, cx) {
             return;
         }
-        self.settings
-            .custom_keybindings
-            .insert(id.to_string(), chord.clone());
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
         let bindings = &self.settings.custom_keybindings;
         let shorter = chord.match_indices(' ').find_map(|(end, _)| {
             let prefix = &chord[..end];
             keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
         });
         let message = if let Some((prefix, owner)) = shorter {
-            format!(
-                "Bound to {chord}. {owner} uses {prefix} and may block this shortcut after restart."
-            )
+            format!("Bound to {chord}. {owner} uses {prefix} and may block this shortcut.")
         } else if keybindings::is_prefix(&chord, bindings) {
-            format!(
-                "Bound to {chord}. After restart, longer shortcuts starting with {chord} may stop working."
-            )
+            format!("Bound to {chord}. This may block longer shortcuts starting with {chord}.")
         } else {
-            format!("Bound to {chord}. Restart dbdelve for it to take effect.")
+            format!("Bound to {chord}.")
         };
         self.note(message, cx);
-        cx.notify();
     }
 
     /// Drop `id`'s override and fall back to its shipped default(s).
     pub(crate) fn reset_keybinding(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.settings.custom_keybindings.remove(id).is_none() {
-            return;
+        if self.settings.custom_keybindings.contains_key(id)
+            && self.save_keybinding(id, None, None, cx)
+        {
+            self.note("Reset to default.".into(), cx);
         }
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
-        self.note(
-            "Reset to default. Restart dbdelve for it to take effect.".into(),
+    }
+
+    fn save_keybinding(
+        &mut self,
+        id: &str,
+        chord: Option<&str>,
+        context: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const SAVE_FAILED: &str = "Shortcut not saved. Try again.";
+        // A protected profile store skips writes. Never advertise a shortcut
+        // that will silently revert on the next launch.
+        if self.store_unreadable {
+            self.shortcut_error = Some("Cannot save shortcuts in this session.".into());
+            self.note(
+                "Could not save the shortcut because profiles.toml could not be read.".into(),
+                cx,
+            );
+            return false;
+        }
+        // Another process may have edited or reset an unrelated shortcut
+        // since launch. Check conflicts and edit one action under the same
+        // lock as the write, then activate exactly the map that was saved.
+        let mut conflict = None;
+        let result = self.remember_profiles_after(
+            |_, bindings| {
+                if let Some(chord) = chord {
+                    if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
+                        conflict = Some(owner);
+                        return Err(format!("\"{chord}\" is already bound to {owner}."));
+                    }
+                    bindings.insert(id.to_owned(), chord.to_owned());
+                } else {
+                    bindings.remove(id);
+                }
+                Ok(bindings.clone())
+            },
             cx,
         );
+        self.settings.custom_keybindings = match result {
+            Ok(bindings) => bindings,
+            Err(message) => {
+                // The workspace notice can sit behind Settings.
+                self.shortcut_error = Some(match conflict {
+                    Some(owner) => format!("Already used by {owner}."),
+                    None => SAVE_FAILED.into(),
+                });
+                self.note(message, cx);
+                return false;
+            }
+        };
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        keybindings::rebind(&self.settings.custom_keybindings, cx);
+        // AppKit reads key equivalents when the menu is installed.
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        self.refilter_settings(cx);
         cx.notify();
+        true
     }
 
     /// Every row runs through the method its button or keystroke already calls.
@@ -967,8 +1020,21 @@ impl Workspace {
             Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
+            Command::ServerReport {
+                profile,
+                generation,
+                report,
+            } => {
+                if self.profile().is_some_and(|current| {
+                    current.id == profile && current.generation == generation
+                }) {
+                    self.open_server_report(&profile, report, window, cx);
+                }
+            }
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
             Command::ExplainQuery(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            Command::NewDashboard => self.open_board(String::new(), window, cx),
+            Command::SavedDashboards => self.open_board_library(window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
@@ -1068,6 +1134,9 @@ impl Workspace {
             Command::MoveToProject(index, project) => {
                 self.move_to_project(index, project.as_deref(), cx)
             }
+            Command::ChooseParentProject(at) => {
+                self.open_palette(PaletteMode::NestProject(at), window, cx)
+            }
             Command::Confirm(target) => self.open_palette(PaletteMode::Confirm(target), window, cx),
             Command::RemoveConnection(index) => self.remove_profile(index, window, cx),
             Command::RemoveUnavailable(at) => self.remove_unavailable(at, cx),
@@ -1076,6 +1145,9 @@ impl Workspace {
                 self.open_palette(PaletteMode::Projects(verb), window, cx)
             }
             Command::NameProject(at) => self.open_palette(PaletteMode::NameProject(at), window, cx),
+            Command::NameProjectIn(at) => {
+                self.open_palette(PaletteMode::NameProjectIn(at), window, cx)
+            }
             Command::CreateProject(name) => self.create_project(name, cx),
             Command::RenameProject(old, name) => self.rename_project(&old, name, cx),
             Command::DeleteProject(name) => self.remove_project(&name, cx),
@@ -1125,6 +1197,7 @@ impl Workspace {
             },
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
+            Command::DatabaseTool(tool) => self.run_database_tool(tool, None, window, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
             Command::MatchSystemColors => self.match_system_colors(window, cx),
@@ -1169,6 +1242,7 @@ impl Workspace {
             Command::PickFont(slot) => self.open_palette(PaletteMode::Font(slot), window, cx),
             Command::SetFont(slot, family) => self.set_font(slot, family, cx),
             Command::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            Command::ToggleAgentPanel => self.toggle_chat(&ToggleAgentPanel, window, cx),
             Command::FocusSidebar => self.focus_sidebar(&FocusSidebar, window, cx),
             Command::ExpandAllSchemas => self.expand_all_schemas(&ExpandAllSchemas, window, cx),
             Command::CollapseAllSchemas => {
@@ -1262,6 +1336,9 @@ impl Workspace {
                     }
                     Some((LimitTarget::Relation(_), _)) => {
                         self.set_row_limit(&SetRowLimit { rows }, window, cx)
+                    }
+                    Some((LimitTarget::Board(revision), _)) => {
+                        self.choose_board_limit(revision, rows, cx)
                     }
                     Some((LimitTarget::Default, _)) | None => {}
                 }

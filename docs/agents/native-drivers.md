@@ -75,3 +75,20 @@ cleans retired executables when their session locks permit. External upgrades
 can reuse compatible installed drivers while they fetch this release's
 records. Removal clears both slots. Drivers supplied by the OS for ODBC
 remain outside this mechanism.
+
+## Remote files
+
+The Turso worker also serves SQLite and Turso files over an authenticated SSH
+session. The remote command is fixed. The host sends `open_file` with the engine
+ID, absolute path, statement timeout and read-only flag. This creates a session
+in the same way as `open_turso`. The new `apply_verified` method takes the
+reviewed steps and runs all reads, writes and the commit in the worker.
+Losing the reply leaves the outcome unknown. A remote Turso process is shared
+by exact SSH destination and path so independent sessions share the file lock.
+Never canonicalize that path on the client.
+
+Run `python3 dev/test-native-drivers.py target/debug/dbdelve` after building
+the Turso worker. To exercise the desktop SSH client, seed two disposable
+databases with `dev/sqlite/001-dbdelve-demo.sql` on the host. Set
+`dbdelve_SSH_FILE_HOST`, `dbdelve_SSH_SQLITE_PATH` and `dbdelve_SSH_TURSO_PATH`
+and run `cargo test live_ssh_files -- --ignored`. This test writes to both files.

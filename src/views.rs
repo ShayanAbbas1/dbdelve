@@ -68,7 +68,7 @@ use crate::{
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
-    scroller::{SmoothScrollable, scroll_to, smooth_for, smooth_scoped},
+    scroller::{SmoothScrollable, in_view, scroll_to, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
@@ -83,7 +83,7 @@ use crate::{
     ui::{
         Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
         compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
-        kind_color, object_icon, reconnect_button, row_icon, section_label,
+        kind_color, object_icon, reconnect_button, row_icon, rows_label, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -123,11 +123,16 @@ pub struct RowPanel {
     /// value typed out of the filter's reach does not take the focused input
     /// off screen with it.
     pub typing: Option<usize>,
-    /// The tab and grid cell the panel last scrolled to, so it scrolls once
-    /// per click or arrow key and then leaves the panel to the wheel. Cleared
-    /// whenever the panel is folded or off screen, so reopening it scrolls
-    /// again.
+    /// The tab and grid cell the panel last followed, so it scrolls at most
+    /// once per click or arrow key and then leaves the panel to the wheel. It
+    /// stays put on a move to another row once the user has scrolled the
+    /// cell's field away. Cleared whenever the panel is folded or off screen,
+    /// so reopening it scrolls again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// Where the last frame drew that cell's field among the panel's, `None`
+    /// if the filter left it out. The filter matches values, so the next row
+    /// may have it elsewhere.
+    pub revealed_at: std::cell::Cell<Option<usize>>,
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
     pub maps: Option<RowMaps>,
@@ -201,12 +206,16 @@ pub struct RowInput {
     /// The values offered under the input, where the column has any, from
     /// when the field is first entered.
     pub choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times, from then too.
+    pub date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_main_content(
     profile: &Profile,
     profiles: &[Profile],
+    live_available: bool,
     split: Option<&crate::session::TabSplit>,
     active_pane: usize,
     mode: ViewMode,
@@ -223,7 +232,11 @@ pub fn render_main_content(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let session = &profile.session;
-    let mut surface = |profile: &Profile, tab: Tab, pane: usize, cx: &mut Context<Workspace>| {
+    let mut surface = |profile: &Profile,
+                       tab: Tab,
+                       group: Option<&crate::session::Pane>,
+                       cx: &mut Context<Workspace>| {
+        let pane = group.map_or(0, |p| p.id);
         // Only the focused tab owns the shared inspector inputs and
         // commands. Its neighbour can still paint its own buffer and rows.
         let session = &profile.session;
@@ -241,8 +254,10 @@ pub fn render_main_content(
         match object {
             Some(tab) => render_object(
                 tab,
-                pane,
+                group,
                 mirrored,
+                live_available && pane == active_pane,
+                custom_limit,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
                 // another one offers none.
@@ -262,7 +277,7 @@ pub fn render_main_content(
             ),
             None => render_query_surface(
                 profile,
-                pane,
+                group,
                 mirrored,
                 split.is_some(),
                 match tab {
@@ -319,7 +334,7 @@ pub fn render_main_content(
                         cx,
                     ))
             });
-            let body = surface(profile, tab, id, cx);
+            let body = surface(profile, tab, Some(group), cx);
             let body = if !active && query.is_none() {
                 inactive_preview(body, id, cx)
             } else {
@@ -372,7 +387,7 @@ pub fn render_main_content(
         div()
             .relative()
             .size_full()
-            .child(surface(profile, session.active, 0, cx))
+            .child(surface(profile, session.active, None, cx))
             .children(pane_target(false, 0, session.active, strip, cx))
             .into_any_element()
     };
@@ -501,8 +516,8 @@ fn scratch_label(position: usize) -> String {
     }
 }
 
-/// Grids can have a live edit under the pointer. The first press
-/// selects the pane without changing a cell or firing a grid command.
+/// Scrolling follows the pointer without taking focus. Grids can have a live
+/// edit under the pointer, so the first press only selects the pane.
 fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .relative()
@@ -514,10 +529,10 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
                 .top_0()
                 .left_0()
                 .size_full()
-                .occlude()
+                .block_mouse_except_scroll()
                 .debug_selector(|| "split-preview".into())
                 .cursor_pointer()
-                // Occlusion hides the parent hitbox from capture too.
+                // The overlay hides the parent hitbox from press capture too.
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |workspace, _, window, cx| {
@@ -532,6 +547,7 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
 fn object_glyph(object: &ObjectTab) -> &'static str {
     match object.body {
         ObjectBody::Structure { .. } => icon::STRUCTURE,
+        ObjectBody::Board(_) => icon::CHART,
         ObjectBody::Diagram { .. } => icon::DIAGRAM,
         ObjectBody::Users { .. } => icon::USERS,
         _ => object.kind.map_or(icon::TABLE, object_icon),
@@ -773,7 +789,7 @@ fn render_editor_surface(
 #[allow(clippy::too_many_arguments)]
 fn render_query_surface(
     profile: &Profile,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     in_split: bool,
     tab: Option<&QueryTab>,
@@ -826,7 +842,7 @@ fn render_query_surface(
             }
         }
         None => render_results(
-            pane,
+            group,
             mirrored,
             profile.config.engine(),
             matches!(profile.state, ProfileState::Failed(_)),
@@ -852,6 +868,7 @@ fn render_query_surface(
             cx,
         ),
     });
+    let pane = group.map_or(0, |p| p.id);
     // GPUI stores the caret, focus handle and last measured bounds on the editor.
     // Mounting it twice sends clicks to the wrong coordinates. Only the focused
     // view edits the document. Other visible views mirror its text.
@@ -892,7 +909,14 @@ fn render_query_surface(
         &tab.query,
         tab.file
             .as_ref()
-            .and_then(|file| render_file_banner(tab.id, file, cx)),
+            .and_then(|file| render_file_banner(tab.id, file, cx))
+            .or_else(|| {
+                profile
+                    .config
+                    .lives_with_its_connection()
+                    .then(|| data_file_banner(profile, tab, cx))
+                    .flatten()
+            }),
         if row_panel.is_some() {
             render_query_toolbar(
                 in_split,
@@ -935,6 +959,74 @@ fn render_query_surface(
             bottom.map(|body| inactive_preview(body, pane, cx))
         },
         cx,
+    )
+}
+
+fn data_file_banner(
+    profile: &Profile,
+    tab: &QueryTab,
+    cx: &mut Context<Workspace>,
+) -> Option<AnyElement> {
+    use crate::session::DataSource;
+    let label = match &tab.source {
+        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path, _) => format!(
+            "Disconnected · {}",
+            crate::ui::visible(&crate::sql_file::file_name(path)).display
+        ),
+        // Older scratch tabs have no file identity. Keep the manual
+        // picker in AI Features without labelling ordinary SQL disconnected.
+        DataSource::Reconnect(None) => return None,
+        DataSource::Checking(..) => "Checking data file…".into(),
+        _ => return None,
+    };
+    let t = *theme(cx);
+    let editor = tab.editor.entity_id();
+    Some(
+        control_row()
+            .gap(px(layout::SPACE_SM))
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .text_color(t.text_muted)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(
+                tab.can_reconnect()
+                    && tab.data_file_hint().is_some_and(|path| path.is_absolute())
+                    && profile.reconnectable_files().nth(1).is_some(),
+                |row| {
+                    let owner = profile.session.explorer_filter.entity_id();
+                    row.child(
+                        button(
+                            "reconnect-all",
+                            "Reconnect all…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "reconnect-all".into())
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_files(owner, window, cx)
+                        })),
+                    )
+                },
+            )
+            .when(tab.can_reconnect(), |row| {
+                row.child(
+                    div().debug_selector(|| "reconnect-file".into()).child(
+                        button(
+                            "reconnect-file",
+                            "Reconnect file…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_file(editor, window, cx)
+                        })),
+                    ),
+                )
+            })
+            .into_any_element(),
     )
 }
 
@@ -1511,8 +1603,10 @@ fn round_count(value: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_object(
     tab: &ObjectTab,
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
+    live_available: bool,
+    custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
@@ -1529,6 +1623,21 @@ fn render_object(
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
     let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
+    if let ObjectBody::Board(studio) = &tab.body {
+        return div()
+            .id(SharedString::from(scope))
+            .size_full()
+            .overflow_hidden()
+            .children(studio.render_board(
+                &profile.name,
+                mirrored && row_panel.is_none(),
+                live_available,
+                custom_limit,
+                window,
+                cx,
+            ))
+            .into_any_element();
+    }
     if let ObjectBody::Diagram { view, .. } = &tab.body {
         view.update(cx, |view, cx| {
             if view.set_window_corners(bottom_corners) {
@@ -1634,7 +1743,7 @@ fn render_object(
             filters, results, engine, *next_join, controls, t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
-            pane,
+            group,
             mirrored,
             engine,
             disconnected,
@@ -2070,6 +2179,15 @@ fn render_new_row_panel(
                         .child(Input::new(&field.input).small())
                         .children(
                             field
+                                .date_card
+                                .as_ref()
+                                .filter(|card| {
+                                    form.typing == Some(index) && card.read(cx).is_shown()
+                                })
+                                .map(|card| crate::date_card::under_input(card, &t, cx)),
+                        )
+                        .children(
+                            field
                                 .choices
                                 .as_ref()
                                 .filter(|choices| form.typing == Some(index) && choices.is_shown())
@@ -2331,7 +2449,7 @@ fn ring_to_library_first<A: gpui::Action>(
 /// which has no buffer.
 #[allow(clippy::too_many_arguments)]
 fn render_results(
-    pane: usize,
+    group: Option<&crate::session::Pane>,
     mirrored: bool,
     engine: Engine,
     // A failure on a connection that is gone is answered by reconnecting,
@@ -2357,10 +2475,11 @@ fn render_results(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = *theme(cx);
+    let live = results;
     let preview;
     let preview_scope;
-    let (results, scope) = if row_panel.is_none() && mirrored {
-        preview_scope = format!("{scope}-preview-{pane}");
+    let (results, scope) = if let Some(group) = group.filter(|_| row_panel.is_none() && mirrored) {
+        preview_scope = format!("{scope}-preview-{}", group.id);
         preview = window.use_keyed_state(preview_scope.clone(), cx, |window, cx| {
             TableState::new(ResultGrid::empty(), window, cx)
         });
@@ -2385,6 +2504,9 @@ fn render_results(
     } else {
         (results, scope)
     };
+    if let Some(group) = group {
+        group.show_grid(live, results, mirrored, cx);
+    }
     let grid = results.read(cx).delegate();
     let shown = if row_panel.is_some() {
         session.shown_view(cx)
@@ -2427,6 +2549,12 @@ fn render_results(
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
+        None if shown == ResultView::Chart => pane.child(crate::workspace::render_chart(
+            session,
+            results.read(cx).delegate(),
+            t,
+            cx,
+        )),
         None if shown == ResultView::Compare => {
             let current = results.read(cx).delegate().shared_result();
             pane.child(crate::workspace::render_comparison(session, current, t, cx))
@@ -3124,14 +3252,14 @@ fn render_result_body(
                 // handler steps from its stale column.
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectNextColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, 1, cx))
+                    move |_: &SelectNextColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, 1, window, cx))
                     }
                 })
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectPrevColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
+                    move |_: &SelectPrevColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, -1, window, cx))
                     }
                 })
                 .capture_action(ring_to_library_first::<SelectDown>(results))
@@ -3799,11 +3927,22 @@ fn render_row_inspector(
         .collect();
 
     let reveal = active.map(|(row, col)| (scope.to_owned(), row, col));
-    if *row_panel.revealed.borrow() != reveal {
-        if let Some(ix) = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col)) {
+    let at = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col));
+    let last = row_panel.revealed.replace(reveal.clone());
+    let last_at = row_panel.revealed_at.replace(at);
+    if last != reveal {
+        // Another row, whichever column, with the last cell's field scrolled
+        // out of view: the user is reading other fields, and going from row
+        // to row to compare them.
+        let reading = match (&last, active) {
+            (Some((tab, from, _)), Some((to, _))) if tab == scope && *from != to => {
+                last_at.is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
+            }
+            _ => false,
+        };
+        if !reading && let Some(ix) = at {
             scroll_to("row-inspector", scope, ix, cx);
         }
-        row_panel.revealed.replace(reveal);
     }
 
     // The inputs in the order they are drawn, each with its place among the
@@ -3997,6 +4136,7 @@ fn render_row_inspector(
                             _ => None,
                         };
                         div()
+                            .debug_selector(move || format!("row-field-{col_ix}"))
                             .group(group)
                             .flex()
                             .flex_col()
@@ -4095,12 +4235,19 @@ fn render_row_inspector(
                                                 pick,
                                             )
                                         });
+                                    let card = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|_| row_panel.typing == Some(col_ix))
+                                        .and_then(|field| field.date_card.as_ref())
+                                        .filter(|card| card.read(cx).is_shown())
+                                        .map(|card| crate::date_card::under_input(card, &t, cx));
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
                                     row.child(
                                         div()
                                             .relative()
                                             .children(list)
+                                            .children(card)
                                             // Ahead of the field's own keys
                                             // while its list shows: Enter
                                             // takes the highlighted value, and
@@ -4370,7 +4517,6 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let rows_label = |rows: usize| format!("{} rows", group_thousands(rows as u64));
     let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
@@ -4379,12 +4525,16 @@ pub(crate) fn row_limit_menu(
                 choice: QueryChoice::Limit(rows),
             }),
             LimitTarget::Relation(_) => Box::new(SetRowLimit { rows }),
+            LimitTarget::Board(revision) => {
+                Box::new(crate::actions::SetBoardLimit { revision, rows })
+            }
             LimitTarget::Default => Box::new(SetDefaultRowLimit { rows }),
         }
     };
     let id = match target {
         LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id.as_u64())),
         LimitTarget::Relation(id) => ("relation-limit", id).into(),
+        LimitTarget::Board(revision) => ("board-limit", revision).into(),
         LimitTarget::Default => "default-limit".into(),
     };
     button(id, label, Tone::Quiet, Control::Compact, t)
@@ -4738,6 +4888,7 @@ pub(crate) fn render_paging(
 
     preview.map(|_| {
         div()
+            .debug_selector(|| "table-paging".into())
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -5010,6 +5161,23 @@ pub(crate) fn render_transaction(
             );
     }
     Some(control.into_any_element())
+}
+
+/// Give each chip its first position in the dragged order, falling back to
+/// the default order for unplaced chips. Closed tabs leave gaps in the ranks
+/// but have no element to draw.
+fn flat_chips<T>(keys: &[TabKey], chips: Vec<T>, order: &[TabKey]) -> Vec<(usize, T)> {
+    let mut positions = HashMap::with_capacity(keys.len());
+    for (rank, key) in order.iter().chain(keys).enumerate() {
+        positions.entry(key).or_insert(rank);
+    }
+    let mut placed: Vec<_> = keys
+        .iter()
+        .zip(chips)
+        .map(|(key, chip)| (positions[key], chip))
+        .collect();
+    placed.sort_by_key(|(rank, _)| *rank);
+    placed
 }
 
 /// The tab strip. It sits directly above the tab's surface and starts where the
@@ -5285,6 +5453,14 @@ fn render_tab_strip(
             .into_any_element()
     };
 
+    let file_label = crate::explorer::file_labeler(
+        profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| tab.file.as_ref())
+            .map(|file| file.path.as_path()),
+    );
+
     // The chips of one connection, in the order its strip keeps them.
     let chips_of = |index: usize, profile: &Profile| -> Vec<(usize, AnyElement)> {
         let session = &profile.session;
@@ -5379,14 +5555,7 @@ fn render_tab_strip(
                         this,
                         saved_query_icon(profile.config.engine().syntax()),
                     ))
-                    .child(name_label(crate::explorer::file_label(
-                        &path,
-                        profiles
-                            .iter()
-                            .flat_map(|profile| &profile.session.queries)
-                            .filter_map(|tab| tab.file.as_ref())
-                            .map(|file| file.path.as_path()),
-                    )))
+                    .child(name_label(file_label(&path)))
                     .children(context_label(profile, this))
                     .child(
                         // An unsaved file's dot sits where the close button
@@ -5461,6 +5630,20 @@ fn render_tab_strip(
                 .child(rail_of(this, &group))
                 .child(icon_of(this, object_glyph(object)))
                 .child(name_label(object.label().to_string()))
+                .when(
+                    matches!(&object.body,crate::session::ObjectBody::Board(s) if s.unsaved(cx)),
+                    |chip| {
+                        let name = chip_selector("dirty", pid, this);
+                        chip.child(
+                            div()
+                                .debug_selector(move || name)
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(t.text),
+                        )
+                    },
+                )
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
                 // each to tell apart. Bounded and ellipsized: a filter can be long.
@@ -5508,26 +5691,19 @@ fn render_tab_strip(
                 .map(|chip| wire(chip, TabKey::Object(id), index, this))
         }));
 
-        // Left to right as the user dragged them; a chip they have not placed yet
-        // follows the placed ones.
         let default_keys = session.default_chips();
-        let order = session.strip_order();
-        let mut placed: Vec<(TabKey, AnyElement)> = default_keys.into_iter().zip(tabs).collect();
-
-        if pane.is_none() {
-            placed.sort_by_key(|(key, _)| order.iter().position(|placed| placed == key));
-        }
-        placed
+        let Some(pane) = pane else {
+            return flat_chips(&default_keys, tabs, &session.tab_order);
+        };
+        default_keys
             .into_iter()
+            .zip(tabs)
             .filter_map(|(key, chip)| {
-                let position = if let Some(p) = pane {
-                    let tab = session.tab_of(&key)?;
-                    p.tabs
-                        .iter()
-                        .position(|v| v.profile == profile.id && v.tab == tab)?
-                } else {
-                    0
-                };
+                let tab = session.tab_of(&key)?;
+                let position = pane
+                    .tabs
+                    .iter()
+                    .position(|v| v.profile == profile.id && v.tab == tab)?;
                 Some((position, chip))
             })
             .collect()
@@ -6400,6 +6576,16 @@ mod tests {
     use lsp_types::CompletionItem;
 
     use super::*;
+
+    #[test]
+    fn flat_strip_keeps_the_first_placement_then_the_unplaced_chips_in_default_order() {
+        use TabKey::{File, Object, Unsaved};
+        let keys = [Unsaved(1), Unsaved(2), File("daily.sql".into()), Object(1)];
+        let order = [Object(4), Object(1), Unsaved(2), Object(1)];
+        let placed = flat_chips(&keys, vec!["one", "two", "daily", "table"], &order);
+        let chips: Vec<_> = placed.into_iter().map(|(_, chip)| chip).collect();
+        assert_eq!(chips, ["table", "two", "one", "daily"]);
+    }
 
     #[test]
     fn a_read_cancelled_before_its_first_row_never_says_it_completed() {

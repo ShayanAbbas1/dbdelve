@@ -39,7 +39,13 @@ use crate::sidebar::{
     self as model, Content, Listed, Node, NodeAction, NodeKind, OPEN_ROWS_CAP, SelectedNode,
     Selection, SelectionAction, node_actions, schema_row_is_a_database, shown_size,
 };
-use crate::ui::{Status, row_icon_tinted, status_dot};
+use crate::ui::{Status, clipped_line, row_icon_tinted, status_dot};
+
+/// How wide a row's tooltip grows before it wraps, and how much of a comment it
+/// holds: a tooltip has no width of its own and does not scroll, and a comment
+/// can be any length.
+const TOOLTIP_MAX_WIDTH: f32 = 480.0;
+const TOOLTIP_COMMENT_CHARS: usize = 300;
 
 /// What a pinned or foldered object the connection's filter hides says when
 /// hovered, so it is not taken for one the server dropped.
@@ -244,6 +250,14 @@ impl Workspace {
         let current = self.current_group().map(str::to_string);
         if self.connections.group.as_ref() != Some(&current) {
             folds.remove(&model::group_row(current.as_deref()));
+            for project in &self.projects {
+                if current
+                    .as_deref()
+                    .is_some_and(|front| projects::within(front, &project.name))
+                {
+                    folds.remove(&model::project_row(&project.name));
+                }
+            }
         }
         let selected = state.selected_item().map(|item| item.id.clone());
 
@@ -417,18 +431,9 @@ impl Workspace {
     /// wait for their subtree to load. `held` is what the tree has a say over.
     /// The rows are written out with the profile at its next save.
     fn capture_rows(&mut self, roots: &[&TreeItem], held: &HashMap<String, bool>) {
-        let open: Vec<Vec<String>> = self
-            .profiles
-            .iter()
-            .map(|profile| {
-                roots
-                    .iter()
-                    .map(|root| model::open_rows_of(std::slice::from_ref(*root), &profile.id))
-                    .find(|rows| !rows.is_empty())
-                    .unwrap_or_default()
-            })
-            .collect();
-        for (profile, open) in self.profiles.iter_mut().zip(open) {
+        let connections = model::connection_rows(roots);
+        for profile in &mut self.profiles {
+            let open = model::open_rows_of(&connections, &profile.id);
             profile.open_rows = model::remembered_rows(open, &profile.open_rows, held);
         }
     }
@@ -1316,7 +1321,17 @@ impl Workspace {
                 )
                 .debug_selector(move || format!("connections-row-{index}"))
                 .when_some(leaf.filter(|_| !hidden), |row, leaf| {
-                    leaf_tip(row, entry.item(), leaf)
+                    let (id, workspace) = (entry.item().id.clone(), workspace.clone());
+                    leaf_tip(row, entry.item(), leaf, move |cx| {
+                        let scoped = model::unscoped(&id)?;
+                        let workspace = workspace.upgrade()?;
+                        let comment = workspace.read(cx).relation_comment(
+                            scoped.profile,
+                            scoped.database,
+                            leaf.target,
+                        )?;
+                        Some(comment.to_string())
+                    })
                 })
                 .when_some(file.clone(), |row, path| {
                     row.tooltip(move |window, cx| {
@@ -1420,21 +1435,22 @@ impl Workspace {
             let inner = model::unscoped(id).map(|scoped| scoped.inner.to_string());
             match node.kind {
                 NodeKind::Connection | NodeKind::Database => {
-                    let Some((target, filterable)) = state
-                        .profiles
-                        .iter()
-                        .find(|found| found.id == node.profile)
-                        .map(|found| (found.config.target(), found.offers_filter()))
+                    let Some(profile) =
+                        state.profiles.iter().find(|found| found.id == node.profile)
                     else {
                         return menu;
                     };
+                    let target = profile.config.target();
+                    let filterable = profile.offers_filter();
                     let mut actions = node_actions(node.kind, &node.name, target);
                     actions.retain(|action| match action {
                         NodeAction::FilterDatabases => filterable,
+                        NodeAction::ServerReport(_) => profile.connection().is_some(),
                         NodeAction::FilterTables => state.table_scope_of(&node).is_some(),
                         _ => true,
                     });
-                    node_items(menu, &node, actions, &menu_workspace)
+                    let menu = node_items(menu, &node, actions, &menu_workspace);
+                    super::database_tools::tools_menu(menu, &node, &menu_workspace, window, cx)
                 }
                 // A row of one connection's own rows: the menu simple mode
                 // draws for it.
@@ -1503,13 +1519,35 @@ impl Workspace {
     }
 }
 
-/// Preserve the full name of a clipped row. Wait until hover to format
-/// the label, since most rows of a large schema are only scrolled past.
-pub(super) fn leaf_tip(row: ListItem, item: &TreeItem, leaf: ExplorerLeaf) -> ListItem {
+/// Preserve the full name of a clipped row, over its relation's comment. Wait
+/// until hover to read the comment and format the label, since most rows of a
+/// large schema are only scrolled past.
+pub(super) fn leaf_tip(
+    row: ListItem,
+    item: &TreeItem,
+    leaf: ExplorerLeaf,
+    comment: impl Fn(&App) -> Option<String> + 'static,
+) -> ListItem {
     let name = item.label.clone();
     row.tooltip(move |window, cx| {
         let kind = crate::palette::kind_label(leaf.kind);
-        Tooltip::new(format!("{name}  ·  {kind}")).build(window, cx)
+        let title = SharedString::from(format!("{name}  ·  {kind}"));
+        let comment = comment(cx)
+            .map(|text| SharedString::from(clipped_line(&text, TOOLTIP_COMMENT_CHARS)))
+            .filter(|text| !text.is_empty());
+        // Bounded in here because the tooltip's own `max_w` cuts its text off
+        // rather than wrapping it.
+        Tooltip::element(move |_, _| {
+            div()
+                .debug_selector(|| "leaf-tooltip".into())
+                .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .child(title.clone())
+                .children(comment.clone())
+        })
+        .build(window, cx)
     })
 }
 

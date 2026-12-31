@@ -218,6 +218,42 @@ impl EngineSpec {
         super::is_numeric_type(&name) || self.numeric_types.contains(&base)
     }
 
+    /// [`Engine::temporal`](super::Engine::temporal). By the name's first word,
+    /// which a precision, a zone (`DateTime('UTC')`) or `with time zone` follows.
+    pub fn temporal(&self, data_type: &str) -> Option<Temporal> {
+        if self.syntax != Syntax::Sql || self.is_binary_type(data_type) {
+            return None;
+        }
+        let name = self.unwrapped_type(data_type);
+        if name.contains('[') {
+            return None;
+        }
+        let word = name.split(['(', ' ']).next()?;
+        let zoned = name.ends_with("with time zone")
+            || matches!(
+                word,
+                "timetz" | "timestamptz" | "timestamp_tz" | "timestamp_ltz" | "datetimeoffset"
+            )
+            || word == "timestamp" && self.sql.timestamp_is_instant;
+        match word {
+            "date" | "date32" => Some(Temporal::Date),
+            "time" | "timetz" | "time64" => Some(Temporal::Time { zoned }),
+            "datetime" | "datetime2" | "datetime64" | "datetimeoffset" | "smalldatetime"
+            | "timestamp" | "timestamptz" | "timestamp_s" | "timestamp_ms" | "timestamp_ns"
+            | "timestamp_ntz" | "timestamp_ltz" | "timestamp_tz" => {
+                Some(Temporal::DateTime { zoned })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Engine::boolean_values`](super::Engine::boolean_values).
+    pub fn boolean_values(&self, data_type: &str) -> Option<[&'static str; 2]> {
+        let name = self.unwrapped_type(data_type);
+        (self.syntax == Syntax::Sql && self.sql.boolean_types.contains(&name.as_str()))
+            .then_some(self.sql.boolean_cells)
+    }
+
     pub(super) fn unwrapped_type(&self, data_type: &str) -> String {
         let mut name = data_type.to_ascii_lowercase();
         while let Some(inner) = self
@@ -440,6 +476,19 @@ pub enum BinaryLiteral {
     ZeroX,
 }
 
+/// What a letter right before a string literal's quote does to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringPrefix {
+    /// Nothing: no letter moves it.
+    None,
+    /// `E'…'` reads the backslash escapes a plain literal does not.
+    Escape,
+    /// `r'…'` reads none of those a plain literal does.
+    Raw,
+    /// `q'[…]'` ends at its own delimiter, whatever quotes stand before it.
+    Delimited,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SqlSpec {
     pub identifier_quote: IdentifierQuote,
@@ -465,10 +514,20 @@ pub struct SqlSpec {
     pub national_strings: bool,
     /// Whether a date literal may carry a UTC offset.
     pub literal_offsets: bool,
+    /// Whether a bare `timestamp` keeps an instant, read in the session's zone
+    /// where a literal has no offset, rather than a wall clock.
+    pub timestamp_is_instant: bool,
     /// How a boolean is spelled as an Import Rows value. MySQL reads `'true'`
     /// into a `tinyint` as an error in strict mode, and SQL Server's `bit` and
     /// SQLite's integers take `1` and `0` only.
     pub boolean_literal: BooleanLiteral,
+    /// The types a boolean column is declared as, in lower case and
+    /// without their wrappers.
+    pub boolean_types: &'static [&'static str],
+    /// True and false as a cell of those types shows them, which an edit
+    /// writes back as they are. Not `boolean_literal`: Postgres takes `true`
+    /// and shows `t`.
+    pub boolean_cells: [&'static str; 2],
     pub params: Params,
     pub paging: Paging,
     pub select_top: SelectTop,
@@ -584,6 +643,12 @@ pub struct SqlSpec {
     /// and MariaDB's default `sql_mode`. Not read off `identifier_quote`:
     /// ClickHouse quotes with backticks and still reads `"x"` as a name.
     pub double_quoted_strings: bool,
+    /// Whether `#` opens a comment that runs to the end of its line.
+    pub hash_comments: bool,
+    /// Whether a block comment opened inside another has an end of its own.
+    pub nested_comments: bool,
+    /// The letter before a literal that changes where it ends.
+    pub string_prefix: StringPrefix,
     /// What completion offers beside the catalog: the functions and value
     /// expressions the dialect has built in.
     pub builtins: &'static [Builtin],
@@ -599,7 +664,10 @@ impl SqlSpec {
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
+        timestamp_is_instant: false,
         boolean_literal: BooleanLiteral::TrueFalse,
+        boolean_types: &["bool", "boolean"],
+        boolean_cells: ["true", "false"],
         params: Params::Question,
         paging: Paging::LimitOffset,
         select_top: SelectTop::Limit,
@@ -644,8 +712,131 @@ impl SqlSpec {
         null_terms: false,
         drafts: false,
         double_quoted_strings: false,
+        hash_comments: false,
+        nested_comments: false,
+        string_prefix: StringPrefix::None,
         builtins: &[],
     };
+
+    /// Snowflake only accepts the untagged form. On the other dialects a
+    /// dollar sign can be part of an ordinary name or a parameter instead.
+    pub fn dollar_quotes(&self, tagged: bool) -> bool {
+        match self.parser_dialect {
+            ParserDialect::PostgreSql | ParserDialect::DuckDb | ParserDialect::ClickHouse => true,
+            ParserDialect::Snowflake => !tagged,
+            _ => false,
+        }
+    }
+
+    /// Whether this word can introduce a query's output format or settings.
+    pub fn query_option(&self, word: &str) -> bool {
+        matches!(self.parser_dialect, ParserDialect::ClickHouse)
+            && (word.eq_ignore_ascii_case("format") || word.eq_ignore_ascii_case("settings"))
+    }
+
+    /// Remaining words required for a dialect-specific clause that can
+    /// follow an expression. A lone ON or LOCK is not enough.
+    pub fn following_clause(&self, first: &str) -> Option<&'static [&'static str]> {
+        if !matches!(self.parser_dialect, ParserDialect::MySql) {
+            return None;
+        }
+        if first.eq_ignore_ascii_case("straight_join") {
+            Some(&[])
+        } else if first.eq_ignore_ascii_case("on") {
+            Some(&["duplicate", "key", "update"])
+        } else if first.eq_ignore_ascii_case("lock") {
+            Some(&["in", "share", "mode"])
+        } else {
+            None
+        }
+    }
+
+    /// Whether PARTITION (...) selects partitions before a table alias.
+    pub fn partition_selection(&self) -> bool {
+        matches!(self.parser_dialect, ParserDialect::MySql)
+    }
+
+    /// Whether square brackets quote an identifier.
+    pub fn bracketed_names(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::MsSql | ParserDialect::Sqlite
+        )
+    }
+
+    /// Whether an expression can be followed by a `::type` cast.
+    pub fn postfix_cast(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::PostgreSql
+                | ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::ClickHouse
+                | ParserDialect::Databricks
+        )
+    }
+
+    /// SQL Server allows a single table hint without WITH. Read from
+    /// just after the opening parenthesis in comment-free SQL.
+    pub fn bare_table_hint(&self, rest: &str) -> bool {
+        if !matches!(self.parser_dialect, ParserDialect::MsSql) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let Some(end) = rest.find(|c: char| !c.is_ascii_alphabetic()) else {
+            return false;
+        };
+        let (word, tail) = rest.split_at(end);
+        if !tail.trim_start().starts_with(')') {
+            return false;
+        }
+        [
+            "nolock",
+            "readuncommitted",
+            "updlock",
+            "repeatableread",
+            "serializable",
+            "readcommitted",
+            "tablock",
+            "tablockx",
+            "paglock",
+            "rowlock",
+            "nowait",
+            "readpast",
+            "xlock",
+            "snapshot",
+            "noexpand",
+            "holdlock",
+        ]
+        .iter()
+        .any(|hint| word.eq_ignore_ascii_case(hint))
+    }
+
+    /// Whether QUALIFY can introduce a filter on the result of a window function.
+    pub fn qualify_clause(&self) -> bool {
+        matches!(
+            self.parser_dialect,
+            ParserDialect::DuckDb
+                | ParserDialect::Snowflake
+                | ParserDialect::Databricks
+                | ParserDialect::ClickHouse
+        )
+    }
+
+    /// MySQL and MariaDB read `--1` as two minus signs, even though
+    /// `-- 1` starts a comment.
+    pub fn opens_line_comment(&self, bytes: &[u8]) -> bool {
+        match bytes {
+            [b'-', b'-', rest @ ..] => {
+                !matches!(self.parser_dialect, ParserDialect::MySql)
+                    || rest
+                        .first()
+                        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+            }
+            [b'#', ..] => self.hash_comments,
+            _ => false,
+        }
+    }
 
     /// The word that opens a transaction around a generated multi-statement
     /// batch, or `None` where one submission is already atomic.
@@ -728,6 +919,15 @@ impl IdentifierQuote {
             Self::Backtick => '`',
         }
     }
+}
+
+/// Which parts of a date and time a column's values have. `zoned` where the
+/// type takes a UTC offset with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Temporal {
+    Date,
+    Time { zoned: bool },
+    DateTime { zoned: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -875,6 +1075,9 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// Semicolon-separated statements unless a client-side `DELIMITER <token>`
+    /// directive changes the active delimiter.
+    Delimiter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1165,8 +1368,11 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
+        string_prefix: StringPrefix::Escape,
         null_terms: true,
         drafts: true,
+        boolean_cells: ["t", "f"],
         params: Params::Dollar,
         // One simple-query submission is already one implicit transaction.
         implicit_transaction: true,
@@ -1458,17 +1664,25 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        timestamp_is_instant: true,
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         // Unless `NO_BACKSLASH_ESCAPES` is set, which is not dbdelve's to know
         // or to set.
         backslash_escapes: true,
         boolean_literal: BooleanLiteral::OneZero,
+        // What `BOOLEAN` declares, as the structure names it. A result says
+        // `tinyint` for every width, so it is no boolean there.
+        boolean_types: &["tinyint(1)"],
+        boolean_cells: ["1", "0"],
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
@@ -1479,6 +1693,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         explain_analyze: Some(ExplainPrefix::ExplainAnalyze),
         typed_explain: TypedExplain::MySql,
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpLike,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
@@ -1574,15 +1789,22 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
+        hash_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         // Refused even into a `timestamp`, which MariaDB reads in the
         // session's zone.
         literal_offsets: false,
         boolean_literal: BooleanLiteral::OneZero,
+        // What `BOOLEAN` declares, as the structure names it. A result says
+        // `tinyint` for every width, so it is no boolean there.
+        boolean_types: &["tinyint(1)"],
+        boolean_cells: ["1", "0"],
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
@@ -1591,6 +1813,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         // with no `EXPLAIN`.
         explain_analyze: Some(ExplainPrefix::Analyze),
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpInstr,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
@@ -1698,6 +1921,7 @@ pub(crate) const SQLITE: EngineSpec = EngineSpec {
         drafts: true,
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_cells: ["1", "0"],
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
             needs_unique_key: false,
@@ -1765,8 +1989,10 @@ pub(crate) const TURSO: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
+        drafts: true,
         break_text: BreakText::PipedChar,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_cells: ["1", "0"],
         truncate: Truncate::DeleteFrom,
         skip_duplicates: SkipDuplicates::OnConflictDoNothing {
             needs_unique_key: false,
@@ -1822,11 +2048,13 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
     numeric_types: &[],
     type_wrappers: &[],
     hints: Hints {
-        path: "Blank for a database in memory",
+        path: "Leave blank for a temporary database",
         startup_script: "SET threads = 4;",
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
+        string_prefix: StringPrefix::Escape,
         null_terms: true,
         drafts: true,
         break_text: BreakText::PipedChr,
@@ -2104,6 +2332,8 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        string_prefix: StringPrefix::Raw,
+        nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         unicode_apostrophe: true,
@@ -2114,6 +2344,7 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         stateless_requests: true,
         transactions: false,
         substring: SubstringMatch::Contains,
+        timestamp_is_instant: true,
         // A warehouse can call external services. Never treat those calls
         // as ordinary scalar functions on the agent path.
         denied_functions: &["http_request", "reflect", "java_method"],
@@ -2168,11 +2399,14 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
         null_terms: true,
         drafts: true,
         break_text: BreakText::AddedNchar,
         national_strings: true,
         boolean_literal: BooleanLiteral::OneZero,
+        boolean_types: &["bit"],
+        boolean_cells: ["1", "0"],
         params: Params::AtP,
         paging: Paging::OffsetFetch,
         select_top: SelectTop::Top,
@@ -2414,10 +2648,12 @@ pub(crate) const CLICKHOUSE: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        nested_comments: true,
         identifier_quote: IdentifierQuote::Backtick,
         backslash_escapes: true,
         // Quoted identifiers read backslash escapes as strings do.
         identifier_backslash_escapes: true,
+        hash_comments: true,
         literal_offsets: false,
         paging: Paging::LimitOffsetByKey,
         generated_defaults: &[
@@ -2636,6 +2872,7 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        string_prefix: StringPrefix::Delimited,
         // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
         // quoted `"emp"` is another table.
         identifier_folds_upper: true,
@@ -2707,14 +2944,15 @@ pub(crate) const GENERIC: EngineSpec = EngineSpec {
     type_wrappers: &[],
     hints: Hints::DEFAULT,
     sql: SqlSpec {
+        // Each ODBC driver shows a boolean its own way.
+        boolean_types: &[],
         // Db2's `TRUNCATE TABLE` alone is a syntax error; `DELETE FROM` is the
         // one spelling every SQL database accepts.
         truncate: Truncate::DeleteFrom,
         // Db2, like the standard, has no default `LIKE` escape.
         substring: SubstringMatch::LikePlain,
-        // `literal_offsets` only feeds Import Rows' date values, which no
-        // plugin target admits yet; false is the answer that cannot send an
-        // offset to a server whose timestamp literal takes none (Db2).
+        drafts: true,
+        // Db2's timestamp literal does not take an offset.
         literal_offsets: false,
         // Generic reads the list the human path always held: calls outside it need Read-write there. Hand-kept, no pin.
         builtin_functions: include_str!("functions/generic.txt"),

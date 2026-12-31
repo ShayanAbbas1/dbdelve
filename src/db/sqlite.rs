@@ -215,7 +215,7 @@ impl Connection {
     /// rows are stepped one at a time, so one past the limit is dropped as
     /// soon as it is counted.
     pub fn query(&self, sql: &str, fetch: Fetch) -> Result<QueryResult, DbError> {
-        self.run(sql, true, fetch)
+        self.run(sql, !fetch.skip_edit_target, fetch)
     }
 
     /// dbdelve's own SQL. Its rows are never editable, so it does not pay for the
@@ -361,6 +361,54 @@ impl Connection {
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
         self.schema().structure(schema, relation)
+    }
+
+    /// Read just the table. The normal DDL includes triggers and indexes,
+    /// which have their own names and can refer to the original table.
+    pub(super) fn copy_create(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+    ) -> Result<String, DbError> {
+        let refused = || {
+            plain_error(
+                "Only ordinary tables in main with a readable CREATE TABLE can be copied.".into(),
+            )
+        };
+        if schema != "main" {
+            return Err(refused());
+        }
+        let sql = format!(
+            "SELECT sql FROM main.sqlite_master AS m WHERE m.type = 'table' AND m.name = {}
+             AND EXISTS (SELECT 1 FROM pragma_table_list AS p
+                         WHERE p.schema = 'main' AND p.name = m.name AND p.type = 'table')",
+            Engine::Sqlite.quote_literal(table)
+        );
+        let listed = self.internal_query(&sql)?;
+        let source = column_of(&listed, "sql")?.pop().ok_or_else(refused)?;
+        let parsed = Parser::parse_sql(&SQLiteDialect {}, &source).map_err(|_| refused())?;
+        let [Statement::CreateTable(created)] = parsed.as_slice() else {
+            return Err(refused());
+        };
+        let [part] = created.name.0.as_slice() else {
+            return Err(refused());
+        };
+        let original = part
+            .as_ident()
+            .filter(|part| part.value == table)
+            .ok_or_else(refused)?;
+        // sqlite_master normalizes this prefix. Keep everything after the
+        // parsed identifier byte for byte, including comments and expressions.
+        let prefix = format!("CREATE TABLE {original}");
+        let body = source
+            .strip_prefix(&prefix)
+            .filter(|body| past_comments(body).starts_with('('))
+            .ok_or_else(refused)?;
+        Ok(format!(
+            "CREATE TABLE {}{body}\n;",
+            Engine::Sqlite.qualified(schema, name)
+        ))
     }
 
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
@@ -610,9 +658,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                     tables.name AS table_name,
                     columns.name AS column_name,
                     columns.type AS data_type,
-                    CASE WHEN upper(columns.type) = 'ANY' THEN (
-                        SELECT strict FROM pragma_table_list
-                        WHERE schema = {schema_literal} AND name = tables.name
+                    -- A correlated pragma_table_list scans every table per ANY column.
+                    CASE WHEN upper(columns.type) = 'ANY' THEN tables.name IN (
+                        SELECT name FROM pragma_table_list
+                        WHERE schema = {schema_literal} AND strict
                     ) ELSE 0 END AS strict_any,
                     CASE
                         WHEN columns.\"notnull\" THEN 'no'
@@ -693,7 +742,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         // NULL `to`: an empty one names a column called so. A key whose
         // parent has no primary key column to pair with is left out whole,
         // rather than pointed at whatever the fallback would name.
-        let foreign_keys = (self.run)(&format!(
+        let mut foreign_keys = (self.run)(&format!(
             "SELECT {schema_literal} AS table_schema,
                     tables.name AS table_name,
                     CAST(keys.id AS text) AS constraint_name,
@@ -703,11 +752,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                         WHERE name = keys.\"from\" COLLATE NOCASE
                     ), keys.\"from\") AS column_name,
                     {schema_literal} AS referenced_schema,
-                    COALESCE((
-                        SELECT name
-                        FROM {master}.sqlite_master
-                        WHERE type = 'table' AND name = keys.\"table\" COLLATE NOCASE
-                    ), keys.\"table\") AS referenced_table,
+                    keys.\"table\" AS referenced_table,
                     COALESCE((
                         SELECT name
                         FROM pragma_table_xinfo(keys.\"table\"{argument})
@@ -738,6 +783,27 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                )
              ORDER BY tables.name, keys.id, keys.seq"
         ))?;
+        // SQLite preserves the spelling in REFERENCES. Resolve it against
+        // this schema's tables once: sqlite_master has no index on name, so
+        // a correlated lookup scans the catalog for every key column.
+        // Like SQLite's NOCASE, fold ASCII only. Leave unknown names alone:
+        // graph assembly drops references to absent or excluded tables.
+        if !foreign_keys.rows.is_empty() {
+            let names: HashMap<_, _> = columns
+                .rows
+                .chunk_by(|a, b| a.get(1) == b.get(1))
+                .filter_map(|table| table[0].get(1))
+                .map(|name| (name.to_ascii_lowercase(), name))
+                .collect();
+            for row in &mut foreign_keys.rows {
+                if let Some(parent) = row.get(5)
+                    && let Some(&name) = names.get(&parent.to_ascii_lowercase())
+                    && name != parent
+                {
+                    row.replace(&[(5, Some(name))]);
+                }
+            }
+        }
         Ok([columns, unique_keys, foreign_keys])
     }
 
@@ -1999,17 +2065,42 @@ fn ran(
                     data_type: column.decl_type().map(str::to_lowercase),
                 })
                 .collect();
-            let mut described: Vec<ProbedColumn> = statement
-                .columns_with_metadata()
-                .iter()
-                .map(|column| ProbedColumn {
-                    schema: column.database_name().map(str::to_string),
-                    table: column.table_name().map(str::to_string),
-                    column: column.origin_name().map(str::to_string),
-                    blob: false,
-                    infinite: false,
-                })
-                .collect();
+            // The exporter selects literal syntax from the declared type,
+            // but SQLite can store a different class in every row. Check
+            // before rendering loses the distinction between 42 and '42'.
+            let copy_types = fetch
+                .feed
+                .and_then(|feed| feed.0.copy_computed.as_ref())
+                .map(|computed| {
+                    columns
+                        .iter()
+                        .map(|column| {
+                            if computed.contains(&column.name) {
+                                return None;
+                            }
+                            let ty = column.data_type.as_deref().unwrap_or_default();
+                            Some((
+                                Engine::Sqlite.is_binary_type(ty),
+                                Engine::Sqlite.is_numeric_type(ty),
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                });
+            let mut described: Vec<ProbedColumn> = if fetch.skip_edit_target {
+                Vec::new()
+            } else {
+                statement
+                    .columns_with_metadata()
+                    .iter()
+                    .map(|column| ProbedColumn {
+                        schema: column.database_name().map(str::to_string),
+                        table: column.table_name().map(str::to_string),
+                        column: column.origin_name().map(str::to_string),
+                        blob: false,
+                        infinite: false,
+                    })
+                    .collect()
+            };
 
             // No columns is a command rather than a query, and only a
             // command has rows to have affected.
@@ -2040,7 +2131,7 @@ fn ran(
                 .map_err(|error| query_error(&error, sql))?;
             while let Some(row) = stepped.next().map_err(|error| query_error(&error, sql))? {
                 returned += 1;
-                if fetch.limit.is_some_and(|limit| kept >= limit) {
+                if fetch.full(kept, bytes, columns.len()) {
                     // There is no server to tell: a read is stopped by
                     // stepping it no further. Dropping `stepped` resets the
                     // statement, which ends the read transaction it opened
@@ -2062,6 +2153,27 @@ fn ran(
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
+                    if let Some((binary, numeric)) =
+                        copy_types.as_ref().and_then(|types| types[index])
+                    {
+                        let safe = match value {
+                            ValueRef::Null => true,
+                            ValueRef::Blob(_) => binary,
+                            ValueRef::Integer(_) => numeric && !binary,
+                            ValueRef::Real(real) => numeric && !binary && real.is_finite(),
+                            ValueRef::Text(text) => {
+                                !(binary
+                                    || numeric
+                                        && std::str::from_utf8(text)
+                                            .ok()
+                                            .and_then(|s| s.parse::<f64>().ok())
+                                            .is_some_and(f64::is_finite))
+                            }
+                        };
+                        if !safe {
+                            return Err(plain_error("A value's storage class cannot be preserved by the column's SQL literal. Copy just the structure or duplicate the database.".into()));
+                        }
+                    }
                     if let Some(column) = described.get_mut(index) {
                         match value {
                             ValueRef::Blob(_) => column.blob = true,
@@ -3087,7 +3199,7 @@ SELECT count(*) FROM counting
             "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT);
              ATTACH ':memory:' AS other;
              CREATE TABLE other.t (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
-             CREATE TABLE other.c (t_id INT REFERENCES t (id));",
+             CREATE TABLE other.c (t_id INT REFERENCES T (id));",
         )
         .schema_graph(&["main".into(), "other".into()])
         .expect("the graph should read");
@@ -3104,6 +3216,49 @@ SELECT count(*) FROM counting
                 columns: vec![0]
             }
         );
+    }
+
+    #[test]
+    fn strict_any_is_specific_to_the_schema_and_column() {
+        let connection = memory(
+            "CREATE TABLE t (a ANY, b TEXT);
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.t (a ANY, b TEXT) STRICT;",
+        );
+        let [columns, _, _] = connection
+            .schema()
+            .graph_results(&["main".into(), "other".into()])
+            .unwrap();
+        assert_eq!(
+            column_of(&columns, "strict_any").unwrap(),
+            ["0", "0", "1", "0"]
+        );
+    }
+
+    #[test]
+    fn a_graph_folds_only_ascii_and_only_within_the_parent_schema() {
+        let graph = memory(
+            r#"CREATE TABLE missing (id INTEGER PRIMARY KEY);
+               ATTACH ':memory:' AS "team's.db";
+               CREATE TABLE "team's.db"."Équipe" (id INTEGER PRIMARY KEY AUTOINCREMENT);
+               CREATE TABLE "team's.db".child (
+                   local_id INT REFERENCES "ÉQUIPE" (id),
+                   other_case INT REFERENCES "équipe" (id),
+                   other_schema INT REFERENCES missing (id),
+                   hidden INT REFERENCES SQLITE_SEQUENCE (seq)
+               );"#,
+        )
+        .schema_graph(&["main".into(), "team's.db".into()])
+        .unwrap();
+        assert_eq!(graph.tables.len(), 3);
+        assert_eq!(graph.keys.len(), 1);
+        assert_eq!(graph.keys[0].columns, [0]);
+        let crate::db::KeyTarget::Table { table, .. } = graph.keys[0].referenced else {
+            panic!("expected the local parent");
+        };
+        let parent = &graph.tables[table as usize];
+        assert_eq!(parent.schema.as_ref(), "team's.db");
+        assert_eq!(parent.name.as_ref(), "Équipe");
     }
 
     #[test]
@@ -3623,10 +3778,42 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
     }
 
     #[test]
+    fn overwide_previews_keep_only_the_sample_even_with_null_values() {
+        let result = memory("")
+            .query(
+                "SELECT NULL, NULL UNION ALL SELECT NULL, NULL",
+                Fetch {
+                    preview: Some(super::super::PreviewBudget {
+                        bytes: 1024,
+                        columns: 1,
+                        sample_rows: 1,
+                    }),
+                    reads_only: true,
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.stopped, Some(Stopped::AtLimit));
+    }
+
+    #[test]
     fn a_single_table_select_is_editable_by_its_primary_key() {
-        let result = memory(ACCOUNTS)
-            .query("SELECT name, id FROM accounts", Fetch::default())
-            .expect("query should succeed");
+        let connection = memory(ACCOUNTS);
+        let sql = "SELECT name, id FROM accounts";
+        let preview = connection
+            .query(
+                sql,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(preview.edit.is_none());
+        let result = connection.query(sql, Fetch::default()).unwrap();
+        assert_eq!(preview.rows, result.rows);
         let edit = result.edit.expect("accounts has a primary key");
 
         assert_eq!(edit.schema, "main");
@@ -4086,6 +4273,20 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 .as_deref(),
             Some("INSERT INTO \"main\".\"test\" (\"id\", \"body\") VALUES (?, ?);")
         );
+    }
+
+    #[test]
+    fn copying_a_table_keeps_comments_before_the_body_and_checks_names_by_target() {
+        let db = memory("CREATE TABLE Foo /* note */ -- line\n (id INTEGER);");
+        let ddl = db.copy_create("main", "Foo", "birds").unwrap();
+        assert!(ddl.contains("/* note */ -- line\n (id INTEGER)"), "{ddl}");
+        db.query(&ddl, Fetch::default()).unwrap();
+        let catalog = db.catalog().unwrap();
+        let sqlite = crate::db::Target::built_in(Engine::Sqlite);
+        let postgres = crate::db::Target::built_in(Engine::Postgres);
+        assert!(sqlite.copy_name_taken(&catalog, "main", "foo"));
+        assert!(!postgres.copy_name_taken(&catalog, "main", "foo"));
+        assert!(postgres.copy_name_taken(&catalog, "main", "Foo"));
     }
 
     #[test]

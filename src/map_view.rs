@@ -77,6 +77,7 @@ pub struct MapView {
     /// drawn quieter.
     selected: Option<usize>,
     mount: Mount,
+    accent: Option<Hsla>,
     /// The largest absolute coordinate in `layer`, which bounds the zoom.
     reach: f64,
     /// `None` until the pane has a size, and again after a double-click, so
@@ -114,6 +115,7 @@ impl MapView {
             layer,
             selected,
             mount,
+            accent: None,
             viewport: None,
             thinned: Thinned::default(),
             bounds: Bounds::default(),
@@ -146,6 +148,13 @@ impl MapView {
         self.layer = layer;
         self.thinned = Thinned::default();
         cx.notify();
+    }
+
+    pub(crate) fn set_accent(&mut self, accent: Hsla, cx: &mut Context<Self>) {
+        if self.accent != Some(accent) {
+            self.accent = Some(accent);
+            cx.notify();
+        }
     }
 
     pub fn select(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
@@ -325,7 +334,7 @@ impl MapView {
         // A beat of the panel's own tone under every stroke, so a line reads
         // against the street map as it does against the grid.
         let halo: Hsla = t.panel.alpha(0.7).into();
-        let accent: Hsla = t.accent.into();
+        let accent = self.accent.unwrap_or_else(|| t.accent.into());
         let inks = Inks {
             halo,
             selected: (accent, accent.opacity(layout::ACCENT_WASH)),

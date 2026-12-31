@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::{
     Disableable, InteractiveElementExt, POPOVER_BLUR, Selectable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
-    highlighter::{HighlightTheme, SyntaxHighlighter},
+    highlighter::{GrammarConfig, HighlightTheme, LanguageRegistry, SyntaxHighlighter},
     input::{Input, InputState, Rope},
     kbd::Kbd,
 };
@@ -99,8 +99,17 @@ pub(crate) fn code_highlights(
         (Syntax::Sql, Code::Expression) => ("SELECT ", ""),
         _ => ("", ""),
     };
+    grammar_highlights(text, syntax.highlighter(), prefix, suffix, theme)
+}
+
+fn grammar_highlights(
+    text: &str,
+    grammar: &'static str,
+    prefix: &str,
+    suffix: &str,
+    theme: &HighlightTheme,
+) -> Highlights {
     let wrapped = format!("{prefix}{text}{suffix}");
-    let grammar = syntax.highlighter();
     HIGHLIGHTERS
         .with_borrow_mut(|highlighters| {
             let highlighter = highlighters
@@ -269,6 +278,14 @@ fn hides_in_text(c: char) -> bool {
             .is_ok()
 }
 
+pub(crate) fn display_path(path: &std::path::Path) -> String {
+    visible(&path.display().to_string())
+        .display
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+}
+
 pub(crate) fn visible(text: &str) -> Visible {
     let mut display = String::with_capacity(text.len());
     let mut map = Vec::new();
@@ -322,13 +339,63 @@ fn visible_lines(
     theme: &HighlightTheme,
     marker: HighlightStyle,
 ) -> Vec<(String, Highlights)> {
+    marked_lines(
+        text,
+        &code_highlights(text, syntax, Code::Statement, theme),
+        marker,
+    )
+}
+
+pub(crate) fn luau_grammar() -> &'static str {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // The upstream query uses Lua-specific predicates and gives generic
+        // identifiers priority over calls in GPUI. Use the editor's token roles.
+        let grammar = GrammarConfig::new(
+            "luau",
+            tree_sitter_luau::LANGUAGE.into(),
+            vec![],
+            include_str!("ui/luau.scm"),
+            "",
+            "",
+        );
+        LanguageRegistry::singleton().register("luau", &grammar);
+    });
+    "luau"
+}
+
+pub(crate) fn dashboard_grammar(mut source: impl Iterator<Item = char>) -> &'static str {
+    if source.find(|c| !c.is_whitespace()) == Some('{') {
+        "json"
+    } else {
+        luau_grammar()
+    }
+}
+
+/// A fenced example can use any bundled grammar, independently of the
+/// connected database. Never cache a grammar name supplied by a message.
+pub(crate) fn example_lines(
+    text: &str,
+    grammar: &'static str,
+    theme: &HighlightTheme,
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
+    let styles = if grammar == "text" {
+        Vec::new()
+    } else {
+        grammar_highlights(text, grammar, "", "", theme)
+    };
+    marked_lines(text, &styles, marker)
+}
+
+fn marked_lines(
+    text: &str,
+    styles: &[(Range<usize>, HighlightStyle)],
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
     let seen = visible(text);
     let markers: Vec<Range<usize>> = seen.map.iter().map(|(_, shown)| shown.clone()).collect();
-    let runs = with_markers(
-        seen.remap(&code_highlights(text, syntax, Code::Statement, theme)),
-        &markers,
-        marker,
-    );
+    let runs = with_markers(seen.remap(styles), &markers, marker);
     // The runs are in order and disjoint, so each line starts from the first
     // run not yet behind it: a run that spans a newline stays for the next.
     let mut start = 0;
@@ -1193,15 +1260,33 @@ pub(crate) fn control(id: impl Into<gpui::ElementId>, tone: Tone, size: Control)
 /// hairline between each two: a settings group, a section of the connection
 /// form.
 pub(crate) fn well(t: Theme, rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    well_part(t, rows, true, true)
+}
+
+/// In a virtual list a well can span several items. Only its outer edges
+/// have a border and rounded corners, even when the rest is off screen.
+pub(crate) fn well_part(
+    t: Theme,
+    rows: impl IntoIterator<Item = AnyElement>,
+    first: bool,
+    last: bool,
+) -> Div {
+    let radius = px(layout::RADIUS_WELL);
     let mut card = div()
         .flex()
         .flex_col()
-        .rounded(px(layout::RADIUS_WELL))
-        .border_1()
+        .border_l_1()
+        .border_r_1()
+        .when(first, |card| {
+            card.border_t_1().rounded_tl(radius).rounded_tr(radius)
+        })
+        .when(last, |card| {
+            card.border_b_1().rounded_bl(radius).rounded_br(radius)
+        })
         .border_color(t.border)
         .bg(t.element_hover);
     for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
+        if !first || index > 0 {
             card = card.child(div().mx(px(layout::SPACE_LG)).h(px(1.)).bg(t.border));
         }
         card = card.child(row);
@@ -1785,6 +1870,10 @@ pub(crate) fn group_digits(digits: &str) -> String {
     grouped
 }
 
+pub(crate) fn rows_label(rows: usize) -> String {
+    row_readout(rows, rows)
+}
+
 /// The row count for the status bar.
 ///
 /// A restored snapshot keeps at most [`store::GRID_ROW_CAP`] rows of what the
@@ -2332,6 +2421,8 @@ mod tests {
         // Nothing was trimmed: the count it always was.
         assert_eq!(row_readout(842, 842), "842 rows");
         assert_eq!(row_readout(1, 1), "1 row");
+        assert_eq!(rows_label(1), "1 row");
+        assert_eq!(rows_label(123_457), "123,457 rows");
         assert_eq!(row_readout(0, 0), "0 rows");
         // A snapshot written before `total_rows` was kept reports zero over
         // rows it can still show, and must not read as "5,000 of 0".

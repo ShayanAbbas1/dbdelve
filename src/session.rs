@@ -38,7 +38,8 @@ use crate::{
     },
     explain::{self, Plan, analysis::Analysis},
     explorer::{
-        ExplorerLeaf, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase, Shortcuts,
+        ExplorerLeaf, Folder, Member, ObjectKind, ObjectRef, Pin, Shortcut, ShortcutDatabase,
+        Shortcuts, folder_name_key,
     },
     filter::{
         Conjunction, FilterBar, FilterRow, applied_filters, filter_bars, restored_filter,
@@ -92,15 +93,24 @@ pub(crate) struct Profile {
     /// connect and a changed timeout end the old one.
     pub(crate) idle_task: Option<gpui::Task<()>>,
     /// Whether an agent may reach this connection. Off for every profile that
-    /// exists before its owner says otherwise. Read from `profiles.toml` only
-    /// at load, and written only by `Workspace::set_agent_visible`.
+    /// exists before its owner says otherwise. Granted through visibility or
+    /// file confirmation and refreshed from `profiles.toml`.
     pub(crate) agent_visible: bool,
+    pub(crate) chat_files: bool,
+    pub(crate) file_grants: Vec<store::FileGrant>,
+    /// Direct attachments use the same isolated reader as data tabs, without
+    /// creating an editor buffer, running a preview or polluting SQL history.
+    pub(crate) attached_files: Vec<crate::db::data_file::DataFile>,
     pub(crate) confirmed: Vec<Destructive>,
     /// Whether this connection has silenced the prompt before editing rows
     /// restored from an earlier session. Stored as [`STALE_ROWS`] among
     /// `confirmed`'s slugs, which a build without it drops as unknown.
     pub(crate) confirmed_stale: bool,
     pub(crate) generation: u64,
+    /// Dashboard refresh cannot infer where a read ran while a database
+    /// or schema switch was in flight. The revision also catches A → B → A.
+    pub(crate) scope_revision: u64,
+    pub(crate) unconfirmed_scope: Option<u64>,
     pub(crate) state: ProfileState,
     /// Whether the server is known to hold this connection as `mode` says
     /// (`Connection::set_read_only`): set when a connect lands, which fails
@@ -362,6 +372,118 @@ fn explorer_opens_on(
 }
 
 impl Profile {
+    pub(crate) fn reconnectable_files(&self) -> impl Iterator<Item = (&QueryTab, &Path)> {
+        self.session.queries.iter().filter_map(|tab| {
+            let path = tab.data_file_hint()?;
+            (tab.can_reconnect() && path.is_absolute()).then_some((tab, path))
+        })
+    }
+
+    pub(crate) fn agent_files(&self) -> impl Iterator<Item = &crate::db::data_file::DataFile> {
+        self.session
+            .queries
+            .iter()
+            .filter(|tab| tab.file_shared)
+            .filter_map(QueryTab::data_file)
+            .chain(&self.attached_files)
+    }
+
+    /// The names of files still shared that were not there when the app
+    /// started. They are in no other list, so an agent that is not told takes
+    /// the rest for all of them.
+    pub(crate) fn absent_files(&self) -> impl Iterator<Item = String> {
+        self.file_grants
+            .iter()
+            .filter(|grant| !self.agent_files().any(|file| file.path() == grant.path))
+            .map(|grant| crate::sql_file::file_name(&grant.path))
+    }
+
+    /// Whether the user has shared the file at `path`, there now or not.
+    pub(crate) fn shares_file(&self, path: &std::path::Path) -> bool {
+        self.agent_files().any(|file| file.path() == path)
+            || self.file_grants.iter().any(|grant| grant.path == path)
+    }
+
+    pub(crate) fn clear_file_grants(&mut self) {
+        self.attached_files.clear();
+        self.file_grants.clear();
+        for tab in &mut self.session.queries {
+            tab.file_shared = false;
+        }
+    }
+
+    pub(crate) fn agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        if self.agent_files().next().is_some() {
+            return None;
+        }
+        if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| tab.data_file().is_some())
+        {
+            Some(
+                "Share open files in AI Features or attach a file in chat. User-created in-memory tables and views are private.",
+            )
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Checking(..)))
+        {
+            Some("Checking a data file. Share it in AI Features when the check finishes.")
+        } else if self
+            .session
+            .queries
+            .iter()
+            .any(|tab| matches!(tab.source, DataSource::Unavailable(..)))
+        {
+            Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
+        } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
+            Some(
+                "After a restart, attach a file in chat or use Reconnect file… to verify it. In-memory tables and views stay private.",
+            )
+        } else {
+            Some(
+                "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private.",
+            )
+        }
+    }
+
+    /// Stat only on a request or when opening the picker, never per frame.
+    pub(crate) fn checked_agent_refusal(&self) -> Option<&'static str> {
+        if !self.config.lives_with_its_connection() {
+            return None;
+        }
+        self.agent_refusal().or_else(|| {
+            // One missing file is named in the answers about it. It must not
+            // take the others away.
+            self.agent_files()
+                .all(|file| !file.current())
+                .then_some(crate::db::data_file::FILE_CHANGED)
+        })
+    }
+
+    /// A refresh can forget the request while retaining the previous
+    /// structure. Only defer a first read, never a replacement for old keys.
+    pub(crate) fn structure_after_preview(&self, id: u64) -> bool {
+        self.config.target().previews_before_structure()
+            && !self.session.structure_requests.contains_key(&id)
+            && self.session.objects.iter().any(|tab| {
+                tab.id == id
+                    && matches!(
+                        tab.body,
+                        ObjectBody::Relation {
+                            structure: StructureState::Loading,
+                            ..
+                        }
+                    )
+            })
+    }
+
     /// Directional navigation must not dismiss an unanswered question
     /// or replace an action waiting for an edit to finish.
     pub(crate) fn has_pending_prompt(&self) -> bool {
@@ -587,6 +709,25 @@ impl Profile {
         } else {
             None
         }
+    }
+
+    /// Invalidate before dispatch and on rollback. Restoring the requested
+    /// name after a failure does not prove which switch the driver applied.
+    pub(crate) fn invalidate_scope(&mut self) -> u64 {
+        self.scope_revision += 1;
+        self.unconfirmed_scope = Some(self.generation);
+        self.scope_revision
+    }
+
+    pub(crate) fn confirm_scope(&mut self, revision: u64) {
+        if self.scope_revision == revision {
+            self.unconfirmed_scope = None;
+        }
+    }
+
+    /// A fresh connection is independent of a previous session's switches.
+    pub(crate) fn confirmed_scope(&self) -> Option<u64> {
+        (self.unconfirmed_scope != Some(self.generation)).then_some(self.scope_revision)
     }
 
     /// The schema unqualified names resolve in first, where the engine has
@@ -1111,6 +1252,16 @@ impl Profile {
         )
     }
 
+    pub(crate) fn agent_accessible(&self) -> bool {
+        self.agent_visible && self.agent_session_available()
+    }
+
+    pub(crate) fn agent_session_available(&self) -> bool {
+        !self.config.session_only_visibility()
+            || matches!(&self.state, ProfileState::Connected(connection)
+                if connection.supports_session_grant())
+    }
+
     pub(crate) fn connection(&self) -> Option<Connection> {
         match &self.state {
             ProfileState::Connected(connection) => Some((**connection).clone()),
@@ -1128,8 +1279,9 @@ impl Profile {
             .session
             .objects
             .iter()
-            // Users and roles is read again from the server, not restored.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. }))
+            // Boards go in a list of their own, below, and Users and roles is
+            // read afresh.
+            .filter(|tab| !matches!(tab.body, ObjectBody::Users { .. } | ObjectBody::Board(_)))
             .map(|tab| store::StoredObject {
                 active: active == Tab::Object(tab.id),
                 ..tab.stored(engine, cx)
@@ -1139,12 +1291,24 @@ impl Profile {
         // leaves the routines pending: writing either one alone would drop the
         // other half of the session.
         open_objects.extend(self.session.pending_objects.iter().cloned());
+        let open_boards = self
+            .session
+            .objects
+            .iter()
+            .filter_map(|tab| match &tab.body {
+                ObjectBody::Board(board) => Some(store::StoredBoard {
+                    name: board.saved_name()?.to_owned(),
+                    active: active == Tab::Object(tab.id),
+                }),
+                _ => None,
+            })
+            .collect();
 
-        // A file engine writes no server fields and a server engine writes no
+        // A local file writes no server fields and a server engine writes no
         // path, rather than either writing a blank the loader would have to
         // decide the meaning of.
         let server = self.config.server();
-        let password_command = server.and_then(|server| server.password_command.as_ref());
+        let password_command = self.config.password_command();
         let warehouse = match &self.config {
             ConnectionConfig::Databricks(config) => Some(config),
             _ => None,
@@ -1168,6 +1332,10 @@ impl Profile {
                 .map(|server| server.host.clone())
                 .or_else(|| snowflake.and_then(|account| account.host.clone()))
                 .or_else(|| warehouse.map(|config| config.host.clone()))
+                .or_else(|| match &self.config {
+                    ConnectionConfig::SshFile { host, .. } => Some(host.clone()),
+                    _ => None,
+                })
                 .unwrap_or_default(),
             port: server.and_then(|server| server.port),
             database: self.config.database().unwrap_or_default().to_string(),
@@ -1183,15 +1351,21 @@ impl Profile {
             service: self.config.service().map(str::to_string),
             // A plugin profile's engine is the plugin, and its dialect is
             // `speaks`: `engine()` answers with the dialect.
-            engine: Some(match external {
-                Some(external) => format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into(),
-                None => engine.as_str().into(),
+            engine: Some(match &self.config {
+                ConnectionConfig::External(external) => {
+                    format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into()
+                }
+                ConnectionConfig::SshFile { .. } => store::StoredEngine::SshFile {
+                    ssh_file: engine.as_str().into(),
+                },
+                _ => engine.as_str().into(),
             }),
             speaks: external.map(|external| external.speaks.as_str().to_string()),
             connection: external.map(|external| external.connection.clone()),
             path: match &self.config {
                 ConnectionConfig::Sqlite { path, .. }
                 | ConnectionConfig::Turso { path, .. }
+                | ConnectionConfig::SshFile { path, .. }
                 | ConnectionConfig::DuckDb { path, .. } => Some(path.clone()),
                 _ => None,
             },
@@ -1238,12 +1412,40 @@ impl Profile {
             startup_script: Some(self.behaviour.startup_script.clone())
                 .filter(|script| !script.trim().is_empty()),
             keep_alive_seconds: self.behaviour.keep_alive,
+            auto_reconnect: self.behaviour.auto_reconnect,
             idle_timeout_minutes: self.behaviour.idle_timeout,
-            time_zone: server.and_then(|server| server.time_zone.clone()),
+            time_zone: server
+                .and_then(|server| server.time_zone.clone())
+                .or_else(|| external.and_then(|c| c.options.time_zone.clone())),
             driver_properties: server
                 .map(|server| server.properties.stored())
                 .unwrap_or_default(),
-            agent_visible: self.agent_visible,
+            agent_visible: self.agent_visible && !self.config.session_only_visibility(),
+            chat_files: self.chat_files && self.config.lives_with_its_connection(),
+            file_grants: if self.agent_visible && self.config.lives_with_its_connection() {
+                self.file_grants
+                    .iter()
+                    .filter(|grant| {
+                        grant.tab.is_none_or(|id| {
+                            self.session.query_tab(id).is_some_and(|tab| {
+                                tab.data_file_hint() == Some(grant.path.as_path())
+                                    && match &tab.source {
+                                        DataSource::Ready(file) => {
+                                            tab.file_shared && file.stamp == grant.stamp
+                                        }
+                                        DataSource::Checking(_, Some(stamp)) => {
+                                            *stamp == grant.stamp
+                                        }
+                                        _ => false,
+                                    }
+                            })
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             confirmed: self
                 .confirmed
                 .iter()
@@ -1275,6 +1477,7 @@ impl Profile {
                 .iter()
                 .map(|tab| tab.stored(self.session.active == Tab::Query(tab.id)))
                 .collect(),
+            open_boards,
             open_objects,
             folders: self
                 .shortcuts
@@ -1330,6 +1533,31 @@ fn restored_member(stored: &store::StoredShortcut) -> Option<Member> {
     }))
 }
 
+fn unique_shortcuts<T: Eq + std::hash::Hash>(
+    stored: &[store::StoredShortcut],
+    restore: impl Fn(&store::StoredShortcut) -> Option<T>,
+) -> Vec<T> {
+    let mut items = Vec::with_capacity(stored.len());
+    // A small folder costs less to scan than to index.
+    if stored.len() <= 32 {
+        for item in stored.iter().filter_map(restore) {
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
+    // Borrow the restored entries instead of cloning every object name
+    // into the index. Release the borrows before compacting the vector.
+    items.extend(stored.iter().filter_map(restore));
+    let mut seen = HashSet::with_capacity(items.len());
+    let keep: Vec<_> = items.iter().map(|item| seen.insert(item)).collect();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().expect("one decision per shortcut"));
+    items
+}
+
 /// A profile's folders and pins as read back, less any entry this build
 /// cannot read and any that repeats one before it, which a hand-edited file
 /// can hold and the tree cannot: an id may be in it once.
@@ -1338,32 +1566,29 @@ pub(crate) fn restored_shortcuts(
     pins: &[store::StoredShortcut],
 ) -> Shortcuts {
     let mut shortcuts = Shortcuts::default();
+    // Folder names are unique ignoring case, but a pin must name the
+    // folder exactly. Keep the first spelling for both checks.
+    let mut names = HashSet::new();
+    let mut spellings = HashSet::new();
     for folder in folders {
-        if shortcuts.add_folder(folder.name.trim()).is_err() {
+        let name = folder.name.trim();
+        let Ok(key) = folder_name_key(name) else {
+            continue;
+        };
+        if !names.insert(key) {
             continue;
         }
-        let name = folder.name.trim();
-        for member in folder.members.iter().filter_map(restored_member) {
-            if !shortcuts.holds(name, &member) {
-                shortcuts.toggle(name, member);
-            }
-        }
+        spellings.insert(name);
+        shortcuts.folders.push(Folder {
+            name: name.to_string(),
+            members: unique_shortcuts(&folder.members, restored_member),
+        });
     }
-    for stored in pins {
-        let pin = match &stored.folder {
-            Some(name) if shortcuts.folder(name.trim()).is_some() => {
-                Pin::Folder(name.trim().to_string())
-            }
-            Some(_) => continue,
-            None => match restored_member(stored) {
-                Some(member) => Pin::Member(member),
-                None => continue,
-            },
-        };
-        if !shortcuts.pinned(&pin) {
-            shortcuts.toggle_pin(pin);
-        }
-    }
+    shortcuts.pins = unique_shortcuts(pins, |stored| match &stored.folder {
+        Some(name) if spellings.contains(name.trim()) => Some(Pin::Folder(name.trim().to_string())),
+        Some(_) => None,
+        None => restored_member(stored).map(Pin::Member),
+    });
     shortcuts
 }
 
@@ -1403,10 +1628,11 @@ pub(crate) struct Session {
     /// relation at connect is unbounded work for a database nobody has asked a
     /// question about yet. A relation lands here the first time a statement
     /// names it, so what is held is bounded by what was written.
-    pub(crate) completion_columns: completion::ColumnCache,
+    pub(crate) completion_columns: completion::ColumnCaches,
     /// What every editor on this connection completes from, as
     /// `Workspace::install_completions` last built it. Kept for a filter bar
-    /// turned raw after that, which completes from the same one.
+    /// turned raw after that, which completes from the same one, over its own
+    /// database's columns.
     pub(crate) completions: Option<Rc<completion::SchemaCompletions>>,
     pub(crate) explorer_filter: Entity<InputState>,
     pub(crate) explorer_tree: Entity<TreeState>,
@@ -1512,6 +1738,10 @@ pub(crate) struct Session {
     pub(crate) last_schema_export: u64,
     /// The export of every row this connection is running, at most one.
     pub(crate) exporting: Option<Exporting>,
+    pub(crate) native_job: Option<NativeJob>,
+    /// The restore outcome and the exact notice currently showing it.
+    /// A later user action can clear or replace the notice at any time.
+    restore_notice: Option<(String, String)>,
     /// The query tab whose queue stopped on a failed statement, held until
     /// the user says whether the rest of it still runs. Nothing after the
     /// failure is sent from here without an explicit Continue.
@@ -1730,6 +1960,9 @@ pub(crate) struct InsertField {
     pub(crate) sends_empty: bool,
     /// The values offered under the field, where the column has any.
     pub(crate) choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times.
+    pub(crate) date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 /// A catalog a database switch kept, with the configuration the switch
@@ -1971,6 +2204,18 @@ pub(crate) struct Refetch {
     pub(crate) binding: Option<Binding>,
 }
 
+pub(crate) struct NativeJob {
+    pub(crate) tool: crate::db::NativeTool,
+    pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for NativeJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An export of every row, running on a connection of its own.
 pub(crate) struct Exporting {
     /// The file's name, for the notice that refuses to close the connection
@@ -2012,18 +2257,24 @@ pub(crate) enum StaleResume {
 }
 
 impl Session {
-    /// What a raw filter bar on `schema`'s `relation` completes from: nothing until the
-    /// catalog has loaded, and nothing on an engine whose raw filter is not
-    /// one the schema can complete.
+    /// What a raw filter bar on `schema`'s `relation` completes from, `database`
+    /// being the one its tab is on: nothing until the catalog has loaded, and
+    /// nothing on an engine whose raw filter is not one the schema can complete.
     pub(crate) fn filter_completions(
         &self,
         engine: Engine,
+        database: Option<&str>,
         schema: &str,
         relation: &str,
     ) -> Option<Rc<dyn CompletionProvider>> {
+        let own = self.completions.clone()?;
+        let completions = match database {
+            Some(name) => Rc::new(own.over(name, self.completion_columns.of(database))),
+            None => own,
+        };
         let provider = completion::FilterCompletions::new(
             engine.syntax(),
-            self.completions.clone()?,
+            completions,
             (schema.to_string(), relation.to_string()),
         )?;
         Some(Rc::new(provider))
@@ -2110,7 +2361,7 @@ impl Session {
             next_query_id,
             next_object_id: 0,
             pending_objects,
-            completion_columns: completion::ColumnCache::default(),
+            completion_columns: completion::ColumnCaches::default(),
             completions: None,
             explorer_filter,
             explorer_tree,
@@ -2149,12 +2400,33 @@ impl Session {
             schema_export: None,
             last_schema_export: 0,
             exporting: None,
+            native_job: None,
+            restore_notice: None,
             queue_failure: None,
             parked: Vec::new(),
             refresh_on_connect: None,
             stale_edit: None,
             structure_requests: HashMap::new(),
             last_structure_request: 0,
+        }
+    }
+
+    pub(crate) fn report_restore(&mut self, outcome: String) {
+        self.restore_notice = Some((outcome.clone(), outcome.clone()));
+        self.notice = Some(outcome);
+    }
+
+    /// Parallel metadata reads can fail independently. Keep the restore
+    /// outcome alongside the latest error, without reviving a dismissed notice.
+    pub(crate) fn metadata_error(&mut self, error: String) {
+        if let Some((outcome, displayed)) = &mut self.restore_notice
+            && self.notice.as_ref() == Some(displayed)
+        {
+            *displayed = format!("{outcome} Metadata refresh failed. {error}");
+            self.notice = Some(displayed.clone());
+        } else {
+            self.restore_notice = None;
+            self.notice = Some(error);
         }
     }
 
@@ -2419,7 +2691,7 @@ impl Session {
     /// it, when anything was unbound.
     pub(crate) fn unbind_duplicates(
         &mut self,
-        mut held: HashSet<PathBuf>,
+        held: &mut HashSet<PathBuf>,
         cx: &App,
     ) -> Option<String> {
         let mut unbound = None;
@@ -2483,6 +2755,7 @@ impl Session {
                 ObjectBody::Relation { query, .. } | ObjectBody::Users { query, .. } => Some(query),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -2502,6 +2775,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2608,7 +2882,7 @@ impl Session {
         match self.shown_view(cx) {
             ResultView::Table => None,
             ResultView::Json => Some(Focus::Json(self.json_results()?.editor.clone())),
-            ResultView::Compare | ResultView::Map => {
+            ResultView::Chart | ResultView::Compare | ResultView::Map => {
                 Some(Focus::ViewSwitch(self.view_focus.clone()))
             }
         }
@@ -2670,6 +2944,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2711,6 +2986,7 @@ impl Session {
                     }
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. } => None,
                 }),
         };
@@ -2725,6 +3001,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2738,6 +3015,7 @@ impl Session {
                 ObjectBody::Relation { sorting, .. } => Some(sorting),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2797,6 +3075,7 @@ impl Session {
                 ObjectBody::Relation { edit_mode, .. } => Some(edit_mode),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -2818,6 +3097,7 @@ impl Session {
                 ObjectBody::Relation { results, .. } => Some(results),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             }))
@@ -2840,6 +3120,7 @@ impl Session {
                 | ObjectBody::Users { query, results, .. } => Some((query, results.clone())),
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. } => None,
             },
         }
@@ -3101,6 +3382,7 @@ pub(crate) enum Focus {
     KeyTree(gpui::FocusHandle),
     Structure(Entity<TableState<StructureGrid>>),
     Diagram(gpui::FocusHandle),
+    BoardEditor(gpui::FocusHandle),
     /// The Users and roles list, which takes its own keys.
     Users(gpui::FocusHandle),
     /// The window itself, for a surface with nothing in it to type into. Not a
@@ -3116,6 +3398,7 @@ pub(crate) enum ResultView {
     #[default]
     Table,
     Json,
+    Chart,
     /// Every row's value of one spatial column, on one map.
     Map,
     Compare,
@@ -3123,13 +3406,20 @@ pub(crate) enum ResultView {
 
 impl ResultView {
     /// In the switch's order.
-    pub(crate) const ALL: [Self; 4] = [Self::Table, Self::Json, Self::Map, Self::Compare];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Table,
+        Self::Json,
+        Self::Chart,
+        Self::Map,
+        Self::Compare,
+    ];
 
     /// The switch's word for it, which also names its debug selector.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Table => "Table",
             Self::Json => "JSON",
+            Self::Chart => "Chart",
             Self::Map => "Map",
             Self::Compare => "Compare",
         }
@@ -3139,6 +3429,7 @@ impl ResultView {
         match self {
             Self::Table => crate::icons::icon::TABLE,
             Self::Json => crate::icons::icon::QUERIES_MONGO,
+            Self::Chart => crate::icons::icon::CHART,
             Self::Map => crate::icons::icon::MAP,
             Self::Compare => crate::icons::icon::PIN,
         }
@@ -3148,7 +3439,7 @@ impl ResultView {
     /// table, the view every chord flips back to, has none of its own.
     pub(crate) fn binding(self) -> Option<&'static str> {
         match self {
-            Self::Table | Self::Compare => None,
+            Self::Table | Self::Chart | Self::Compare => None,
             Self::Json => Some("toggle_json_results"),
             Self::Map => Some("toggle_map_results"),
         }
@@ -3160,6 +3451,7 @@ impl ResultView {
         match self {
             Self::Table => "as a table",
             Self::Json => "as JSON",
+            Self::Chart => "as a chart",
             Self::Map => "on a map",
             Self::Compare => "in comparison view",
         }
@@ -3177,6 +3469,7 @@ impl ResultView {
 #[derive(Default)]
 pub(crate) struct ResultViews {
     pub(crate) shown: ResultView,
+    pub(crate) chart: Option<Box<crate::workspace::Chart>>,
     pub(crate) json: Option<crate::views::JsonResults>,
     pub(crate) map: Option<crate::workspace::ResultMap>,
     pub(crate) comparison: Option<Box<crate::workspace::Comparison>>,
@@ -3553,6 +3846,7 @@ pub(crate) struct Behaviour {
     /// Seconds between pings of the sessions the user holds open; `None` is
     /// off. Never read by anything but the keep-alive timer.
     pub(crate) keep_alive: Option<u32>,
+    pub(crate) auto_reconnect: bool,
     /// Whole minutes without use after which the profile closes its
     /// sessions; `None` is off. Read by the idle timer only.
     pub(crate) idle_timeout: Option<u32>,
@@ -3584,13 +3878,75 @@ impl PaneTab {
     }
 }
 
+/// Only the scroll handles belong to a view. The tab still owns the rows,
+/// selection and edits, and replacing a result must let the old grid go.
+pub(crate) struct GridViewport {
+    tab: PaneTab,
+    rows: gpui::UniformListScrollHandle,
+    columns: gpui_base::VirtualListScrollHandle,
+}
+
+impl GridViewport {
+    fn apply(&self, grid: &Entity<TableState<ResultGrid>>, cx: &mut App) {
+        grid.update(cx, |grid, _| {
+            grid.vertical_scroll_handle = self.rows.clone();
+            grid.horizontal_scroll_handle = self.columns.clone();
+        });
+    }
+}
+
 pub(crate) struct Pane {
     pub id: usize,
     pub tabs: Vec<PaneTab>,
     pub selected: PaneTab,
+    pub viewports:
+        std::cell::RefCell<HashMap<gpui::WeakEntity<TableState<ResultGrid>>, GridViewport>>,
     pub bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     pub focus: gpui::FocusHandle,
     pub _subscription: gpui::Subscription,
+}
+
+impl Pane {
+    /// The same tab can be a preview, editable, or temporarily hidden. Seed
+    /// each pane from the live grid only when it first shares that result.
+    pub fn show_grid(
+        &self,
+        live: &Entity<TableState<ResultGrid>>,
+        shown: &Entity<TableState<ResultGrid>>,
+        mirrored: bool,
+        cx: &mut App,
+    ) {
+        use gpui_component::scroll::ScrollbarHandle as _;
+
+        let mut views = self.viewports.borrow_mut();
+        let key = live.downgrade();
+        if let Some(view) = views.get(&key) {
+            view.apply(shown, cx);
+        } else if mirrored {
+            views.retain(|grid, _| grid.is_upgradable());
+            let grid = live.read(cx);
+            let rows = gpui::UniformListScrollHandle::new();
+            let columns = gpui_base::VirtualListScrollHandle::new();
+            rows.set_offset(grid.vertical_scroll_handle.offset());
+            columns.set_offset(grid.horizontal_scroll_handle.offset());
+            let view = GridViewport {
+                tab: self.selected.clone(),
+                rows,
+                columns,
+            };
+            view.apply(shown, cx);
+            views.insert(key, view);
+        }
+    }
+
+    /// On collapse the surviving pane may still be displaying a preview.
+    pub fn restore_grids(&self, cx: &mut App) {
+        for (grid, view) in self.viewports.borrow().iter() {
+            if let Some(grid) = grid.upgrade() {
+                view.apply(&grid, cx);
+            }
+        }
+    }
 }
 
 pub(crate) enum TabSplit {
@@ -3688,6 +4044,7 @@ impl TabSplit {
                 if from.is_none_or(|id| id == p.id) {
                     let pos = p.tabs.iter().position(|t| t == &p.selected).unwrap_or(0);
                     p.tabs.retain(|t| !remove(t));
+                    p.viewports.get_mut().retain(|_, view| !remove(&view.tab));
                     if remove(&p.selected) && !p.tabs.is_empty() {
                         // Batch closes and save prompts are scoped to the owner.
                         // Stay on it until its last local view has gone.
@@ -4043,6 +4400,18 @@ impl EditMode {
     }
 }
 
+/// Only Ready participates in the separate file-sharing confirmation.
+/// A legacy scratch tab has no path hint and must go through the picker.
+pub(crate) enum DataSource {
+    None,
+    Reconnect(Option<PathBuf>),
+    // A temporarily missing drive must not erase the identity we can retry
+    // on the next launch. This is never an agent grant.
+    Unavailable(PathBuf, Option<String>),
+    Checking(PathBuf, Option<String>),
+    Ready(crate::db::data_file::DataFile),
+}
+
 /// One query buffer, and everything that belongs to it.
 ///
 /// There used to be exactly one of these per profile, held directly on
@@ -4053,6 +4422,10 @@ impl EditMode {
 /// another's result in its grid.
 pub(crate) struct QueryTab {
     pub(crate) id: u64,
+    /// Restored local associations must be reverified independently of SQL.
+    /// Access for agents requires a separate, matching grant.
+    pub(crate) source: DataSource,
+    pub(crate) file_shared: bool,
     pub(crate) editor: Entity<EditorState>,
     pub(crate) results: Entity<TableState<ResultGrid>>,
     pub(crate) query: QueryState,
@@ -4580,6 +4953,29 @@ pub(crate) fn runs_at_once(engine: Engine, mode: Mode, statements: &[&str]) -> b
 }
 
 impl QueryTab {
+    pub(crate) fn data_file(&self) -> Option<&crate::db::data_file::DataFile> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_reconnect(&self) -> bool {
+        matches!(
+            self.source,
+            DataSource::Reconnect(_) | DataSource::Unavailable(..)
+        )
+    }
+
+    pub(crate) fn data_file_hint(&self) -> Option<&Path> {
+        match &self.source {
+            DataSource::Ready(file) => Some(file.path()),
+            DataSource::Reconnect(hint) => hint.as_deref(),
+            DataSource::Checking(path, _) | DataSource::Unavailable(path, _) => Some(path),
+            DataSource::None => None,
+        }
+    }
+
     fn grids(&self) -> impl Iterator<Item = &Entity<TableState<ResultGrid>>> {
         std::iter::once(&self.results)
             .chain(self.lent.iter().map(|(grid, _)| grid))
@@ -4776,9 +5172,20 @@ impl QueryTab {
             notice,
             scratch_unread,
         } = stored_text(profile_id, stored);
+        // Older builds saved only a scratch buffer. Offer the picker on
+        // nonempty restored scratch tabs without interpreting their SQL.
+        let reconnect = stored.data_file_hint.is_some() || (file.is_none() && !text.is_empty());
         let mut tab = Self::new(
             profile_id, stored.id, text, file, engine, sorting, row_limit, window, cx,
         );
+        if reconnect {
+            tab.source = match (&stored.data_file_hint, &stored.data_file_stamp) {
+                (Some(path), Some(stamp)) if tab.file.is_none() && engine == Engine::DuckDb => {
+                    DataSource::Checking(path.clone(), Some(stamp.clone()))
+                }
+                _ => DataSource::Reconnect(stored.data_file_hint.clone()),
+            };
+        }
         tab.scratch_unread = scratch_unread;
         tab.queued_results = stored.queued_results;
         // Kept as written, and handed to the driver as data on the first
@@ -4824,12 +5231,15 @@ impl QueryTab {
             }
         })
         .detach();
+        completion::close_past_literal(&editor, cx);
         Self {
             id,
             editor,
             results: result_grid::new_grid(window, cx),
             query: QueryState::Idle,
             file,
+            source: DataSource::None,
+            file_shared: false,
             dirty,
             scratch_unread: false,
             last_query: None,
@@ -4882,6 +5292,15 @@ impl QueryTab {
             id: self.id,
             name: None,
             path: self.file.as_ref().map(|file| file.path.clone()),
+            data_file_stamp: match &self.source {
+                DataSource::Ready(file) => Some(file.stamp.clone()),
+                DataSource::Checking(_, stamp) | DataSource::Unavailable(_, stamp) => stamp.clone(),
+                _ => None,
+            },
+            data_file_hint: self
+                .data_file_hint()
+                .filter(|p| p.to_str().is_some())
+                .map(Path::to_owned),
             active,
             // The live queue is the truth once there is one; until the tab is
             // hydrated, what was written last time is.
@@ -4952,6 +5371,7 @@ impl ObjectTab {
     /// a diagram's schema, since a diagram's own name is kept blank.
     pub(crate) fn label(&self) -> &str {
         match &self.body {
+            ObjectBody::Board(board) => board.title(),
             ObjectBody::Diagram { .. } => &self.schema,
             ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
@@ -4968,6 +5388,7 @@ impl ObjectTab {
             ObjectBody::Relation { filter, .. } => filter,
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => "",
         }
@@ -4983,6 +5404,7 @@ impl ObjectTab {
                 .collect(),
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => Vec::new(),
         }
@@ -4991,7 +5413,8 @@ impl ObjectTab {
     pub(crate) fn stored(&self, engine: Engine, cx: &gpui::App) -> store::StoredObject {
         let diagram_view = match &self.body {
             ObjectBody::Diagram { view, .. } => Some(view.read(cx).stored()),
-            ObjectBody::Relation { .. }
+            ObjectBody::Board(_)
+            | ObjectBody::Relation { .. }
             | ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
             | ObjectBody::Users { .. } => None,
@@ -5006,6 +5429,7 @@ impl ObjectTab {
                 ObjectBody::Structure { origin, .. } => origin.clone(),
                 ObjectBody::Relation { .. }
                 | ObjectBody::Routine(_)
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             },
@@ -5104,7 +5528,7 @@ impl OpenedObject {
             let routine = schema
                 .routines
                 .iter()
-                .find(|routine| routine_name(routine) == stored.name)?;
+                .find(|routine| matches_routine_name(routine, &stored.name))?;
             Some(Self::Routine {
                 schema: schema.name.clone(),
                 routine: routine.clone(),
@@ -5185,6 +5609,16 @@ pub(crate) fn catalog_relation<'a>(
 /// several routines with the same name and nothing else to tell them apart.
 pub(crate) fn routine_name(routine: &Routine) -> String {
     format!("{}({})", routine.name, routine.identity_arguments)
+}
+
+/// Compare with [`routine_name`] without allocating a label for every candidate.
+/// Strip the known name whole, since the identifier itself can contain '('.
+pub(crate) fn matches_routine_name(routine: &Routine, label: &str) -> bool {
+    label
+        .strip_prefix(&routine.name)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        == Some(routine.identity_arguments.as_str())
 }
 
 // One per open tab, and a routine tab is the rarity: boxing the relation's
@@ -5295,6 +5729,9 @@ pub(crate) enum ObjectBody {
         origin: Option<String>,
     },
     Routine(OpenRoutine),
+    /// A bounded snapshot with its own filters and layout editor. Only explicit
+    /// saves go into the board library, never the restored catalog tabs.
+    Board(Box<crate::workspace::Studio>),
     /// A schema's ER diagram. One per schema: the table in focus and where
     /// the cards are are the view's state, not the tab's identity.
     Diagram {
@@ -6022,6 +6459,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routine_labels_match_whole_names_and_arguments() {
+        let mut routine = Routine {
+            name: "測(試)".into(),
+            kind: crate::db::RoutineKind::Function,
+            identity_arguments: String::new(),
+            result_type: String::new(),
+            language: String::new(),
+            definition: String::new(),
+        };
+        for arguments in ["", "x numeric(12,2)", "x text"] {
+            routine.identity_arguments = arguments.into();
+            for label in [
+                "測(試)()",
+                "測(試)(x numeric(12,2))",
+                "測(試)(x text)",
+                "測(試)",
+                "測(試)(x text) ",
+            ] {
+                assert_eq!(
+                    matches_routine_name(&routine, label),
+                    routine_name(&routine) == label
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_postgres_failure_ahead_of_the_end_keeps_the_transaction_open() {
         let failed = DbError {
             message: "division by zero".into(),
@@ -6445,6 +6909,24 @@ mod tests {
     }
 
     #[test]
+    fn large_pin_lists_keep_the_first_occurrence_in_saved_order() {
+        let pins: Vec<_> = (0..40)
+            .rev()
+            .cycle()
+            .take(100)
+            .map(|n| store::StoredShortcut {
+                query: Some(n.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let expected: Vec<_> = (0..40)
+            .rev()
+            .map(|n| Pin::Member(Member::Query(n.to_string())))
+            .collect();
+        assert_eq!(restored_shortcuts(&[], &pins).pins, expected);
+    }
+
+    #[test]
     fn shortcuts_read_back_less_what_cannot_be_read_or_repeats() {
         let entry =
             |query: Option<&str>, folder: Option<&str>, kind: Option<&str>| store::StoredShortcut {
@@ -6461,6 +6943,7 @@ mod tests {
                 members: vec![
                     entry(None, None, Some("table")),
                     entry(None, None, Some("view")),
+                    entry(None, None, Some("table")),
                     entry(None, None, Some("trigger")),
                     entry(Some("daily"), None, None),
                 ],
@@ -6471,7 +6954,8 @@ mod tests {
             },
         ];
         let pins = [
-            entry(None, Some("Hot"), None),
+            entry(None, Some("hot"), None),
+            entry(None, Some(" Hot "), None),
             entry(None, Some("Gone"), None),
             entry(Some("daily"), None, None),
             entry(Some("daily"), None, None),
@@ -6722,12 +7206,11 @@ mod tests {
             EditMode::Row.on(Target::built_in(Engine::MongoDb)),
             EditMode::Row
         );
-        for engine in [
-            Engine::Redis,
-            Engine::ClickHouse,
-            Engine::Snowflake,
-            Engine::Turso,
-        ] {
+        assert_eq!(
+            EditMode::Row.on(Target::built_in(Engine::Turso)),
+            EditMode::Row
+        );
+        for engine in [Engine::Redis, Engine::ClickHouse, Engine::Snowflake] {
             assert_eq!(
                 EditMode::Row.on(Target::built_in(engine)),
                 EditMode::Draft,
@@ -6744,7 +7227,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: crate::db::Driver::Plugin(odbc),
         };
-        assert_eq!(EditMode::Row.on(plugin), EditMode::Draft);
+        assert_eq!(EditMode::Row.on(plugin), EditMode::Row);
         for engine in Engine::ALL
             .into_iter()
             .filter(|engine| Target::built_in(*engine).row_edits())
@@ -7548,6 +8031,8 @@ mod tests {
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
+            data_file_hint: None,
             asking: false,
         };
         let adopted = adopted(
@@ -7592,6 +8077,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -7617,6 +8104,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
             let StoredText {
@@ -7664,6 +8153,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
             let scratch = store::query_directory("dev")
@@ -7716,6 +8207,8 @@ mod tests {
                 schema: None,
                 saved_hash: None,
                 kept_mine: false,
+                data_file_stamp: None,
+                data_file_hint: None,
                 asking: false,
             };
 
@@ -8037,6 +8530,8 @@ mod tests {
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 })
                 .collect::<Vec<_>>()

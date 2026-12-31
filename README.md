@@ -1,260 +1,192 @@
 # <img src="assets/icon/dbdelve.svg" alt="" width="48" align="absmiddle"> DBDelve
 
-A fast, native, cross-platform, multi-engine database client. Written in Rust
-with GPUI, no Electron and no JVM: instant startup, friendly on your memory,
-and smooth scrolling through large tables where other clients crash or
-introduce limits.
+DBDelve is a **fast, native database client** for macOS, Linux and Windows.
+Built in Rust with GPUI. It comes with an AI assistant panel, MCP server, native dashboards using LUAU and JSON that you or your agents can write and the app renders them.
 
+Connect to [13 database engines](#supported-databases) natively or use ODBC.
+Work with your own [AI agents through chat or MCP, use your own sub and harness](#ai-agents-and-mcp)
+and build [interactive dashboards](#interactive-dashboards) from queries or files.
 
-## Community
+**[Download][releases]** · [Install](#install) · [Guides](#guides) · [Discord](https://discord.gg/7PegWzwqCm)
 
-Ideas and discussion on [Discord](https://discord.gg/7PegWzwqCm).
+Free and open source, with no paywalls or telemetry.
 
+[releases]: https://github.com/ShayanAbbas1/dbdelve/releases/latest
 
-![DBDelve in Gruvbox Dark Glass: a SELECT on the events table in the editor and its result grid below](assets/screenshots/query-dark.png)
+## Benchmarks
 
-![DBDelve in Gruvbox Light Glass: a join in the editor and its result grid below](assets/screenshots/query-light.png)
+| PostgreSQL benchmark      | DBDelve 0.3.6 | DBeaver 25.3.1 |
+| ------------------------- | ------------: | -------------: |
+| Cold launch               |    **1.13 s** |         5.20 s |
+| Idle memory               |    **133 MB** |         606 MB |
+| Display 1,000 rows        |    **0.21 s** |         1.96 s |
+| Display 1 million rows    |    **55.6 s** |        207.5 s |
+| Memory for 1 million rows |    **4.9 GB** |          17 GB |
 
-Scrolling a million rows:
+These are medians from 20 cold launches and five runs per query size on a
+MacBook Pro (M1 Pro, 32 GB). Launch includes connecting and loading the schema.
+The million-row test fetched all 107 columns with row limits off.
+[Full results and methodology](BENCHMARKS.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/query-dark.png">
+  <img src="assets/screenshots/query-light.png" alt="DBDelve with the schema explorer, SQL editor and query results grid">
+</picture>
+
+<details>
+<summary>Watch DBDelve scroll through a million rows and reopen saved results</summary>
+
+**Scrolling through a million rows**
 
 https://github.com/user-attachments/assets/6e15d566-a110-46c6-a236-52af7d877d4c
 
-Launching, with the last results already there:
+**Launching with the last results already in the grid**
 
 https://github.com/user-attachments/assets/9e55da56-8577-43e0-812a-c77eb5d0e701
 
-## Why
+</details>
 
-I wanted something which is performant, modern and consumes little ram. The existing DB clients are either filled with bloat (Electron and JVM) or paid. This is an alternative to them. No feature is ever going behind a paywall and with time we will have complete parity on features with those too.
+## Highlights
+
+- **[Compare query results](docs/queries.md#compare-two-results).** Pin a
+  result before a migration, then run the query again. DBDelve matches rows
+  by key and highlights added, removed and changed rows.
+- **[Query databases side by side](assets/screenshots/split-screen.png).**
+  Run queries on staging and production in separate panes, each with its own
+  tabs and connection.
+- **Review edits as SQL.** New connections start read-only. On a writable
+  connection, stage a batch of grid edits and inspect the generated SQL
+  before applying it. The editor runs your own SQL as written.
+- **Diagnose slow queries.** [Query plans](assets/screenshots/query-plan.png)
+  flag large gaps between estimated and actual row counts.
+  [Server reports](docs/server-reports.md) show which sessions block others.
+- **Trace relationships.** DBDelve uses foreign keys to [suggest joins](assets/screenshots/completion.png)
+  and draw [schema diagrams](assets/screenshots/diagram.png) you can export
+  as Mermaid, SVG or PNG.
+- **Explore spatial data.** Click a shape on a [PostGIS map](assets/screenshots/map.png)
+  to see the row behind it.
+
+## AI agents and MCP
+
+Connect your agent through DBDelve’s **[built-in MCP server](docs/mcp.md)**
+or the **[in-app chat panel](docs/ai.md)**. You choose which databases and
+[local files](docs/ai.md#attach-local-files) it can query and which actions
+[need your approval](docs/mcp.md#permissions-and-activity).
+
+Ask your agent to explain a slow query, write a join using your schema or
+[create a dashboard](docs/visualizations.md#ask-an-agent) from query results.
+It can also [edit an open dashboard](docs/visualizations.md#edit-an-open-dashboard-with-an-agent)
+as you explore the data.
+
+Chat works with Codex, Claude Code, Cursor, GitHub Copilot, OpenCode,
+Antigravity and [custom ACP agents](docs/ai.md#custom-acp-provider).
+
+## Interactive dashboards
+
+Have your agent write custom [Luau scripts](docs/visualizations.md#luau-layouts)
+to build interactive dashboards, or write them yourself. Combine built-in
+charts, maps and KPIs with your own visuals. DBDelve’s [drawing primitives](docs/visualizations.md#draw-a-card)
+let you draw directly on the dashboard canvas and turn shapes into filters.
+
+I gave my agent my Spotify listening history (not embarrassed by it!) and
+asked it to build a dashboard in DBDelve. It queried the JSON export with
+DuckDB and wrote the Luau that the app then rendered.
+
+![Spotify listening by month and year on a record, with six artists plotted across guitar frets from 2019 to 2026](assets/screenshots/spotify-record.png)
+
+<details>
+<summary>See more of the dashboard</summary>
+
+![Weekly listening as a waveform, with 8,023 hours and 264,117 plays across 13,189 songs and 3,169 artists](assets/screenshots/spotify-overview.png)
+
+![A piano with a key for each hour of the day, a marimba ranking songs by listening time and a drum kit showing how plays ended](assets/screenshots/spotify-piano.png)
+
+![A harp with one string per month, mixing desk faders for each weekday and a musical score showing new songs by quarter](assets/screenshots/spotify-harp.png)
+
+</details>
+
+[Build your own dashboard](docs/visualizations.md) from query results or
+local files. Filter linked charts without rerunning SQL, refresh queries
+on a timer or export an offline HTML report.
+
+## Supported databases
+
+**Native drivers** cover PostgreSQL, MySQL, MariaDB, SQLite, Turso, DuckDB,
+SQL Server, Oracle, MongoDB, [Redis](docs/redis.md), ClickHouse, Snowflake
+and Databricks SQL. The [ODBC bridge](docs/odbc.md) adds BigQuery, Amazon
+Redshift, IBM Db2, SAP HANA, Microsoft Access and more.
+
+Query CSV, Excel, JSON and Parquet files in DuckDB, or work with
+[remote SQLite and Turso files](docs/remote-sqlite.md) over SSH.
+[Connection options](docs/connections.md) include SSH tunnels, AWS Session
+Manager, Kubernetes, Google Cloud SQL and proxies.
 
 ## Install
 
-**macOS** (Apple Silicon, macOS 12 or later)
-
-The cask requires Homebrew 6.0.13 or later. If yours is older, run `brew update` first.
+**macOS** · Apple Silicon, macOS 12 or later, Homebrew 6.0.13 or later
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
 ```
 
-The app isn't notarized, so the cask clears the quarantine flag macOS would
-otherwise refuse it over. Without Homebrew:
+The app isn't notarized, so the cask clears the quarantine flag.
+
+**Linux** · x86_64 or aarch64
+
+This script installs DBDelve under `~/.local` without root on Linux.
+You can also use it on macOS without Homebrew.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ShayanAbbas1/dbdelve/main/install.sh | sh
 ```
 
-**Linux** (x86_64 or aarch64): the same one-liner installs it under `~/.local`
-with no root, or `yay -S dbdelve-bin` from the AUR, or the tarball or AppImage
-from [the latest release][releases].
+On Arch Linux, install from the AUR with `yay -S dbdelve-bin`.
+The [latest release][releases] also includes a tarball and an AppImage.
 
-**Windows** (x86_64): run the installer from [the latest release][releases],
-or unzip the zip and run `dbdelve.exe`. The installer asks for AppData (just
-for you) or Program Files (all users).
+**Windows** · x86_64
 
-**Nix** (NixOS, or Nix on Linux or Apple Silicon macOS): the repo is a flake.
+Download the [installer or portable ZIP][releases]. For the portable build,
+extract the ZIP and run `dbdelve.exe`.
+
+Or install the portable build with [Scoop](https://scoop.sh/) and Git.
+
+```powershell
+scoop bucket add dbdelve https://github.com/ShayanAbbas1/scoop-dbdelve
+scoop install dbdelve/dbdelve
+```
+
+To update a Scoop installation, close DBDelve and run `scoop update dbdelve`.
+
+**Nix** · Linux or Apple Silicon macOS
 
 ```sh
 nix profile install github:ShayanAbbas1/dbdelve
 ```
 
-Updating, the `.dmg`, Linux requirements, the Nix flake's other uses, building
-from source and where your data lives are all in [docs/install.md](docs/install.md).
+In-app chat and interactive dashboards were added after 0.10.0.
+See [Nightly builds](docs/install.md#nightly) for changes since the last
+release, or the [installation guide](docs/install.md) for system
+requirements, updates and building from source.
 
-[releases]: https://github.com/ShayanAbbas1/dbdelve/releases/latest
+## Guides
 
-## Supported databases
-
-DBDelve natively supports Postgres, MySQL, MariaDB, SQLite, Turso, DuckDB,
-SQL Server, Oracle, MongoDB, Redis (including Valkey, KeyDB and Dragonfly),
-ClickHouse, Snowflake and Databricks. It also opens CSV, Excel, JSON and
-Parquet files.
-
-Any other database with an ODBC driver is reachable through ODBC, with that
-driver installed: IBM Db2, SAP HANA, SAP ASE
-(Sybase), Informix, Teradata, Vertica, Exasol, Firebird, Amazon Redshift,
-Google BigQuery, Apache Hive, Trino and Presto, Dremio,
-InterSystems IRIS, Microsoft Access and more. See
-[Connecting through ODBC](docs/odbc.md).
-
-![The welcome screen: paste a connection URL or pick one of the engines, import from DBeaver or TablePlus, or pick a theme](assets/screenshots/welcome.png)
-
-## What it does
-
-- **Make it yours.** The app's own themes alongside Catppuccin, Tokyo Night,
-  Gruvbox and Dracula, each in dark, light and glass. Import themes from Zed or
-  VS Code, or [write your own](docs/themes.md).
-
-  ![The theme picker, with themes imported from Zed and VS Code and the import commands below them](assets/screenshots/themes.png)
-
-- **Bring your connections with you.** Import every saved connection,
-  passwords and SSH settings included, from DBeaver or TablePlus on macOS,
-  and DBeaver's SOCKS proxy too.
-- **Organize your connections into projects,** and jump to any of them from
-  the palette, or disconnect back to a home screen that lists them all.
-
-  ![The palette scoped to connections, grouped into two projects, with the current connection marked](assets/screenshots/projects.png)
-
-- **Never mistake prod for staging.** Every connection is isolated and can
-  color the title bar. Run it read-only, read-write or with full access, and
-  DBDelve asks before anything destructive.
-
-  ![The connection form, grouped into connection, security and behaviour, with a color and a project for the connection](assets/screenshots/connection-form.png)
-
-- **Edits you can read first.** Change a cell and DBDelve writes the `UPDATE`
-  for you to check before it runs.
-- **Compare two query results.** Choose Compare → Pin result, pick a unique key,
-  then run a query with the same columns in that tab and choose Compare again.
-  Only fetched rows count, and the view flags either result that hit its limit.
-- **Keep the columns you need.** Hide or pin columns, and the layout survives
-  a restart.
-- **Read a row in full** in the row panel, with JSON highlighted, and edit long
-  values there.
-
-  ![A table open in the grid, with the row panel showing one row's values and its JSON highlighted](assets/screenshots/table-dark.png)
-
-- **Import rows** from CSV, TSV or JSON, with every row checked and every
-  statement shown before anything runs.
-
-  ![Importing events.csv: format options on the left, each file column mapped to a table column, and a preview of the rows](assets/screenshots/import.png)
-
-- **Open a data file** by dropping it on the window: a CSV, Excel, Parquet or
-  JSON file opens in DuckDB, held in memory, as a query you can change. A
-  `.sql` file opens in a new query tab on the connection you're on, and runs
-  only when you run it.
-
-- **See the query plan** highlighted in its own pane, with bad row estimates
-  called out.
-
-  ![An Explain Analyze plan for a join: each node with its actual and estimated rows and time, and a ×76 misestimate flagged](assets/screenshots/query-plan.png)
-
-- **See a schema as a diagram.** Databricks draws the keys declared in Unity Catalog. Tables are cards, and each foreign key is
-  drawn between the columns that hold it, marked one or many. Show the whole
-  schema, or one table with its parents and children; Keys only hides the
-  rest. Each diagram tab shows one schema. Click a
-  table to light up what it joins, drag cards where you want them, and export
-  the diagram as SVG, PNG or Mermaid. Postgres, MySQL, MariaDB, SQL Server,
-  SQLite, Turso, DuckDB, Snowflake and Oracle.
-
-  ![The ER diagram of the public schema: accounts in focus, joined to orders by a one-to-many edge, the rest of the tables dimmed, and a minimap in the corner](assets/screenshots/diagram.png)
-
-- **See spatial data on a map.** A PostGIS `geometry` or `geography` value
-  draws on a map in the row panel, and the Map view draws a column's every
-  fetched row at once; click a shape to select its row. The street map under
-  it loads from OpenStreetMap only after you allow it.
-
-  ![The Map view of city_sightings: a grid of polygons from the block column drawn over a street map of southern Paris](assets/screenshots/map.png)
-
-- **Completion that knows your schema:** tables, and a table's columns after
-  its name and a dot. A table is written with an alias, and after `JOIN` with
-  the condition its foreign keys imply.
-
-  ![Completing accounts. to its columns in a join](assets/screenshots/completion.png)
-
-- **Split screen.** Each pane has its own tabs and **Run** button. Split a pane
-  and choose another connection to query two databases side by side.
-  The title bar and sidebar follow the focused pane. Split a scratch
-  query to compare two versions, or open the same SQL file in two panes
-  with shared edits. Drag a tab to a pane edge to split or to the centre
-  to move it there. Press **Cmd/Ctrl+K**, then **Shift+Arrow** to focus a
-  neighbouring pane. Change these bindings in Settings under Shortcuts.
-
-  ![Four SQLite queries with their results in a grid](assets/screenshots/split-screen.png)
-
-- **Keyboard-first.** One palette for commands, tables, saved queries, history
-  and connections, and every shortcut rebindable.
-
-  <img src="assets/screenshots/shortcuts.png" width="360" alt="The Shortcuts page in Settings: every action with its key binding and an Edit button">
-
-- **Give a coding agent your schema, not your password.** Claude Code, Codex,
-  Cursor or any other MCP client can list and describe tables, and run queries,
-  on the connections you share with it. Reads run on a separate connection,
-  held read-only by the database where it offers that. By default a write
-  waits until you approve it in DBDelve, and you choose what agents may do in
-  Settings. A `DELETE` or `DROP` is refused; the agent can open it in a query
-  tab for you to run. The calls DBDelve takes go in an activity log, and one
-  switch cuts agents off. See
-  [Connecting an agent](docs/install.md#connecting-an-agent).
-- **Your SSH, not a reimplementation.** Tunnels run through your own `ssh`, so
-  your config, agent and hardware keys just work.
-  For Postgres, a Host that is a directory (`/var/run/postgresql`) reaches that
-  Unix socket on the SSH host, optionally as another user (Run as); the server
-  needs `socat`, and passwordless `sudo` for it when Run as is set. TLS modes
-  other than `disable` and `prefer` are refused there.
-- **Reach private databases through AWS SSM.** Choose AWS SSM in the connection
-  form to use your installed AWS CLI and Session Manager plugin, with profile
-  and region settings and automatic local port selection. See
-  [SSM tunnels](docs/ssm-tunnels.md) for setup and TLS restrictions.
-- **Reach a database inside Kubernetes.** Choose Kubernetes in the connection
-  form: DBDelve runs your `kubectl port-forward` on a free local port, and
-  lists your contexts, namespaces and services, pods, deployments or stateful
-  sets to pick from. Not for MongoDB.
-- **Reach Google Cloud SQL.** Choose Cloud SQL in a PostgreSQL, MySQL or SQL
-  Server connection: DBDelve runs your Cloud SQL Auth Proxy on a free local
-  port, and Explore… lists a project's instances with `gcloud`. See
-  [Google Cloud SQL](docs/cloud-sql.md).
-- **Go through a SOCKS5 or HTTP proxy.** Choose Proxy in the connection form;
-  the proxy resolves the database's name, so a host only its network knows
-  works. See [Proxies](docs/proxy.md) for which connections take one and its
-  limits.
-- **Log in to MongoDB with AWS IAM.** Pick AWS IAM as a MongoDB connection's
-  authentication and, optionally, an AWS profile and region for that
-  connection: SSO, assumed roles and `credential_process` profiles all work,
-  and no credentials are stored. See [MongoDB with AWS IAM](docs/mongodb-aws.md).
-- **Sign in with a short-lived token.** On Postgres, MySQL, MariaDB, SQL
-  Server, Redis and ClickHouse, a profile's Password command prints the
-  password at every login, so cloud IAM auth keeps working after the token
-  expires. For Amazon RDS:
-
-  ```sh
-  /opt/homebrew/bin/aws rds generate-db-auth-token --hostname %HOSTNAME% --port %PORT% --username %USERNAME% --region <region>
-  ```
-
-  `%HOSTNAME%`, `%PORT%` and `%USERNAME%` are the profile's own. DBDelve
-  quotes them itself, so write them unquoted: one inside quotes stops the
-  command from running. Give the program's full path (`which aws` prints it):
-  an app opened from the Finder or a desktop launcher does not see the PATH
-  your shell sets. Expires after
-  reuses the output for that many seconds, in memory only; blank runs the
-  command at every login.
-
-Free and open source, nothing behind a paywall, and no telemetry: the only
-request DBDelve makes on its own is an update check, which you can turn off.
-
-## Benchmarks
-
-DBDelve 0.3.6 against DBeaver 25.3.1 on the same Postgres table, median of 5
-runs each (2026-10-11, M1 Pro, 32 GB):
-
-|                   | DBDelve | DBeaver |
-| ----------------- | ------- | ------- |
-| Launch            | 1.1 s   | 5.2 s   |
-| Idle memory       | 133 MB  | 606 MB  |
-| 1,000-row query   | 0.21 s  | 1.96 s  |
-| 1M rows, time     | 56 s    | 208 s   |
-| 1M rows, memory\* | 4.9 GB  | 17 GB   |
-
-\* The whole 1M-row table pulled into memory on purpose, with the row limit
-off. Method and full results in [BENCHMARKS.md](BENCHMARKS.md).
-
-## Logs and bug reports
-
-DBDelve keeps a diagnostic log on your machine and never sends it anywhere. To
-attach it to an issue, use **Help → Copy Diagnostics** and paste; **Help → Open
-Logs Folder** shows the files. If the default log doesn't show the problem, turn
-on **Verbose logging** in Settings and reproduce it.
-
-Read a log before you post it and remove anything sensitive. A verbose one can
-hold hostnames, database names and anything a database driver logs.
+[Connections](docs/connections.md) · [Queries](docs/queries.md) ·
+[AI chat](docs/ai.md) · [MCP server](docs/mcp.md) ·
+[Dashboards](docs/visualizations.md) · [Themes](docs/themes.md) ·
+[Backups and restores](docs/database-tools.md) · [Bug reports](docs/install.md#logs-and-bug-reports)
 
 ## License
 
 Copyright (C) 2026 Shayan Abbas and contributors, licensed under the
 [GPL-3.0](LICENSE). Code contributed before the switch was released under the
 [MIT License](licenses/MIT-dbdelve.txt), and that notice still applies to it.
-Third-party font and theme licenses are in [NOTICES.md](NOTICES.md).
+Third-party font, theme and icon licenses are in [NOTICES.md](NOTICES.md).
 
 ## Sponsors
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_829e0d1e5589441eca5d0cb3033c0a28)
 
 Support DBDelve on [Patreon](https://www.patreon.com/membership/30003257).
 

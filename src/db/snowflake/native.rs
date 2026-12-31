@@ -189,8 +189,8 @@ fn data_type(row_type: &RowType) -> String {
 }
 
 /// Days since 1970-01-01 as a calendar date, by Howard Hinnant's
-/// `civil_from_days`. Written out because `time` and `chrono` are both only
-/// transitive here, and neither is worth naming for one conversion.
+/// `civil_from_days`. Written out rather than bring a date
+/// crate in here for one conversion.
 fn civil_date(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
@@ -1327,7 +1327,8 @@ SELECT TABLE_SCHEMA AS "schema_name",
            ELSE 'table'
        END AS "relation_kind",
        BYTES AS "size_bytes",
-       ROW_COUNT AS "row_estimate"
+       ROW_COUNT AS "row_estimate",
+       COMMENT AS "relation_comment"
 FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA'
 ORDER BY 1, 2"#;
@@ -2434,6 +2435,7 @@ mod tests {
             "relation_kind",
             "size_bytes",
             "row_estimate",
+            "relation_comment",
         ] {
             assert!(
                 RELATIONS_SQL.contains(&format!("AS \"{alias}\"")),

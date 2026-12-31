@@ -101,13 +101,16 @@ WHERE SCHEMA_NAME NOT IN {system} OR SCHEMA_NAME = DATABASE()
 ORDER BY SCHEMA_NAME
 ";
 
+// A view keeps no comment: its `TABLE_COMMENT` is the word `VIEW`, or why the
+// view is broken.
 const RELATIONS_SQL: &str = "
 SELECT TABLE_SCHEMA AS schema_name,
        TABLE_NAME AS relation_name,
        CASE
            WHEN TABLE_TYPE IN {tables} THEN 'table'
            WHEN TABLE_TYPE IN {views} THEN 'view'
-       END AS relation_kind
+       END AS relation_kind,
+       CASE WHEN TABLE_TYPE IN {tables} THEN TABLE_COMMENT END AS relation_comment
 FROM information_schema.TABLES
 WHERE {schemas}
   AND (TABLE_TYPE IN {tables} OR TABLE_TYPE IN {views})
@@ -438,18 +441,13 @@ fn sequences_sql(engine: Engine, names: Option<&[String]>) -> String {
 // 5.7.6 and MariaDB 10.2.5, and naming it on an older server fails the whole
 // tab.
 const STRUCTURE_COLUMNS_SQL: &str = "
-SELECT COLUMN_NAME AS column_name,
-       COLUMN_TYPE AS data_type,
-       CASE IS_NULLABLE WHEN 'YES' THEN 'yes' ELSE 'no' END AS nullable,
-       -- `COLUMN_DEFAULT` alone reports no default for the two cases where the
-       -- server supplies the value itself, which would tell the user they must
-       -- provide one.
-       CASE
-           WHEN EXTRA LIKE '%auto_increment%' THEN 'AUTO_INCREMENT'
-           {generated}
-           ELSE COALESCE(COLUMN_DEFAULT, '')
-       END AS column_default,
-       COALESCE(COLUMN_COMMENT, '') AS column_comment
+SELECT COLUMN_NAME AS `Field`,
+       COLUMN_TYPE AS `Type`,
+       IS_NULLABLE AS `Null`,
+       COLUMN_DEFAULT AS `Default`,
+       EXTRA AS `Extra`,
+       COLUMN_COMMENT AS `Comment`,
+       {generated} AS generation_expression
 FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = {schema}
   AND TABLE_NAME = {relation}
@@ -515,10 +513,9 @@ fn structure_columns_sql(has_generation: bool) -> String {
     STRUCTURE_COLUMNS_SQL.replace(
         "{generated}",
         if has_generation {
-            "WHEN COALESCE(GENERATION_EXPRESSION, '') <> ''
-               THEN CONCAT('GENERATED ALWAYS AS (', GENERATION_EXPRESSION, ')')"
+            "GENERATION_EXPRESSION"
         } else {
-            ""
+            "NULL"
         },
     )
 }
@@ -831,6 +828,7 @@ fn assemble_show_tables(schema: &str, result: &QueryResult) -> Catalog {
             partition_of: None,
             size: None,
             rows: None,
+            comment: None,
         });
     }
     relations.sort_by(|a, b| a.name.cmp(&b.name));
@@ -865,35 +863,52 @@ fn enum_choices(column_type: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
-fn assemble_show_columns(result: &QueryResult) -> Result<Vec<ColumnDefinition>, DbError> {
+/// Both SHOW FULL COLUMNS and information_schema expose generation in Extra.
+/// Only information_schema can also supply the expression.
+fn assemble_mysql_columns(
+    engine: Engine,
+    result: &QueryResult,
+) -> Result<Vec<ColumnDefinition>, DbError> {
     let mut columns = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
-        let name = cell_ci(result, row, "Field")
-            .ok_or_else(|| plain_error("SHOW FULL COLUMNS returned no Field column.".into()))?;
-        let data_type = cell_ci(result, row, "Type").unwrap_or_default();
-        let nullable = cell_ci(result, row, "Null").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
-        let extra = cell_ci(result, row, "Extra").unwrap_or_default();
-        let raw_default = cell_ci(result, row, "Default");
-        let default = if extra.to_ascii_lowercase().contains("auto_increment") {
-            Some("AUTO_INCREMENT".to_string())
-        } else if extra.to_ascii_uppercase().contains("GENERATED") {
-            raw_default
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-                .or_else(|| Some(extra.to_string()))
-        } else {
-            raw_default.filter(|v| !v.is_empty()).map(str::to_string)
+        let field = |key| {
+            cell_ci(result, row, key)
+                .ok_or_else(|| plain_error(format!("Missing {key} in column metadata.")))
         };
-        columns.push(ColumnDefinition {
+        let data_type = field("Type")?;
+        let mut column = ColumnDefinition {
             choices: enum_choices(data_type),
-            name: name.to_string(),
+            name: field("Field")?.to_string(),
             data_type: data_type.to_string(),
-            nullable,
-            default,
+            nullable: field("Null")?.eq_ignore_ascii_case("YES"),
+            default: cell_ci(result, row, "Default")
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
             comment: cell_ci(result, row, "Comment")
                 .filter(|comment| !comment.is_empty())
                 .map(str::to_string),
-        });
+        };
+        let extra = field("Extra")?.to_ascii_uppercase();
+        if extra.contains("AUTO_INCREMENT") {
+            column.default = Some("AUTO_INCREMENT".into());
+        } else if let Some(marker) = ["VIRTUAL GENERATED", "STORED GENERATED"]
+            .into_iter()
+            .find(|marker| extra.contains(*marker))
+        {
+            column.default = Some(match cell_ci(result, row, "generation_expression") {
+                Some(expression) if !expression.is_empty() => {
+                    format!("GENERATED ALWAYS AS ({expression})")
+                }
+                _ => marker.into(),
+            });
+        } else if let Some(literal) = column.default.as_deref()
+            && engine.generates(&column)
+        {
+            // The catalog can return unquoted text identical to a generation
+            // marker. Preserve it as a literal so copies include stored values.
+            column.default = Some(engine.quote_literal(literal));
+        }
+        columns.push(column);
     }
     Ok(columns)
 }
@@ -2189,7 +2204,7 @@ impl Connection {
                         Err(error) => return Err(query_error(&error)),
                     };
                     returned += 1;
-                    if fetch.limit.is_some_and(|limit| kept >= limit) {
+                    if fetch.full(kept, bytes, columns.len()) {
                         if fetch.reads_only && !procedure && !stopping && returned == kept + 1 {
                             stopping = self.stop_at_limit();
                         }
@@ -2447,18 +2462,11 @@ impl Connection {
         let mut catalog = assemble_catalog(relations, QueryResult::default())?;
         let schemas = self
             .internal_query_cancellable(&SCHEMAS_SQL.replace("{system}", SYSTEM_SCHEMAS), cancel)?;
-        for name in column_of(&schemas, "schema_name")? {
-            // An empty database the filter left out stays out, as its tables do.
-            let hidden = names.is_some_and(|names| !names.contains(&name));
-            if !hidden && !catalog.schemas.iter().any(|schema| schema.name == name) {
-                catalog.schemas.push(Schema {
-                    name,
-                    relations: Vec::new(),
-                    routines: Vec::new(),
-                    sequences: Vec::new(),
-                });
-            }
-        }
+        add_schemas(
+            &mut catalog.schemas,
+            &column_of(&schemas, "schema_name")?,
+            names,
+        );
         catalog.left_out = left_out;
         Ok(catalog)
     }
@@ -2482,29 +2490,21 @@ impl Connection {
         )?;
         let matched = shown.matched_databases(&listed, self.engine);
         let left_out = matched.as_ref().map_or(0, |(_, left_out)| *left_out);
-        let drawn = |name: &String| {
-            matched
-                .as_ref()
-                .is_none_or(|(names, _)| names.contains(name))
-        };
-        let own = listed.current.as_ref().filter(|name| drawn(name));
+        let names = matched.as_ref().map(|(names, _)| names.as_slice());
+        let own = listed
+            .current
+            .as_ref()
+            .filter(|name| names.is_none_or(|names| names.contains(name)));
         let mut catalog = match own {
             Some(own) => self.schema_relations_with(own, cancel)?,
             None => Catalog::default(),
         };
-        for name in listed.names.iter().filter(|name| drawn(name)) {
-            if catalog.schemas.iter().any(|schema| &schema.name == name) {
-                continue;
+        let read = catalog.schemas.len();
+        add_schemas(&mut catalog.schemas, &listed.names, names);
+        for schema in &catalog.schemas[read..] {
+            if Some(&schema.name) != own {
+                catalog.unread.insert(schema.name.clone(), None);
             }
-            if Some(name) != own {
-                catalog.unread.insert(name.clone(), None);
-            }
-            catalog.schemas.push(Schema {
-                name: name.clone(),
-                relations: Vec::new(),
-                routines: Vec::new(),
-                sequences: Vec::new(),
-            });
         }
         catalog.left_out = left_out;
         Ok(catalog)
@@ -2774,7 +2774,10 @@ impl Connection {
             schema,
             relation,
         );
-        let columns_result = self.internal_query_cancellable(&columns_sql, cancel)?;
+        let columns = assemble_mysql_columns(
+            self.engine,
+            &self.internal_query_cancellable(&columns_sql, cancel)?,
+        )?;
         if uses_show_metadata(self.engine, self.server_version) {
             let indexes_sql =
                 structure_indexes_query(self.engine, self.server_version, false, schema, relation);
@@ -2788,7 +2791,6 @@ impl Connection {
                 cancel,
             )?;
 
-            let columns = assemble_show_columns(&columns_result)?;
             let (indexes, mut constraints) = assemble_show_indexes(&indexes_result)?;
             let foreign_keys = assemble_foreign_keys(&keys_result)?;
             constraints.extend(assemble_foreign_key_constraints(&keys_result));
@@ -2823,10 +2825,8 @@ impl Connection {
         )?;
 
         let mut structure =
-            assemble_structure(columns_result, QueryResult::default(), constraints)?;
-        for column in &mut structure.columns {
-            column.choices = enum_choices(&column.data_type);
-        }
+            assemble_structure(QueryResult::default(), QueryResult::default(), constraints)?;
+        structure.columns = columns;
         structure.indexes = assemble_indexes(&indexes)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
@@ -3358,6 +3358,35 @@ fn untransactional(engine: &str) -> String {
         "The table's storage engine, {engine}, has no transactions, so a failed edit \
          could not be rolled back; dbdelve will not edit it."
     )
+}
+
+/// Keep the server's order for databases without a relation in the result.
+/// Only the first listing of a database adds a row, even on a lazy read.
+fn add_schemas(schemas: &mut Vec<Schema>, listed: &[String], names: Option<&[String]>) {
+    let empty = |name: &String| Schema {
+        name: name.clone(),
+        relations: Vec::new(),
+        routines: Vec::new(),
+        sequences: Vec::new(),
+    };
+    // A short listing costs less to scan than to index.
+    if listed.len() <= 16 {
+        for name in listed {
+            if names.is_none_or(|names| names.contains(name))
+                && !schemas.iter().any(|schema| schema.name == *name)
+            {
+                schemas.push(empty(name));
+            }
+        }
+        return;
+    }
+    let drawn = names.map(|names| names.iter().collect::<HashSet<_>>());
+    let mut seen: HashSet<_> = schemas.iter().map(|schema| &schema.name).collect();
+    let missing: Vec<_> = listed
+        .iter()
+        .filter(|name| drawn.as_ref().is_none_or(|names| names.contains(name)) && seen.insert(name))
+        .collect();
+    schemas.extend(missing.into_iter().map(empty));
 }
 
 /// Every row's value for one column, for the catalog queries that return a
@@ -4191,7 +4220,8 @@ SELECT TABLE_SCHEMA AS schema_name,
        CASE
            WHEN TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') THEN 'table'
            WHEN TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW') THEN 'view'
-       END AS relation_kind
+       END AS relation_kind,
+       CASE WHEN TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') THEN TABLE_COMMENT END AS relation_comment
 FROM information_schema.TABLES
 WHERE (TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR TABLE_SCHEMA = DATABASE())
   AND (TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') OR TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW'))
@@ -4249,6 +4279,20 @@ WHERE TABLE_TYPE = 'SEQUENCE'
   AND TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
 ORDER BY 1, 2
 "#;
+
+    #[test]
+    fn listed_schemas_follow_relations_once_in_server_order_with_exact_names() {
+        let mut schemas = Vec::new();
+        add_schemas(&mut schemas, &["db".into(), "db".into()], None);
+        let mut listed = vec!["hidden".to_string(); 20];
+        listed.extend(["z", "db", "DB", "z", "a"].map(String::from));
+        let names = ["a", "DB", "z"].map(String::from);
+        add_schemas(&mut schemas, &listed, Some(&names));
+        assert_eq!(
+            schemas.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["db", "z", "DB", "a"]
+        );
+    }
 
     #[test]
     fn an_unfiltered_catalog_statement_is_byte_identical_to_the_one_before_the_filter() {
@@ -5385,6 +5429,53 @@ ORDER BY 1, 2
         assert!(!with.contains("{generated}") && !without.contains("{generated}"));
     }
 
+    #[test]
+    fn literal_defaults_that_look_generated_are_writable_on_both_metadata_paths() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for literal in [
+                "VIRTUAL GENERATED",
+                "STORED GENERATED",
+                "AUTO_INCREMENT",
+                "GENERATED ALWAYS AS (1)",
+            ] {
+                let mut result = described(&["Field", "Type", "Null", "Default", "Extra"]).unwrap();
+                result.rows = crate::db::rows(vec![vec![
+                    Some("label".into()),
+                    Some("varchar(50)".into()),
+                    Some("YES".into()),
+                    Some(literal.into()),
+                    Some(String::new()),
+                ]]);
+                let columns = assemble_mysql_columns(engine, &result).unwrap();
+                assert!(!engine.generates(&columns[0]), "{literal}");
+                assert_eq!(columns[0].default, Some(engine.quote_literal(literal)));
+            }
+            let mut result = described(&[
+                "Field",
+                "Type",
+                "Null",
+                "Default",
+                "Extra",
+                "generation_expression",
+            ])
+            .unwrap();
+            result.rows = crate::db::rows(vec![vec![
+                Some("derived".into()),
+                Some("int".into()),
+                Some("YES".into()),
+                None,
+                Some("STORED GENERATED".into()),
+                Some("1 + 2".into()),
+            ]]);
+            let columns = assemble_mysql_columns(engine, &result).unwrap();
+            assert!(engine.spec().computes(&columns[0]));
+            assert_eq!(
+                columns[0].default.as_deref(),
+                Some("GENERATED ALWAYS AS (1 + 2)")
+            );
+        }
+    }
+
     fn described(names: &[&str]) -> Result<QueryResult, DbError> {
         Ok(QueryResult {
             columns: names
@@ -5642,13 +5733,29 @@ ORDER BY 1, 2
             ]),
             ..QueryResult::default()
         };
-        let assembled_cols = assemble_show_columns(&columns_res).unwrap();
+        let assembled_cols = assemble_mysql_columns(Engine::MySql, &columns_res).unwrap();
         assert_eq!(assembled_cols.len(), 2);
         assert_eq!(assembled_cols[0].name, "id");
         assert!(!assembled_cols[0].nullable);
         assert_eq!(assembled_cols[0].default.as_deref(), Some("AUTO_INCREMENT"));
         assert!(assembled_cols[1].nullable);
         assert_eq!(assembled_cols[1].default.as_deref(), Some("anon"));
+
+        for extra in ["VIRTUAL GENERATED", "STORED GENERATED"] {
+            let shown = QueryResult {
+                columns: columns_res.columns.clone(),
+                rows: crate::db::rows(vec![vec![
+                    Some("derived".into()),
+                    Some("int(11)".into()),
+                    Some("YES".into()),
+                    None,
+                    Some(extra.into()),
+                ]]),
+                ..QueryResult::default()
+            };
+            let derived = assemble_mysql_columns(Engine::MySql, &shown).unwrap();
+            assert!(Engine::MySql.spec().computes(&derived[0]), "{extra}");
+        }
 
         let index_res = QueryResult {
             columns: cols(&[
@@ -6732,6 +6839,27 @@ ORDER BY 1, 2
         assert!(databases.names.contains(&"dbdelve_dev".to_string()));
     }
 
+    fn live_a_database_copy_preserves_an_auto_increment_zero_or_stops(engine: Engine) {
+        let connection = live(engine);
+        let run = |sql| connection.internal_query(sql).unwrap();
+        run("CREATE TEMPORARY TABLE dup_source (id INT PRIMARY KEY AUTO_INCREMENT)");
+        run("CREATE TEMPORARY TABLE dup_target LIKE dup_source");
+        let guard = crate::db::duplicate_database::mysql_zero_guard("`id`");
+        let insert = format!("INSERT INTO dup_target (id) SELECT id FROM dup_source{guard}");
+
+        // A zero can arrive after the editor displays the script.
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO'");
+        run("INSERT INTO dup_source VALUES (0), (2)");
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES'");
+        assert!(connection.internal_query(&insert).is_err());
+        assert!(run("SELECT id FROM dup_target").rows.is_empty());
+        run("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO'");
+        run(&insert);
+        let copied = run("SELECT id FROM dup_target ORDER BY id");
+        assert_eq!(copied.rows[0].get(0), Some("0"));
+        assert_eq!(copied.rows[1].get(0), Some("2"));
+    }
+
     fn live_query_round_trip(engine: Engine) {
         let result = live(engine)
             .query(
@@ -6975,6 +7103,41 @@ ORDER BY 1, 2
         assert!(
             sequence.expect("the sequence should read").edit.is_none(),
             "a sequence has no primary key to name a row by"
+        );
+    }
+
+    fn live_table_copy_preserves_values_over_generated_looking_defaults(engine: Engine) {
+        let connection = crate::db::Connection::MySql(live(engine));
+        let run = |sql| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap()
+        };
+        let cleanup = "DROP TABLE IF EXISTS dbdelve_marker_source, dbdelve_marker_copy";
+        run(cleanup);
+        run(
+            "CREATE TABLE dbdelve_marker_source (a VARCHAR(50) DEFAULT 'VIRTUAL GENERATED', b VARCHAR(50) DEFAULT 'STORED GENERATED', c INT AS (CHAR_LENGTH(a)) STORED) ENGINE=InnoDB",
+        );
+        run("INSERT INTO dbdelve_marker_source (a, b) VALUES ('alpha', 'beta')");
+        let draft = crate::db::Target::built_in(engine)
+            .duplicate_table_sql(
+                &connection,
+                "dbdelve_dev",
+                "dbdelve_marker_source",
+                "dbdelve_marker_copy",
+                true,
+            )
+            .unwrap();
+        run(&draft);
+        let copied = run("SELECT a, b, c FROM dbdelve_marker_copy");
+        run(cleanup);
+        assert_eq!(
+            copied.rows,
+            vec![vec![
+                Some("alpha".into()),
+                Some("beta".into()),
+                Some("5".into())
+            ]]
         );
     }
 
@@ -7223,13 +7386,20 @@ ORDER BY 1, 2
         let connection = live(engine);
         for statement in [
             "DROP TABLE IF EXISTS dbdelve_test_comments",
-            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text)",
+            "DROP VIEW IF EXISTS dbdelve_test_comments_view",
+            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text) \
+             COMMENT 'What was said'",
+            "CREATE VIEW dbdelve_test_comments_view AS SELECT 1 AS one",
         ] {
             connection
                 .query(statement, Fetch::default())
                 .expect("the fixture table should be created");
         }
         let structure = connection.structure("dbdelve_dev", "dbdelve_test_comments");
+        let catalog = connection.catalog(&Shown::everything());
+        connection
+            .query("DROP VIEW dbdelve_test_comments_view", Fetch::default())
+            .expect("the fixture view should be cleaned up");
         connection
             .query("DROP TABLE dbdelve_test_comments", Fetch::default())
             .expect("the fixture table should be cleaned up");
@@ -7244,6 +7414,13 @@ ORDER BY 1, 2
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "dbdelve_dev"),
+            [
+                ("dbdelve_test_comments", Some("What was said")),
+                ("dbdelve_test_comments_view", None),
             ]
         );
     }
@@ -8493,6 +8670,7 @@ ORDER BY 1, 2
         live_the_development_database_is_fully_seeded,
         live_the_databases_list_flags_the_one_connected_to,
         live_a_blank_database_connects_to_none,
+        live_a_database_copy_preserves_an_auto_increment_zero_or_stops,
         live_query_round_trip,
         live_a_write_reports_the_rows_it_affected,
         live_an_approved_write_session_carries_the_lock_wait,
@@ -8503,6 +8681,7 @@ ORDER BY 1, 2
         live_catalog_round_trip,
         live_the_selected_database_is_listed_even_when_the_server_owns_it,
         live_an_empty_database_is_listed,
+        live_table_copy_preserves_values_over_generated_looking_defaults,
         live_structure_round_trip,
         live_a_column_comment_reads_back_and_an_uncommented_column_has_none,
         live_an_enum_columns_values_read_back_and_a_set_offers_none,

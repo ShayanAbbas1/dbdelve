@@ -45,11 +45,7 @@ pub struct Smooth {
     intercept: bool,
 }
 
-pub fn smooth(id: &'static str, cx: &mut App) -> Smooth {
-    smooth_scoped(id, "", cx)
-}
-
-/// Like [`smooth`], keyed to one instance of the pane -- a tab, a connection
+/// Keyed to one instance of the pane -- a tab, a connection
 /// being edited, a review dialog -- so switching to another instance starts
 /// from its own remembered offset instead of the last instance's.
 pub fn smooth_scoped(id: &'static str, scope: impl Into<String>, cx: &mut App) -> Smooth {
@@ -73,8 +69,8 @@ pub fn smooth_scoped(id: &'static str, scope: impl Into<String>, cx: &mut App) -
 /// to shift past it to land on the right one.
 const OVERLAY_CHILDREN: usize = 1;
 
-/// Brings an item of the element `smooth` tracks into view, at the next
-/// prepaint -- the id has to be one `smooth` was already called with once,
+/// Brings an item of the element `smooth_scoped` tracks into view, at the next
+/// prepaint -- the id has to be one `smooth_scoped` was already called with once,
 /// which every render of the scrolled element does regardless. `ix` counts
 /// the caller's own children, not `smooth_scroll`'s canvas ahead of them.
 pub fn scroll_to(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut App) {
@@ -83,6 +79,21 @@ pub fn scroll_to(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut
         .entry((id, scope.into()))
         .or_default()
         .scroll_to_item(ix + OVERLAY_CHILDREN);
+}
+
+/// Whether any of the item [`scroll_to`] would bring into view was on screen in
+/// the last frame drawn. `false` for a pane not drawn yet.
+pub fn in_view(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut App) -> bool {
+    let key: Key = (id, scope.into());
+    let Some(handle) = cx.default_global::<Registry>().handles.get(&key) else {
+        return false;
+    };
+    let (view, scrolled) = (handle.bounds(), handle.offset().y);
+    handle
+        .bounds_for_item(ix + OVERLAY_CHILDREN)
+        .is_some_and(|item| {
+            item.bottom() + scrolled > view.top() && item.top() + scrolled < view.bottom()
+        })
 }
 
 pub fn smooth_for(
@@ -453,6 +464,9 @@ pub trait SmoothScrollable: StatefulInteractiveElement + ParentElement + Sized {
                             if event.delta.precise() {
                                 state.stop(handle.offset());
                             } else {
+                                // A search or tab change can reset the list between wheel
+                                // ticks. Ease from the position just before this event.
+                                state.sync(offset, maximum);
                                 state.nudge(handle.offset(), maximum);
                                 handle.set_offset(state.shown);
                             }

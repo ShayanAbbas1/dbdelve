@@ -144,13 +144,18 @@ struct ConnectionSummary {
     mode: &'static str,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     active: bool,
-    tabs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tabs: Option<usize>,
 }
 
 /// `shape` of all of `items` when it fits the reply budget; otherwise of as
@@ -293,7 +298,7 @@ impl Workspace {
                     },
                 );
             }
-            Tool::OpenQueryTab | Tool::OpenTable => {
+            Tool::OpenQueryTab | Tool::OpenTable | Tool::RenderDashboard => {
                 let Some(expected_config) = expected_config else {
                     self.agent_answered(
                         id,
@@ -390,7 +395,7 @@ impl Workspace {
                 self.adopt_saved_visibility_for_read(cx) || self.agent.access_choice == Some(false);
             let still_ok = self
                 .sole_profile(&profile_id)
-                .is_some_and(|p| p.agent_visible && p.config == expected_config);
+                .is_some_and(|p| p.agent_accessible() && p.config == expected_config);
             if turned_off || !still_ok {
                 self.agent_answered(
                     id,
@@ -417,25 +422,69 @@ impl Workspace {
                 );
                 continue;
             }
-            // Leaving the front tab sends a Row view's edited row, and moving
-            // to another connection closes the form: both are the user's to do.
-            let busy = if self.form.is_some() {
-                Some(FORM_OPEN)
-            } else {
-                self.profile()
-                    .map(|profile| profile.session.active)
-                    .filter(|front| {
-                        self.profile().is_some_and(|profile| {
-                            profile.session.edit_mode(*front) == EditMode::Row
-                        }) && self.has_unapplied_edits(*front, cx)
-                    })
-                    .map(|_| ROW_EDITED)
-            };
+            let busy = self.busy_for_agent(cx);
             let answer = match tool {
                 _ if let Some(busy) = busy => Reply {
                     status: Status::Failed,
                     text: busy.to_string(),
                 },
+                // The user can tighten Open tabs while the action is waiting
+                // for a window. Only an explicit approval survives Auto → Ask.
+                _ if self.settings.agent_policy.tool_level(tool).is_none_or(
+                    |level| match level {
+                        crate::agent::policy::PolicyLevel::Deny => true,
+                        crate::agent::policy::PolicyLevel::Ask => {
+                            decision != Some(Decision::Approved)
+                        }
+                        crate::agent::policy::PolicyLevel::Auto => false,
+                    },
+                ) =>
+                {
+                    Reply {
+                        status: Status::RefusedByPolicy,
+                        text: "Open tabs permission changed. Request this tab again.".into(),
+                    }
+                }
+                Tool::RenderDashboard
+                    if !(args.mcp_session.is_some()
+                        && matches!(decision, Some(Decision::Approved)))
+                        && !args
+                            .layout
+                            .as_deref()
+                            .is_some_and(|s| s.trim_start().starts_with('{')) =>
+                {
+                    Reply {
+                        status: Status::RefusedByGate,
+                        text: "Only the user can open a Luau proposal.".into(),
+                    }
+                }
+                Tool::RenderDashboard => {
+                    let opened = self
+                        .dashboard_request(&profile_id, &args)
+                        .and_then(|results| {
+                            let refs: Vec<_> = results.iter().collect();
+                            self.try_open_agent_boards(
+                                &refs,
+                                args.layout.clone().unwrap_or_default(),
+                                window,
+                                cx,
+                            )
+                        });
+                    match opened {
+                        Ok(()) => Reply {
+                            status: Status::Executed,
+                            text: if args.layout.as_deref().is_some_and(|s| s.trim_start().starts_with('{')) {
+                                "Dashboard validated and opened in a tab."
+                            } else {
+                                "User opened the dashboard in a tab. Full snapshot evaluation is pending. Live editing enables inspection."
+                            }.into(),
+                        },
+                        Err(text) => Reply {
+                            status: Status::Failed,
+                            text,
+                        },
+                    }
+                }
                 Tool::OpenQueryTab => self.agent_open_query_tab(&profile_id, &args, window, cx),
                 Tool::OpenTable if args.view == Some(TableView::Diagram) => {
                     self.agent_open_diagram(&profile_id, &args, window, cx)
@@ -464,30 +513,78 @@ impl Workspace {
         }
     }
 
-    /// The `list_connections` answer: every agent-visible connection as the
-    /// window shows it, and nothing that says where the database is or how
-    /// to get in.
-    pub(super) fn connections_json(&self) -> String {
+    /// Only disclose connections this caller can reach, without endpoints or credentials.
+    pub(super) fn connections_json(&self, args: &CallArgs) -> String {
         let active_id = self.profile().map(|p| p.id.as_str());
         let connections: Vec<ConnectionSummary> = self
-            .agent_reachable_profiles()
-            .map(|profile| ConnectionSummary {
-                name: profile.name.clone(),
-                engine: profile.config.engine().as_str(),
-                mode: self.agent_mode(profile).label(),
-                state: profile_state_str(&profile.state),
-                database: profile.active_database(),
-                schema: profile.active_schema().map(str::to_string),
-                project: self.group_of(&profile.id).map(str::to_string),
-                active: active_id == Some(profile.id.as_str()),
-                tabs: profile.session.queries.len() + profile.session.objects.len(),
+            .agent_choices()
+            .into_iter()
+            .filter(|(p, _)| self.in_chat_scope(args, &p.id))
+            .map(|(profile, reason)| {
+                let reason = reason.or_else(|| profile.checked_agent_refusal());
+                let files = profile.config.lives_with_its_connection();
+                ConnectionSummary {
+                    name: profile.name.clone(),
+                    engine: profile.config.engine().as_str(),
+                    mode: self.agent_access_label(profile),
+                    state: if reason.is_some() {
+                        "unavailable"
+                    } else {
+                        profile_state_str(&profile.state)
+                    },
+                    reason,
+                    note: files.then(|| {
+                        let mut note = crate::db::data_file::FILES_NOTE.to_owned();
+                        // Without a count, an agent takes the shared files for
+                        // all of them, and so does the user it reports to.
+                        let private = profile
+                            .session
+                            .queries
+                            .iter()
+                            .filter(|tab| tab.data_file().is_some() && !tab.file_shared)
+                            .count();
+                        if private > 0 {
+                            note.push_str(&format!(
+                                " {private} more {} open but not shared. Ask for the paths and use open_files, or ask the user to choose Share open files in AI Features.",
+                                if private == 1 { "file is" } else { "files are" }
+                            ));
+                        }
+                        let missing =
+                            profile.agent_files().filter(|file| !file.current()).count()
+                                + profile.absent_files().count();
+                        if missing > 0 && reason.is_none() {
+                            note.push_str(&format!(
+                                " {missing} shared {} moved or unreadable.",
+                                if missing == 1 { "file is" } else { "files are" }
+                            ));
+                        }
+                        note
+                    }),
+                    database: if files {
+                        None
+                    } else {
+                        profile.active_database()
+                    },
+                    schema: if files {
+                        Some("main".into())
+                    } else {
+                        profile.active_schema().map(str::to_string)
+                    },
+                    project: self.group_of(&profile.id).map(str::to_string),
+                    active: active_id == Some(profile.id.as_str()),
+                    tabs: (!files)
+                        .then_some(profile.session.queries.len() + profile.session.objects.len()),
+                }
             })
             .collect();
         fitted(&connections, |fit| json!({ "connections": fit }))
     }
 
     fn list_tabs_json(&self, profile_id: &str, cx: &App) -> Result<String, (Status, String)> {
-        let Some(profile) = self.sole_profile(profile_id).filter(|p| p.agent_visible) else {
+        let Some(profile) = self
+            .sole_profile(profile_id)
+            .filter(|p| p.agent_accessible())
+        else {
             return Err((Status::Rejected, NO_LONGER_AVAILABLE.to_string()));
         };
         let mut tabs = Vec::new();
@@ -519,6 +616,7 @@ impl Workspace {
                                 query_state_rows(query),
                             ),
                             ObjectBody::Structure { .. } => ("structure", false, None, None),
+                            ObjectBody::Board(_) => ("dashboard", false, None, None),
                             ObjectBody::Diagram { .. } => ("diagram", false, None, None),
                             ObjectBody::Routine(_) => ("routine", false, None, None),
                             ObjectBody::Users { .. } => ("users", false, None, None),
@@ -526,12 +624,20 @@ impl Workspace {
                         tabs.push(TabSummary {
                             tab_id: format_tab_id(Tab::Object(id)),
                             kind,
-                            title: ot.label().to_string(),
+                            // A Luau title can contain arbitrary snapshot values.
+                            // Only the grant-checked dashboard tools share it.
+                            title: if matches!(ot.body, ObjectBody::Board(_)) {
+                                "Dashboard".into()
+                            } else {
+                                ot.label().to_string()
+                            },
                             active: profile.session.active == Tab::Object(id),
                             dirty,
                             database: ot.database.clone(),
                             schema: (!ot.schema.is_empty()).then(|| ot.schema.clone()),
-                            table: (!ot.name.is_empty()).then(|| ot.name.clone()),
+                            table: (!matches!(ot.body, ObjectBody::Board(_))
+                                && !ot.name.is_empty())
+                            .then(|| ot.name.clone()),
                             state,
                             rows,
                         });
@@ -551,7 +657,10 @@ impl Workspace {
         tab_id: &str,
         cx: &App,
     ) -> Result<String, (Status, String)> {
-        let Some(profile) = self.sole_profile(profile_id).filter(|p| p.agent_visible) else {
+        let Some(profile) = self
+            .sole_profile(profile_id)
+            .filter(|p| p.agent_accessible())
+        else {
             return Err((Status::Rejected, NO_LONGER_AVAILABLE.to_string()));
         };
         let Some(Tab::Query(id)) = parse_tab_id(tab_id) else {
@@ -601,7 +710,7 @@ impl Workspace {
 
     fn visible_profile_index(&self, profile_id: &str) -> Option<usize> {
         let sole = self.sole_profile(profile_id)?;
-        if !sole.agent_visible {
+        if !sole.agent_accessible() {
             return None;
         }
         self.profiles.iter().position(|p| p.id == profile_id)

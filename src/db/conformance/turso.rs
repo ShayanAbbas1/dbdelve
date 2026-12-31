@@ -1,23 +1,26 @@
-use crate::db::Engine;
+use crate::db::{ConnectionConfig, conformance::Subject};
 
 pub(in crate::db) const RUNAWAY: &str = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) \
                        SELECT count(*) FROM r";
 
-pub(super) fn conformance_subject() -> crate::db::conformance::Subject {
-    use crate::db::conformance::{COLUMNS, Fixture, Subject, sql_find, sql_read};
-    let path = std::env::var("dbdelve_TURSO_PATH").expect("dbdelve_TURSO_PATH is required");
+pub(super) fn conformance_subject() -> Subject {
+    file_subject(ConnectionConfig::Turso {
+        path: std::env::var("dbdelve_TURSO_PATH").expect("dbdelve_TURSO_PATH is required"),
+        statement_timeout: 0,
+    })
+}
+
+pub(in crate::db) fn file_subject(config: ConnectionConfig) -> Subject {
+    use crate::db::conformance::{COLUMNS, Fixture, sql_find, sql_read};
+    let engine = config.engine();
     Subject {
-        connection: crate::db::Connection::open(crate::db::ConnectionConfig::Turso {
-            path,
-            statement_timeout: 0,
-        })
-        .expect("connection should open"),
-        target: crate::db::Target::built_in(Engine::Turso),
+        target: config.target(),
+        connection: crate::db::Connection::open(config).expect("connection should open"),
         schema: "main",
         relation: "conformance",
         key: "id",
         columns: &COLUMNS,
-        read: sql_read(Engine::Turso, "main"),
+        read: sql_read(engine, "main"),
         endless_rows: None,
         endless: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
                   SELECT i FROM n",
@@ -33,7 +36,7 @@ pub(super) fn conformance_subject() -> crate::db::conformance::Subject {
                 ("bytes", 0, "x'00FF'"),
                 ("bytes", 1, "x'DEADBEEF'"),
             ],
-            find: Box::new(|key| sql_find(Engine::Turso, "main", key)),
+            find: Box::new(move |key| sql_find(engine, "main", key)),
         }),
         _guard: None,
     }
@@ -48,4 +51,6 @@ super::driver_suite!(
     capped_read_keeps_the_users_transaction,
     read_only_session_refuses_a_write,
     generated_writes_round_trip,
+    generated_draft_round_trip,
+    verified_draft_round_trip,
 );
