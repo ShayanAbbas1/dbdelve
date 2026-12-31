@@ -11,7 +11,21 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   front (`Workspace::current_group`), never stored: it is what the titlebar
   names and what All in the palette and next/previous connection keep to.
   Tabs, saved queries and history stay per profile, which is what keeps
-  projects from mixing state. A project may hold no connections. The connection form's Project control
+  projects from mixing state. A project may hold no connections.
+  A project nests by name alone (`projects::within`): `Clients/Acme` sits in
+  `Clients` while there is one, so names stay the only key, two clients can
+  each hold a `Dev`, a cycle cannot be written, and an older build lists the
+  same projects flat and saves them back whole. The list is kept with every
+  project followed by the ones nested in it (`projects::in_tree_order`), which
+  is what every surface draws from: the trees show the last part of a name
+  (`projects::short_name`), a flat list, the titlebar and the agent the whole
+  of it. Renaming one renames what is nested in it, which is also how one is
+  moved (`Mode::NestProject`), and is refused where a project already there
+  would take in part of what moves (`projects::project_name_refusal`);
+  deleting one moves what it held up a level. All
+  in the palette, next/previous connection, `view_mode` and `listing_scope`
+  read the project that holds the connection directly, never one above it.
+  The connection form's Project control
   (`Workspace::project_dropdown`) picks the project, new and edit alike: a new
   connection starts in the project its form was opened for
   (`ConnectionForm::project`), an edited one in its own, and "New project…"
@@ -290,7 +304,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   there are no projects and another group stands beside them), then under
   Projects each project as a row of its own -- folder tile, name, connection
   count, chevron -- with its connections indented beneath it on a hairline
-  guide, then Manage (New connection…, New project…) at the bottom whatever
+  guide and the projects nested in it below those, one guide a level
+  (`Item::depth`), then Manage (New connection…, New project…) at the bottom whatever
   is typed. Connection rows carry their engine's logo (in their colour when
   they have one), a status dot read as the row is drawn, and the one in
   front is marked current; an empty project holds one "New connection in…"
@@ -310,9 +325,9 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   folded is `Workspace::collapsed_projects`, by name, kept for the session,
   starting unfolded, and the project in front is unfolded whenever a palette
   opens. With something typed nothing is folded: a connection that matches
-  brings its project's row above it as context (highlighted only where the
-  project's own name matched), a project that matches brings every
-  connection it holds, the project holding the best match comes first, and
+  brings the row of every project it is in above it as context (highlighted
+  only where the project's own name matched), a project that matches brings
+  everything it holds, the project holding the best match comes first, and
   the list opens on the best match rather than on the context row above it.
   Rows are told apart by what they are (`palette::Group`, and a project's row
   by its command), never by the header's text, so a project called "Manage"
@@ -339,11 +354,15 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   connection is in front.
 - **A profile is hidden from agents until its owner says otherwise.**
   `Profile::agent_visible` is false for every profile, including each one
-  written before the flag existed, and `Workspace::set_agent_visible` is the
-  one place it changes, keyed by id: a second writer would be one more path to
-  tell when a profile is hidden. Making a profile visible goes only through the
-  `agent-visibility` dialog (`Command::ShowToAgents` opens it, and the
-  dialog's `Make visible` is the only caller that passes `true`). It opens with
+  written before the flag existed. The dedicated Chat files connection
+  becomes visible only after the user confirms the selected files and
+  whether to remember them, or approves an agent's `open_files`, which
+  remembers them. Apply that change under the profile save lock,
+  invalidate old agent calls and capture the exact file identities in chat.
+  File grants never imply consent to save or replay past messages.
+  For existing profiles, `Command::ShowToAgents` opens the
+  `agent-visibility` dialog. Its `Make visible` is the only caller that
+  passes `true` to `Workspace::set_agent_visible`. It opens with
   the ring on Cancel (`first_choice`), so an `enter` held or repeated from the
   palette row that raised it cancels instead of grants, and it states the
   engine's server-side hold while the profile is Read-only
@@ -362,13 +381,21 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   profile as Postgres, because this build cannot read its engine, hides it for
   the same reason; `Workspace::new` saves that hide once every profile and
   project is in, so it waits in `AgentState::visibility_choices` until then.
-  Profiles are saved whole by
-  whichever window saves, so a window's flags are the file's
+  Ordinary saves write the window’s whole list of profiles. A window's
+  flags are the file's
   (`Workspace::adopt_saved_visibility`, on every save and every agent call)
   except where it made a choice of its own that no save has written yet
   (`AgentState::visibility_choices`): a grant made in one window's dialog, or a
   hide, is neither undone by another window's save nor missed by the window
   serving agents.
+- **Connection removal starts from the saved list.** Under the profile
+  lock, verify the selected entry, target and number of owners before
+  removing it. Restore can move an unsupported transport to the unavailable
+  list, so a displayed index alone cannot identify an entry on disk.
+  `save_removal` also commits pending policy choices and deferred view
+  changes for matching owners. Only after the save succeeds may the last
+  owner’s local files be deleted and keychain cleanup queued. Never schedule
+  a second whole-list save just because a split pane closed.
 - **An agent's call reaches the window only through the pump, and ends
   through one of three doors.** The socket's threads send `Inbound` messages
   on a channel and a foreground task hands each to
@@ -430,10 +457,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`start_next`): one whose profile was hidden, here or in another window's
   saved file, one admitted for a target the profile no longer reaches, and one
   whose gate verdict changed with the mode are answered and never sent; a
-  running read is left to finish. The wire speaks version 5, a call's
-  arguments nested under `args` as `CallArgs`; a shim already running from an
-  older build keeps speaking an earlier version until its agent restarts it, and is
-  refused. AI Features is gated by `Settings::ai_features` (default false, with
+  running read is left to finish. Wire version 8 nests each call’s
+  arguments under `args` as `CallArgs`. The chat shim tags every request,
+  including every member of a schema batch, with the private chat session.
+  Only an active turn may use it. Ending the turn withdraws pending approvals,
+  queued actions and reads from that turn and prevents late dashboard edits
+  from landing. Already dispatched writes still finish and are audited.
+  Standalone MCP calls are independent. Restart older shims after updating
+  because the bridge refuses older wire versions. AI Features is gated by `Settings::ai_features` (default false, with
   no migration from `agent_access`) and configured in Settings tab "05 · AI
   FEATURES" (master switch, MCP server On/Off button pair mapping to
   `agent_access`, reachable connections with per-connection switch/remove/add,
@@ -443,7 +474,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   because a person decides how far to trust an agent by what a call can do:
   Schema and plans (every catalog tool, `explain_query` and `list_tabs`) and
   `execute_sql` reads default to `Auto`; `execute_sql` writes, Read query tabs
-  and Open tabs (`open_query_tab`, `open_table`) default to `Ask`
+  and Open tabs (`open_query_tab`, `open_table`, `render_dashboard`,
+  `update_dashboard`) default to `Ask`
   (`execute_sql` writes switching to `Auto` asks in `agent-writes-auto` with
   Cancel default); and `execute_sql` sensitive reads default to `Deny`
   (offering `Deny` and `Ask` only). Missing or unknown entries fall back to
@@ -460,7 +492,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   hide or kill switch). A denied tool or class is answered `refused_by_policy` and audited
   before anything is sent, `list_tools` in the shim reads `[settings.agent_policy]`
   from `profiles.toml` to omit denied tools, and an `Ask` tool
-  waits in `agent-approval` showing the tool name and its arguments. The titlebar
+  waits in `agent-approval` showing the tool name and its arguments.
+  For listing, inspecting and updating live dashboards, the user grants
+  access explicitly per tab. A Deny on schema, ordinary reads or Open tabs
+  still wins. Creating a Luau dashboard always needs Open dashboard.
+  The titlebar
   mark has three states and is the same in all three titlebars: nothing while
   `ai_features` is off or no bridge runs, the MCP logo dim while one listens
   alone, and lit with the count of waiting calls once a shim is attached or a
@@ -624,7 +660,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   After a run fails, `Connection::is_lost` asks the driver whether the
   session survived (Postgres's closed flag, MySQL/MariaDB's `COM_PING`; the
   other engines redial on their own and answer `false`). A lost one sets
-  `ProfileState::Failed`. A failed profile offers `ui::reconnect_button`
+  `ProfileState::Failed`. With Auto-reconnect enabled, a lost primary session
+  gets one fresh connection after the failed run lands and its queue stops.
+  The startup script runs as on a manual connect. Never replay the failed
+  statement (its effects may have committed) or reload a preview into a retry
+  loop. A transaction, manual commit or unfinished work (`idle_blocked`) leaves
+  recovery to the user. A lost bound session still reopens on its next use.
+  A failed profile offers `ui::reconnect_button`
   (dispatching `RefreshConnection`) beside the status bar's message and under
   a query's error, where the failure is already being read. `ui::status_dot` draws a
   profile's state the same way in the status bar and on each connection row in
@@ -2009,8 +2051,8 @@ An optional native driver keeps its original engine and profile format.
 speaking that dialect still uses its own executable. A missing native driver
 never puts a profile into the unavailable-profile fallback. It stays editable
 and idle, and `begin_connect` stops before reading secrets or opening tunnels.
-The connection form also gates Test and submitting a new connection while an
-installation is missing. Saving an existing profile remains possible.
+The connection form also gates Test and Connect while an installation is
+missing. Saving a profile, new or existing, remains possible.
 
 The in-app updater prepares installed drivers for the new app release.
 After an external upgrade the workspace checks the installed inventory
@@ -2049,6 +2091,13 @@ the form first, finds no handler there and lets it through
 (`keybindings::INERT_IN` is what tells the conflict check so). **Test** opens
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
+**Save**, on a new connection, checks the form and writes the profile as
+**Connect** does and leaves it idle: what was in front stays there, the
+welcome surface included, which lists the new profile to open later. It needs
+no driver, and it is refused when a load or restore failure disables profile writes
+for the session
+(`Workspace::store_unreadable`), where Connect opens the profile for the
+session alone.
 **Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
 (`Target::takes_ssm_tunnel`), Proxy (`Target::takes_proxy`), Kubernetes
 (`Target::takes_k8s_tunnel`) or Cloud SQL (`Target::takes_cloud_sql`). One selector

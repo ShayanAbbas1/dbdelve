@@ -44,11 +44,11 @@ use crate::{
         SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
         SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
         ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
-        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAutoCommit, ToggleComment,
-        ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn, ToggleResults,
-        ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar, ToggleSplit,
-        ToggleStructure, UsersListFirst, UsersListLast, UsersListNext, UsersListPrevious,
-        ZoomEditorIn, ZoomEditorOut,
+        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAgentPanel, ToggleAutoCommit,
+        ToggleComment, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
+        ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
+        ToggleSplit, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
+        UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::FixedCopy,
@@ -282,6 +282,7 @@ registry! {
     ("previous_dialog_button", "Dialog: Previous Button", Some("Dialog"), ["left", "shift-tab"], PreviousDialogButton),
     ("next_dialog_button", "Dialog: Next Button", Some("Dialog"), ["right", "tab"], NextDialogButton),
     ("toggle_sidebar", "Toggle Sidebar", None, ["secondary-shift-s"], ToggleSidebar),
+    ("toggle_agent_panel", "Toggle Agent Panel", None, ["secondary-i"], ToggleAgentPanel),
     // The kill switch for agent access. Unscoped, so it fires wherever focus is.
     ("disconnect_agents", "Disconnect Agents", None, ["secondary-shift-k"], DisconnectAgents),
     ("split_right", "Split Right", None, ["secondary-k right"], SplitRight),
@@ -475,7 +476,9 @@ pub(crate) fn chords_for<'a>(
             Vec::new()
         }
         // Preserve shortcuts assigned before this default was introduced.
-        _ if (spec.macos_only || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
+        _ if (spec.macos_only
+            || spec.id == "toggle_agent_panel"
+            || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
                 other.id != spec.id
                     && overrides.get(other.id).is_some_and(|chord| {
@@ -548,6 +551,15 @@ mod tests {
             .find(|spec| spec.id == "previous_profile")
             .unwrap();
         assert!(chords_for(previous, &overrides).is_empty());
+    }
+
+    #[test]
+    fn agent_panel_yields_to_an_existing_shortcut() {
+        let spec = available_registry()
+            .find(|s| s.id == "toggle_agent_panel")
+            .unwrap();
+        let overrides = HashMap::from([("run_query".into(), "secondary-i x".into())]);
+        assert!(chords_for(spec, &overrides).is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@ use super::*;
 use crate::db::{ForeignKey, ForeignKeyReplay, RelationKind};
 
 pub(crate) struct SchemaExportDialog {
+    pub(super) copy: Option<super::table_copy::TableCopy>,
     pub(crate) schema: String,
     /// Every plain table, in catalog order, and whether it is ticked.
     pub(crate) tables: Vec<(String, bool)>,
@@ -33,8 +34,14 @@ pub(crate) enum Loading<T> {
 }
 
 impl SchemaExportDialog {
-    fn new(schema: String, tables: Vec<String>, partitioned: Vec<String>, generation: u64) -> Self {
+    pub(super) fn new(
+        schema: String,
+        tables: Vec<String>,
+        partitioned: Vec<String>,
+        generation: u64,
+    ) -> Self {
         Self {
+            copy: None,
             schema,
             tables: tables.into_iter().map(|table| (table, true)).collect(),
             partitioned,
@@ -251,7 +258,7 @@ impl Workspace {
         .detach();
     }
 
-    fn edit_schema_export(
+    pub(super) fn edit_schema_export(
         &mut self,
         edit: impl FnOnce(&mut SchemaExportDialog),
         cx: &mut Context<Self>,
@@ -276,7 +283,7 @@ impl Workspace {
         let Some(dialog) = &profile.session.schema_export else {
             return;
         };
-        if matches!(dialog.keys, Loading::Reading) {
+        if dialog.copy.is_some() || matches!(dialog.keys, Loading::Reading) {
             return;
         }
         let Ok(request) = dialog.request() else {
@@ -314,6 +321,9 @@ impl Workspace {
         let t = popup_theme(cx);
         let profile = self.profile()?;
         let open = profile.session.schema_export.as_ref()?;
+        if let Some(copy) = &open.copy {
+            return Some(self.render_table_copy(open, copy, cx));
+        }
         let request = open.request();
         let reading = matches!(open.keys, Loading::Reading);
         let refusal = open.refusal(profile.config.engine());
@@ -484,7 +494,7 @@ impl Workspace {
 }
 
 /// Dressed as the import dialog's.
-fn checkbox(
+pub(super) fn checkbox(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,

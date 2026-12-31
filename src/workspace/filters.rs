@@ -40,14 +40,13 @@ impl Workspace {
             self.refresh_roles(cx);
             return;
         }
-        if let Some((schema, relation)) = self
+        if self
             .profile()
             .and_then(|profile| profile.session.objects.iter().find(|tab| tab.id == id))
-            // A routine has no structure to ask for.
-            .filter(|tab| !matches!(tab.body, ObjectBody::Routine(_)))
-            .map(|tab| (tab.schema.clone(), tab.name.clone()))
+            // Neither a routine nor a dashboard has a structure to ask for.
+            .is_some_and(|tab| !matches!(tab.body, ObjectBody::Routine(_) | ObjectBody::Board(_)))
         {
-            self.load_structure(id, schema, relation, cx);
+            self.load_structure(id, cx);
         }
         if let Some(ObjectBody::Relation { count, stale, .. }) = self
             .profile_mut()
@@ -69,10 +68,12 @@ impl Workspace {
     pub(crate) fn refresh_active_relation(
         &mut self,
         _: &RefreshRelation,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) {
+        if self.board().is_some() {
+            self.review_board_refresh(window, cx);
+        } else if let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) {
             self.refresh_relation(id, cx);
         }
     }
@@ -142,6 +143,7 @@ impl Workspace {
                 }
                 ObjectBody::Routine(_)
                 | ObjectBody::Structure { .. }
+                | ObjectBody::Board(_)
                 | ObjectBody::Diagram { .. }
                 | ObjectBody::Users { .. } => None,
             }
@@ -670,6 +672,7 @@ impl Workspace {
             ObjectBody::Relation { filters, .. } => Some(filters),
             ObjectBody::Routine(_)
             | ObjectBody::Structure { .. }
+            | ObjectBody::Board(_)
             | ObjectBody::Diagram { .. }
             | ObjectBody::Users { .. } => None,
         }

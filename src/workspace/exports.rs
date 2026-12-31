@@ -181,7 +181,7 @@ impl Workspace {
 
     /// A relation tab's page, when it may not be the whole relation: a later
     /// page, or a first one its row limit filled.
-    fn relation_page(&self, cx: &App) -> Option<Short> {
+    pub(super) fn relation_page(&self, cx: &App) -> Option<Short> {
         let tab = self.profile()?.session.active_object()?;
         let ObjectBody::Relation {
             query: QueryState::Complete { rows, .. },
@@ -999,13 +999,22 @@ pub(super) fn choose_path(
     choose_file(&format!("{stem}.{extension}"), cx)
 }
 
-/// The save panel, with `suggested` named in it. A bare name opens it on the
-/// home directory; a path opens it on that path's folder, which is how "Go
-/// back" returns to the folder the user had picked.
 fn choose_file(
     suggested: &str,
     cx: &mut Context<Workspace>,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
+    let chosen = prompt_for_export(suggested, cx);
+    async move { chosen.await.ok().flatten() }
+}
+
+/// The save panel, with `suggested` named in it. A bare name opens it on the
+/// home directory; a path opens it on that path's folder, which is how "Go
+/// back" returns to the folder the user had picked.
+/// Keep picker failures distinct from a user cancelling the panel.
+pub(super) fn prompt_for_export(
+    suggested: &str,
+    cx: &mut Context<Workspace>,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
     let path = Path::new(suggested);
     let folder = path
         .parent()
@@ -1021,12 +1030,34 @@ fn choose_file(
     #[cfg(test)]
     SUGGESTED_NAMES.with_borrow_mut(|names| names.push(name.clone()));
     let chosen = cx.prompt_for_new_path(&directory, Some(&name));
-    async move { chosen.await.ok()?.ok()? }
+    async move {
+        match chosen.await {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(error)) => Err(save_dialog_error(&error.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+fn save_dialog_error(reason: &str) -> String {
+    if reason.contains("org.freedesktop.portal.Desktop") {
+        return "Could not open the save dialog. Check that xdg-desktop-portal and a file picker for your desktop are running.".into();
+    }
+    format!("Could not open the save dialog. {reason}")
+}
+
+#[test]
+fn missing_file_chooser_names_the_desktop_service_to_check() {
+    let message = save_dialog_error(
+        "The name org.freedesktop.portal.Desktop was not provided by any .service files",
+    );
+    assert!(message.contains("xdg-desktop-portal"));
+    assert!(save_dialog_error("Permission denied").contains("Permission denied"));
 }
 
 /// The statement that fetches every row of a relation, through the gates
 /// `requery_relation` puts a page through.
-fn relation_refetch(
+pub(super) fn relation_refetch(
     engine: Engine,
     schema: &str,
     relation: &str,
@@ -1340,7 +1371,11 @@ fn stream(
     mut sink: Sink,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
-    let feed = Feed::bounded(HELD_ROWS);
+    let feed = if sink.target.batch {
+        Feed::for_table_copy(HELD_ROWS, &sink.target.computed)
+    } else {
+        Feed::bounded(HELD_ROWS)
+    };
     // A user's statement goes out on a connection `query_alongside` opens and
     // stops under the run's token; a generated one on a session of its own,
     // stopped as that session, once it is open.
@@ -1455,8 +1490,8 @@ struct Sink<'a> {
     target: &'a InsertTarget,
     path: &'a Path,
     csv: &'a Delimited,
-    out: Option<&'a mut BufWriter<File>>,
-    writer: Option<Writer<&'a mut BufWriter<File>>>,
+    out: Option<&'a mut dyn io::Write>,
+    writer: Option<Writer<&'a mut dyn io::Write>>,
     progress: &'a ExportProgress,
 }
 
@@ -1563,6 +1598,7 @@ fn rendered(engine: Engine, columns: &[Column], rows: Vec<Row>) -> Vec<Row> {
 mod csv_options;
 mod schema;
 mod schema_dialog;
+mod table_copy;
 
 pub(crate) use csv_options::CsvOptionsDialog;
 #[cfg(test)]

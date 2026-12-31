@@ -2045,7 +2045,9 @@ impl Connection {
         // query through it, so the lock has to go before the question is asked.
         drop(held);
         drop(client);
-        (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
+        if !fetch.skip_edit_target {
+            (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
+        }
 
         Ok(result)
     }
@@ -3460,7 +3462,10 @@ impl<'a> Assembly<'a> {
                 }
                 SimpleQueryMessage::Row(row) => {
                     self.returned += 1;
-                    if self.fetch.limit.is_some_and(|limit| self.kept >= limit) {
+                    if self
+                        .fetch
+                        .full(self.kept, self.result.bytes, self.result.columns.len())
+                    {
                         if pause && self.returned == self.kept + 1 {
                             return Ok(true);
                         }

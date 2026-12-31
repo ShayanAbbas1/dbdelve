@@ -318,12 +318,26 @@ impl Workspace {
     /// Whether the app may go now: nothing a quit would roll back is open, or
     /// the user was asked and asked again. Otherwise the question goes up.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                format!(
+                    "Wait for the backup or restore on {} to finish, or cancel it before quitting.",
+                    profile.name
+                ),
+                cx,
+            );
+            return false;
+        }
         if self.open_transactions().is_empty() {
             self.quit_prompt = false;
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         if self.quit_prompt {
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         self.quit_prompt = true;
         cx.notify();
@@ -341,8 +355,13 @@ impl Workspace {
 
     /// The quit question's Quit.
     pub(crate) fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.may_quit(cx) {
+            return;
+        }
         self.quit_prompt = true;
-        std::mem::take(&mut self.leaving).go(cx);
+        if !self.hold_boards(boards::Exit::Quit, cx) {
+            std::mem::take(&mut self.leaving).go(cx);
+        }
     }
 
     /// Close the quit question and keep going.

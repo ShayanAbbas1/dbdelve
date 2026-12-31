@@ -1009,7 +1009,14 @@ Decided, and not to be re-litigated:
 - **DuckDB is embedded through duckdb-rs, `bundled`: a file, or a database in
   memory.** A blank path is a database in memory, gone when the profile
   disconnects; a path that does not exist is refused rather than created, as
-  on SQLite. `parquet` and `json` are linked in, so reading those files
+  on SQLite. **Create new database** in the form is the explicit exception.
+  It initializes a private file on the destination volume and publishes it
+  without replacing a file. A missing extension becomes `.duckdb`. Leftover
+  write-ahead logs and their checkpoint or recovery files block creation.
+  Editing a live temporary connection to use a file warns that saving loses
+  its tables. The titlebar shows DuckDB for the temporary home
+  catalog while SQL, the picker and the database tree retain `memory`.
+  `parquet` and `json` are linked in, so reading those files
   downloads nothing. The catalog, structure, keys and DDL come from
   `duckdb_tables()`, `duckdb_views()`, `duckdb_columns()`,
   `duckdb_constraints()` and `duckdb_indexes()`. Results arrive as Arrow
@@ -1560,8 +1567,90 @@ carries, engine by engine:
 - **DuckDB is opened per call and dropped when the call ends.** A second DuckDB
   instance's view of a file is frozen at open, so a kept one would read a copy
   that goes stale as the user commits. Databases attached to the user's
-  instance are not attached on the agent's, so agents cannot see them, and an
-  in-memory profile is refused: it exists only inside the user's own instance.
+  instance are not attached on the agent's.
+- **In-memory DuckDB exposes only explicitly granted files.**
+  An open tab and a chat attachment are independent sources. The agent
+  visibility dialog captures exact tab identities. Chat accepts native file
+  selections and paths from the user's unsent draft. It shows the resolved
+  paths and the scope of access before creating read-only file grants.
+  Never recover paths from SQL, tool output or archived messages.
+- **An agent proposes paths and only the user grants them** (`open_files`,
+  `workspace::open_files`). Files, folders and patterns are expanded on a
+  worker (`data_file::expand`, bounded in entries and files, following no
+  directory symlink) before anything is asked, so the one approval lists
+  files and never a pattern that could match more by the time it is answered.
+  It is held whatever the Schema level, short of Deny, because it adds to
+  what an agent can read. Only files this caller can already read go through
+  unasked, and then only if that does not switch the window's connection, or
+  Open tabs is Auto. The grant is remembered: having to share the same files
+  again after each restart is what the tool exists to end.
+  That yes also lets the same agent session open dashboards on the files'
+  connection while Open tabs is Ask (`AgentState::file_dashboards`): the
+  dialog says so, and a second ask added nothing the first had not shown. It
+  covers no script, which always asks, and ends with the session, with any
+  change to Open tabs and with any change to what is shared.
+- **A file grant is for a path, not for the bytes it held.** It was bound to
+  a content digest and inode once, and every regenerated export lost its
+  grant, mid-session and at each restart. The trade is deliberate: whatever
+  can write to an approved path decides what agents read there. What a grant
+  never follows is a redirection: a path that no longer canonicalizes to
+  itself is refused at each use (`DataFile::current`). A `stamp` is opaque, so
+  grants saved with a digest still restore. A read raced by a write
+  (size, mtime or ctime moved under the descriptor) is not delivered.
+  Persist the identity of a data tab independently of agent access. A legacy
+  path hint still needs confirmation. A batch reconnect reviews the resolved
+  paths together and binds each choice to the same editor and hint through
+  confirmation. Never run the restored buffer as part of reconnecting.
+  The visibility dialog grants its captured tabs only; a later open needs
+  another confirmation, and `list_connections` counts the open files that are
+  not shared, since an agent otherwise takes the shared ones for all of them.
+  Closing a shared tab or changing grants ends pending calls. Relation names
+  use a sanitized stem plus a digest of the canonical path, independent of
+  tab order.
+- **One bad file does not take the others away.** Only a statement that names
+  it fails; the catalog tools list the rest and name it in their note.
+- **A call reads only the files its statement names** (`DataFile::named_in`),
+  and a catalog call only their columns. A statement that names none gets every
+  file whole: it may build a name (`query_table`), and an empty table there
+  would read as an answer.
+- **The rows of the last file read are held for the next statement**
+  (`Lane::files`, `Snapshot`), up to 256 MB of source for `FILES_KEPT`: a
+  dashboard is several statements over the same files. The copy serves only a
+  statement that names files it holds, while each is unchanged on disk and
+  all of them are still shared, since a function can reach a table no text
+  names. Never a DuckDB database, whose attachment locks its owner out of
+  writing. A call that failed drops the copy.
+- **A board drawn from shared files refreshes from them**
+  (`Workspace::refresh_board`): one read-only instance for all its datasets,
+  with the files its saved SQL names, and only while they are shared. A board
+  from the user's own in-memory grid does not, since nothing else can see
+  those tables.
+- **A shared file missing at launch keeps its grant.** It is looked for again
+  when the window is activated, and `open_files` on its path asks nothing.
+- **A shared DuckDB database is attached read-only, not copied.** Each of its
+  tables is a view in `main` named `<file>__<table>` (`<file>__<schema>__<table>`
+  outside its `main`), so every tool lists them and one statement joins
+  databases and data files. The views are made after external access is off,
+  or binding a view of the user's own could open a file outside the grant.
+  `duckdb_databases()` gives its path.
+- **Materialize before running agent SQL.** On Unix the trusted reader
+  receives an already verified file descriptor via `/dev/fd`, avoiding
+  glob expansion and path substitution. Disable Hive partition inference.
+  Load spreadsheets directly using the same calamine inference as the editor.
+  Never register the Rust `read_xlsx` function on this instance, since it
+  bypasses DuckDB's filesystem. Use ordinary tables so the catalog carries
+  no source paths and a read-only transaction protects the data. Clear the
+  queryable proxy and secrets settings and disable persistent secrets. Disable
+  external access and lock the configuration before handing off to the
+  agent. Fail the open if any step fails. These controls are instance-local
+  and supplement the existing SQL gate and DuckDB write refusal.
+  Pass on only DuckDB's errors about the statement (`file_error_text`), which
+  an agent needs to correct it; file system errors can name a directory.
+  Suppress editor SQL and object previews on this profile.
+  Query receipts can back dashboard snapshots. The snapshot stores no file
+  grants. On this locked instance only, allow DuckDB's
+  projection `unnest(list)` for snapshots. DuckDB catalogs it as a table
+  function. Keep checking its arguments and all other calls.
 - **A SQLite file not in WAL mode makes a commit wait for an agent's read.** A
   reader holds off the writer's commit lock until it ends, so the user's commit
   can wait and then fail with `database is locked`. A file in WAL mode does

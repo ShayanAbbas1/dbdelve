@@ -1623,7 +1623,28 @@ fn render_ai_connections(
 ) -> AnyElement {
     let mut rows: Vec<AnyElement> = Vec::new();
     for (index, profile) in workspace.profiles.iter().enumerate() {
-        if !profile.agent_visible && !workspace.ai_listed_profiles.contains(&profile.id) {
+        let files = profile.config.lives_with_its_connection();
+        let reconnect = files
+            && profile
+                .session
+                .queries
+                .iter()
+                .any(crate::session::QueryTab::can_reconnect);
+        let checking = if files {
+            profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| matches!(tab.source, crate::session::DataSource::Checking(..)))
+                .count()
+        } else {
+            0
+        };
+        if !reconnect
+            && checking == 0
+            && !profile.agent_visible
+            && !workspace.ai_listed_profiles.contains(&profile.id)
+        {
             continue;
         }
         let id = profile.id.clone();
@@ -1632,7 +1653,7 @@ fn render_ai_connections(
         let subtitle = format!(
             "{} \u{b7} {}",
             profile.config.engine().label(),
-            profile.mode.label()
+            workspace.agent_mode(profile).label()
         );
         let privileged_warning = workspace.agent_privileged_warning(profile);
         rows.push(
@@ -1690,6 +1711,29 @@ fn render_ai_connections(
                             )
                         }),
                 )
+                .when(visible && files, |row| {
+                    row.child(
+                        button(
+                            ("share-open-files", index),
+                            "Share open files…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .disabled(
+                            !profile
+                                .session
+                                .queries
+                                .iter()
+                                .any(|tab| tab.data_file().is_some() && !tab.file_shared),
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.open_agent_visibility(index, cx);
+                            },
+                        )),
+                    )
+                })
                 .child(
                     div()
                         .debug_selector(move || format!("settings-ai-conn-switch-{index}"))
@@ -1725,6 +1769,162 @@ fn render_ai_connections(
                 .map(|row| focus_row(row, ("settings-ai-row", index), window, cx).0)
                 .into_any_element(),
         );
+        if files && visible {
+            let mut seen = std::collections::HashSet::new();
+            let paths = profile
+                .attached_files
+                .iter()
+                .map(|f| (f.path(), true))
+                .chain(
+                    profile
+                        .file_grants
+                        .iter()
+                        .filter(|g| g.tab.is_none())
+                        .map(|g| (g.path.as_path(), false)),
+                )
+                .filter(|(path, _)| seen.insert(*path));
+            for (n, (path, ready)) in paths.enumerate() {
+                let path = path.to_owned();
+                let title = crate::ui::display_path(&path);
+                let owner = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(title.clone()),
+                        )
+                        .when(!ready, |row| row.child("Reattach in chat"))
+                        .child(
+                            button(
+                                gpui::SharedString::from(format!("unshare-data-file-{index}-{n}")),
+                                "Remove",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .accessibility_label(format!("Remove {title}"))
+                            .tooltip(title)
+                            .debug_selector(move || format!("remove-data-file-{index}-{n}"))
+                            .on_click(cx.listener(
+                                move |w, _, _, cx| w.remove_attached_file(&owner, &path, cx),
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if checking > 0 {
+            rows.push(
+                div()
+                    .debug_selector(move || format!("settings-verifying-files-{index}"))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_XS))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(if checking == 1 {
+                        "Verifying 1 file…".to_string()
+                    } else {
+                        format!("Verifying {checking} files…")
+                    })
+                    .into_any_element(),
+            );
+        }
+        if reconnect {
+            let count = profile.reconnectable_files().count();
+            if count > 1 {
+                let owner = profile.session.explorer_filter.entity_id();
+                let id = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(format!("{count} disconnected file tabs")),
+                        )
+                        .child(
+                            button(
+                                ("reconnect-all", index),
+                                "Reconnect all…",
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("settings-reconnect-all-{index}"))
+                            .on_click(cx.listener(
+                                move |w, _: &ClickEvent, window, cx| {
+                                    w.ai_listed_profiles.insert(id.clone());
+                                    w.reconnect_data_files(owner, window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for tab in profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| tab.can_reconnect())
+            {
+                let editor = tab.editor.entity_id();
+                let id = profile.id.clone();
+                let number = tab.id + 1;
+                let mut title = format!("Query {number}");
+                if let Some(path) = tab.data_file_hint() {
+                    title.push_str(" · ");
+                    title.push_str(&crate::ui::visible(&crate::sql_file::file_name(path)).display);
+                }
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("settings-reconnect-{index}-{number}")
+                                })
+                                .child(
+                                    button(
+                                        ("reconnect", editor),
+                                        "Reconnect file…",
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |w, _: &ClickEvent, window, cx| {
+                                            w.ai_listed_profiles.insert(id.clone());
+                                            w.reconnect_data_file(editor, window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
     }
 
     let addable: Vec<(usize, String)> = workspace

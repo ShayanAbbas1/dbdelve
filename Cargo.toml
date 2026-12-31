@@ -21,6 +21,11 @@ publish = false
 # republish of zed main. gpui-component depends on it under the name `gpui`, so
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
+# Empty working directory for each local ACP session, and private staging
+# files beside a backup, published without replacing a file.
+tempfile = "=3.27.0"
+# Dashboard constructors run on a private Luau VM without I/O or host objects.
+mlua = { version = "=0.12.3", default-features = false, features = ["luau"] }
 gpui = { package = "gpui-pre", version = "=0.3.9" }
 gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-javascript", "tree-sitter-bash"] }
 
@@ -43,6 +48,9 @@ tree-sitter-sequel = "=0.3.13"
 # resolves -- that feature is what highlights a Mongo buffer -- so the graph
 # links one copy, not two.
 tree-sitter-javascript = "=0.23.1"
+
+# Presentation only. Dashboard validation and execution stay with mlua.
+tree-sitter-luau = "=1.2.0"
 
 # The vocabulary gpui-component's completion provider speaks, and nothing more:
 # no language server is started, and none could be -- the completions come from
@@ -153,6 +161,9 @@ mysql = { version = "28.0.3", default-features = false, features = [
 # but receives readable WKT rather than binary rendered as hexadecimal.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-wkb"] }
 hex = "=0.4.3"
+# Matching only, for a pattern an agent is given in place of file names: the
+# walk is DBDelve's own, so it is bounded. Pinned to the version already locked.
+glob = "=0.3.4"
 # The row panel's map reads the WKT the boundary renders. The version geozero
 # already compiles, with the features it already turns on.
 wkt = "=0.14.0"
@@ -249,6 +260,7 @@ tokio = { version = "=1.53.1", default-features = false, features = [
     "sync",
     "macros",
     "io-util",
+    "process",
 ] }
 tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
@@ -473,9 +485,6 @@ gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # accept and CI-strict behaviour instead of hand-rolled golden files; no
 # default features, so the colored-diff console stack stays out.
 insta = { version = "=1.49.0", default-features = false }
-# A directory of its own that goes when a test ends, passed or failed. The
-# version Cargo.lock already holds through other crates.
-tempfile = "=3.27.0"
 
 # The Job Object that ends an SSH tunnel's ssh.exe when DBDelve exits,
 # MoveFileExW for atomic no-overwrite query renames, and the file identity the
@@ -487,7 +496,10 @@ windows = { version = "=0.62.2", default-features = false, features = ["UI_ViewM
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
     "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
 ] }
@@ -525,6 +537,7 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["async-io"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "=0.6.0"
 # The system accent, through the bindings GPUI already uses.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSColor", "NSColorSpace", "objc2-core-foundation"] }
 
