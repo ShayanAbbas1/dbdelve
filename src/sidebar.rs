@@ -23,6 +23,7 @@ use crate::explorer::{
 };
 use crate::store::StoredProject;
 use crate::users_view::{RoleAction, new_actions, role_actions};
+use crate::workspace::{parent_of, project_short_name, project_within};
 
 /// Which sidebar the window draws: today's tree for the connection in front,
 /// or every connection under its project.
@@ -478,6 +479,8 @@ impl NodeKind {
 /// One thing a node offers, from its menu and the palette alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAction {
+    DuplicateTable,
+    CopyTableTo,
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
@@ -485,12 +488,18 @@ pub(crate) enum NodeAction {
     /// the server, through [`crate::explorer::relation_copies`].
     CopyDdl,
     ShowDdl,
+    Maintenance {
+        action: crate::db::maintenance::TableMaintenance,
+        database: Option<String>,
+        generation: u64,
+    },
     ShowGrants,
     Refresh,
     /// Choose which of the server's databases the connection lists.
     FilterDatabases,
     /// Choose which relations of a schema the tree lists.
     FilterTables,
+    ServerReport(crate::db::ServerReport),
 }
 
 /// What a node of `kind` named `name` offers, in the order its menu lists
@@ -499,12 +508,14 @@ pub(crate) enum NodeAction {
 pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<NodeAction> {
     let copy = NodeAction::CopyName(name.to_string());
     match kind {
-        NodeKind::Connection if target.levels() != Levels::Flat => vec![
-            NodeAction::NewQueryHere,
-            copy,
-            NodeAction::Refresh,
-            NodeAction::FilterDatabases,
-        ],
+        NodeKind::Connection => {
+            let mut actions = vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh];
+            if target.levels() != Levels::Flat {
+                actions.push(NodeAction::FilterDatabases);
+            }
+            actions.extend(target.server_reports().map(NodeAction::ServerReport));
+            actions
+        }
         // The row that directly holds the relation categories: a schema, and
         // where a database's one schema is the database itself, that row.
         NodeKind::Schema => vec![
@@ -519,17 +530,21 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             NodeAction::Refresh,
             NodeAction::FilterTables,
         ],
-        NodeKind::Connection | NodeKind::Database => {
-            vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh]
-        }
+        NodeKind::Database => vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh],
         // A target with no definition to write out has none to show.
         NodeKind::Relation(_) | NodeKind::Sequence => {
             let mut actions = vec![copy];
-            if target.copies_ddl() {
+            if match kind {
+                NodeKind::Relation(relation) => target.copies_relation_ddl(relation),
+                _ => target.copies_ddl(),
+            } {
                 actions.push(NodeAction::ShowDdl);
             }
             if target.lists_roles() {
                 actions.push(NodeAction::ShowGrants);
+            }
+            if kind == NodeKind::Relation(RelationKind::Table) && target.copies_table() {
+                actions.extend([NodeAction::DuplicateTable, NodeAction::CopyTableTo]);
             }
             actions
         }
@@ -541,14 +556,18 @@ impl NodeAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            NodeAction::DuplicateTable => "Duplicate Table…",
+            NodeAction::CopyTableTo => "Copy Table To…",
             NodeAction::NewQueryHere => "New Query Here",
             NodeAction::CopyName(_) => "Copy Name",
             NodeAction::CopyDdl => "Copy DDL",
             NodeAction::ShowDdl => "Show DDL",
+            NodeAction::Maintenance { action, .. } => action.label(),
             NodeAction::ShowGrants => "Show Grants",
             NodeAction::Refresh => "Refresh",
-            NodeAction::FilterDatabases => "Filter Databases",
-            NodeAction::FilterTables => "Filter Tables",
+            NodeAction::FilterDatabases => "Filter Databases…",
+            NodeAction::FilterTables => "Filter Tables…",
+            NodeAction::ServerReport(report) => report.label,
         }
     }
 }
@@ -737,17 +756,25 @@ pub(crate) fn connection_rows<'a>(roots: &[&'a TreeItem]) -> HashMap<&'a str, Ve
         if profile_of_row(&root.id).is_some() {
             rows.entry(root.id.as_str()).or_default().push(root);
         } else {
-            // Even a hand-edited file with duplicate ids gets the first
-            // matching connection in each project, in project order.
-            let mut seen = HashSet::new();
-            for child in &root.children {
-                if seen.insert(child.id.as_str()) {
-                    rows.entry(child.id.as_str()).or_default().push(child);
-                }
-            }
+            connection_rows_in(root, &mut rows);
         }
     }
     rows
+}
+
+/// The connections of the project `group` is, then those of the projects
+/// nested in it.
+fn connection_rows_in<'a>(group: &'a TreeItem, rows: &mut HashMap<&'a str, Vec<&'a TreeItem>>) {
+    // Even a hand-edited file with duplicate ids gets the first matching
+    // connection in each project, in project order.
+    let mut seen = HashSet::new();
+    for child in &group.children {
+        if profile_of_row(&child.id).is_none() {
+            connection_rows_in(child, rows);
+        } else if seen.insert(child.id.as_str()) {
+            rows.entry(child.id.as_str()).or_default().push(child);
+        }
+    }
 }
 
 /// The ids of the open folders under `profile`'s connection row, the row
@@ -883,7 +910,8 @@ pub(crate) const NO_OBJECTS: &str = "No objects";
 /// group named by `current` (`None` is the connections in no project) and
 /// nothing else, with no group row over them, as the palette lists the
 /// current project's connections as one flat group. `All` lists every group,
-/// and a group starts open only when it is `current`.
+/// a project nested in another is a row in it, below its connections, and a
+/// group starts open only when it is `current` or holds the one that is.
 ///
 /// `folds` is whether each row was open in the tree this one replaces, by
 /// row id, so a rebuild puts the user's folding back. It wins over every
@@ -940,39 +968,67 @@ pub(crate) fn build(
         return tree;
     }
     tree.unsearched = unsearched.iter().sum();
-    let current_row = group_row(current);
-    let mut buckets = buckets.into_iter();
-    // A group with nothing in it is a row that only says so, which is wanted
-    // of a project the user made and not of the absence of one.
-    let unlisted = buckets.next().unwrap_or_default();
-    let groups = (!unlisted.is_empty())
-        .then(|| (NO_PROJECT_ROW.to_string(), "No project", unlisted, false))
-        .into_iter()
-        .chain(projects.iter().zip(buckets).map(|(project, members)| {
-            (
-                project_row(&project.name),
-                project.name.as_str(),
-                members,
-                true,
-            )
-        }));
-    for (id, label, members, named_by_user) in groups {
-        // "No project" is not a name anyone gave, so typing never matches it.
-        let named = named_by_user && search.builder.name_matches(&id, label);
-        if search.filtering && !named && members.is_empty() {
+    // The rows each project is given by the ones nested in it, last first, and
+    // the first for the top level. A project comes before what is nested in
+    // it, so from the last to the first each is whole when it is reached.
+    let mut nested: Vec<Vec<TreeItem>> = vec![Vec::new(); projects.len() + 1];
+    for (at, project) in projects.iter().enumerate().rev() {
+        let id = project_row(&project.name);
+        let label = project_short_name(&project.name, projects);
+        // The whole name too, though only the last part is drawn: it is what
+        // every flat list of projects calls it.
+        let named =
+            search.builder.name_matches(&id, label) || search.builder.matches(&project.name);
+        let mut children = std::mem::take(&mut buckets[at + 1]);
+        let held = children.len()
+            + nested[at + 1]
+                .iter()
+                .filter_map(|row| tree.counts.get(row.id.as_str()))
+                .sum::<usize>();
+        children.extend(nested[at + 1].drain(..).rev());
+        if search.filtering && !named && children.is_empty() {
             continue;
         }
-        tree.nodes.insert(id.clone(), Node::Group);
-        tree.counts.insert(id.clone(), members.len());
-        let open = search.filtering || folds.get(&id).copied().unwrap_or(id == current_row);
-        tree.items.push(
-            TreeItem::new(id, label.to_string())
-                .expanded(open)
-                .children(members),
-        );
+        let open = search.filtering
+            || folds
+                .get(&id)
+                .copied()
+                .unwrap_or(current.is_some_and(|front| {
+                    front == project.name || project_within(front, &project.name)
+                }));
+        let row = group(&mut tree, id, label, children, held, open);
+        nested[parent_of(&project.name, projects).map_or(0, |parent| parent + 1)].push(row);
     }
+    // A group with nothing in it is a row that only says so, which is wanted
+    // of a project the user made and not of the absence of one.
+    let unlisted = std::mem::take(&mut buckets[0]);
+    if !unlisted.is_empty() {
+        // "No project" is not a name anyone gave, so typing never matches it.
+        let (id, held) = (NO_PROJECT_ROW.to_string(), unlisted.len());
+        let open = search.filtering || folds.get(&id).copied().unwrap_or(current.is_none());
+        let row = group(&mut tree, id, "No project", unlisted, held, open);
+        nested[0].push(row);
+    }
+    tree.items = nested.swap_remove(0);
+    tree.items.reverse();
     tree.highlights.extend(search.builder.into_highlights());
     tree
+}
+
+/// A group's row over `children`, counting the `held` connections in it.
+fn group(
+    tree: &mut SidebarTree,
+    id: String,
+    label: &str,
+    children: Vec<TreeItem>,
+    held: usize,
+    open: bool,
+) -> TreeItem {
+    tree.nodes.insert(id.clone(), Node::Group);
+    tree.counts.insert(id.clone(), held);
+    TreeItem::new(id, label.to_string())
+        .expanded(open)
+        .children(children)
 }
 
 /// One search over the names the tree lists.
@@ -3417,6 +3473,59 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_project_is_a_row_in_the_one_that_holds_it() {
+        let projects = [
+            project("Zoo", &["a"]),
+            project("Zoo/Birds", &["b"]),
+            project("Zoo/Fish", &["c"]),
+            project("Shop", &[]),
+        ];
+        let tree_for = |current, filter: &str| {
+            super::build(
+                &projects,
+                vec![unloaded("a"), unloaded("b"), unloaded("c"), unloaded("d")],
+                &HashMap::new(),
+                ListingScope::All,
+                current,
+                filter,
+            )
+        };
+        let tree = tree_for(Some("Zoo/Birds"), "");
+        assert_eq!(
+            row_ids(&tree.items),
+            [NO_PROJECT_ROW, &project_row("Zoo"), &project_row("Shop")]
+        );
+        let zoo = find(&tree.items, &project_row("Zoo"));
+        assert_eq!(
+            row_ids(&zoo.children),
+            [
+                connection_row("a"),
+                project_row("Zoo/Birds"),
+                project_row("Zoo/Fish")
+            ]
+        );
+        assert_eq!(zoo.children[1].label, "Birds");
+        assert_eq!(count_of(&tree, &project_row("Zoo")), Some(3));
+        assert_eq!(count_of(&tree, &project_row("Zoo/Fish")), Some(1));
+        // The one in front, and the one it is in, start open.
+        assert!(zoo.is_expanded() && zoo.children[1].is_expanded());
+        assert!(!zoo.children[2].is_expanded());
+        // Its connections' rows are found, for their folds to be saved.
+        let roots: Vec<&TreeItem> = tree.items.iter().collect();
+        let mut found: Vec<&str> = connection_rows(&roots).into_keys().collect();
+        found.sort();
+        assert_eq!(found, ["a", "b", "c", "d"].map(connection_row));
+
+        // A project is kept by what it holds however deep, and by its name.
+        for typed in ["Fish", "Zoo/Fish"] {
+            let kept = tree_for(None, typed);
+            assert_eq!(row_ids(&kept.items), [project_row("Zoo")], "{typed}");
+            let zoo = find(&kept.items, &project_row("Zoo"));
+            assert_eq!(row_ids(&zoo.children), [project_row("Zoo/Fish")]);
+        }
+    }
+
+    #[test]
     fn the_listing_scope_follows_the_project_in_front() {
         let with = |slug: &str| StoredProject {
             listing_scope: Some(slug.into()),
@@ -3463,16 +3572,33 @@ mod tests {
         let copy = || NodeAction::CopyName("birds".into());
         assert_eq!(
             on(table, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ]
         );
         assert_eq!(
             on(table, Engine::MySql),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists roles shows grants, whether or not it edits them"
         );
         assert_eq!(
             on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists no roles shows no grants"
         );
         assert_eq!(
@@ -3515,21 +3641,18 @@ mod tests {
             ],
             "where the database is the schema, its row holds the relations"
         );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Postgres),
-            [
-                NodeAction::NewQueryHere,
-                copy(),
-                NodeAction::Refresh,
-                NodeAction::FilterDatabases
-            ],
-            "a connection is the one node whose databases a filter lists"
-        );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Sqlite),
-            [NodeAction::NewQueryHere, copy(), NodeAction::Refresh],
-            "a target with no databases to choose between has nothing to filter"
-        );
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            let mut expected = vec![NodeAction::NewQueryHere, copy(), NodeAction::Refresh];
+            if engine == Engine::Postgres {
+                expected.push(NodeAction::FilterDatabases);
+            }
+            expected.extend(
+                Target::built_in(engine)
+                    .server_reports()
+                    .map(NodeAction::ServerReport),
+            );
+            assert_eq!(on(NodeKind::Connection, engine), expected);
+        }
     }
 
     #[test]
@@ -3566,11 +3689,11 @@ mod tests {
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Deactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ShowGrants, ResetPassword, CopyDropRole, Reactivate]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin]
         );
         assert_eq!(
             role_node_actions(&role(false), Some(&read(false, None)), true),

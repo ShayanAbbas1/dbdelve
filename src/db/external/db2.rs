@@ -57,6 +57,7 @@ fn schema() -> &'static str {
 
 fn config() -> ExternalConfig {
     ExternalConfig {
+        options: Default::default(),
         plugin: bridge(),
         speaks: Engine::Generic,
         connection: env::var("dbdelve_ODBC_DB2").expect("dbdelve_ODBC_DB2"),
@@ -317,20 +318,19 @@ fn live_db2_structure_reads_a_composite_key_an_index_and_foreign_keys() {
     assert_eq!(referrers("DBDELVE_HOST_CHILD"), [leaf]);
 }
 
-/// Through a plugin, Generic SQL edits, deletes and inserts rows and nothing
-/// else. A bare name is found under the case Db2 folds it to, the upper, and
+/// Through a plugin, Generic SQL edits, deletes, inserts and imports rows. A bare name is found under the case Db2 folds it to, the upper, and
 /// edited under the catalog's own. A write the user types still runs as typed,
 /// and its count crosses the driver's SQLLEN intact, which IBM's macOS driver
 /// writes only half of.
 #[test]
 #[ignore = "needs a Db2 and IBM's driver: set dbdelve_ODBC_DB2, _USER and _PASSWORD"]
-fn live_db2_edits_rows_imports_nothing_and_counts_a_typed_write() {
+fn live_db2_edits_rows_offers_imports_and_counts_a_typed_write() {
     let target = target();
     assert!(target.edits_rows());
     assert!(target.edits_query_rows());
     assert!(target.takes_inserts(RelationKind::Table));
-    assert!(!target.takes_imports(RelationKind::Table));
-    assert!(!target.copies_ddl());
+    assert!(target.takes_imports(RelationKind::Table));
+    assert!(target.copies_ddl());
 
     let connection = open();
     let typed = run(

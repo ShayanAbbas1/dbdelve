@@ -47,7 +47,7 @@ mod agent;
 
 #[cfg(test)]
 pub(crate) use agent::agent_gate;
-pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_on};
+pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_for, agent_gate_on};
 pub(crate) use agent::{
     ApprovalKind, approval_kind, counts_rows, creates_index_concurrently, matched_rows_sql,
 };
@@ -66,6 +66,29 @@ impl Buffer {
         }
     }
 
+    /// Completion needs each query's aliases, even inside a block or
+    /// procedure that must run as one unit. Keep GO boundaries and mask
+    /// bracketed names just as the execution parser does.
+    pub(crate) fn for_completion(engine: Engine, sql: &str) -> Self {
+        if !batches_on(engine) {
+            return Self::parse(sql);
+        }
+        let mut statements = Vec::new();
+        for batch in batches(sql) {
+            let (_, masked) = tsql_masked(&sql[batch.clone()]);
+            // Keep boundaries the grammar finds without a semicolon. It
+            // can also group a whole BEGIN ... END block, so look inside
+            // each range for separators outside names, strings and comments.
+            for range in statements_in(&masked) {
+                let (queries, _) = unread_pieces(&masked, range);
+                for query in queries {
+                    statements.push(batch.start + query.start..batch.start + query.end);
+                }
+            }
+        }
+        Self { statements }
+    }
+
     /// T-SQL is read a batch at a time, the way the server reads it: `GO`
     /// lines are hard boundaries that are never part of a statement, `[names]`
     /// are quoted, a routine's body runs to the end of its batch, and a
@@ -81,6 +104,8 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
+            Syntax::Sql if delimiters_on(engine) => delimiter_statements(engine, sql)
+                .unwrap_or_else(|| statements_in(&as_grammar_reads(engine, sql))),
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -205,7 +230,7 @@ pub(crate) fn split_reads(
 ) -> Vec<Range<usize>> {
     let reads_alone = |batch: &str| {
         plain_read(engine, batch)
-            && !tsql_scan(batch).0.iter().any(|word| {
+            && !tsql_scan(batch).words.iter().any(|word| {
                 let word = &batch[word.clone()];
                 word.starts_with('#') || word.starts_with('@') && !word.starts_with("@@")
             })
@@ -2677,6 +2702,12 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
+    if root.is_error() && contains_with(root) {
+        // ERROR in place of a program: children can be arbitrary fragments
+        // of a VALUES CTE and even omit the tail of a following DELETE.
+        // Account for every source byte, including gaps between children.
+        return unread_node(sql, root).0;
+    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2699,7 +2730,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node.byte_range());
+            let (pieces, closed) = unread_node(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2758,6 +2789,11 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     statements
 }
 
+fn contains_with(node: Node<'_>) -> bool {
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "keyword_with")
+}
+
 /// Text the grammar could not read, cut at the `;`s that separate statements
 /// in it, and whether the last piece was closed by one.
 ///
@@ -2772,6 +2808,38 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
 fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+    scan_pieces(sql, range, false, std::iter::empty())
+}
+
+fn unread_node(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    if node.parent().is_some() {
+        // A final separator can move the same broken CTE one level down.
+        return if contains_with(node) {
+            scan_pieces(sql, node.byte_range(), true, std::iter::empty())
+        } else {
+            unread_pieces(sql, node.byte_range())
+        };
+    }
+    // A broken root can still contain complete statements or transactions.
+    // Step over those children as units, never splitting their internal ';'s.
+    let mut cursor = node.walk();
+    let parsed = node
+        .children(&mut cursor)
+        // A dialect-specific command inside a transaction can have a
+        // parse error while the surrounding block is still recognized.
+        .filter(|n| {
+            matches!(n.kind(), "transaction" | "block")
+                || (n.kind() == "statement" && !n.has_error())
+        });
+    scan_pieces(sql, 0..sql.len(), true, parsed)
+}
+
+fn scan_pieces<'tree>(
+    sql: &str,
+    range: Range<usize>,
+    cte: bool,
+    parsed: impl Iterator<Item = Node<'tree>>,
+) -> (Vec<Range<usize>>, bool) {
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2779,8 +2847,24 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
     let mut index = 0;
     let mut closed = false;
 
+    let mut parsed = parsed.peekable();
     while index < bytes.len() {
+        while parsed.peek().is_some_and(|n| n.start_byte() < index) {
+            parsed.next();
+        }
+        if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
+            index = child.end_byte();
+            continue;
+        }
         let rest = &text[index..];
+        // Comments between statements are gaps, never standalone commands.
+        // Preserve comments inside a statement, as well as executable ones.
+        let gap = cte
+            && (rest.starts_with("--")
+                || (rest.starts_with("/*")
+                    && !rest.starts_with("/*!")
+                    && !rest.starts_with("/*M!")))
+            && text[start..index].trim().is_empty();
         index += match bytes[index] {
             b';' => {
                 pieces.extend(trim_range(sql, range.start + start..range.start + index));
@@ -2799,7 +2883,11 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             b'/' if rest.starts_with("/*") => {
                 rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
             }
-            b'$' => {
+            // A dollar inside a bare name (a$$ or col$tag$) is not
+            // the opening of a quoted body. Check across node boundaries.
+            b'$' if !sql[..range.start + index]
+                .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) =>
+            {
                 // `$$` or `$tag$`, closed by the same marker.
                 let tag = rest[1..]
                     .find('$')
@@ -2821,13 +2909,76 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             // next `&text[index..]` panics.
             _ => rest.chars().next().map_or(1, char::len_utf8),
         };
+        if gap {
+            start = index;
+        }
     }
 
     match trim_range(sql, range.start + start..range.end) {
         Some(tail) => pieces.push(tail),
         None => closed = !pieces.is_empty() || text.trim_end().ends_with(';'),
     }
+    if cte {
+        keep_following_blocks(sql, &mut pieces);
+    }
     (pieces, closed)
+}
+
+// A failed CTE parse can also consume a following transaction. Reparse
+// that suffix once for block boundaries, blanking subsequent CTEs so
+// the same error cannot obscure another block. Only join ranges of the
+// original buffer. No masked text reaches the gate or the database.
+fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
+    let starts = |piece: &Range<usize>, keyword: &str| {
+        let text = &sql[piece.clone()];
+        text.get(..keyword.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(keyword))
+            && !text[keyword.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let Some(first) = pieces
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, r)| starts(r, "BEGIN").then_some(i))
+    else {
+        return;
+    };
+    let offset = pieces[first].start;
+    let mut suffix = sql.as_bytes()[offset..pieces.last().unwrap().end].to_vec();
+    for piece in &pieces[first + 1..] {
+        if starts(piece, "WITH") {
+            suffix[piece.start - offset..piece.end - offset].fill(b' ');
+        }
+    }
+    let mut parser = Parser::new();
+    let Some(tree) = parser
+        .set_language(&tree_sitter_sequel::LANGUAGE.into())
+        .ok()
+        .and_then(|_| parser.parse(&suffix, None))
+    else {
+        return;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut blocks = root
+        .children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "transaction" | "block"))
+        .map(|n| offset + n.start_byte()..offset + n.end_byte())
+        .peekable();
+    pieces.dedup_by(|later, earlier| {
+        while blocks.peek().is_some_and(|b| b.end <= later.start) {
+            blocks.next();
+        }
+        if blocks
+            .peek()
+            .is_some_and(|b| b.start == earlier.start && later.start < b.end)
+        {
+            earlier.end = later.end;
+            return true;
+        }
+        false
+    });
 }
 
 fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -2852,7 +3003,24 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     };
     // A buffer still being typed may stop tokenizing at an open quote; what
     // came before it is blanked all the same.
-    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let (tokens, complete) = located_prefix(dialect.as_ref(), sql);
+    // A quoted subscript like ARRAY['a;]'] can look like a bracketed
+    // name ending at the first ']'. Then the lexer stops at the very
+    // next quote. A later error after another token is unrelated.
+    let broken_quote = tokens
+        .last()
+        .map(|(_, range)| range.end)
+        .filter(|&at| !complete && sql[at..].starts_with('\''));
+    // A semicolon inside a nested PostgreSQL comment is never a boundary.
+    // Leave comment-only buffers untouched for the conservative grammar
+    // cross-check in grammar_finds_more_than_comments.
+    // An open quote later in the buffer does not invalidate a comment
+    // token the lexer already finished reading.
+    let nested_comments = engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+        && sql.contains("/*")
+        && tokens
+            .iter()
+            .any(|(t, _)| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
@@ -2864,8 +3032,22 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
         // token: inside a MySQL `/*! … */` the tokenizer places what it
         // expands at the comment's own start, and blanking there would open
         // the comment up instead.
+        // A dialect that quotes a name in brackets can put a semicolon
+        // inside it. Let the grammar see one ordinary quoted identifier.
+        let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
+            && text.starts_with('[')
+            && text.ends_with(']')
+            && !(broken_quote == Some(range.end) && text[1..].trim_start().starts_with('\''));
         let blank = match token {
-            Token::DollarQuotedString(_) if dollar_quote => range.clone(),
+            _ if bracketed || dollar_quote => range.clone(),
+            Token::Whitespace(Whitespace::MultiLineComment(_))
+                if nested_comments
+                    && text.starts_with("/*")
+                    && text.ends_with("*/")
+                    && text[2..].contains("/*") =>
+            {
+                range.start + 2..range.end - 2
+            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
@@ -2884,7 +3066,10 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 *byte = b' ';
             }
         }
-        if dollar_quote {
+        if bracketed {
+            bytes[range.start] = b'"';
+            bytes[range.end - 1] = b'"';
+        } else if dollar_quote {
             // Tree-sitter must see one string while its byte ranges still point into the buffer.
             bytes[range.start] = b'\'';
             bytes[range.end - 1] = b'\'';
@@ -2918,15 +3103,39 @@ fn statements_in(sql: &str) -> Vec<Range<usize>> {
         .unwrap_or_default()
 }
 
-/// The bare words of T-SQL text, and where its `[bracketed]` names are: what is
-/// left once strings, quoted names and comments are stepped over, so a `GO`, a
-/// `BEGIN` or an `END` inside one of those is not read as a keyword.
-///
-/// ponytail: block comments are read flat. T-SQL nests them, so an `END`
-/// after the inner `*/` of `/* /* */ END */` counts; nobody has written one.
-fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+/// Past the closing delimiter of the block comment at `open`, if complete.
+pub(crate) fn block_comment_end(sql: &str, open: usize, nests: bool) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let (mut index, mut depth) = (open + 2, 1);
+    while depth > 0 {
+        index += match bytes.get(index..index + 2)? {
+            b"*/" => {
+                depth -= 1;
+                2
+            }
+            b"/*" if nests => {
+                depth += 1;
+                2
+            }
+            _ => 1,
+        };
+    }
+    Some(index)
+}
+
+#[derive(Default)]
+struct TsqlScan {
+    words: Vec<Range<usize>>,
+    brackets: Vec<Range<usize>>,
+    nested_comments: Vec<Range<usize>>,
+    unfinished_nested: Option<Range<usize>>,
+}
+
+/// Only bare words can be GO, BEGIN or END. Keep the spans the grammar
+/// needs help with so that punctuation inside them stays out of the SQL.
+fn tsql_scan(text: &str) -> TsqlScan {
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
-    let (mut words, mut brackets) = (Vec::new(), Vec::new());
+    let mut scan = TsqlScan::default();
     let mut index = 0;
     while let Some(c) = text[index..].chars().next() {
         let rest = &text[index..];
@@ -2943,28 +3152,39 @@ fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                         None => break end = rest.len(),
                     }
                 }
-                brackets.push(index..index + end);
+                scan.brackets.push(index..index + end);
                 end
             }
             '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
-            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+            '/' if rest.starts_with("/*") => {
+                let close = block_comment_end(text, index, true);
+                let end = close.unwrap_or(text.len());
+                if text[index + 2..end].contains("/*") {
+                    if close.is_some() {
+                        scan.nested_comments.push(index..end);
+                    } else {
+                        scan.unfinished_nested = Some(index + 2..end);
+                    }
+                }
+                end - index
+            }
             c if is_word(c) => {
                 let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
-                words.push(index..index + len);
+                scan.words.push(index..index + len);
                 len
             }
             c => c.len_utf8(),
         };
     }
-    (words, brackets)
+    scan
 }
 
 /// SQL Server's `GO` lines: the word alone on its line, give or take a repeat
 /// count and a trailing comment. `GO` is sqlcmd's and SSMS's batch separator,
 /// never T-SQL, and the server reads one sent to it as a column alias.
 fn go_lines(sql: &str) -> Vec<(Range<usize>, Option<u64>)> {
-    let (words, _) = tsql_scan(sql);
-    words
+    tsql_scan(sql)
+        .words
         .into_iter()
         .filter(|word| sql[word.clone()].eq_ignore_ascii_case("go"))
         .filter_map(|word| {
@@ -2993,6 +3213,457 @@ fn batches_on(engine: Engine) -> bool {
     engine.syntax() == Syntax::Sql && engine.spec().sql.statement_split == StatementSplit::Batches
 }
 
+/// Whether `engine` honors client-side `DELIMITER <token>` directives.
+fn delimiters_on(engine: Engine) -> bool {
+    engine.syntax() == Syntax::Sql && engine.spec().sql.statement_split == StatementSplit::Delimiter
+}
+
+fn is_mysql_line_comment(rest: &str) -> bool {
+    rest.starts_with('#')
+        || rest.starts_with("--")
+            && rest
+                .as_bytes()
+                .get(2)
+                .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+}
+
+struct DelimiterDirective<'a> {
+    token: Cow<'a, str>,
+    // A selection may end after the argument but before a comment or CRLF.
+    argument_end: usize,
+    line_end: usize,
+}
+
+/// Read the whole line even for a selection, so a partial token cannot look complete.
+fn parse_delimiter_directive(sql: &str, line_start: usize) -> Option<DelimiterDirective<'_>> {
+    let line_end = sql[line_start..]
+        .find('\n')
+        .map_or(sql.len(), |at| line_start + at + 1);
+    let line = sql[line_start..line_end].trim_end_matches(['\r', '\n']);
+    let after_indent = line.trim_start_matches([' ', '\t']);
+    let keyword = after_indent.get(..9)?;
+    if !keyword.eq_ignore_ascii_case("delimiter") {
+        return None;
+    }
+    let after_kw = &after_indent[9..];
+    if !after_kw.starts_with([' ', '\t']) {
+        return None;
+    }
+    let token_start = after_kw.trim_start_matches([' ', '\t']);
+    let (token, tail) = match token_start.chars().next()? {
+        quote @ ('\'' | '"' | '`') => {
+            let mut chars = token_start[1..].chars();
+            let mut decoded = String::new();
+            loop {
+                match chars.next()? {
+                    c if c == quote => break,
+                    '\\' => decoded.push(chars.next()?),
+                    c => decoded.push(c),
+                }
+            }
+            (Cow::Owned(decoded), chars.as_str())
+        }
+        _ => {
+            let end = token_start.find([' ', '\t']).unwrap_or(token_start.len());
+            (Cow::Borrowed(&token_start[..end]), &token_start[end..])
+        }
+    };
+    let rest = tail.trim_start_matches([' ', '\t']);
+    if token.is_empty() || !(rest.is_empty() || is_mysql_line_comment(rest)) {
+        return None;
+    }
+    Some(DelimiterDirective {
+        token,
+        argument_end: line_start + line.len() - tail.len(),
+        line_end,
+    })
+}
+
+/// Trim surrounding whitespace and leading plain comments from a statement
+/// slice. Executable MySQL/MariaDB comments (`/*!...*/`, `/*M!...*/`) are
+/// kept as statement text.
+fn trim_statement(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let slice = sql.get(range.clone())?;
+    let mut start = range.start;
+    let end = range.start + slice.trim_end().len();
+    while start < end {
+        let rest = &sql[start..end];
+        let trimmed = rest.trim_start();
+        if trimmed.len() != rest.len() {
+            start = end - trimmed.len();
+            continue;
+        }
+        if is_mysql_line_comment(rest) {
+            start += rest.find('\n').map_or(rest.len(), |at| at + 1);
+            continue;
+        }
+        if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*M!") {
+            start += rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
+            continue;
+        }
+        break;
+    }
+    (start < end).then_some(start..end)
+}
+
+type DelimitedStatement<'a> = (Range<usize>, Cow<'a, str>);
+
+/// Split a MySQL/MariaDB script honoring client-side `DELIMITER <token>`
+/// directives. Returns `None` when no directive appears outside strings and
+/// comments, so callers fall back to normal semicolon splitting.
+fn delimiter_scan(sql: &str) -> Option<Vec<DelimitedStatement<'_>>> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut active = Cow::Borrowed(";");
+    let mut stmt_start = 0;
+    let mut index = 0;
+    let mut line_start = true;
+    let mut seen_directive = false;
+
+    while index < bytes.len() {
+        let rest = &sql[index..];
+
+        if line_start
+            && matches!(bytes[index], b'd' | b'D')
+            && let Some(directive) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
+        {
+            active = directive.token;
+            seen_directive = true;
+            index = directive.line_end;
+            stmt_start = index;
+            line_start = true;
+            continue;
+        }
+
+        if rest.starts_with(active.as_ref()) {
+            if let Some(range) = trim_statement(sql, stmt_start..index) {
+                statements.push((range, active.clone()));
+            }
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+
+        if let quote @ (b'\'' | b'"') = bytes[index] {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += sql[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+
+        if bytes[index] == b'`' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if bytes.get(index + 1) == Some(&b'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let skip = comment.find("*/").map_or(rest.len(), |at| at + 4);
+            index += skip;
+            line_start = false;
+            continue;
+        }
+
+        if is_mysql_line_comment(rest) {
+            match rest.find('\n') {
+                Some(at) => {
+                    index += at + 1;
+                    line_start = true;
+                }
+                None => {
+                    index = bytes.len();
+                    line_start = false;
+                }
+            }
+            continue;
+        }
+
+        match bytes[index] {
+            b'\n' => {
+                line_start = true;
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                index += 1;
+            }
+            _ => {
+                line_start = false;
+                index += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    if !seen_directive {
+        return None;
+    }
+    if let Some(range) = trim_statement(sql, stmt_start..bytes.len()) {
+        statements.push((range, active));
+    }
+    Some(statements)
+}
+
+fn delimiter_statements(engine: Engine, sql: &str) -> Option<Vec<Range<usize>>> {
+    delimiters_on(engine)
+        .then(|| delimiter_scan(sql))
+        .flatten()
+        .map(|statements| statements.into_iter().map(|(range, _)| range).collect())
+}
+
+const MULTIPLE_DELIMITED: &str = "The selection holds more than one statement separated by a custom DELIMITER, \
+     and dbdelve sends one statement at a time.";
+
+/// Whether `range` holds only whitespace, plain comments (`--`, `#`, `/* */`
+/// excluding executable MySQL/MariaDB comments), and valid `DELIMITER` lines.
+fn only_trivia_or_directives(sql: &str, range: Range<usize>) -> bool {
+    let mut start = range.start;
+    let end = range.end;
+    let mut line_start = start == 0 || sql.as_bytes().get(start - 1) == Some(&b'\n');
+    while start < end {
+        let rest = &sql[start..end];
+        if let Some(byte) = rest.as_bytes().first() {
+            match byte {
+                b'\n' => {
+                    start += 1;
+                    line_start = true;
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    start += 1;
+                    continue;
+                }
+                b'd' | b'D' if line_start => {
+                    if let Some(directive) = parse_delimiter_directive(sql, start)
+                        && directive.argument_end <= end
+                    {
+                        start = directive.line_end;
+                        line_start = true;
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if is_mysql_line_comment(rest) {
+            match rest.find('\n') {
+                Some(at) => {
+                    start += at + 1;
+                    line_start = true;
+                }
+                None => return true,
+            }
+            continue;
+        }
+        if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*M!") {
+            let Some(close) = rest[2..].find("*/") else {
+                return false;
+            };
+            start += close + 4;
+            line_start = false;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether `offset` falls strictly inside a skipped plain comment when scanning
+/// `sql` under MySQL/MariaDB `DELIMITER` rules (so a custom delimiter like
+/// `/*` is not treated as starting a comment).
+fn in_delimited_comment(sql: &str, offset: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut active = Cow::Borrowed(";");
+    let mut stmt_start = 0;
+    let mut index = 0;
+    let mut line_start = true;
+    while index < bytes.len() && index < offset {
+        let rest = &sql[index..];
+        if line_start
+            && matches!(bytes[index], b'd' | b'D')
+            && let Some(directive) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
+        {
+            active = directive.token;
+            index = directive.line_end;
+            stmt_start = index;
+            line_start = true;
+            continue;
+        }
+        if rest.starts_with(active.as_ref()) {
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+        if let quote @ (b'\'' | b'"') = bytes[index] {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += sql[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if bytes[index] == b'`' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if bytes.get(index + 1) == Some(&b'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let end = index + comment.find("*/").map_or(rest.len(), |at| at + 4);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = end;
+            line_start = false;
+            continue;
+        }
+        if is_mysql_line_comment(rest) {
+            let end = rest.find('\n').map_or(bytes.len(), |at| index + at);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = (end + 1).min(bytes.len());
+            line_start = rest.find('\n').is_some();
+            continue;
+        }
+        match bytes[index] {
+            b'\n' => {
+                line_start = true;
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' => index += 1,
+            _ => {
+                line_start = false;
+                index += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    false
+}
+
+/// A quoted delimiter can itself start with whitespace.
+fn after_delimiter<'a>(text: &'a str, delimiter: &str) -> Option<&'a str> {
+    let (before, after) = text.split_once(delimiter)?;
+    before.trim().is_empty().then_some(after)
+}
+
+/// When `selection` covers a single statement under a custom `DELIMITER`
+/// declared earlier in `sql` and includes its trailing custom delimiter (and
+/// optionally the preceding statement's delimiter or trailing `DELIMITER`
+/// directive lines), return the statement range without those delimiters.
+/// Selections spanning multiple custom-delimited statements return an error
+/// rather than passing raw delimiters through. Selections strictly inside a
+/// statement body return `Ok(None)` so the user can run them verbatim.
+pub(crate) fn selection_without_delimiter(
+    engine: Engine,
+    sql: &str,
+    selection: Range<usize>,
+) -> Result<Option<Range<usize>>, String> {
+    if !delimiters_on(engine) {
+        return Ok(None);
+    }
+    let Some(scanned) = delimiter_scan(sql) else {
+        return Ok(None);
+    };
+    let mut prev_delimiter: Option<&str> = None;
+    let mut first: Option<(Range<usize>, &str, Option<&str>)> = None;
+    let mut count = 0usize;
+    let mut any_custom = false;
+    for (range, delimiter) in &scanned {
+        if range.start < selection.end && selection.start < range.end {
+            if delimiter != ";" {
+                any_custom = true;
+            }
+            if first.is_none() {
+                first = Some((range.clone(), delimiter.as_ref(), prev_delimiter));
+            }
+            count += 1;
+        }
+        prev_delimiter = Some(delimiter.as_ref());
+    }
+    if count > 1 && any_custom {
+        return Err(MULTIPLE_DELIMITED.into());
+    }
+    let Some((range, delimiter, prev_delimiter)) = first else {
+        return Ok(None);
+    };
+    if delimiter == ";" || selection.start > range.start || selection.end < range.end {
+        return Ok(None);
+    }
+    let lead = sql.get(selection.start..range.start).unwrap_or("");
+    let lead_ok = trim_statement(sql, selection.start..range.start).is_none()
+        || prev_delimiter.is_some_and(|prev| {
+            after_delimiter(lead, prev).is_some_and(|rest| {
+                let offset = range.start - rest.len();
+                trim_statement(sql, offset..range.start).is_none()
+            })
+        });
+    let tail_ok = sql
+        .get(range.end..selection.end)
+        .and_then(|tail| after_delimiter(tail, delimiter))
+        .is_some_and(|rest| {
+            let offset = selection.end - rest.len();
+            only_trivia_or_directives(sql, offset..selection.end)
+        });
+    Ok((lead_ok && tail_ok).then_some(range))
+}
+
 /// The text between `GO` lines.
 fn batches(sql: &str) -> Vec<Range<usize>> {
     let mut batches = Vec::new();
@@ -3005,17 +3676,23 @@ fn batches(sql: &str) -> Vec<Range<usize>> {
     batches
 }
 
-/// One batch's statements. The grammar finds the boundaries, reading each
-/// `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
-/// separates nothing and every offset still points into `sql`. Then what T-SQL
-/// holds together is put back together: a routine's body to the end of the
-/// batch, and a `BEGIN … END` block (`CASE … END` counted too, as it closes on
-/// the same word) whole.
-fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
-    let text = &sql[batch.clone()];
-    let (words, brackets) = tsql_scan(text);
+/// One batch's words and text with bracketed names masked. The grammar reads
+/// each `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
+/// separates nothing and every offset still points into `text`.
+fn tsql_masked(text: &str) -> (Vec<Range<usize>>, String) {
+    let scan = tsql_scan(text);
     let mut masked = text.as_bytes().to_vec();
-    for bracket in brackets {
+    // The grammar stops at the first */. Hide the entire nested comment
+    // so a semicolon after an inner close cannot expose a statement in it.
+    for comment in scan.nested_comments {
+        masked[comment].fill(b' ');
+    }
+    // Keep the opening /* and a nonblank tail on an unfinished comment.
+    // With whitespace alone the grammar can drop the surrounding BEGIN.
+    if let Some(body) = scan.unfinished_nested {
+        masked[body].fill(b'x');
+    }
+    for bracket in scan.brackets {
         masked[bracket.clone()].fill(b'_');
         masked[bracket.start] = b'"';
         if text[bracket.clone()].ends_with(']') {
@@ -3025,7 +3702,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
     // Every byte of a bracket is overwritten, continuation bytes included, so
     // what is left is still UTF-8.
     let masked = String::from_utf8(masked).unwrap_or_else(|_| text.to_string());
+    (scan.words, masked)
+}
 
+/// For execution, put back together what T-SQL holds together: a routine's
+/// body to the end of the batch, and a `BEGIN … END` block (`CASE … END`
+/// counted too, as it closes on the same word) whole.
+fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
+    let text = &sql[batch.clone()];
+    let (words, masked) = tsql_masked(text);
     let word = |index: usize| {
         words
             .get(index)
@@ -3081,6 +3766,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
 /// `GO` lines around it. More than one batch, or a batch asked to run more than
 /// once, is refused rather than sent as text the server cannot read.
 pub(crate) fn one_batch(engine: Engine, sql: &str) -> Result<&str, String> {
+    if delimiters_on(engine)
+        && let Some(statements) = delimiter_statements(engine, sql)
+    {
+        return match statements.as_slice() {
+            [] => Ok(""),
+            [only] => Ok(&sql[only.clone()]),
+            _ => Err(MULTIPLE_DELIMITED.into()),
+        };
+    }
     if !batches_on(engine) {
         return Ok(sql);
     }
@@ -4257,6 +4951,11 @@ fn unreadable_verdict(engine: Engine) -> Verdict {
 /// the two dialects that nest (`*/` lexes as operators) stay refused: rare, and
 /// the conservative side. A range the lexer cannot read counts as divergent.
 fn grammar_finds_more_than_comments(engine: Engine, dialect: &dyn Dialect, sql: &str) -> bool {
+    // The batch parser masks nested comments to find safe cursor ranges.
+    // Keep refusing comment-only input the unmasked grammar cannot read.
+    if batches_on(engine) && !tsql_scan(sql).nested_comments.is_empty() {
+        return true;
+    }
     Buffer::for_engine(engine, sql)
         .statements()
         .iter()
@@ -4415,12 +5114,29 @@ fn db2_spelled(dialect: &dyn Dialect, sql: &str) -> Option<String> {
 /// the agent gate's to weigh, by version (`agent_gate_on`). The upgrade path
 /// is a catalog lookup on the live connection.
 fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
-    struct Calls(Engine);
+    calls_unlisted_in(engine, statement, false)
+}
+
+fn calls_unlisted_in(engine: Engine, statement: &Statement, isolated_files: bool) -> bool {
+    struct Calls {
+        engine: Engine,
+        isolated_files: bool,
+    }
     impl Visitor for Calls {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Function(function) if !listed(self.0, &function.name) => {
+                // DuckDB treats unnest(list) in a projection as a special
+                // function but catalogs it only as a table function. The
+                // Files instance has no user functions and no refresh SQL.
+                Expr::Function(function)
+                    if self.isolated_files
+                        && matches!(function.name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("unnest")) =>
+                {
+                    ControlFlow::Continue(())
+                }
+                Expr::Function(function) if !listed(self.engine, &function.name) => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),
@@ -4434,7 +5150,7 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
                     ..
                 }
                 | TableFactor::Function { name, .. }
-                    if !listed(self.0, name) =>
+                    if !listed(self.engine, name) =>
                 {
                     ControlFlow::Break(())
                 }
@@ -4442,7 +5158,12 @@ fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
             }
         }
     }
-    statement.visit(&mut Calls(engine)).is_break()
+    statement
+        .visit(&mut Calls {
+            engine,
+            isolated_files,
+        })
+        .is_break()
 }
 
 /// Whether `name` is one bare, unquoted word on `engine`'s built-in list.
@@ -6122,21 +6843,45 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
 
 /// A single read that can be sent again to replace a restored result.
 pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
-    match engine.syntax() {
+    snapshot_read_check(engine, sql, false).is_ok()
+}
+
+pub(crate) fn agent_snapshot_read(
+    config: &crate::db::ConnectionConfig,
+    sql: &str,
+) -> Result<(), &'static str> {
+    snapshot_read_check(config.engine(), sql, config.lives_with_its_connection())
+}
+
+fn snapshot_read_check(
+    engine: Engine,
+    sql: &str,
+    isolated_files: bool,
+) -> Result<(), &'static str> {
+    let safe = match engine.syntax() {
         Syntax::Sql => {
-            dialect(engine).is_some_and(|dialect| {
-                SqlParser::parse_sql(dialect.as_ref(), sql).is_ok_and(|statements| {
-                    matches!(statements.as_slice(), [statement @ Statement::Query(_)]
-                        if !statement.visit(&mut QueryEffects).is_break()
-                            && !calls_unlisted_function(engine, statement))
-                })
-            }) && Buffer::for_engine(engine, sql).statements().len() == 1
-                && rerunnable(engine, sql)
-                && !touches_session(engine, sql)
+            let dialect = dialect(engine).ok_or("unrecognized SQL dialect")?;
+            let statements = SqlParser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|_| "could not parse the entire statement for a snapshot")?;
+            let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                return Err("only a single query can supply a snapshot");
+            };
+            if statement.visit(&mut QueryEffects).is_break() {
+                return Err("the query includes locks, settings or other side effects");
+            }
+            if calls_unlisted_in(engine, statement, isolated_files) {
+                return Err("a function is outside this engine’s snapshot allowlist");
+            }
+            if Buffer::for_engine(engine, sql).statements().len() != 1 {
+                return Err("could not verify one statement boundary");
+            }
+            rerunnable(engine, sql) && !touches_session(engine, sql)
         }
         Syntax::Mongo => crate::mql::snapshot_read(sql),
         Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
-    }
+    };
+    safe.then_some(())
+        .ok_or("not a repeatable, session-independent read")
 }
 
 /// Effects that a nested query or table reference can carry within a read.
@@ -7777,6 +8522,40 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     }
     let reader = parser(engine.spec().sql.parser_dialect);
     let layout = sqlformat_dialect(engine.spec().sql.format_dialect);
+    let options = sqlformat::FormatOptions {
+        dialect: layout,
+        ..sqlformat::FormatOptions::default()
+    };
+    if let Some(before_scan) = delimiters_on(engine).then(|| delimiter_scan(sql)).flatten() {
+        let mut formatted = String::with_capacity(sql.len());
+        let mut written = 0;
+        for (index, (statement, _)) in before_scan.iter().enumerate() {
+            let slice = &sql[statement.clone()];
+            let Some(tokens) = located_tokens(reader.as_ref(), slice) else {
+                return Err(UNENDED);
+            };
+            let piece = sqlformat::format(slice, &sqlformat::QueryParams::default(), &options);
+            let before = layout_free(tokens.into_iter().map(|(token, _)| token));
+            let after = Tokenizer::new(reader.as_ref(), &piece)
+                .tokenize()
+                .ok()
+                .map(layout_free);
+            if after != Some(before) {
+                return Err(FORMAT_CHANGED);
+            }
+            append_gap(&mut formatted, &sql[written..statement.start], index);
+            formatted += &piece;
+            written = statement.end;
+        }
+        formatted += &sql[written..];
+        let unchanged = delimiter_scan(&formatted).is_some_and(|after_scan| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &formatted, &after_scan)
+        });
+        return match unchanged {
+            true => Ok(formatted),
+            false => Err(FORMAT_CHANGED),
+        };
+    }
     if has_dollar_quote(sql) {
         return Err(DOLLAR_QUOTED);
     }
@@ -7787,25 +8566,11 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         true => Buffer::for_engine(engine, sql).statements().to_vec(),
         false => between_semicolons(&tokens),
     };
-    let options = sqlformat::FormatOptions {
-        dialect: layout,
-        ..sqlformat::FormatOptions::default()
-    };
 
     let mut formatted = String::with_capacity(sql.len());
     let mut written = 0;
     for (index, statement) in statements.iter().enumerate() {
-        let gap = &sql[written..statement.start];
-        let gap = match gap.rfind('\n') {
-            Some(line) if gap[line + 1..].trim().is_empty() => &gap[..=line],
-            Some(_) => gap,
-            None if index > 0 => {
-                formatted += gap.trim_end();
-                "\n"
-            }
-            None => gap,
-        };
-        formatted += gap;
+        append_gap(&mut formatted, &sql[written..statement.start], index);
         formatted += &sqlformat::format(
             &sql[statement.clone()],
             &sqlformat::QueryParams::default(),
@@ -7822,7 +8587,67 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         .map(layout_free);
     match after == Some(before) {
         true => Ok(formatted),
-        false => Err("Not formatting: the new layout would read as different SQL."),
+        false => Err(FORMAT_CHANGED),
+    }
+}
+
+fn same_delimited_statements(
+    reader: &dyn Dialect,
+    before_sql: &str,
+    before: &[DelimitedStatement<'_>],
+    after_sql: &str,
+    after: &[DelimitedStatement<'_>],
+) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|((b_range, b_delim), (a_range, a_delim))| {
+                let b_slice = &before_sql[b_range.clone()];
+                let a_slice = &after_sql[a_range.clone()];
+                b_delim == a_delim
+                    && (b_slice == a_slice
+                        || located_tokens(reader, b_slice)
+                            .zip(located_tokens(reader, a_slice))
+                            .is_some_and(|(b_tok, a_tok)| {
+                                layout_free(b_tok.into_iter().map(|(token, _)| token))
+                                    == layout_free(a_tok.into_iter().map(|(token, _)| token))
+                            }))
+            })
+}
+
+fn check_assembled_delimited(
+    engine: Engine,
+    sql: &str,
+    selection: Range<usize>,
+    replaced: String,
+) -> Result<String, &'static str> {
+    let assembled = format!(
+        "{}{replaced}{}",
+        &sql[..selection.start],
+        &sql[selection.end..]
+    );
+    let reader = parser(engine.spec().sql.parser_dialect);
+    let unchanged = delimiter_scan(sql)
+        .zip(delimiter_scan(&assembled))
+        .is_some_and(|(before_scan, after_scan)| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &assembled, &after_scan)
+        });
+    match unchanged {
+        true => Ok(replaced),
+        false => Err(FORMAT_CHANGED),
+    }
+}
+
+fn append_gap(formatted: &mut String, gap: &str, index: usize) {
+    match gap.rfind('\n') {
+        Some(line) if gap[line + 1..].trim().is_empty() => *formatted += &gap[..=line],
+        Some(_) => *formatted += gap,
+        None if index > 0 => {
+            *formatted += gap.trim_end();
+            *formatted += "\n";
+        }
+        None => *formatted += gap,
     }
 }
 
@@ -7835,6 +8660,7 @@ fn sqlformat_dialect(dialect: FormatDialect) -> sqlformat::Dialect {
 
 const DOLLAR_QUOTED: &str = "Not formatting: a dollar-quoted body would be rewritten.";
 const UNENDED: &str = "Not formatting: a string, quoted name or comment does not end.";
+const FORMAT_CHANGED: &str = "Not formatting: the new layout would read as different SQL.";
 
 /// [`format`] of the `selection` of `sql` alone.
 ///
@@ -7846,6 +8672,51 @@ pub(crate) fn format_selection(
     sql: &str,
     selection: Range<usize>,
 ) -> Result<String, &'static str> {
+    if delimiters_on(engine) {
+        match selection_without_delimiter(engine, sql, selection.clone()) {
+            Ok(Some(range)) => {
+                let body = format(engine, &sql[range.clone()])?;
+                let replaced = format!(
+                    "{}{body}{}",
+                    &sql[selection.start..range.start],
+                    &sql[range.end..selection.end]
+                );
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Err(_) if delimiter_scan(&sql[selection.clone()]).is_none() => {
+                let replaced = format(engine, &sql[selection.clone()])?;
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    if delimiters_on(engine)
+        && delimiter_scan(&sql[selection.clone()]).is_some()
+        && let Some(full_scan) = delimiter_scan(sql)
+    {
+        let reader = parser(engine.spec().sql.parser_dialect);
+        let splits = [selection.start, selection.end].iter().any(|&at| {
+            in_delimited_comment(sql, at)
+                || full_scan
+                    .iter()
+                    .find(|(range, _)| range.start < at && at < range.end)
+                    .is_some_and(|(range, _)| {
+                        let local = at - range.start;
+                        located_tokens(reader.as_ref(), &sql[range.clone()]).is_none_or(|tokens| {
+                            tokens.iter().any(|(token, span)| {
+                                !is_layout(token) && span.start < local && local < span.end
+                            })
+                        })
+                    })
+        });
+        if splits {
+            return Err(
+                "Not formatting: the selection starts or ends partway through a word, string or \
+                 comment.",
+            );
+        }
+        return format(engine, &sql[selection]);
+    }
     let splits = match dialect(engine) {
         Some(reader) => {
             // Text past the end's line cannot change how the text up to it
@@ -8750,6 +9621,150 @@ mod tests {
     }
 
     #[test]
+    fn a_values_cte_survives_an_error_at_the_root_of_the_tree() {
+        let cte = "WITH x(y) AS (VALUES ('a;b')) SELECT * FROM x";
+        let transaction = "BEGIN; SELECT 1; COMMIT";
+        assert_eq!(texts(cte), [cte]);
+        assert_eq!(texts(&format!("SELECT 9; {cte}")), ["SELECT 9", cte]);
+        assert_eq!(texts(&format!("{cte}; SELECT 42")), [cte, "SELECT 42"]);
+        assert_eq!(texts(&format!("{cte}; {cte}")), [cte, cte]);
+        assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+        let unfinished = format!("{cte} WHERE");
+        assert_eq!(texts(&unfinished), [unfinished.as_str()]);
+    }
+
+    #[test]
+    fn a_failed_root_keeps_comment_gaps_and_dollar_names_between_statements() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("SELECT 2; {gap} {cte}");
+            assert_eq!(texts(&sql), ["SELECT 2", cte]);
+            let at = sql.find("gap").unwrap();
+            assert_eq!(Buffer::parse(&sql).statement_at(at), Some(0..8));
+        }
+        for name in ["a$$", "col$tag$"] {
+            let first = format!("SELECT 1 AS {name}");
+            let sql = format!("{first}; DELETE FROM t; {cte}");
+            assert_eq!(texts(&sql), [first.as_str(), "DELETE FROM t", cte]);
+            let query = format!("WITH x(y) AS (VALUES (1)) SELECT 1 AS {name}");
+            assert_eq!(
+                texts(&format!("{query}; SELECT 2")),
+                [query.as_str(), "SELECT 2"]
+            );
+        }
+        let quoted = "WITH x(y) AS (VALUES ($$a;b$$)) SELECT * FROM x";
+        assert_eq!(texts(quoted), [quoted]);
+    }
+
+    #[test]
+    fn root_recovery_never_drops_the_tail_of_a_following_statement() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for tail in [
+            "DELETE FROM t AND",
+            r#"DELETE FROM t WHERE id = "a"";b""#,
+            r#"SELECT 1 AS "a""b""#,
+        ] {
+            for ending in ["", ";"] {
+                let sql = format!("{cte}; {tail}{ending}");
+                assert_eq!(texts(&sql), [cte, tail]);
+            }
+        }
+        assert_eq!(
+            texts(&format!("{cte}; /* gap */; SELECT 1")),
+            [cte, "SELECT 1"]
+        );
+    }
+
+    #[test]
+    fn postgres_nested_comment_contents_never_become_statement_choices() {
+        let first = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let next = "WITH t(x) AS (VALUES(1)) SELECT /* /* inner */ ; SELECT 'sample'; */ 1";
+        for tail in ["", " WHERE a='"] {
+            let second = format!("{next}{tail}");
+            let sql = format!("{first}; {second}");
+            let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [first, second.as_str()]
+            );
+            assert_eq!(
+                &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
+                second
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_bracketed_names_keep_embedded_semicolons() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
+        let sql = format!("{cte}; SELECT 2");
+        let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+        assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
+    }
+
+    #[test]
+    fn finished_sqlite_names_stay_whole_before_an_unfinished_literal() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for name in [
+            "[a;b]",
+            "[it's]",
+            "[a; DELETE FROM t; b]",
+            "['a; DELETE FROM t; b]",
+        ] {
+            for prefix in ["SELECT ", "SELECT 1 AS", "SELECT 1"] {
+                let first = format!("{prefix}{name} FROM t");
+                let sql = format!("{first}; SELECT '");
+                let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+                assert_eq!(
+                    queued_texts(&sql, buffer.statements()),
+                    [first.as_str(), "SELECT '"]
+                );
+            }
+            let second = format!("WITH t(x) AS (VALUES(1)) SELECT {name} FROM t WHERE a='");
+            let sql = format!("{cte}; {second}");
+            let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [cte, second.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn a_cte_never_exposes_one_statement_from_an_adjacent_transaction() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for transaction in [
+            "BEGIN; SELECT 1; ROLLBACK",
+            "BEGIN IMMEDIATE; DELETE FROM t; ROLLBACK",
+            "BEGIN; SAVEPOINT a; DELETE FROM t; ROLLBACK",
+        ] {
+            assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+            assert_eq!(texts(&format!("{cte}; {transaction};")), [cte, transaction]);
+        }
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("{cte}; {gap} SELECT 2;");
+            assert_eq!(texts(&sql), [cte, "SELECT 2"]);
+            assert_eq!(
+                Buffer::parse(&sql).statement_at(sql.find("gap").unwrap()),
+                Some(0..cte.len())
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_recovery_keeps_comments_and_handles_repeated_ctes() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let first = "BEGIN/* note */; DELETE FROM t; ROLLBACK /* note */";
+        let next = "BEGIN-- note\n; SELECT 1; COMMIT";
+        let sql = format!("{cte}; {first}; {cte}; {next};");
+        assert_eq!(texts(&sql), [cte, first, cte, next]);
+        assert_eq!(
+            texts(&format!("{cte}; {first}; SELECT 2;")),
+            [cte, first, "SELECT 2"]
+        );
+    }
+
+    #[test]
     fn a_statement_whose_opening_is_unread_is_sent_whole() {
         // The grammar reads this as an unknown `GRANT`, a `SELECT ON t`, and an
         // unknown `TO r`. It is one statement up to its `;`.
@@ -9102,6 +10117,50 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_nested_comment_does_not_drop_its_batch() {
+        for sql in [
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END",
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END\nGO",
+            "BEGIN SELECT 1; SELECT 2 /* a /* b */; SELECT 3; END",
+        ] {
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(
+                queued_batches(sql).as_slice(),
+                std::slice::from_ref(&(0..sql.len()))
+            );
+        }
+        assert!(tsql("/* a /* b */; SELECT 2; END */").is_empty());
+    }
+
+    #[test]
+    fn the_cursor_cannot_run_text_inside_a_nested_comment() {
+        let comment = "/* outer /* inner */\nBEGIN SELECT 90; SELECT 91; END\n*/";
+        assert!(tsql(comment).is_empty());
+        let sql = format!("{comment} SELECT 2");
+        assert_eq!(tsql(&sql), ["SELECT 2"]);
+        let sql = format!("SELECT 1 {comment} AS x; SELECT 2");
+        let first = format!("SELECT 1 {comment} AS x");
+        assert_eq!(tsql(&sql), [first.as_str(), "SELECT 2"]);
+        let sql = "SELECT 1 /* outer /* inner */\nGO\n; SELECT 90;\n*/ AS x";
+        assert_eq!(tsql(sql), [sql]);
+    }
+
+    #[test]
+    fn a_nested_comment_ends_only_at_its_outer_close_in_a_batch() {
+        for sql in [
+            "SELECT 1 /* a /* b */\nGO\n*/ AS x",
+            "SELECT 1 /* a /* b */\nGO 2\n*/ AS x",
+        ] {
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            let followed = format!("{sql}\nGO\nSELECT 2");
+            assert_eq!(tsql(&followed), [sql, "SELECT 2"]);
+            assert!(one_batch(Engine::SqlServer, &followed).is_err());
+        }
+    }
+
+    #[test]
     fn a_go_line_separates_t_sql_batches_and_is_never_sent() {
         let cases: &[(&str, &[&str])] = &[
             ("SELECT 1\nGO", &["SELECT 1"]),
@@ -9162,6 +10221,301 @@ mod tests {
     }
 
     #[test]
+    fn mysql_and_mariadb_honor_delimiter_directives() {
+        fn statement_texts(engine: Engine, sql: &str) -> Vec<&str> {
+            let ranges = queued_statements(engine, sql, None);
+            queued_texts(sql, &ranges)
+        }
+        let issue_script = "\
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS proc_one $$ CREATE PROCEDURE proc_one() BEGIN SELECT 1; END $$
+
+DROP PROCEDURE IF EXISTS proc_two $$ CREATE PROCEDURE proc_two() BEGIN SELECT 2; END $$
+
+DELIMITER ;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert_eq!(
+                statement_texts(engine, issue_script),
+                [
+                    "DROP PROCEDURE IF EXISTS proc_one",
+                    "CREATE PROCEDURE proc_one() BEGIN SELECT 1; END",
+                    "DROP PROCEDURE IF EXISTS proc_two",
+                    "CREATE PROCEDURE proc_two() BEGIN SELECT 2; END",
+                ],
+                "{engine:?}"
+            );
+
+            // Cursor inside a routine body picks the entire procedure.
+            let buffer = Buffer::for_engine(engine, issue_script);
+            let inside = issue_script.find("SELECT 1;").unwrap();
+            assert_eq!(
+                &issue_script[buffer.statement_at(inside).unwrap()],
+                "CREATE PROCEDURE proc_one() BEGIN SELECT 1; END",
+                "{engine:?}"
+            );
+        }
+
+        let cases = [
+            (
+                "statements before and after",
+                "SELECT 1;\nDELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 2;\n  SELECT 3;\nEND//\nDELIMITER ;\nSELECT 4;",
+                vec![
+                    "SELECT 1",
+                    "CREATE PROCEDURE p()\nBEGIN\n  SELECT 2;\n  SELECT 3;\nEND",
+                    "SELECT 4",
+                ],
+            ),
+            (
+                "lowercase, indentation, CRLF and trailing comments",
+                "  delimiter ;; -- set\r\nCREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN SET @x = 1; END;;\r\n\tdelimiter ; # reset\r\nSELECT 1;",
+                vec![
+                    "CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN SET @x = 1; END",
+                    "SELECT 1",
+                ],
+            ),
+            (
+                "delimiter inside strings, identifiers and comments",
+                "DELIMITER $$\nSELECT 'a $$ b', 'it\\'s $$', 'path\\\\', \"c $$ d\", `e $$ f`, 1--1 -- $$\n# $$\n/* $$ */ $$ \nDELIMITER ;",
+                vec![
+                    "SELECT 'a $$ b', 'it\\'s $$', 'path\\\\', \"c $$ d\", `e $$ f`, 1--1 -- $$\n# $$\n/* $$ */",
+                ],
+            ),
+            (
+                "delimiter text inside a string is not a directive",
+                "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT '\nDELIMITER ;\n'; END $$\nDELIMITER ;",
+                vec!["CREATE PROCEDURE p() BEGIN SELECT '\nDELIMITER ;\n'; END"],
+            ),
+            (
+                "comment-only chunks are skipped and executable comments stay",
+                "DELIMITER ;;\n-- header\n;;\n/* plain */\n;;\n/*!50003 CREATE*/ /*!50003 PROCEDURE p() BEGIN SELECT 1; END */;;\n-- trailing\nDELIMITER ;",
+                vec!["/*!50003 CREATE*/ /*!50003 PROCEDURE p() BEGIN SELECT 1; END */"],
+            ),
+            (
+                "directive only buffer has no statements",
+                "DELIMITER $$\n-- nothing here\nDELIMITER ;",
+                vec![],
+            ),
+            (
+                "column named delimiter inside CREATE TABLE is not a directive",
+                "CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n);",
+                vec!["CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n)"],
+            ),
+            (
+                "custom delimiter starting with comment markers matches outside strings",
+                "DELIMITER ##\nSELECT '##' AS d ##\nCREATE PROCEDURE p() BEGIN SELECT 1; END ##\nDELIMITER --\nSELECT 2 --\nDELIMITER /*\nSELECT 3 /*\nDELIMITER ;",
+                vec![
+                    "SELECT '##' AS d",
+                    "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+                    "SELECT 2",
+                    "SELECT 3",
+                ],
+            ),
+        ];
+        for (name, sql, expected) in cases {
+            assert_eq!(statement_texts(Engine::MySql, sql), expected, "{name}");
+        }
+
+        // Only MySQL/MariaDB honor DELIMITER directives.
+        assert_eq!(
+            one_batch(Engine::Postgres, "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;"),
+            Ok("DELIMITER $$\nSELECT 1 $$\nDELIMITER ;")
+        );
+        assert_eq!(
+            one_batch(Engine::Sqlite, "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;"),
+            Ok("DELIMITER $$\nSELECT 1 $$\nDELIMITER ;")
+        );
+    }
+
+    #[test]
+    fn mysql_delimiter_arguments_and_selection_boundaries() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for argument in ["'//'", "\"//\"", "`//`", r"'\/\/'"] {
+                let sql = format!("DELIMITER {argument}\nSELECT 1//\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &sql), Ok("SELECT 1"));
+            }
+            for (argument, token) in [("' // '", " // "), ("\"'x\"", "'x")] {
+                let sql =
+                    format!("DELIMITER {argument}\nSELECT 1{token}\nSELECT 2{token}\nDELIMITER ;");
+                let start = sql.find("SELECT 1").unwrap() + "SELECT 1".len();
+                let range = selection_without_delimiter(engine, &sql, start..sql.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 2");
+                let single = format!("DELIMITER {argument}\nSELECT 1{token}\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &single), Ok("SELECT 1"));
+            }
+            for suffix in ["   \n", " -- reset\n", "\r\n", " # reset\n"] {
+                let sql = format!("DELIMITER //\nSELECT 1//\nDELIMITER ;{suffix}");
+                let selection = sql.find("SELECT").unwrap()..sql.find(';').unwrap() + 1;
+                let range = selection_without_delimiter(engine, &sql, selection)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 1");
+            }
+            let sql = "DELIMITER //\nSELECT 1 --\x0b note // SELECT 2 //\n//";
+            assert_eq!(
+                one_batch(engine, sql),
+                Ok("SELECT 1 --\x0b note // SELECT 2 //")
+            );
+        }
+    }
+
+    #[test]
+    fn delimiter_one_batch_and_selection_stripping() {
+        assert_eq!(
+            one_batch(
+                Engine::MySql,
+                "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$\nDELIMITER ;"
+            ),
+            Ok("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+        );
+        assert_eq!(one_batch(Engine::MySql, "DELIMITER $$\n"), Ok(""));
+        assert!(
+            one_batch(
+                Engine::MySql,
+                "DELIMITER $$\nDROP PROCEDURE IF EXISTS p $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            one_batch(Engine::MySql, "SELECT 1;\nSELECT 2;"),
+            Ok("SELECT 1;\nSELECT 2;")
+        );
+
+        let sql = "DELIMITER $$\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND $$\nDELIMITER ;";
+        // Selecting the procedure together with its closing $$ strips $$.
+        let with_delim = sql.find("CREATE").unwrap()..sql.find("DELIMITER ;").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, with_delim)
+                .unwrap()
+                .map(|range| &sql[range]),
+            Some("CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND")
+        );
+        // Selecting just a query inside the body runs it verbatim.
+        let inner = sql.find("SELECT 1;").unwrap()..sql.find("SELECT 1;").unwrap() + 9;
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, inner),
+            Ok(None)
+        );
+        // Selecting the procedure without its trailing $$ stays verbatim.
+        let without_delim = sql.find("CREATE").unwrap()..sql.find(" $$").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, without_delim),
+            Ok(None)
+        );
+
+        let multi = "DELIMITER $$\nDROP PROCEDURE IF EXISTS p $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$\nDELIMITER ;";
+        // Selecting multiple custom-delimited statements returns an error
+        // instead of forwarding raw $$ terminators (e.g. from Explain).
+        let both = multi.find("DROP").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, multi, both).is_err());
+        // Starting at the $$ after the first statement through the second.
+        let second_from_delim =
+            multi.find(" $$\nCREATE").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, multi, second_from_delim)
+                .unwrap()
+                .map(|range| &multi[range]),
+            Some("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+        );
+
+        // Extending a selection through the trailing reset directive strips
+        // both the custom delimiter and the directive on MySQL and MariaDB.
+        let reset = "DELIMITER //\nSELECT 1//\nDELIMITER ;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let up_to_delim = reset.find("SELECT 1").unwrap()..reset.find("\nDELIMITER ;").unwrap();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, up_to_delim)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+            let through_reset = reset.find("SELECT 1").unwrap()..reset.len();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, through_reset)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+        }
+
+        // Trailing SQL text after the delimiter is still rejected.
+        let extra = "DELIMITER //\nSELECT 1//\nSELECT 2//\nDELIMITER ;";
+        assert!(
+            selection_without_delimiter(
+                Engine::MySql,
+                extra,
+                extra.find("SELECT 1").unwrap()..extra.find("DELIMITER ;").unwrap()
+            )
+            .is_err()
+        );
+        // Selecting a statement plus a half-selected directive is rejected.
+        let trailing_words = "DELIMITER //\nSELECT 1//\nDELIMITER ; extra";
+        let half = trailing_words.find("SELECT 1").unwrap()..trailing_words.find(" extra").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, trailing_words, half).is_err());
+
+        // Directive lines that only appear in strings or comments do not activate.
+        let fake = "SELECT '\nDELIMITER $$\n';\n-- DELIMITER //\nSELECT 'a;b';";
+        assert_eq!(
+            queued_texts(fake, &queued_statements(Engine::MySql, fake, None)),
+            ["SELECT '\nDELIMITER $$\n'", "SELECT 'a;b'"]
+        );
+    }
+
+    #[test]
+    fn formatting_a_mysql_delimiter_script_preserves_directives() {
+        let script = "DELIMITER $$\nselect 1 from t $$\nDELIMITER ;";
+        let formatted = format(Engine::MySql, script).unwrap();
+        assert!(formatted.starts_with("DELIMITER $$\n"), "{formatted}");
+        assert!(formatted.contains("$$\nDELIMITER ;"), "{formatted}");
+
+        // A delimiter that starts with `/*` must not be tokenized as SQL.
+        let slash_star = "DELIMITER /*\nselect 1 from t /*\nDELIMITER ;";
+        let formatted = format(Engine::MySql, slash_star).unwrap();
+        assert!(formatted.starts_with("DELIMITER /*\n"), "{formatted}");
+        assert!(formatted.contains("/*\nDELIMITER ;"), "{formatted}");
+
+        // Formatting a selected custom-delimited statement keeps its delimiter.
+        let selection = script.find("select").unwrap()..script.find("\nDELIMITER ;").unwrap();
+        let selected = format_selection(Engine::MySql, script, selection).unwrap();
+        assert!(selected.ends_with(" $$"), "{selected}");
+        assert!(selected.contains("from\n"), "{selected}");
+
+        // Select-all on a `DELIMITER /*` script formats via the directive scanner.
+        let selected_all =
+            format_selection(Engine::MySql, slash_star, 0..slash_star.len()).unwrap();
+        assert!(selected_all.starts_with("DELIMITER /*\n"), "{selected_all}");
+        assert!(selected_all.contains("/*\nDELIMITER ;"), "{selected_all}");
+
+        // Formatting must not turn a delimiter-free span into the active delimiter.
+        let parens = "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nDELIMITER ;";
+        assert!(format(Engine::MySql, parens).is_err());
+        let parens_sel = parens.find("CREATE").unwrap()..parens.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens, parens_sel).is_err());
+
+        // Multi-statement selection without its own directive also checks boundaries.
+        let parens_multi =
+            "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nSELECT 2 ()\nDELIMITER ;";
+        let multi_sel =
+            parens_multi.find("CREATE").unwrap()..parens_multi.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens_multi, multi_sel).is_err());
+
+        // An unchanged unfinished statement outside the selection does not block formatting.
+        let unfinished = "DELIMITER //\nselect 1 from t //\nSELECT 'unterminated";
+        let valid_sel = unfinished.find("select").unwrap()..unfinished.find("\nSELECT").unwrap();
+        let formatted_sel = format_selection(Engine::MySql, unfinished, valid_sel).unwrap();
+        assert!(formatted_sel.ends_with(" //"), "{formatted_sel}");
+
+        // Selection endpoints strictly inside a skipped comment are refused.
+        let commented = "/*\nDELIMITER //\nselect 1 from t //\n*/\nDELIMITER ;\nselect 2;";
+        let in_comment = commented.find("DELIMITER //").unwrap()..commented.find("\n*/").unwrap();
+        assert!(format_selection(Engine::MySql, commented, in_comment).is_err());
+    }
+
+    #[test]
     fn only_sql_server_reads_t_sql_boundaries() {
         for sql in [
             "SELECT ARRAY['a;]'] FROM t; SELECT arr[1] FROM t",
@@ -9175,11 +10529,23 @@ mod tests {
                 .into_iter()
                 .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
             {
-                assert_eq!(
-                    Buffer::for_engine(engine, sql).statements(),
-                    Buffer::parse(sql).statements(),
-                    "{engine:?}: {sql}"
-                );
+                let buffer = Buffer::for_engine(engine, sql);
+                if engine.spec().sql.parser_dialect == ParserDialect::Sqlite
+                    && sql.starts_with("SELECT [it's]")
+                {
+                    // SQLite also recognizes bracketed names. The apostrophe
+                    // inside one cannot swallow the next statement.
+                    assert_eq!(
+                        queued_texts(sql, buffer.statements()),
+                        ["SELECT [it's] FROM t", "DELETE FROM u WHERE id = 1"]
+                    );
+                } else {
+                    assert_eq!(
+                        buffer.statements(),
+                        Buffer::parse(sql).statements(),
+                        "{engine:?}: {sql}"
+                    );
+                }
             }
         }
     }
@@ -14510,6 +15876,14 @@ mod tests {
     fn snapshot_refresh_only_repeats_a_single_plain_read() {
         for (engine, sql) in [
             (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
+            (
+                Engine::Postgres,
+                "WITH birds AS (SELECT 1 AS x) SELECT least(x, 9) FROM birds",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT least(x, 9) FROM (SELECT 1 AS x) AS birds",
+            ),
             (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
             (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
             (Engine::MongoDb, "db.books.find();"),

@@ -145,6 +145,18 @@ pub(crate) struct CallArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sql: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) result_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dashboard_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) table: Option<String>,
@@ -158,6 +170,10 @@ pub(crate) struct CallArgs {
     pub(crate) routine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) database: Option<String>,
+    /// What `open_files` was asked to open, as sent; once resolved, the files
+    /// themselves, which is what the approval shows and opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paths: Option<Vec<String>>,
     /// A tab as `list_tabs` names it: `query:<id>` or `object:<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tab_id: Option<String>,
@@ -176,6 +192,15 @@ pub(crate) struct CallArgs {
     /// [`tools::Tool::check`] refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client: Option<String>,
+    /// Private routing tag supplied by the local ACP shim. Never a tool
+    /// argument, a grant of database access, or part of the audit record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chat_session: Option<String>,
+    /// Private standalone MCP routing tag. A call has at most one origin.
+    /// Session tags separate snapshots and never authorize a read or edit. On
+    /// `open_files` it says whose dashboards the user's yes also covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_session: Option<String>,
 }
 
 /// What a connection thread tells the window.
@@ -207,6 +232,9 @@ pub(crate) enum Inbound {
     /// leaving and its `Hangup` reaching the window. Sent after the call has
     /// finished, so the window only ever marks what it logged.
     Undelivered { id: CallId },
+    /// The socket writer delivered a chat or standalone preview SQL reply.
+    #[cfg(unix)]
+    ChatDelivered { id: CallId },
     /// A shim opened its presence connection: an agent is attached, though it
     /// may have asked nothing yet.
     PresenceOpened { conn: ConnId },

@@ -17,9 +17,9 @@ use crate::{
     Workspace,
     db::{
         CloudSqlIp, CloudSqlTunnel, ConnectionConfig, Driver, Engine, ExternalConfig, Fields,
-        K8sResourceKind, K8sTunnel, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
+        K8sResourceKind, K8sTunnel, Levels, MongoConfig, PasswordCommand, Plugin, PostgresConfig,
         Properties, ServerConfig, SnowflakeConfig, SshTunnel, SslMode, SsmTunnel, Target,
-        check_time_zone, cloudsql, k8s, odbc_string,
+        check_time_zone, cloudsql, k8s, lists_only_itself, odbc_string,
         proxy::{self, Proxy, ProxyKind},
     },
     explorer::Shortcuts,
@@ -67,6 +67,8 @@ pub(crate) struct ConnectionForm {
     /// Separate inputs keep a remote path from becoming a local open when
     /// switching locations or picking a local-only engine.
     pub(crate) path: Entity<InputState>,
+    /// Dropping the form or switching targets cancels a pending Save dialog.
+    pub(crate) creating_database: Option<Task<()>>,
     pub(crate) file_host: Entity<InputState>,
     pub(crate) remote_path: Entity<InputState>,
     /// A plugin's DSN or connection string, stored as typed.
@@ -168,6 +170,10 @@ pub(crate) struct ConnectionForm {
     /// The profile's login database, which the form does not show and keeps
     /// as it was.
     pub(crate) login_database: Option<String>,
+    /// Whether the new profile starts with a filter showing only its own
+    /// database. Read through [`Self::only_database`], since the database or
+    /// the engine can change after it is switched on.
+    pub(crate) only_database: bool,
     /// The AWS profile and region a login signed with AWS credentials
     /// resolves them with, where `Target::takes_aws_iam`. Blank is the AWS
     /// SDK's own choice of each.
@@ -199,6 +205,7 @@ pub(crate) struct ConnectionForm {
     /// only under a target where `Target::keeps_alive`. Kept, not read, under
     /// any other.
     pub(crate) keep_alive: Entity<InputState>,
+    pub(crate) auto_reconnect: bool,
     pub(crate) idle_timeout: Entity<InputState>,
     /// Which connect-time loads run, read on save for every target as the
     /// statement timeout is.
@@ -354,6 +361,11 @@ impl ConnectionForm {
         self.driver == Driver::SshFile
     }
 
+    pub(crate) fn temporary_database(&self, cx: &App) -> bool {
+        self.target()
+            .is_temporary_database(&self.path.read(cx).value())
+    }
+
     pub(crate) fn file_hint(&self) -> Option<SharedString> {
         match self.driver {
             Driver::SshFile => Some(
@@ -397,6 +409,9 @@ impl ConnectionForm {
         let previous = self.target();
         if (previous.fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
             std::mem::swap(&mut self.password, &mut self.other_password);
+        }
+        if previous != target {
+            self.creating_database = None;
         }
         self.engine = target.engine;
         self.driver = target.driver;
@@ -473,14 +488,7 @@ impl ConnectionForm {
             Some(ConnectionConfig::Snowflake(account)) => Some(account),
             _ => None,
         };
-        let file = match config {
-            Some(
-                ConnectionConfig::Sqlite { path, .. }
-                | ConnectionConfig::Turso { path, .. }
-                | ConnectionConfig::DuckDb { path, .. },
-            ) => Some(path.as_str()),
-            _ => None,
-        };
+        let file = config.and_then(ConnectionConfig::file);
         let remote = match config {
             Some(ConnectionConfig::SshFile { host, path, .. }) => {
                 Some((host.as_str(), path.as_str()))
@@ -529,7 +537,7 @@ impl ConnectionForm {
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
-        let command = server.and_then(|server| server.password_command.as_ref());
+        let command = config.and_then(ConnectionConfig::password_command);
         let auto_host = config
             .is_none()
             .then(|| prefilled_host(Target::built_in(engine), false, false));
@@ -768,7 +776,11 @@ impl ConnectionForm {
         let time_zone = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("UTC")
-                .default_value(value(server.and_then(|server| server.time_zone.as_deref())))
+                .default_value(value(
+                    server
+                        .and_then(|server| server.time_zone.as_deref())
+                        .or_else(|| external.and_then(|c| c.options.time_zone.as_deref())),
+                ))
         });
         let properties = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -942,6 +954,7 @@ impl ConnectionForm {
             name,
             color: None,
             mode: starting_mode(None),
+            creating_database: None,
             path,
             file_host,
             remote_path,
@@ -1009,6 +1022,7 @@ impl ConnectionForm {
             service,
             srv: mongo.is_some_and(|mongo| mongo.srv),
             login_database: mongo.and_then(|mongo| mongo.login_database.clone()),
+            only_database: false,
             aws_profile,
             aws_region,
             aws_profiles: None,
@@ -1022,6 +1036,7 @@ impl ConnectionForm {
             statement_timeout,
             keep_alive,
             idle_timeout,
+            auto_reconnect: false,
             depth: Depth::default(),
             startup_script,
             error: None,
@@ -1069,6 +1084,7 @@ impl ConnectionForm {
             form.saved_workspace = Some(crate::db::databricks_host(&config.host));
         }
         form.color = profile.color;
+        form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
         form.startup_script.update(cx, |input, cx| {
             input.set_value(profile.behaviour.startup_script.clone(), window, cx);
@@ -1223,6 +1239,7 @@ impl ConnectionForm {
         }
         let mut form = Self::new(Some(&config), window, cx);
         form.color = profile.color;
+        form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
         form.startup_script.update(cx, |input, cx| {
             input.set_value(profile.behaviour.startup_script.clone(), window, cx);
@@ -1259,10 +1276,30 @@ impl ConnectionForm {
         form
     }
 
+    /// Whether the form offers to list only the database it names. Only while
+    /// creating: a saved profile's list is Filter Databases' to change.
+    pub(crate) fn offers_only_database(&self) -> bool {
+        self.editing.is_none() && self.target().levels() != Levels::Flat
+    }
+
+    /// The one database the new profile lists, spelled as the server lists it.
+    /// Asked of `config` rather than the field, which can hold text left from
+    /// an engine that had one. None for a name no entry can list
+    /// alone.
+    pub(crate) fn only_database(&self, config: &ConnectionConfig) -> Option<String> {
+        let named = config.database().is_some_and(|name| !name.is_empty())
+            && config.target().levels() != Levels::Flat;
+        (self.only_database && named)
+            .then(|| config.database_name())
+            .flatten()
+            .filter(|name| lists_only_itself(name))
+    }
+
     /// What the profile does with its connection, as the form has it. Applied
     /// by `Workspace::set_behaviour` after the profile is saved.
     pub(crate) fn behaviour(&self, cx: &App) -> Result<Behaviour, String> {
         Ok(Behaviour {
+            auto_reconnect: self.target().can_auto_reconnect() && self.auto_reconnect,
             depth: self.depth,
             startup_script: match self.target().takes_startup_script() {
                 true => self.startup_script.read(cx).value().to_string(),
@@ -1271,10 +1308,7 @@ impl ConnectionForm {
             keep_alive: typed_keep_alive(self.target(), &self.keep_alive.read(cx).value())?,
             // Not read for a DuckDB in memory, whose tables close with it:
             // text left in the row from a file is neither kept nor refused.
-            idle_timeout: match self.driver == Driver::BuiltIn
-                && self.engine == Engine::DuckDb
-                && crate::db::duckdb_in_memory(&self.path.read(cx).value())
-            {
+            idle_timeout: match self.temporary_database(cx) {
                 true => None,
                 false => typed_idle_timeout(&self.idle_timeout.read(cx).value())?,
             },
@@ -1311,13 +1345,7 @@ impl ConnectionForm {
             },
             // No file is a database in memory, which is what a profile for
             // reading CSV and Parquet files wants.
-            Engine::DuckDb => ConnectionConfig::duckdb(
-                match read(&self.path) {
-                    path if path.is_empty() => crate::db::DUCKDB_IN_MEMORY.to_string(),
-                    path => path,
-                },
-                statement_timeout,
-            ),
+            Engine::DuckDb => ConnectionConfig::duckdb(read(&self.path), statement_timeout),
             // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
                 server: self.server_requiring(&[], cx)?,
@@ -1409,12 +1437,22 @@ impl ConnectionForm {
 
     fn external(&self, plugin: &'static Plugin, cx: &App) -> Result<ExternalConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let (password, password_command) = login(
+            self.password.read(cx).unmask_value().to_string(),
+            self.typed_password_command(cx),
+            self.password_expires.read(cx).value().trim(),
+        )?;
         checked_external(ExternalConfig {
+            options: crate::db::OdbcOptions {
+                password_command,
+                time_zone: typed_time_zone(self.target(), &read(&self.time_zone))?,
+                ..Default::default()
+            },
             plugin,
             speaks: self.engine,
             connection: read(&self.connection),
             user: read(&self.user),
-            password: self.password.read(cx).unmask_value().to_string(),
+            password,
             statement_timeout: self.statement_timeout(cx)?,
             ssm: self.ssm_tunnel(cx)?,
             proxy: self.proxy_tunnel(cx)?,
@@ -2058,9 +2096,24 @@ pub(crate) fn keep_schema(config: &mut ConnectionConfig, current: &ConnectionCon
             ..
         },
     ) = (&mut *config, current)
-        && path == was
     {
+        // Two different files can both have no explicitly picked catalog.
+        // Their schemas still belong to different databases.
+        if path != was {
+            return;
+        }
         *database = picked.clone();
+    }
+    if let (ConnectionConfig::External(next), ConnectionConfig::External(previous)) =
+        (&mut *config, current)
+    {
+        if next.connection != previous.connection
+            || next.speaks != previous.speaks
+            || next.plugin != previous.plugin
+        {
+            return;
+        }
+        next.options.database = previous.options.database.clone();
     }
     if let Some(schema) = current.schema()
         && config.engine() == current.engine()
@@ -2101,6 +2154,9 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
     Placeholders {
         name: match (target.fields(), plugin) {
             (Fields::ConnectionString, Some(plugin)) => external_name(plugin, engine),
+            (Fields::File, _) if target.is_temporary_database("") => {
+                "DuckDB or the file name".into()
+            }
             (Fields::File, _) => "Named after the file".into(),
             _ => hints.name.into(),
         },
@@ -2789,10 +2845,7 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(crate::store::tests::odbc_plugin()),
         };
-        assert!(
-            !plugin.takes_startup_script(),
-            "a plugin owns its process, whatever dialect it speaks"
-        );
+        assert!(plugin.takes_startup_script());
     }
 
     #[test]
@@ -2983,6 +3036,8 @@ mod tests {
 
         let duckdb = |path: &str| ConnectionConfig::duckdb(path.into(), 0);
         let mut picked = duckdb("/data/dev.duckdb");
+        assert_eq!(kept(&picked, duckdb("/data/dev.duckdb")), sales);
+        assert_eq!(kept(&picked, duckdb("/data/prod.duckdb")), None);
         picked.set_database("other".into());
         picked.set_schema(Some("sales".into()));
         let saved = |mut saved: ConnectionConfig| {
@@ -3283,7 +3338,7 @@ mod tests {
         );
         assert_eq!(
             placeholders(Target::built_in(Engine::DuckDb)).path,
-            "Blank for a database in memory"
+            "Leave blank for a temporary database"
         );
         assert_eq!(placeholders(Target::built_in(Engine::Snowflake)).port, "");
     }
@@ -3320,7 +3375,10 @@ mod tests {
             engine: Engine::Postgres,
             driver: Driver::Plugin(odbc()),
         };
-        assert_eq!(typed_command(plugin, "printf %s token"), None);
+        assert_eq!(
+            typed_command(plugin, "printf %s token").as_deref(),
+            Some("printf %s token")
+        );
         assert_eq!(
             typed_command(Target::built_in(Engine::Postgres), "  "),
             None
@@ -3589,6 +3647,7 @@ mod tests {
         }));
         let external = |password: &str| {
             ConnectionConfig::External(crate::db::ExternalConfig {
+                options: Default::default(),
                 plugin,
                 speaks: crate::db::Engine::Generic,
                 connection: "DRIVER=Db2;HOSTNAME=h;PORT=50000".into(),
@@ -3620,6 +3679,7 @@ mod tests {
 
     fn odbc_config(connection: &str, ssh: Option<SshTunnel>) -> ExternalConfig {
         ExternalConfig {
+            options: Default::default(),
             plugin: odbc(),
             speaks: Engine::Generic,
             connection: connection.into(),

@@ -244,6 +244,14 @@ impl Workspace {
         let current = self.current_group().map(str::to_string);
         if self.connections.group.as_ref() != Some(&current) {
             folds.remove(&model::group_row(current.as_deref()));
+            for project in &self.projects {
+                if current
+                    .as_deref()
+                    .is_some_and(|front| projects::within(front, &project.name))
+                {
+                    folds.remove(&model::project_row(&project.name));
+                }
+            }
         }
         let selected = state.selected_item().map(|item| item.id.clone());
 
@@ -1411,21 +1419,22 @@ impl Workspace {
             let inner = model::unscoped(id).map(|scoped| scoped.inner.to_string());
             match node.kind {
                 NodeKind::Connection | NodeKind::Database => {
-                    let Some((target, filterable)) = state
-                        .profiles
-                        .iter()
-                        .find(|found| found.id == node.profile)
-                        .map(|found| (found.config.target(), found.offers_filter()))
+                    let Some(profile) =
+                        state.profiles.iter().find(|found| found.id == node.profile)
                     else {
                         return menu;
                     };
+                    let target = profile.config.target();
+                    let filterable = profile.offers_filter();
                     let mut actions = node_actions(node.kind, &node.name, target);
                     actions.retain(|action| match action {
                         NodeAction::FilterDatabases => filterable,
+                        NodeAction::ServerReport(_) => profile.connection().is_some(),
                         NodeAction::FilterTables => state.table_scope_of(&node).is_some(),
                         _ => true,
                     });
-                    node_items(menu, &node, actions, &menu_workspace)
+                    let menu = node_items(menu, &node, actions, &menu_workspace);
+                    super::database_tools::tools_menu(menu, &node, &menu_workspace, window, cx)
                 }
                 // A row of one connection's own rows: the menu simple mode
                 // draws for it.

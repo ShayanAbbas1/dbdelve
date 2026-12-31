@@ -40,12 +40,24 @@ use crate::{
 };
 
 mod boolean;
+mod nested_projects;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
 fn launch(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     launch_with(cx, Vec::new())
 }
+
+#[derive(Clone, Default)]
+pub(super) struct InstalledAgents {
+    pub(super) acp: [bool; super::acp::Adapter::ALL.len()],
+    pub(super) codex: Option<super::acp::discovery::Login>,
+    pub(super) claude: Option<super::acp::discovery::Login>,
+}
+impl gpui::Global for InstalledAgents {}
+
+pub(super) struct BrowserLogin(pub(super) Option<tokio::sync::oneshot::Sender<bool>>);
+impl gpui::Global for BrowserLogin {}
 
 /// `launch` with these plugins discovered.
 fn launch_with<'a>(
@@ -63,6 +75,10 @@ fn launch_with<'a>(
             .expect("bundled fonts must be loadable");
         gpui_component::init(cx);
         cx.set_global(Fonts::default());
+        cx.set_global(InstalledAgents {
+            acp: [true; super::acp::Adapter::ALL.len()],
+            ..Default::default()
+        });
         theme::user::reload();
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
@@ -212,9 +228,20 @@ fn sqlite_profile(id: &str, name: &str, extra: &str) -> String {
 /// Opens `main.<table>` of the profile in front as a relation tab, brings it
 /// forward and settles; the tab's id.
 fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, table: &str) -> u64 {
-    let id = workspace.update_in(cx, |workspace, window, cx| {
+    let id = begin_table_preview(workspace, cx, "main", table);
+    settle(cx);
+    id
+}
+
+fn begin_table_preview(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    schema: &str,
+    table: &str,
+) -> u64 {
+    workspace.update_in(cx, |workspace, window, cx| {
         let opened = crate::session::OpenedObject::Relation {
-            schema: "main".into(),
+            schema: schema.into(),
             name: table.into(),
             kind: Default::default(),
             filter: String::new(),
@@ -225,9 +252,7 @@ fn open_own_table(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, tab
             .expect("the relation opens");
         workspace.activate_tab(Tab::Object(id), window, cx);
         id
-    });
-    settle(cx);
-    id
+    })
 }
 
 /// The grid of relation tab `id` of the profile in front.
@@ -1919,6 +1944,118 @@ fn split_screen_keeps_both_buffers_and_runs_only_the_focused_one(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn split_screen_scrolls_inactive_results_without_moving_focus(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input(
+            "with recursive s(i) as (select 1 union all select i + 1 from s where i < 60) \
+             select i from s",
+        );
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        let scroll = query_tab(&workspace, cx, |tab, _, cx| {
+            tab.results.read(cx).vertical_scroll_handle.clone()
+        });
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let active = workspace.read_with(cx, |w, _| w.active_pane);
+        let position = cx.debug_bounds("row-number-3").unwrap().center();
+        assert!(
+            cx.debug_bounds("split-preview")
+                .unwrap()
+                .contains(&position)
+        );
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        for delta in [
+            gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+        ] {
+            let before = scroll.offset().y;
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta,
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+            assert!(
+                scroll.offset().y < before,
+                "inactive results did not scroll"
+            );
+            assert_eq!(workspace.read_with(cx, |w, _| w.active_pane), active);
+            assert!(editor_has_keyboard(&workspace, cx));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn split_screen_keeps_each_shared_table_view_scrolled_on_focus(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px};
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table numbers as with recursive s(i) as \
+             (select 1 union all select i + 1 from s where i < 100) \
+             select i,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 from s",
+        );
+        let id = open_own_table(&workspace, cx, "numbers");
+        let grid = relation_grid(&workspace, cx, id);
+        let offset = |cx: &mut VisualTestContext| {
+            grid.read_with(cx, |table, _| {
+                point(
+                    table.horizontal_scroll_handle.offset().x,
+                    table.vertical_scroll_handle.offset().y,
+                )
+            })
+        };
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        let start = offset(cx);
+        let position = cx.debug_bounds("split-preview").unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        for modifiers in [Modifiers::default(), Modifiers::secondary_key()] {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                modifiers,
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        let scrolled = offset(cx);
+        assert!(scrolled.y < start.y && scrolled.x < start.x, "{scrolled:?}");
+        cx.simulate_keystrokes("secondary-k shift-right");
+        settle(cx);
+        assert_eq!(offset(cx), start);
+        // While the right tab is hidden, only the scrolled left view is visible.
+        new_query_tab(&workspace, cx);
+        assert_eq!(offset(cx), scrolled);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(offset(cx), start);
+        click_selector(cx, "split-preview");
+        assert_eq!(offset(cx), scrolled);
+        // Hiding the left pane keeps the right pane's original position.
+        cx.dispatch_action(crate::actions::HidePane);
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_none());
+        assert_eq!(offset(cx), start);
+        cx.simulate_keystrokes("secondary-k right");
+        settle(cx);
+        assert!(cx.debug_bounds("split-preview").is_some());
+        assert_eq!(offset(cx), start);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn split_screen_run_buttons_target_their_own_buffer_on_the_first_click(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -2572,9 +2709,14 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
             Some(connection_row("b"))
         );
         assert!(buffer(&workspace, cx).is_empty());
+        click_selector(cx, "dashboard");
+        assert!(cx.debug_bounds("dashboard-close").is_some());
         cx.dispatch_action(crate::actions::Disconnect);
         settle(cx);
         assert_eq!(front_profile(&workspace, cx), "a");
+        workspace.read_with(cx, |w, _| {
+            assert!(w.dashboard.is_none() && w.board().is_none());
+        });
         assert_eq!(
             selected_connections_row(&workspace, cx),
             Some(connection_row("a"))
@@ -3441,6 +3583,7 @@ fn enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard(cx: &mut TestA
                         (true, grid.focus_handle(cx).is_focused(window))
                     }
                     ObjectBody::Routine(_)
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => {
                         panic!("birds is a table")
@@ -4455,9 +4598,7 @@ fn a_routines_definition_copies_from_its_menu_and_from_its_tab(cx: &mut TestAppC
     });
 }
 
-/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
-/// connection `variable` names, and hands `check` its tab in front.
-fn on_the_seeds_routine_tab(
+fn on_the_seed(
     cx: &mut TestAppContext,
     engine: &str,
     variable: &str,
@@ -4498,6 +4639,20 @@ fn on_the_seeds_routine_tab(
             workspace.load_catalog("live", generation, cx);
         });
         settle(cx);
+        check(&workspace, cx);
+        quit(workspace, cx);
+    });
+}
+
+/// Opens the seed's `dbdelve_dev.account_label` from the catalog read over the
+/// connection `variable` names, and hands `check` its tab in front.
+fn on_the_seeds_routine_tab(
+    cx: &mut TestAppContext,
+    engine: &str,
+    variable: &str,
+    check: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext),
+) {
+    on_the_seed(cx, engine, variable, |workspace, cx| {
         let target = workspace.read_with(cx, |workspace, _| {
             let CatalogState::Loaded(catalog, _) = &workspace.profile().unwrap().catalog else {
                 panic!("the catalog is read");
@@ -4521,8 +4676,53 @@ fn on_the_seeds_routine_tab(
             })
         });
         settle(cx);
-        check(&workspace, cx);
-        quit(workspace, cx);
+        check(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the repository development database configured through dbdelve_MARIADB_URL"]
+fn live_a_mariadb_preview_loads_rows_then_both_directions_of_keys(cx: &mut TestAppContext) {
+    on_the_seed(cx, "mariadb", "dbdelve_MARIADB_URL", |workspace, cx| {
+        let id = begin_table_preview(workspace, cx, "dbdelve_dev", "orders");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(workspace, cx, id);
+        let mut accounts = first_column(&grid, cx);
+        accounts.sort();
+        assert_eq!(accounts, ["1", "1", "2"]);
+        let parent = begin_table_preview(workspace, cx, "dbdelve_dev", "accounts");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            let loaded = |id| {
+                let tab = session.objects.iter().find(|tab| tab.id == id).unwrap();
+                let ObjectBody::Relation {
+                    structure: crate::StructureState::Loaded(structure),
+                    ..
+                } = &tab.body
+                else {
+                    panic!("the structure should follow the preview");
+                };
+                structure
+            };
+            assert!(
+                loaded(id)
+                    .foreign_keys
+                    .iter()
+                    .any(|key| key.referenced_table == "accounts" && key.column == "account_id")
+            );
+            assert!(
+                loaded(parent)
+                    .referenced_by
+                    .iter()
+                    .any(|key| key.table == "orders" && key.column == "account_id")
+            );
+        });
     });
 }
 
@@ -5405,6 +5605,56 @@ fn the_editor_offers_an_enum_columns_values_and_tab_writes_one(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn enum_completion_leaves_existing_values_and_dollar_quoted_text_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
+        new_query_here(&workspace, cx, None, None);
+        let editor = query_tab(&workspace, cx, |tab, _, _| tab.editor.clone());
+        cx.simulate_input("UPDATE tickets SET status");
+        settle(cx);
+        cx.simulate_input(" = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        cx.simulate_input("DEFAULT");
+        settle(cx);
+        // Move past DEFAULT and its preceding space, then type before both.
+        cx.simulate_keystrokes("escape left left left left left left left left");
+        cx.simulate_input(" ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        assert_eq!(
+            buffer(&workspace, cx),
+            "UPDATE tickets SET status =  DEFAULT"
+        );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("SELECT * FROM tickets WHERE $$old status = ");
+        settle(cx);
+        assert!(open_menu(&editor, cx).is_empty());
+        cx.simulate_input("here$$ IS NOT NULL AND status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+
+        // A later join still leaves room for the earlier one's condition.
+        cx.simulate_keystrokes("escape secondary-a");
+        cx.simulate_input(" ANTI JOIN other b ON true");
+        settle(cx);
+        cx.simulate_keystrokes("escape secondary-a left");
+        cx.simulate_input("SELECT * FROM tickets t JOIN other o ON t.status = ");
+        settle(cx);
+        assert_eq!(open_menu(&editor, cx)[..2], ["'draft'", "'it''s live'"]);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM tickets t JOIN other o ON t.status = 'draft' ANTI JOIN other b ON true"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn enter_behind_an_enum_lists_parenthesis_or_comma_breaks_the_line(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_duckdb_seeded(cx, "", "mode = \"full\"", ENUM_SEED, "");
@@ -5614,7 +5864,7 @@ fn a_raw_filter_offers_its_own_databases_enum_values(cx: &mut TestAppContext) {
             let Tab::Object(id) = workspace.profile().unwrap().session.active else {
                 panic!("the table's tab is in front");
             };
-            workspace.load_structure(id, "main".into(), "tickets".into(), cx);
+            workspace.load_structure(id, cx);
             let session = &workspace.profile().unwrap().session;
             session.completion_columns.forget("other");
         });
@@ -6676,6 +6926,206 @@ fn editing_a_filtered_profile_in_the_form_keeps_its_filter_and_a_duplicate_start
 }
 
 #[gpui::test]
+fn a_new_connection_can_be_saved_listing_only_its_own_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        // Nothing listens there: what is saved does not wait for a connect.
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(
+                !form.only_database,
+                "drawn, but a blank database names nothing to list"
+            );
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+
+        let index = workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let index = workspace.profiles.len() - 1;
+            assert_eq!(workspace.profiles[index].include.databases, ["app"]);
+            index
+        });
+        let saved = std::fs::read_to_string(
+            store::dbdelve_directory()
+                .expect("the test home has a data directory")
+                .join("profiles.toml"),
+        )
+        .expect("profiles.toml was written");
+        assert!(saved.contains("include_databases = [\"app\"]"), "{saved}");
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.edit_profile(index, window, cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("only-database").is_none(),
+            "Filter Databases is where a saved profile's list changes"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_reads_as_a_pattern_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.host, "127.0.0.1");
+        set_form_value(&workspace, cx, |form| &form.port, "1");
+        for name in ["app?", "app*"] {
+            set_form_value(&workspace, cx, |form| &form.database, name);
+            click_selector(cx, "only-database");
+            workspace.read_with(cx, |workspace, _| {
+                let form = workspace.form.as_ref().expect("the form is open");
+                assert!(!form.only_database, "{name} would list others too");
+            });
+        }
+        // Switched on for a plain name, which is then changed.
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.as_ref().expect("open").only_database);
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app*");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_connection(&SubmitConnection, window, cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            let profile = workspace.profiles.last().expect("the profile was saved");
+            assert!(profile.include.databases.is_empty());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_database_whose_name_has_edge_spaces_cannot_be_listed_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(1600.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.set_target(crate::db::Target::built_in(Engine::Snowflake));
+        });
+        settle(cx);
+        // Only a quoted name keeps its spaces: the form trims the field.
+        set_form_value(&workspace, cx, |form| &form.database, "\" app \"");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            assert!(!form.only_database, "a saved entry is read back trimmed");
+        });
+        set_form_value(&workspace, cx, |form| &form.database, "app");
+        click_selector(cx, "only-database");
+        workspace.read_with(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form is open");
+            let listed = |database: &str| {
+                form.only_database(&crate::db::ConnectionConfig::Snowflake(
+                    crate::db::SnowflakeConfig {
+                        database: database.into(),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert_eq!(listed("app").as_deref(), Some("APP"));
+            assert_eq!(listed("\" app \""), None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_filter_on_only_the_own_database_follows_it_to_another(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let profile = |id: &str, include: &str| {
+            format!(
+                "[[profiles]]\nid = \"{id}\"\nname = \"{id}\"\nhost = \"127.0.0.1\"\n\
+                 port = 1\ndatabase = \"old\"\nuser = \"\"\nengine = \"postgres\"\n\
+                 include_databases = {include}\n"
+            )
+        };
+        let profiles = [
+            profile("only", "[\"old\"]"),
+            profile("more", "[\"old\", \"app*\"]"),
+            profile("none", "[]"),
+            profile("spelled", "[\"OLD\"]"),
+            profile("glob", "[\"app?\"]").replace("\"old\"", "\"app?\""),
+        ]
+        .concat();
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
+        cx.executor().allow_parking();
+        let mut move_to = |id: &str, database: &str| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let index = workspace
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == id)
+                    .expect("the profile is listed");
+                workspace.edit_profile(index, window, cx);
+                let form = workspace.form.as_mut().expect("the edit form is open");
+                form.database.update(cx, |input, cx| {
+                    input.set_value(database.to_string(), window, cx)
+                });
+                workspace.submit_connection(&SubmitConnection, window, cx);
+                assert!(workspace.form.is_none(), "the form saved");
+                workspace.profiles[index].include.databases.clone()
+            })
+        };
+        assert_eq!(move_to("only", "new"), ["new"]);
+        assert_eq!(move_to("more", "new"), ["old", "app*"]);
+        assert!(move_to("none", "new").is_empty());
+        assert_eq!(
+            move_to("spelled", "new"),
+            ["new"],
+            "the filter ignores case, so its entry is still the own database"
+        );
+        assert_eq!(
+            move_to("only", "app*"),
+            ["new"],
+            "a name the filter would read as a pattern is not written into it"
+        );
+        assert_eq!(
+            move_to("glob", "new"),
+            ["app?"],
+            "a pattern is not the own database's name, even spelled alike"
+        );
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn escape_closes_the_filter_picker_without_saving_and_hands_the_keyboard_back(
     cx: &mut TestAppContext,
 ) {
@@ -7253,7 +7703,7 @@ fn filter_tables_on_a_schema_menu_saves_a_ticked_list_and_rereads_without_reconn
         assert!(cx.debug_bounds("filter-picker-list-tables").is_some());
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(
                 picker.databases.listing,
                 Listing::Loaded(vec![
@@ -7462,7 +7912,7 @@ fn filter_tables_in_the_palette_opens_the_picker_and_carries_the_count(cx: &mut 
         assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
         workspace.read_with(cx, |workspace, _| {
             let picker = workspace.filter_picker.as_ref().expect("the picker is up");
-            assert_eq!(picker.heading(), "Filter Tables");
+            assert_eq!(picker.heading(), "Filter tables");
             assert_eq!(picker.databases.ticked, ["orders", "users"]);
             assert!(matches!(
                 &picker.databases.listing,
@@ -7706,7 +8156,7 @@ fn a_connection_that_is_not_open_offers_no_filter_until_it_connects(cx: &mut Tes
             let has = |wanted: &str| labels.iter().any(|label| label == wanted);
             (
                 has("Refresh"),
-                has("Filter Databases"),
+                has("Filter Databases…"),
                 has("Filter databases…"),
             )
         };
@@ -14357,8 +14807,8 @@ fn a_right_click_on_a_users_row_offers_the_detail_panels_actions_for_that_row(
             }
             press(cx, "enter");
         };
-        // bo: Edit…, Show Grants, Reset Password…, Copy DROP ROLE,
-        // Deactivate…. The right click picks the row first, as a left one
+        // bo: Edit…, Show Grants, Change Password…, Copy DROP ROLE,
+        // Block Login…. The right click picks the row first, as a left one
         // does.
         menu_item(cx, "users-row-bo", 0);
         assert_eq!(*events.borrow(), ["select bo", "edit bo"]);
@@ -14461,6 +14911,30 @@ fn as_mysql(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String
         workspace.rebuild_connections(cx);
         id
     })
+}
+
+#[gpui::test]
+fn a_mysql_preview_gets_the_session_before_the_catalog_scan(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        as_mysql(&workspace, cx);
+        let id = begin_table_preview(&workspace, cx, "main", "birds");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            assert!(!session.structure_requests.contains_key(&id));
+        });
+        settle(cx);
+        let grid = relation_grid(&workspace, cx, id);
+        assert_eq!(first_column(&grid, cx), ["1", "2", "3", "4", "5"]);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.structure_requests.remove(&id).is_some());
+            // Forgetting the catalog on refresh must not defer an update to old keys.
+            assert!(!profile.structure_after_preview(id));
+        });
+        quit(workspace, cx);
+    });
 }
 
 #[gpui::test]
@@ -14678,7 +15152,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
             };
             let refused = workspace.review_role_change(
                 &id,
-                "Deactivate login",
+                "Block login",
                 crate::db::roles::set_login("ana", false),
                 window,
                 cx,
@@ -15369,6 +15843,42 @@ fn launch_on_duckdb_holding<'a>(
     });
     cx.run_until_parked();
     (workspace, cx)
+}
+
+#[gpui::test]
+fn server_status_and_variables_open_reviewable_tabs_and_run_on_request(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(cx, "CREATE TABLE entries(id INTEGER)");
+        cx.simulate_input("select 42");
+        let first = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        for (count, (name, sql)) in [
+            ("Server Status", "duckdb_memory()"),
+            ("Server Variables", "duckdb_settings()"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cx.simulate_keystrokes("secondary-shift-p");
+            settle(cx);
+            cx.simulate_input(name);
+            settle(cx);
+            press(cx, "enter");
+            assert!(buffer(&workspace, cx).contains(sql), "{name}");
+            assert!(editor_has_keyboard(&workspace, cx));
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.profile().unwrap().session.history.len(), count);
+            });
+            cx.dispatch_action(crate::actions::RunQuery);
+            settle(cx);
+            assert!(answer(&workspace, cx).is_some(), "{name}");
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(first), window, cx)
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
 }
 
 /// A session moved on behind the modeless save panel still gets its rows, under
@@ -16253,8 +16763,16 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         };
         let restored = cx.update(|_, cx| external(workspace.read(cx)));
+        let mut unpicked = restored[2].clone();
+        assert_eq!(unpicked.database(), Some(""));
+        unpicked.set_database("other".into());
+        assert_eq!(unpicked.database(), Some("other"));
+        let pg = restored[2].target();
+        assert!(pg.picks_schema() && pg.switches_database() && pg.copies_ddl());
+        assert!(pg.takes_startup_script() && pg.keeps_alive() && pg.takes_password_command());
         let expected = |connection: &str, speaks, user: &str, timeout, ssh| {
             ConnectionConfig::External(ExternalConfig {
+                options: Default::default(),
                 plugin: odbc,
                 speaks,
                 connection: connection.into(),
@@ -16290,10 +16808,28 @@ fn an_odbc_profile_saves_and_restores_as_it_was(cx: &mut TestAppContext) {
             ]
         );
 
+        let options = crate::db::OdbcOptions {
+            database: Some("warehouse".into()),
+            schema: Some("reporting".into()),
+            time_zone: Some("Europe/Paris".into()),
+            password_command: Some(crate::db::PasswordCommand {
+                command: "printf token".into(),
+                expires: 30,
+            }),
+        };
+        let mut restored = restored;
+        let ConnectionConfig::External(pg) = &mut restored[2] else {
+            unreachable!()
+        };
+        pg.options = options.clone();
         workspace.update(cx, |workspace, cx| {
             for profile in &mut workspace.profiles {
                 if let ConnectionConfig::External(config) = &mut profile.config {
-                    config.password = "hunter2".into();
+                    if config.speaks == Engine::Postgres {
+                        config.options = options.clone();
+                    } else {
+                        config.password = "hunter2".into();
+                    }
                 }
             }
             workspace.remember_profiles(cx);
@@ -16792,6 +17328,12 @@ engine = "redis"
             workspace.read_with(cx, |workspace, _| workspace.profiles.len()),
             1
         );
+        // Nothing opens on a save, so it needs no driver.
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profiles.len(), 2);
+            assert!(matches!(workspace.profiles[1].state, ProfileState::Idle));
+        });
         quit(workspace, cx);
     });
 }
@@ -17082,6 +17624,163 @@ fn form_error(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Opti
         let form = workspace.read(cx).form.as_ref().unwrap();
         form.config(cx).err()
     })
+}
+
+#[gpui::test]
+fn creating_a_duckdb_file_in_the_form_keeps_the_name_and_persists_tables(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        settle(cx);
+        set_form_value(&workspace, cx, |form| &form.name, "Personal sales");
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("quarter one");
+        let file = chosen.with_extension("duckdb");
+        click_selector(cx, "create-database-file");
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        click_selector(cx, "create-database-file");
+        // Neither the keyboard shortcut nor Test may open a temporary
+        // connection while the new file is being chosen.
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.form.is_some()));
+        cx.simulate_new_path_selection(|_| Some(chosen));
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.path),
+            file.to_str().unwrap()
+        );
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.name),
+            "Personal sales"
+        );
+        update_form(&workspace, cx, |form| form.mode = crate::sql::Mode::Full);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        run_in_front(&workspace, cx, "CREATE TABLE saved AS SELECT 42 AS id");
+        run_command(&workspace, cx, Command::Reconnect);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT id FROM saved");
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("42"));
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        run_command(&workspace, cx, Command::EditConnection(active));
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.path),
+            file.to_str().unwrap()
+        );
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duckdb_creation_is_scoped_to_the_original_form_and_target(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        settle(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unwanted.duckdb");
+        click_selector(cx, "create-database-file");
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::Sqlite))
+        });
+        assert!(cx.debug_bounds("create-database-file").is_none());
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(!file.exists());
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::built_in(Engine::DuckDb))
+        });
+        click_selector(cx, "create-database-file");
+        workspace.update_in(cx, |w, window, cx| {
+            w.close_form(cx);
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(!file.exists());
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn temporary_duckdb_keeps_its_sql_catalog_and_loses_tables_on_reconnect(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.executor().allow_parking();
+        workspace.update_in(cx, |w, window, cx| {
+            w.new_connection_on(crate::db::Target::built_in(Engine::DuckDb), window, cx);
+        });
+        update_form(&workspace, cx, |form| form.mode = crate::sql::Mode::Full);
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.name, "DuckDB");
+            assert_eq!(p.active_database().as_deref(), Some("memory"));
+            assert!(p.config.is_temporary_catalog("memory"));
+            assert!(!p.config.is_temporary_catalog("attached"));
+        });
+        click_selector(cx, "database-switcher");
+        assert!(workspace.read_with(cx, |w, _| w.crumb_picker.is_some()));
+        press(cx, "escape");
+        run_in_front(
+            &workspace,
+            cx,
+            "CREATE TABLE memory.main.scratch AS SELECT 1 AS id",
+        );
+        // CI's PG* environment can put another profile ahead of DuckDB.
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        run_command(&workspace, cx, Command::EditConnection(active));
+        settle(cx);
+        assert!(form_value(&workspace, cx, |form| &form.path).is_empty());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_none());
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        set_form_value(&workspace, cx, |form| &form.name, "Renamed");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        set_form_value(&workspace, cx, |form| &form.statement_timeout, "20");
+        assert!(cx.debug_bounds("discard-temporary-database").is_some());
+        set_form_value(&workspace, cx, |form| &form.statement_timeout, "");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("empty.duckdb");
+        click_selector(cx, "create-database-file");
+        cx.simulate_new_path_selection(|_| Some(file.clone()));
+        settle(cx);
+        assert!(file.exists());
+        assert!(cx.debug_bounds("discard-temporary-database").is_some());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_some());
+        set_form_value(&workspace, cx, |form| &form.idle_timeout, "15");
+        set_form_value(&workspace, cx, |form| &form.path, ":memory:");
+        assert!(cx.debug_bounds("discard-temporary-database").is_none());
+        assert!(cx.debug_bounds("connection-idle-timeout").is_none());
+        set_form_value(&workspace, cx, |form| &form.path, file.to_str().unwrap());
+        assert_eq!(form_value(&workspace, cx, |form| &form.idle_timeout), "15");
+        click_selector(cx, "cancel-connection");
+        run_in_front(&workspace, cx, "SELECT id FROM scratch");
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("1"));
+        run_command(&workspace, cx, Command::Reconnect);
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'scratch'",
+        );
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("0"));
+        quit(workspace, cx);
+    });
 }
 
 #[gpui::test]
@@ -18001,9 +18700,34 @@ fn a_service_launch_does_not_reuse_a_profiles_explicit_port(cx: &mut TestAppCont
 }
 
 #[cfg(debug_assertions)]
+fn copy_last_cell_via_horizontal_track(grid: &Grid, cx: &mut VisualTestContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+
+    let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
+    assert_eq!(scroll.offset().x, gpui::px(0.));
+
+    // No keystroke or wheel event to wake the scrollbar first.
+    let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
+    assert!(scroll.content_size().width > track.size.width);
+    let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_click(at, gpui::Modifiers::default());
+    settle(cx);
+    assert!(scroll.offset().x < gpui::px(0.));
+
+    let x = cx.debug_bounds("column-header-23").unwrap().center().x;
+    let y = cx.debug_bounds("row-number-0").unwrap().center().y;
+    cx.simulate_click(gpui::point(x, y), gpui::Modifiers::default());
+    settle(cx);
+    cx.simulate_keystrokes("secondary-c");
+    assert_eq!(clipboard_text(cx), "24");
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut TestAppContext) {
-    use gpui_component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+    use gpui_component::scroll::ScrollbarMode;
 
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -18015,18 +18739,26 @@ fn hovering_the_idle_horizontal_track_lets_a_mouse_reach_more_columns(cx: &mut T
         cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
         let id = open_own_table(&workspace, cx, "wide");
         let grid = relation_grid(&workspace, cx, id);
-        let scroll = grid.read_with(cx, |grid, _| grid.horizontal_scroll_handle.clone());
-        assert_eq!(scroll.offset().x, gpui::px(0.));
+        copy_last_cell_via_horizontal_track(&grid, cx);
+        quit(workspace, cx);
+    });
+}
 
-        // No keystroke or wheel event to wake the scrollbar first.
-        let track = cx.debug_bounds("table-scrollbar-horizontal").unwrap();
-        assert!(scroll.content_size().width > track.size.width);
-        let at = gpui::point(track.right() - gpui::px(5.), track.center().y);
-        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_horizontal_track_reaches_the_last_query_column_after_resize(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarMode;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| gpui_component::Theme::set_scrollbar_mode(ScrollbarMode::Scrolling, cx));
+        cx.simulate_input("select 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24");
+        cx.simulate_keystrokes("secondary-enter");
         settle(cx);
-        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
         settle(cx);
-        assert!(scroll.offset().x < gpui::px(0.));
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        copy_last_cell_via_horizontal_track(&grid, cx);
         quit(workspace, cx);
     });
 }
@@ -18804,9 +19536,22 @@ fn a_grant_saved_for_another_target_is_not_taken_on(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_failed_save_keeps_the_hide_and_the_kill_switch_for_the_next(cx: &mut TestAppContext) {
+    retry_agent_choices(cx, false);
+}
+
+#[gpui::test]
+fn a_removal_also_retries_pending_agent_revocations(cx: &mut TestAppContext) {
+    retry_agent_choices(cx, true);
+}
+
+fn retry_agent_choices(cx: &mut TestAppContext, on_removal: bool) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_with_profiles(cx, &sqlite_profile("dev", "Dev", "agent_visible = true"));
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let mut profiles = sqlite_profile("dev", "Dev", "agent_visible = true");
+        if on_removal {
+            profiles.push_str(&sqlite_profile("test", "Test", ""));
+        }
+        let (workspace, cx) = launch_with_profiles(cx, &profiles);
         let path = store::dbdelve_directory().unwrap().join("profiles.toml");
         let mut list = store::peek_profiles(&[]).expect("profiles.toml reads back");
         list.settings
@@ -18830,7 +19575,18 @@ fn a_failed_save_keeps_the_hide_and_the_kill_switch_for_the_next(cx: &mut TestAp
         // two choices over it rather than taking its grant back on.
         std::fs::remove_dir(&path).expect("the directory is removable");
         store::save_profiles(&list).expect("the file is writable again");
-        workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        if on_removal {
+            workspace.update_in(cx, |w, window, cx| {
+                w.profiles[0].folds.insert("tables".into(), true);
+                w.remember_profiles_soon(cx);
+                w.remove_profile(1, window, cx);
+            });
+            let saved = store::peek_profiles(&[]).unwrap();
+            assert_eq!(saved.profiles.len(), 1);
+            assert_eq!(saved.profiles[0].folds.get("tables"), Some(&true));
+        } else {
+            workspace.update(cx, |workspace, cx| workspace.remember_profiles(cx));
+        }
         assert!(!agent_visible(&workspace, cx, "dev"));
         assert!(!saved_visible("dev"));
         let saved = store::peek_profiles(&[]).expect("profiles.toml reads back");
@@ -19010,6 +19766,16 @@ fn a_repeated_id_is_never_offered_to_agents(cx: &mut TestAppContext) {
                 workspace.agent_profile("Solo").map(|p| p.id.as_str()),
                 Ok("solo")
             );
+        });
+        workspace.update(cx, |w, _| {
+            w.unavailable = store::decode_profiles(
+                "[[profiles]]\nid = \"solo\"\nname = \"Future\"\nengine = \"future\"\n",
+                &[],
+            )
+            .unwrap()
+            .unavailable;
+            assert!(w.sole_profile("solo").is_none());
+            assert!(w.agent_choices().is_empty());
         });
         quit(workspace, cx);
     });
@@ -20528,7 +21294,7 @@ fn file_exports_from_the_menu_ask_for_the_selected_formats_file(cx: &mut TestApp
                 .expect("Export button is drawn");
             cx.simulate_click(bounds.center(), gpui::Modifiers::default());
             settle(cx);
-            // "Copy to clipboard", then "Export to file".
+            // "Copy to clipboard", then "Export to file…".
             cx.simulate_keystrokes("down down");
             press(cx, "enter");
             let path = directory.join(format!("{format:?}-{name}"));
@@ -21177,7 +21943,7 @@ fn ctrl_c_in_csv_ignores_the_csv_options(cx: &mut TestAppContext) {
             .expect("Export button is drawn");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         settle(cx);
-        // "Copy to clipboard", then "Export to file".
+        // "Copy to clipboard", then "Export to file…".
         cx.simulate_keystrokes("down down");
         press(cx, "enter");
         let chosen = path.clone();
@@ -22206,6 +22972,56 @@ fn save_the_filter_during_the_first_read(
 
 #[cfg(feature = "native-clickhouse")]
 #[gpui::test]
+fn a_depth_saved_during_a_failed_initial_catalog_read_is_applied_once(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    use crate::session::{Behaviour, Depth, Routines};
+
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::rows(
+                    &RELATION_COLUMNS,
+                    &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
+                ),
+            ],
+        );
+        let before = mock.hits("relation_kind");
+        workspace.update(cx, |workspace, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.catalog = CatalogState::Loading;
+            let generation = profile.generation;
+            workspace.load_catalog("clicks", generation, cx);
+            workspace.set_behaviour(
+                "clicks",
+                Behaviour {
+                    depth: Depth::Relations,
+                    ..Behaviour::default()
+                },
+                cx,
+            );
+            assert!(workspace.profile().unwrap().reread_after_load);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(
+                profile.catalog,
+                CatalogState::Loaded(_, Routines::Skipped)
+            ));
+            assert!(!profile.reread_after_load);
+        });
+        assert_eq!(mock.hits("relation_kind"), before + 2);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
 fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails(
     cx: &mut TestAppContext,
 ) {
@@ -22217,19 +23033,22 @@ fn a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_tha
             "relation_kind",
             [
                 Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit exceeded"),
+                Response::error(500, 241, "MEMORY_LIMIT_EXCEEDED", "Still over the limit"),
                 Response::rows(
                     &RELATION_COLUMNS,
                     &[&["dbdelve_dev", "orders", "table", "\\N", "\\N"]],
                 ),
             ],
         );
+        let before = mock.hits("relation_kind");
         save_the_filter_during_the_first_read(&workspace, cx, |_, _, _| {});
         settle(cx);
+        assert_eq!(mock.hits("relation_kind"), before + 2, "one queued refresh");
         workspace.read_with(cx, |workspace, _| {
             let profile = workspace.profile().expect("clicks is in front");
             assert!(
                 matches!(profile.catalog, CatalogState::Failed(_)),
-                "the first read failed"
+                "the initial read and the queued refresh both failed"
             );
             assert!(
                 !profile.reread_after_load,
@@ -26401,7 +27220,7 @@ fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut Test
         assert_eq!(answer.status, Status::RefusedByGate, "{}", answer.text);
         assert_eq!(
             answer.text,
-            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
+            "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private."
         );
         workspace.read_with(cx, |workspace, _| {
             assert!(workspace.agent.lanes.is_empty(), "nothing was opened");
@@ -26414,6 +27233,1457 @@ fn an_agent_read_on_an_in_memory_duckdb_profile_is_refused_by_name(cx: &mut Test
                 entry.verdict
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_disconnected_ssh_file_cannot_be_shared_with_chat(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update(cx, |workspace, cx| {
+            let profile = &mut workspace.profiles[0];
+            profile.config = ConnectionConfig::from_url("sqlite+ssh://host/srv/data.db").unwrap();
+            workspace.open_agent_visibility(0, cx);
+            assert!(workspace.agent_visibility_prompt.is_none());
+            workspace.profiles[0].agent_visible = true;
+            assert!(workspace.agent_choices().is_empty());
+            assert!(!workspace.profiles[0].stored(cx).agent_visible);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn launch_agent_files(
+    cx: &mut TestAppContext,
+    visible: bool,
+) -> (Entity<Workspace>, &mut VisualTestContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    let profiles = format!(
+        r#"[[profiles]]
+id = "files"
+name = "Files"
+host = ""
+database = ""
+user = ""
+engine = "duckdb"
+path = ":memory:"
+mode = "read-write"
+agent_visible = {visible}
+"#
+    ) + &sqlite_profile("other", "Other", "agent_visible = true");
+    let (workspace, cx) = launch_connections(cx, "", "ai_features = true", &profiles);
+    cx.executor().allow_parking();
+    resize_to(&workspace, cx, 1450., true);
+    run_command(&workspace, cx, Command::TurnOnAgentAccess);
+    (workspace, cx)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_remembered_tab_reads_a_file_rewritten_before_a_restart(cx: &mut TestAppContext) {
+    use crate::agent::Status;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let name = query_tab(&workspace, cx, |tab, _, _| {
+            tab.data_file().unwrap().relation.clone()
+        });
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let sql = format!("SELECT amount FROM {name}");
+        let answer = inject_sql(&workspace, cx, "Files", &sql);
+        let allowed = answer_of(cx, &answer);
+        assert_eq!(allowed.status, Status::Executed, "{}", allowed.text);
+        assert!(allowed.text.contains("42"));
+        std::fs::write(&path, "amount\n84\n").unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let answer = inject_sql(&workspace, cx, "Files", &sql);
+        let fresh = answer_of(cx, &answer);
+        assert_eq!(fresh.status, Status::Executed, "{}", fresh.text);
+        assert!(fresh.text.contains("84"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_disambiguate_duplicate_names_without_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let one = left.path().join("sales.csv");
+        let two = right.path().join("sales.csv");
+        std::fs::write(&one, "n\n1\n").unwrap();
+        std::fs::write(&two, "n\n2\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Compare {} with {}", one.display(), two.display()));
+        click_selector(cx, "send-chat");
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        settle(cx);
+        let draft = clipboard_text(cx);
+        assert!(
+            !draft.contains(left.path().to_str().unwrap())
+                && !draft.contains(right.path().to_str().unwrap()),
+            "{draft}"
+        );
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.agent_files().count(), 2);
+            for f in p.agent_files() {
+                assert!(draft.contains(&f.relation), "{draft}");
+            }
+        });
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-use-files").is_none());
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![one.clone()]));
+        settle(cx);
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 3);
+            assert_eq!(w.profile().unwrap().agent_files().count(), 1);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_unavailable_id_collision_leaves_access_off(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "ai_features = true\nwelcomed = true", "");
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 800., true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        assert!(platform_prompt(cx).unwrap().contains("MCP server"));
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        disk.unavailable = store::decode_profiles(
+            "[[profiles]]\nid = \"chat-files\"\nname = \"Future\"\nengine = \"future\"\n",
+            &[],
+        )
+        .unwrap()
+        .unavailable;
+        store::save_profiles(&disk).unwrap();
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.chat_tools_available());
+            assert!(w.profiles.is_empty());
+        });
+        let after = store::peek_profiles(&[]).unwrap();
+        assert_eq!(after.unavailable, disk.unavailable);
+        assert!(after.profiles.is_empty());
+        assert_ne!(after.settings.unwrap().agent_access, Some(true));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_missing_source_does_not_block_an_unrelated_grant(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.csv");
+        let second = dir.path().join("b.csv");
+        std::fs::write(&first, "n\n1\n").unwrap();
+        std::fs::write(&second, "n\n2\n").unwrap();
+        click_selector(cx, "agent-chat");
+        let attach = |cx: &mut VisualTestContext, file: &std::path::Path| {
+            click_selector(cx, "chat-attach-files");
+            cx.simulate_path_prompt_response(|_| Some(vec![file.to_owned()]));
+            settle(cx);
+            answer_platform_prompt(cx, "Share & remember");
+            settle(cx);
+        };
+        attach(cx, &first);
+        std::fs::remove_file(&first).unwrap();
+        attach(cx, &second);
+        let disk = store::peek_profiles(&[]).unwrap();
+        assert_eq!(disk.profiles.len(), 3);
+        // The missing file keeps its grant, for when its drive is back.
+        assert_eq!(disk.profiles[2].file_grants.len(), 2);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.profiles[2].checked_agent_refusal().is_none())
+        });
+        // Missing at a launch, it is found again when the window comes back.
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let absent = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.profiles[2].absent_files().count())
+        };
+        assert_eq!(absent(cx), 1);
+        std::fs::write(&first, "n\n1234\n").unwrap();
+        workspace.update(cx, |w, cx| w.look_for_missing_shared_files(cx));
+        drive_until(cx, |cx| absent(cx) == 0);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_resume_from_welcome_after_quit(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "ai_features = true\nwelcomed = true", "");
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        for width in [800., 560., 1450.] {
+            resize_to(&workspace, cx, width, true);
+            let panel = cx.debug_bounds("agent-panel").unwrap();
+            let attach = cx.debug_bounds("chat-attach-files").unwrap();
+            assert_eq!(panel.intersect(&attach), attach);
+            if width < 1000. {
+                assert!(panel.size.width >= gpui::px(width - 4.));
+            }
+        }
+        resize_to(&workspace, cx, 560., true);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!(
+            "/file {}",
+            dir.path().join("missing.csv").display()
+        ));
+        click_selector(cx, "send-chat");
+        settle(cx);
+        assert!(cx.debug_bounds("welcome-chat-notice").is_some());
+        assert!(platform_prompt(cx).is_none());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a backspace");
+        resize_to(&workspace, cx, 1450., true);
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("MCP server"), "{prompt}");
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        click_selector(cx, "chat-keep-history");
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        click_selector(cx, "chat-history-back");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("How much?");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("file_sales_"), "{prompt}");
+        peer.try_send(Event::Text("Sales were 42".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.settings.ai_features && w.chat_tools_available());
+            assert_eq!(w.profiles.len(), 1);
+            assert_eq!(w.profiles[0].agent_files().count(), 1);
+        });
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-open-0");
+        click_selector(cx, "chat-use-files");
+        assert!(cx.debug_bounds("chat-keep-history").is_none());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Chart that");
+        click_selector(cx, "share-chat-context");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        settle(cx);
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains("Sales were 42")
+                && prompt.contains("file_sales_")
+                && prompt.contains("Chart that"),
+            "{prompt}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_revocation_beats_stale_tab_prompt(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, true);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tabs.csv");
+        std::fs::write(&file, "id\n42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![file], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        disk.profiles[0].agent_visible = false;
+        store::save_profiles(&disk).unwrap();
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.profiles[0].agent_visible);
+            assert_eq!(w.profiles[0].agent_files().count(), 0);
+        });
+        assert!(!store::peek_profiles(&[]).unwrap().profiles[0].agent_visible);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_remove_never_restores_a_deleted_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("one.csv");
+        std::fs::write(&file, "id\n1\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-attach-files");
+        cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+        settle(cx);
+        answer_platform_prompt(cx, "Share & remember");
+        settle(cx);
+        let mut disk = store::peek_profiles(&[]).unwrap();
+        let id = disk.profiles.pop().unwrap().id;
+        store::save_profiles(&disk).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_attached_file(&id, &file.canonicalize().unwrap(), cx)
+        });
+        assert_eq!(store::peek_profiles(&[]).unwrap().profiles.len(), 2);
+        workspace.read_with(cx, |w, _| assert!(!w.profiles[2].agent_visible));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_picker_cancel_remember_and_remove(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.csv");
+        let two = dir.path().join("two.json");
+        std::fs::write(&one, "id\n1\n").unwrap();
+        std::fs::write(&two, "[{\"id\":2}]").unwrap();
+        click_selector(cx, "agent-chat");
+        for choice in ["Cancel", "Share & remember"] {
+            workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+            click_selector(cx, "chat-attach-files");
+            cx.simulate_path_prompt_response(|_| Some(vec![one.clone(), two.clone()]));
+            settle(cx);
+            let prompt = platform_prompt(cx).unwrap();
+            assert!(
+                prompt.contains("one.csv") && prompt.contains("two.json"),
+                "{prompt}"
+            );
+            answer_platform_prompt(cx, choice);
+            settle(cx);
+        }
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.name, "Chat files");
+            assert_eq!(p.session.queries.len(), 1);
+            assert_eq!(p.agent_files().count(), 2);
+        });
+        assert!(buffer(&workspace, cx).is_empty());
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-use-files");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().agent_files().count(), 2)
+        });
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, "remove-data-file-2-0");
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = &w.profiles[2];
+            assert_eq!(p.agent_files().count(), 1);
+            assert_eq!(
+                p.agent_files().next().unwrap().path(),
+                two.canonicalize().unwrap()
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_data_files_path_to_dashboard(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("sales data.csv");
+        std::fs::write(&one, "amount\n42\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Dashboard for \"{}\"", one.display()));
+        click_selector(cx, "send-chat");
+        assert!(platform_prompt(cx).unwrap().contains("sales data.csv"));
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        let name = workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert!(p.file_grants.is_empty());
+            p.agent_files().next().unwrap().relation.clone()
+        });
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains(&name) && !prompt.contains(dir.path().to_str().unwrap()),
+            "{prompt}"
+        );
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let call = |cx: &mut VisualTestContext, tool: &str, args| {
+            let task = call_through_chat_shim(
+                crate::agent::socket_path().unwrap(),
+                tool,
+                args,
+                key.clone(),
+            );
+            if tool == "render_dashboard" {
+                drive_until(cx, |cx| {
+                    task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+                });
+                assert!(!task.is_finished(), "opening a dashboard requires review");
+                approve_front(cx);
+            }
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        let preview = call(
+            cx,
+            "execute_sql",
+            json!({"connection":"Chat files","sql":format!("SELECT sum(amount) AS total FROM {name}"),"preview":true}),
+        );
+        assert!(preview.contains("42"), "{preview}");
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = call(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Chat files","result_ids":[result],
+            "layout":r#"{"title":"Sales","cards":[{"kind":"table","title":"Total"}]}"#}),
+        );
+        assert!(board.starts_with("status: executed"), "{board}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Sales"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_restart_reconnects_unchanged_tabs_but_session_shares_expire(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::Status;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("order's [1].csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let (id, name) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.id, tab.data_file().unwrap().relation.clone())
+        });
+        let sql = buffer(&workspace, cx);
+        let count = workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries.len());
+        workspace.update(cx, |w, cx| {
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let read = |cx: &mut VisualTestContext| {
+            let answer = inject_sql(
+                &workspace,
+                cx,
+                "Files",
+                &format!("SELECT sum(amount) FROM {name}"),
+            );
+            assert!(pending_calls(&workspace, cx).is_empty());
+            answer_of(cx, &answer)
+        };
+        let denied = read(cx);
+        assert_eq!(denied.status, Status::RefusedByGate);
+        assert!(denied.text.contains("Share open files"), "{}", denied.text);
+        assert_eq!(buffer(&workspace, cx), sql);
+        workspace.update(cx, |w, cx| {
+            let p = w.profile().unwrap();
+            assert_eq!(p.session.queries.len(), count);
+            let tab = p.session.active_query_tab().unwrap();
+            assert_eq!(tab.id, id);
+            assert_eq!(tab.data_file().unwrap().relation, name);
+            assert!(!tab.file_shared);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        // Ordinary reads on the shared relation respect the default Auto
+        // policy across successive fresh instances.
+        for _ in 0..2 {
+            let allowed = read(cx);
+            assert_eq!(allowed.status, Status::Executed, "{}", allowed.text);
+            assert!(allowed.text.contains("42"));
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_session_only_reshare_discards_a_stale_remembered_grant(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        std::fs::write(&path, r#"[{"track":"Example"}]"#).unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        // Reproduce the interval after re-verification, before the delayed
+        // profile save has removed the previous grant.
+        workspace.update(cx, |w, cx| {
+            let p = &mut w.profiles[0];
+            assert_eq!(p.file_grants.len(), 1);
+            let id = p.file_grants[0].tab.unwrap();
+            p.session.query_tab_mut(id).unwrap().file_shared = false;
+            w.open_agent_visibility(0, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles[0].agent_files().count(), 1);
+            assert!(w.profiles[0].file_grants.is_empty());
+        });
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let p = &w.profiles[0];
+            assert!(
+                p.session
+                    .queries
+                    .iter()
+                    .any(|tab| tab.data_file().is_some())
+            );
+            assert_eq!(p.agent_files().count(), 0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_reconnect_all_reviews_saved_paths_once_and_retries_missing_on_restart(
+    cx: &mut TestAppContext,
+) {
+    use crate::session::DataSource;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = ["offline.json", "history_1.json", "history_2.json"].map(|p| root.join(p));
+        for path in &paths {
+            std::fs::write(path, r#"[{"track":"Example"}]"#).unwrap();
+        }
+        let (workspace, cx) = launch_agent_files(cx, false);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![paths[0].clone()], window, cx)
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+        settle(cx);
+        click_selector(cx, "remember-agent-files");
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(paths[1..].to_vec(), window, cx)
+        });
+        settle(cx);
+        let sql = buffer(&workspace, cx);
+        // Simulate two tabs saved by the version that stored only paths.
+        workspace.update(cx, |w, cx| {
+            for tab in &mut w.profiles[0].session.queries {
+                if let Some(file) = tab.data_file()
+                    && file.path() != paths[0]
+                {
+                    tab.source = DataSource::Reconnect(Some(file.path().to_owned()));
+                }
+            }
+            w.remember_profiles_soon(cx);
+        });
+        let offline = root.join("temporarily-unmounted");
+        std::fs::rename(&paths[0], &offline).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        click_selector(cx, "reconnect-all");
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("Reconnect 2 files?") && prompt.contains("Skipped 1"),
+            "{prompt}"
+        );
+        for path in &paths[1..] {
+            assert!(prompt.contains(path.to_str().unwrap()), "{prompt}");
+        }
+        answer_platform_prompt(cx, "Cancel");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles[0].reconnectable_files().count(), 3);
+        });
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, "settings-reconnect-all-0");
+        assert_eq!(platform_prompt(cx).unwrap(), prompt);
+        answer_platform_prompt(cx, "Reconnect");
+        workspace.read_with(cx, |w, _| {
+            let profile = &w.profiles[0];
+            assert_eq!(profile.reconnectable_files().count(), 1);
+            assert_eq!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(QueryTab::data_file)
+                    .count(),
+                2
+            );
+            assert_eq!(profile.agent_files().count(), 0);
+        });
+        assert!(cx.debug_bounds("settings-reconnect-all-0").is_none());
+        assert_eq!(buffer(&workspace, cx), sql);
+        std::fs::rename(&offline, &paths[0]).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let profile = &w.profiles[0];
+            assert_eq!(profile.reconnectable_files().count(), 0);
+            assert_eq!(
+                profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(QueryTab::data_file)
+                    .count(),
+                3
+            );
+            assert_eq!(profile.agent_files().count(), 0);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_missing_source_uses_picker_without_trusting_restored_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.csv");
+        let other = dir.path().join("other.csv");
+        let replacement = dir.path().join("picked.csv");
+        for p in [&path, &other, &replacement] {
+            std::fs::write(p, "amount\n42\n").unwrap();
+        }
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path.clone()], window, cx)
+        });
+        settle(cx);
+        let sql = format!("SELECT * FROM read_csv('{}');", other.display());
+        let editor = query_tab(&workspace, cx, |t, _, _| t.editor.clone());
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx)));
+        drop(editor);
+        settle(cx);
+        std::fs::remove_file(&path).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        click_selector(cx, "reconnect-file");
+        let message = platform_prompt(cx).unwrap();
+        assert!(
+            message.contains("gone.csv") && !message.contains("other.csv"),
+            "{message}"
+        );
+        answer_platform_prompt(cx, "Choose file…");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+        settle(cx);
+        let target = replacement.canonicalize().unwrap();
+        assert!(
+            platform_prompt(cx)
+                .unwrap()
+                .contains(target.to_str().unwrap())
+        );
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(tab.data_file().is_none())
+        });
+        answer_platform_prompt(cx, "Reconnect");
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert_eq!(tab.data_file().unwrap().path(), target);
+            assert!(!tab.file_shared);
+        });
+        assert_eq!(buffer(&workspace, cx), sql);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_punctuation_in_headers_and_values_uses_the_ordinary_read_policy(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{
+        Status,
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vehicles.csv");
+        std::fs::write(&path, "Division/ District,Motor cycles,Pick-ups/ Vans\nThe Punjab,\"1,100\",\"2,200\"\nSample Divn.,\"1,000\",500\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![path], window, cx)
+        });
+        settle(cx);
+        let name = query_tab(&workspace, cx, |tab, _, _| {
+            tab.data_file().unwrap().relation.clone()
+        });
+        workspace.update(cx, |w, cx| {
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::ExecuteSqlSensitiveReads, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        let sql = format!(
+            r#"WITH t AS (
+  SELECT trim("Division/ District") AS name,
+         unnest(['Motorcycles','Cars & jeeps']) AS vehicle_type,
+         CAST(replace(unnest(["Motor cycles","Pick-ups/ Vans"]), ',', '') AS BIGINT) AS vehicles
+  FROM main.{name}
+), s AS (
+  SELECT name, vehicle_type, vehicles,
+         vehicles / sum(vehicles) OVER (PARTITION BY name) AS share FROM t
+)
+SELECT trim(replace(s.name, 'Divn.', '')) AS division,
+       s.vehicle_type, s.vehicles, round(s.share/p.share,2) AS vs_punjab
+FROM s JOIN s p ON p.name='The Punjab' AND p.vehicle_type=s.vehicle_type
+WHERE s.name LIKE '%Divn.%' ORDER BY division,s.vehicles DESC"#
+        );
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let preview = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({"connection":"Files", "sql":sql, "preview":true}),
+            ),
+        );
+        assert!(
+            preview.contains("Sample") && preview.contains("Motorcycles"),
+            "{preview}"
+        );
+        let id = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        assert_eq!(id.len(), 32, "{preview}");
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Ask, cx)
+        });
+        let asked = inject_sql(&workspace, cx, "Files", &sql);
+        approve_front(cx);
+        let reply = answer_of(cx, &asked);
+        assert_eq!(reply.status, Status::Executed, "{}", reply.text);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx)
+        });
+        let denied = inject_sql(&workspace, cx, "Files", &sql);
+        assert_eq!(answer_of(cx, &denied).status, Status::RefusedByPolicy);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_legacy_scratch_needs_a_picker_and_late_confirmation_cannot_reopen_a_tab(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.csv");
+        std::fs::write(&path, "amount\n42\n").unwrap();
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let editor = query_tab(&workspace, cx, |t, _, _| t.editor.clone());
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.set_value("SELECT * FROM read_csv('/private/secret.csv');", window, cx)
+            })
+        });
+        drop(editor);
+        settle(cx);
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., true);
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        let tab = query_tab(&workspace, cx, |t, _, _| t.id);
+        assert!(cx.debug_bounds("reconnect-file").is_none());
+        workspace.update_in(cx, |w, window, cx| w.open_ai_settings(window, cx));
+        settle(cx);
+        click_setting(cx, format!("settings-reconnect-0-{}", tab + 1).leak());
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("selected.csv") && !prompt.contains("secret.csv"),
+            "{prompt}"
+        );
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        answer_platform_prompt(cx, "Reconnect");
+        workspace.read_with(cx, |w, _| {
+            let p = w.profile().unwrap();
+            assert!(p.session.query_tab(tab).is_none());
+            assert!(p.session.queries.iter().all(|t| t.data_file().is_none()));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_close_revokes_chat_receipts_even_with_another_file_shared(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        click_selector(cx, "agent-chat");
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.csv");
+        let two = dir.path().join("two.csv");
+        std::fs::write(&one, "id\n1\n").unwrap();
+        std::fs::write(&two, "id\n2\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![one, two], window, cx)
+        });
+        settle(cx);
+        let (tab, name) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.id, tab.data_file().unwrap().relation.clone())
+        });
+        workspace.update(cx, |w, cx| {
+            assert!(!w.profile().unwrap().agent_visible);
+            w.open_agent_visibility(w.active.unwrap(), cx);
+        });
+        settle(cx);
+        workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+        settle(cx);
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connections-all");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("read");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "read");
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let call = |cx: &mut VisualTestContext, tool: &str, args| {
+            dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call_through_chat_shim(
+                    crate::agent::socket_path().unwrap(),
+                    tool,
+                    args,
+                    key.clone(),
+                ),
+            )
+        };
+        let preview = call(
+            cx,
+            "execute_sql",
+            json!({"connection":"Files","sql":format!("SELECT * FROM {name}"), "preview":true}),
+        );
+        let receipt = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        assert_eq!(receipt.len(), 32);
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        let tables = call(
+            cx,
+            "list_tables",
+            json!({"connection":"Files","schema":"main"}),
+        );
+        assert!(
+            tables.contains("file_one_") && !tables.contains(&name),
+            "{tables}"
+        );
+        let reply = call(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Files","result_ids":[receipt],
+            "layout":r#"{"title":"Stale","cards":[{"kind":"table","title":"Rows"}]}"#}),
+        );
+        assert!(reply.contains("result IDs"), "{reply}");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_require_consent_and_feed_a_dashboard_through_mcp(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, true);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            w.set_agent_policy(PolicyRow::ReadQueryTab, PolicyLevel::Auto, cx);
+        });
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("orders.csv");
+        let second = dir.path().join("more/orders.csv");
+        std::fs::create_dir(dir.path().join("more")).unwrap();
+        std::fs::write(&first, "id,amount\n1,12\n2,30\n").unwrap();
+        std::fs::write(&second, "id,customer\n1,Robin\n").unwrap();
+        let request = |cx: &mut VisualTestContext, tool: &'static str, args| {
+            let text = dashboard_mcp_reply(&workspace, cx, call(tool, args));
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+            text
+        };
+        let list = |cx: &mut VisualTestContext| request(cx, "list_connections", json!({}));
+        let tables = |cx: &mut VisualTestContext| {
+            request(
+                cx,
+                "list_tables",
+                json!({"connection":"Files","schema":"main"}),
+            )
+        };
+        let query = |cx: &mut VisualTestContext, sql: &str| {
+            request(
+                cx,
+                "execute_sql",
+                json!({"connection":"Files","sql":sql,"preview":true}),
+            )
+        };
+        let share = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |w, cx| w.open_agent_visibility(0, cx));
+            settle(cx);
+            workspace.update(cx, |w, cx| w.confirm_agent_visibility(cx));
+            settle(cx);
+        };
+        let active_file = |cx: &mut VisualTestContext| {
+            query_tab(&workspace, cx, |tab, _, _| {
+                (tab.id, tab.data_file().unwrap().relation.clone())
+            })
+        };
+        let unavailable = list(cx);
+        assert!(
+            unavailable.contains("unavailable")
+                && unavailable.contains("Attach a file")
+                && unavailable.contains("Read-only"),
+            "{unavailable}"
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![first.clone()], window, cx)
+        });
+        settle(cx);
+        let (tab, a) = active_file(cx);
+        assert!(list(cx).contains("Share open files"));
+        assert!(list(cx).contains("1 more file is open but not shared"));
+        assert!(tables(cx).starts_with("status: refused_by_gate"));
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-connections-all").is_none());
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        press(cx, "escape");
+        share(cx);
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        let listed = tables(cx);
+        assert!(
+            listed.contains(&a) && listed.contains("in-memory tables and views"),
+            "{listed}"
+        );
+        let description = request(
+            cx,
+            "describe_table",
+            json!({"connection":"Files","schema":"main","table":a,"ddl":true}),
+        );
+        assert!(
+            description.contains("amount") && !description.contains("read_csv"),
+            "{description}"
+        );
+        let private = request(
+            cx,
+            "read_query_tab",
+            json!({"connection":"Files","tab_id":format!("query:{tab}")}),
+        );
+        assert!(private.starts_with("status: refused_by_"), "{private}");
+        let tabs = request(cx, "list_tabs", json!({"connection":"Files"}));
+        assert!(tabs.starts_with("status: refused_by_gate"), "{tabs}");
+        let preview = query(cx, &format!("SELECT sum(amount) AS total FROM {a}"));
+        assert!(
+            preview.contains("42") && preview.contains("in-memory tables and views"),
+            "{preview}"
+        );
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = request(
+            cx,
+            "render_dashboard",
+            json!({"connection":"Files","result_ids":[result],
+            "layout":r#"{"title":"Orders","cards":[{"kind":"table","title":"Total"}]}"#}),
+        );
+        assert!(board.starts_with("status: executed"), "{board}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Orders"));
+        assert!(
+            query(cx, &format!("INSERT INTO {a} VALUES (3, 0)")).starts_with("status: refused_by_")
+        );
+        let path = Engine::DuckDb.quote_literal(second.to_str().unwrap());
+        let sql = format!("SELECT * FROM read_csv({path})");
+        // An editor change cannot add the path to the granted files.
+        workspace.update_in(cx, |w, window, cx| {
+            let editor = w
+                .profile()
+                .unwrap()
+                .session
+                .query_tab(tab)
+                .unwrap()
+                .editor
+                .clone();
+            editor.update(cx, |editor, cx| editor.set_value(sql.clone(), window, cx));
+        });
+        let blocked = inject_sql(&workspace, cx, "Files", &sql);
+        assert_eq!(
+            answer_of(cx, &blocked).status,
+            crate::agent::Status::RefusedByPolicy
+        );
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlSensitiveReads, PolicyLevel::Ask, cx)
+        });
+        let blocked = inject_sql(&workspace, cx, "Files", &sql);
+        approve_front(cx);
+        let refused = answer_of(cx, &blocked);
+        assert_eq!(refused.status, crate::agent::Status::Failed);
+        assert!(
+            !refused.text.contains("Robin") && !refused.text.contains(dir.path().to_str().unwrap())
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_files(vec![second.clone()], window, cx)
+        });
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| {
+                w.profile()
+                    .unwrap()
+                    .session
+                    .active_query_tab()
+                    .is_some_and(|q| q.data_file().is_some() && q.id != tab)
+            })
+        });
+        let (tab2, b) = active_file(cx);
+        assert_ne!(a, b);
+        assert!(!tables(cx).contains(&b));
+        share(cx);
+        let joined = query(
+            cx,
+            &format!("SELECT customer, amount FROM {a} JOIN {b} USING (id)"),
+        );
+        assert!(
+            joined.contains("Robin") && joined.contains("12"),
+            "{joined}"
+        );
+        // The rows are held for the next statement, and not for long.
+        let held = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.agent.lanes.contains_key("files"))
+        };
+        assert!(held(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(121));
+        settle(cx);
+        assert!(!held(cx));
+        std::fs::remove_file(&second).unwrap();
+        assert!(list(cx).contains("1 shared file is moved"));
+        let listed = tables(cx);
+        assert!(
+            listed.contains("moved") && listed.contains(&a),
+            "one missing file must not hide the others: {listed}"
+        );
+        assert!(query(cx, &format!("SELECT sum(amount) FROM {a}")).contains("42"));
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab2, window, cx));
+        settle(cx);
+        assert!(tables(cx).contains(&a));
+        workspace.update_in(cx, |w, window, cx| w.close_buffer(tab, window, cx));
+        settle(cx);
+        assert!(list(cx).contains("unavailable"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_opened_by_path_reach_a_dashboard_and_stay_shared(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for n in 1..=8 {
+            std::fs::write(
+                root.join(format!("month_{n}.csv")),
+                format!("id,amount\n1,{n}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("broken.parquet"), "malformed").unwrap();
+        let shop = root.join("shop.duckdb");
+        duckdb::Connection::open(&shop)
+            .unwrap()
+            .execute_batch("CREATE TABLE clients AS SELECT 1 AS id, 'Robin' AS client")
+            .unwrap();
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let ask = json!({"paths": [root, root.join("missing.csv")]});
+
+        // Nothing is shared by asking, nor by a no.
+        let task = call("open_files", ask.clone());
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+        assert!(cx.debug_bounds("dashboard-sample-report").is_some());
+        workspace.update(cx, |w, cx| w.deny_front_approval(cx));
+        let denied = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(denied.starts_with("status: rejected"), "{denied}");
+        workspace.read_with(cx, |w, _| assert_eq!(w.profiles.len(), 2));
+
+        let task = call("open_files", ask.clone());
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        approve_front(cx);
+        let opened = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        assert!(opened.contains("Chat files") && opened.contains("missing.csv"));
+        assert!(
+            opened.contains("Could not read shared file file_broken_"),
+            "{opened}"
+        );
+        let table = |stem: &str| {
+            let start = opened
+                .find(&format!("file_{stem}_"))
+                .unwrap_or_else(|| panic!("{stem}: {opened}"));
+            opened[start..].split('"').next().unwrap().to_owned()
+        };
+        let months: Vec<_> = (1..=8).map(|n| table(&format!("month_{n}"))).collect();
+        let clients = table("shop");
+        assert!(clients.ends_with("__clients"), "{opened}");
+        let union = months
+            .iter()
+            .map(|name| format!("SELECT * FROM {name}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let total = format!(
+            "SELECT client, sum(amount) AS total FROM ({union}) JOIN {clients} USING (id) GROUP BY client"
+        );
+        let read = |cx: &mut VisualTestContext| {
+            let args = json!({"connection": "Chat files", "sql": total, "preview": true});
+            dashboard_mcp_reply(&workspace, cx, call("execute_sql", args))
+        };
+        let preview = read(cx);
+        assert!(preview.contains(r#"["Robin",36]"#), "{preview}");
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        let board = json!({"connection": "Chat files", "result_ids": [result],
+            "layout": r#"{"title":"Sales","cards":[{"kind":"table","title":"Total"}]}"#});
+        // The yes to the files covers it, though Open tabs says Ask...
+        let opened_board =
+            dashboard_mcp_reply(&workspace, cx, call("render_dashboard", board.clone()));
+        assert!(
+            opened_board.starts_with("status: executed"),
+            "{opened_board}"
+        );
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), "Sales"));
+        // ...but not a script, another agent, or one after a policy change.
+        let asks = |cx: &mut VisualTestContext, task: std::thread::JoinHandle<_>| {
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            if pending_calls(&workspace, cx).is_empty() {
+                panic!("not asked: {}", dashboard_mcp_reply(&workspace, cx, task));
+            }
+            workspace.update(cx, |w, cx| w.deny_front_approval(cx));
+            let denied = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(denied.starts_with("status: rejected"), "{denied}");
+        };
+        let mut script = board.clone();
+        script["layout"] =
+            json!(r#"return dashboard {title="S",cards={data_table {title="Total"}}}"#);
+        asks(cx, call("render_dashboard", script));
+        let other = standalone_session(crate::agent::socket_path().unwrap());
+        let args = json!({"connection": "Chat files", "sql": total, "preview": true});
+        let theirs = dashboard_mcp_reply(&workspace, cx, other("execute_sql", args));
+        let mut their_board = board.clone();
+        their_board["result_ids"] = json!([theirs.trim_end().rsplit(' ').next().unwrap()]);
+        asks(cx, other("render_dashboard", their_board));
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Ask, cx);
+        });
+        asks(cx, call("render_dashboard", board));
+
+        // DuckDB's own words are what lets an agent correct its SQL.
+        let typo =
+            json!({"connection": "Chat files", "sql": format!("SELECT amont FROM {}", months[0])});
+        let typo = dashboard_mcp_reply(&workspace, cx, call("execute_sql", typo));
+        assert!(typo.contains("amont") && typo.contains("amount"), "{typo}");
+
+        // What was approved is not asked about again.
+        let again = dashboard_mcp_reply(&workspace, cx, call("open_files", ask.clone()));
+        assert!(again.starts_with("status: executed"), "{again}");
+
+        // Tonight's export replaces a file, mid-session and across a restart.
+        std::fs::remove_file(root.join("month_1.csv")).unwrap();
+        std::fs::write(root.join("month_1.csv"), "id,amount\n1,101\n").unwrap();
+        assert!(read(cx).contains(r#"["Robin",136]"#));
+        // Refresh draws the same dashboard from the new file.
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+        });
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert_eq!(board.refresh_error(), None);
+            assert_eq!(board.first_cells(), [Some("Robin"), Some("136")]);
+        });
+        std::fs::write(root.join("month_2.csv"), "id,amount\n1,202\n").unwrap();
+        std::fs::remove_file(root.join("broken.parquet")).unwrap();
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        cx.executor().allow_parking();
+        settle(cx);
+        let answer = inject_sql(&workspace, cx, "Chat files", &total);
+        let answer = answer_of(cx, &answer);
+        assert!(answer.text.contains(r#"["Robin",336]"#), "{}", answer.text);
+        // One that was not there at launch is said to be missing, not left out.
+        let listed = standalone_session(crate::agent::socket_path().unwrap())(
+            "list_tables",
+            json!({"connection": "Chat files", "schema": "main"}),
+        );
+        let listed = dashboard_mcp_reply(&workspace, cx, listed);
+        assert!(
+            listed.contains("Shared file broken.parquet was missing"),
+            "{listed}"
+        );
+        // Back at its path, it is still shared, and nobody is asked again.
+        std::fs::write(root.join("broken.parquet"), "malformed").unwrap();
+        let back = standalone_session(crate::agent::socket_path().unwrap())(
+            "open_files",
+            json!({"paths": [root.join("broken.parquet"), root.join("month_1.csv")]}),
+        );
+        let back = dashboard_mcp_reply(&workspace, cx, back);
+        assert!(back.starts_with("status: executed"), "{back}");
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profile().unwrap().absent_files().count(), 0)
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn agent_files_a_chat_agent_opens_join_that_chat_only_once_approved(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use crate::agent::shim::testing::call_through_chat_shim;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_agent_files(cx, false);
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("exports");
+        std::fs::create_dir(&folder).unwrap();
+        for name in ["a.csv", "b.csv"] {
+            std::fs::write(folder.join(name), "n\n21\n").unwrap();
+        }
+        let later = dir.path().join("later.csv");
+        std::fs::write(&later, "n\n7\n").unwrap();
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input(&format!("Dashboard from {}, please", folder.display()));
+        click_selector(cx, "send-chat");
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(
+            prompt.contains("a.csv") && prompt.contains("b.csv"),
+            "{prompt}"
+        );
+        answer_platform_prompt(cx, "Share this session");
+        settle(cx);
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.starts_with("Dashboard from 2 attached files, please")
+                && prompt.contains("file_a_")
+                && prompt.contains("file_b_"),
+            "{prompt}"
+        );
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let task = call_through_chat_shim(
+            crate::agent::socket_path().unwrap(),
+            "open_files",
+            json!({"paths": [later]}),
+            key.clone(),
+        );
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        approve_front(cx);
+        let opened = dashboard_mcp_reply(&workspace, cx, task);
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        let start = opened.find("file_later_").unwrap();
+        let name = opened[start..].split('"').next().unwrap();
+        let read = call_through_chat_shim(
+            crate::agent::socket_path().unwrap(),
+            "execute_sql",
+            json!({"connection": "Chat files", "sql": format!("SELECT n FROM {name}")}),
+            key,
+        );
+        let read = dashboard_mcp_reply(&workspace, cx, read);
+        assert!(read.contains("[7]"), "{read}");
         quit(workspace, cx);
     });
 }
@@ -27383,6 +29653,23 @@ fn a_hide_adopted_from_another_window_ends_the_running_read(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_read_cannot_deliver_rows_after_another_window_hides_the_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = orders_and_billing(cx, ORDERS_SCHEMA);
+        cx.executor().allow_parking();
+        let (id, answers) = inject_read(&workspace, cx, "Orders", "SELECT 42");
+        assert!(!no_lane_for(&workspace, cx, "orders"));
+
+        // No follow-up call or settings action to observe the saved hide.
+        save_visibility_as_another_window("orders", false);
+        assert_eq!(answer_of(cx, &answers), swept());
+        assert!(no_lane_for(&workspace, cx, "orders"));
+        assert_eq!(logged(&workspace, cx, id), [crate::agent::Status::Rejected]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_read_after_a_hide_saved_by_another_window_is_refused_at_once(cx: &mut TestAppContext) {
     use crate::agent::Status;
 
@@ -27948,33 +30235,50 @@ fn a_queued_tab_open_is_refused_once_access_is_found_turned_off(cx: &mut TestApp
         };
         let before = tabs(cx);
 
-        // Queued for the window, and drained when the update ends; another
-        // window turns access off in between.
-        let (reply, answers) = std::sync::mpsc::sync_channel(1);
-        let call = crate::agent::Inbound::Call {
-            id: crate::agent::CallId(u64::MAX),
-            tool: Tool::OpenQueryTab,
-            connection: Some("Orders".to_string()),
-            args: CallArgs {
-                sql: Some("SELECT 1;".to_string()),
-                ..Default::default()
-            },
-            reply,
-            gone: Default::default(),
-        };
-        workspace.update(cx, |workspace, cx| {
+        // Drained only once this update ends. Tighten policy or turn
+        // access off while the approved-by-policy action is still queued.
+        let queue_open = |workspace: &mut Workspace, cx: &mut gpui::Context<Workspace>, id| {
+            let (reply, answers) = std::sync::mpsc::sync_channel(1);
+            let call = crate::agent::Inbound::Call {
+                id: crate::agent::CallId(id),
+                tool: Tool::OpenQueryTab,
+                connection: Some("Orders".to_string()),
+                args: CallArgs {
+                    sql: Some("SELECT 1;".to_string()),
+                    ..Default::default()
+                },
+                reply,
+                gone: Default::default(),
+            };
             workspace.on_agent_message(call, cx);
             assert_eq!(
                 workspace.agent.pending_ui_actions.len(),
                 1,
                 "the open is queued"
             );
+            answers
+        };
+        for (id, level) in [(1, PolicyLevel::Ask), (2, PolicyLevel::Deny)] {
+            let answers = workspace.update(cx, |workspace, cx| {
+                workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+                let answers = queue_open(workspace, cx, id);
+                workspace.set_agent_policy(PolicyRow::OpenTabs, level, cx);
+                answers
+            });
+            settle(cx);
+            assert_eq!(answer_of(cx, &answers).status, Status::RefusedByPolicy);
+            assert_eq!(tabs(cx), before, "no tab was opened");
+        }
+        let answers = workspace.update(cx, |workspace, cx| {
+            workspace.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            let answers = queue_open(workspace, cx, 3);
             save_as_another_window(|saved| {
                 saved["settings"]
                     .as_table_mut()
                     .expect("settings are saved")
                     .remove("ai_features");
             });
+            answers
         });
         settle(cx);
         assert_eq!(
@@ -28090,7 +30394,8 @@ fn list_connections_names_each_engine_by_name_and_engine_only(cx: &mut TestAppCo
         // What the window shows of a connection, and nothing about where it
         // is or how to get in.
         let shown = [
-            "active", "database", "engine", "mode", "name", "project", "schema", "state", "tabs",
+            "active", "database", "engine", "mode", "name", "note", "project", "reason", "schema",
+            "state", "tabs",
         ];
         for (entry, wanted) in listed.iter().zip(&expected) {
             let entry = entry.as_object().expect("a connection is an object");
@@ -33130,6 +35435,192 @@ fn a_query_tab_opened_on_an_attached_database_runs_there_and_moves_nothing_else(
 }
 
 #[gpui::test]
+fn server_reports_open_for_review_from_search_and_the_connection_menu(cx: &mut TestAppContext) {
+    use crate::sidebar::{NodeKind, node_actions};
+
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        assert!(
+            !palette_hints(&workspace, cx)
+                .iter()
+                .any(|(label, _)| label == "Process List")
+        );
+        cx.simulate_input("SELECT 42");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "SELECT 42");
+        as_postgres(&workspace, cx);
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Server Reports");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            let matched = palette.matched_labels();
+            assert!(matched.contains(&"Process List") && matched.contains(&"Blocking Sessions"));
+        });
+        press(cx, "escape");
+        press(cx, "secondary-shift-p");
+        cx.simulate_input("Process List");
+        settle(cx);
+        press(cx, "enter");
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_stat_activity"));
+        assert!(editor_has_keyboard(&workspace, cx));
+        query_tab(&workspace, cx, |tab, _, _| {
+            assert!(matches!(tab.query, QueryState::Idle))
+        });
+        assert_eq!(buffers_of(&workspace, cx)[0], "SELECT 42");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view_mode(ViewMode::Complex, cx)
+        });
+        settle(cx);
+        let downs = workspace.read_with(cx, |workspace, _| {
+            node_actions(NodeKind::Connection, "E2E", workspace.target())
+                .iter()
+                .position(|action| action.label() == "Blocking Sessions")
+                .unwrap()
+                + 1
+        });
+        let at = connections_row(&workspace, cx, &connection_row("e2e")).unwrap();
+        pick_from_connections_menu(cx, at, downs);
+        assert!(buffer(&workspace, cx).contains("pg_catalog.pg_blocking_pids"));
+        assert_eq!(query_tab_count(&workspace, cx), 3);
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.history.is_empty());
+            assert!(
+                session
+                    .queries
+                    .iter()
+                    .all(|tab| matches!(tab.query, QueryState::Idle))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_server_report_cannot_follow_a_change_of_driver(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let report = crate::db::Target::built_in(Engine::Postgres)
+            .server_reports()
+            .next()
+            .unwrap();
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let current = workspace.profile().unwrap();
+            workspace.run_command(
+                Command::ServerReport {
+                    profile: current.id.clone(),
+                    generation: current.generation,
+                    report,
+                },
+                window,
+                cx,
+            )
+        });
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert!(buffer(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn server_reports_refuse_stale_or_disconnected_targets_and_leave_batches_parked(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, r#"view_mode = "complex""#);
+        as_postgres(&workspace, cx);
+        let (report, generation, tab) = workspace.read_with(cx, |w, _| {
+            let a = w.profile().unwrap();
+            (
+                a.config
+                    .target()
+                    .server_reports()
+                    .find(|item| item.label == "Process List")
+                    .unwrap(),
+                a.generation,
+                a.session.active,
+            )
+        });
+        let original = buffer(&workspace, cx);
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation: generation.wrapping_sub(1),
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        assert_eq!(buffer(&workspace, cx), original);
+        activate_by_id(&workspace, cx, "b");
+        as_postgres(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let first = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            let active = w.active.unwrap();
+            assert_ne!(first, active);
+            w.profiles[first].id = "b".into();
+            let tabs = w
+                .profiles
+                .iter()
+                .map(|p| p.session.queries.len())
+                .sum::<usize>();
+            w.open_server_report("b", report, window, cx);
+            assert_eq!(w.active, Some(active));
+            assert_eq!(
+                w.profiles
+                    .iter()
+                    .map(|p| p.session.queries.len())
+                    .sum::<usize>(),
+                tabs
+            );
+            w.profiles[first].id = "a".into();
+        });
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let a = w.profiles.iter_mut().find(|p| p.id == "a").unwrap();
+            a.session.parked.push((tab, generation));
+            w.run_command(
+                Command::ServerReport {
+                    profile: "a".into(),
+                    generation,
+                    report,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_server_report("a", report, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(buffer(&workspace, cx), report.sql);
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.profile().unwrap().session.parked, [(tab, generation)]);
+            let b = w.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            b.state = ProfileState::Idle;
+            w.open_server_report("b", report, window, cx);
+            let b = w.profiles.iter().find(|p| p.id == "b").unwrap();
+            assert!(matches!(b.state, ProfileState::Idle));
+        });
+        assert_eq!(front_profile(&workspace, cx), "a");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn new_query_here_on_a_connection_row_opens_an_ordinary_tab(cx: &mut TestAppContext) {
     use crate::session::Binding;
     store::tests::with_home(|| {
@@ -35258,6 +37749,151 @@ fn the_palette_offers_the_selected_nodes_actions_as_its_menu_does(cx: &mut TestA
         let text = ddl_text(&workspace, cx).expect("the dialog holds a definition");
         assert!(text.contains("CREATE TABLE birds"), "{text}");
         press(cx, "escape");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_menu_opens_the_first_command_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        // The maintenance submenu follows the last copy command, Copy TRUNCATE.
+        pick_from_explorer_menu(&workspace, cx, &explorer::relation_row("main", "birds"), 12);
+        press(cx, "right");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_palette_opens_a_review_without_running(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        cx.simulate_input("select 42");
+        let original = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        let labels = palette_labels(&workspace, cx);
+        assert!(labels.iter().any(|label| label == "Check Table Integrity…"));
+        assert!(!labels.iter().any(|label| label == "Analyze Table…"));
+        cx.simulate_input("Check Table Integrity");
+        press(cx, "enter");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            "SELECT * FROM main.pragma_integrity_check('birds', 'main');"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(original), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_rechecks_access_before_creating_a_tab(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds(name TEXT);");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::Full, cx)
+        });
+        settle(cx);
+        select_explorer_row(&workspace, cx, &explorer::relation_row("main", "birds"));
+        let before = query_tab_count(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = workspace.selected_node(cx).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.set_mode(crate::sql::Mode::ReadWrite, cx);
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(query_tab_count(&workspace, cx), before);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_leaves_background_batches_parked(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "view_mode = \"complex\"");
+        let parked = workspace.update_in(cx, |workspace, window, cx| {
+            let b = workspace.profiles.iter_mut().find(|p| p.id == "b").unwrap();
+            let parked = (b.session.active, b.generation);
+            b.session.parked.push(parked);
+            let leaf = explorer::ExplorerLeaf {
+                target: explorer::ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index: 0,
+                },
+                kind: ObjectKind::Relation(RelationKind::Table),
+                size: None,
+            };
+            let node = workspace
+                .row_node(
+                    "b",
+                    None,
+                    &explorer::relation_row("main", "birds"),
+                    Some(leaf),
+                )
+                .unwrap();
+            let check = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Check Table Integrity…")
+                .unwrap();
+            let active = workspace.active.unwrap();
+            workspace.profiles[active].id = "b".into();
+            assert!(!workspace.focus_for_draft("b", cx));
+            assert_eq!(workspace.active, Some(active));
+            workspace.profiles[active].id = "a".into();
+            workspace.run_node_action(&node, check, window, cx);
+            parked
+        });
+        settle(cx);
+        assert_eq!(front_profile(&workspace, cx), "b");
+        assert!(buffer(&workspace, cx).contains("pragma_integrity_check('birds'"));
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.parked, [parked]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn table_maintenance_binds_the_selected_database(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let row = scoped_row("e2e", Some("other"), &explorer::relation_row("main", "t"));
+            let node = workspace.connections_node(&row).unwrap();
+            let analyze = workspace
+                .table_maintenance(&node)
+                .into_iter()
+                .find(|action| action.label() == "Analyze Table…")
+                .unwrap();
+            workspace.run_node_action(&node, analyze, window, cx);
+        });
+        settle(cx);
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "other");
+        assert_eq!(buffer(&workspace, cx), r#"ANALYZE "main"."t";"#);
+        assert_eq!(own_database(&workspace, cx), "e2e");
         quit(workspace, cx);
     });
 }
@@ -43355,6 +45991,56 @@ fn the_staged_edit_buttons_are_drawn_whole_in_a_narrow_window(cx: &mut TestAppCo
     });
 }
 
+/// The buttons at the right end of the bar do not reach over the paging
+/// controls when the window is narrow or the connection's path is long: Next
+/// page still answers a click, and the path gives way before a button is cut.
+/// With nothing else on the bar the path keeps its width.
+#[gpui::test]
+fn the_export_buttons_leave_the_paging_controls_clear_in_a_narrow_window(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (id integer primary key, name text not null); \
+             with recursive ids(id) as (select 1 union all select id + 1 from ids where id < 5000) \
+             insert into birds select id, 'wren' from ids;",
+        );
+        let path = [1920., 1000.].map(|width| {
+            resize_to(&workspace, cx, width, true);
+            let path = cx.debug_bounds("status-connection");
+            path.expect("the path is drawn").size.width
+        });
+        assert_eq!(path[0], path[1], "the path is cut beside an empty bar");
+
+        let id = open_own_table(&workspace, cx, "birds");
+        for (page, (width, hidden, whole)) in [
+            (700., true, &["export-results"][..]),
+            (860., false, &["export-results"]),
+            (1000., true, &["import-rows", "export-results"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resize_to(&workspace, cx, width, hidden);
+            click_selector(cx, "next-page");
+            assert_eq!(
+                relation_view(&workspace, cx, id).3,
+                (page + 1) * 1_000,
+                "Next page is covered at {width}px, sidebar hidden {hidden}"
+            );
+            let side = cx.debug_bounds("status-right").expect("the side is drawn");
+            for item in whole {
+                let bounds = cx.debug_bounds(item).expect("the button is drawn");
+                assert_eq!(
+                    bounds.intersect(&side),
+                    bounds,
+                    "{item} is cut off at {width}px, sidebar hidden {hidden}"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
 #[gpui::test]
 fn a_cell_put_back_while_its_row_is_saving_stays_staged_after_the_save(cx: &mut TestAppContext) {
     use crate::result_grid::NewValue;
@@ -50449,6 +53135,60 @@ fn a_postgres_mode_upgrade_waits_for_the_user_to_end_the_transaction(cx: &mut Te
 }
 
 #[gpui::test]
+#[ignore = "terminates its own test sessions on the compose MySQL"]
+fn live_mysql_auto_reconnect_leaves_the_failed_query_for_the_user(cx: &mut TestAppContext) {
+    on_the_seed(cx, "mysql", "dbdelve_MYSQL_URL", |workspace, cx| {
+        let generation = workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.config =
+                ConnectionConfig::from_url(&std::env::var("dbdelve_MYSQL_URL").unwrap()).unwrap();
+            profile.behaviour.auto_reconnect = true;
+            profile.generation
+        });
+        let lose_session = |cx: &mut VisualTestContext| {
+            let connection =
+                workspace.read_with(cx, |w, _| w.profile().unwrap().connection().unwrap());
+            assert!(
+                connection
+                    .query(
+                        "KILL CONNECTION_ID()",
+                        &CancelToken::default(),
+                        Fetch::default()
+                    )
+                    .is_err()
+            );
+            workspace.update(cx, |workspace, cx| {
+                let tab = workspace.profile().unwrap().session.active;
+                workspace.execute_own("SELECT 2".into(), tab, None, cx);
+            });
+            settle(cx);
+            query_tab(workspace, cx, |tab, _, _| {
+                assert!(matches!(tab.query, QueryState::Failed(_)))
+            });
+        };
+        lose_session(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let profile = workspace.profile().unwrap();
+            assert!(matches!(profile.state, ProfileState::Connected(_)));
+            assert_ne!(profile.generation, generation);
+            assert!(
+                profile
+                    .session
+                    .notice
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Reconnected"))
+            );
+        });
+        run_in_front(workspace, cx, "SELECT 3");
+        assert_eq!(answer(workspace, cx).as_deref(), Some("3"));
+        run_in_front(workspace, cx, "BEGIN");
+        assert!(in_transaction(workspace, cx));
+        lose_session(cx);
+        assert_eq!(state_of(workspace, cx, "live"), "failed");
+    });
+}
+
+#[gpui::test]
 #[ignore = "terminates its own test sessions on the compose Postgres"]
 fn live_postgres_mode_failure_recovers_lost_sessions(cx: &mut TestAppContext) {
     use crate::{session::Binding, sql::Mode};
@@ -51225,6 +53965,140 @@ fn a_script_the_mode_refuses_is_not_saved(cx: &mut TestAppContext) {
             assert_eq!(profile.behaviour.startup_script, "PRAGMA cache_size = 4000");
             let connection = profile.connection().expect("it connected");
             assert_eq!(cache_size(&connection).as_deref(), Some("4000"));
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// Save on a new connection leaves it idle in the list, and the connection in
+/// front as it was with the keyboard back in it.
+#[gpui::test]
+fn saving_a_new_connection_leaves_the_one_in_front_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let generation =
+            workspace.read_with(cx, |workspace, _| workspace.profile().unwrap().generation);
+
+        let script = "PRAGMA cache_size = 4000";
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::Full, script);
+        settle(cx);
+        // A session that writes no profiles says so instead of seeming to save.
+        workspace.update(cx, |workspace, _| {
+            workspace.store_unreadable = true;
+            let form = workspace.form.as_mut().expect("the form is open");
+            form.notice = Some((crate::ui::Status::Idle, "Diagnostics copied.".into()));
+        });
+        click_selector(cx, "save-connection");
+        workspace.update(cx, |workspace, _| {
+            let form = workspace.form.as_ref().expect("the form stays open");
+            assert!(
+                form.notice.is_none(),
+                "the Help notice would hide the refusal"
+            );
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("profiles.toml"))
+            );
+            assert_eq!(workspace.profiles.len(), 1);
+            workspace.store_unreadable = false;
+        });
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none(), "the form saved");
+            assert_eq!(workspace.profiles.len(), 2);
+            let added = &workspace.profiles[1];
+            assert!(matches!(added.state, ProfileState::Idle));
+            assert_eq!(added.generation, 0, "no connect was attempted");
+            let front = workspace.profile().unwrap();
+            assert_eq!(front.id, "e2e");
+            assert_eq!(front.generation, generation, "nothing reconnected");
+            assert!(front.connection().is_some());
+            let notice = front.session.notice.as_deref();
+            assert!(notice.is_some_and(|notice| notice.starts_with("Saved ")));
+        });
+        assert!(editor_has_keyboard(&workspace, cx));
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.active.as_deref(), Some("e2e"));
+        assert_eq!(saved.profiles[1].startup_script.as_deref(), Some(script));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn saving_a_new_connection_preserves_a_notice_that_arrived_in_the_meantime(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::ReadOnly, "");
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            workspace.note("Export failed.".into(), cx)
+        });
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none());
+            assert_eq!(workspace.profiles.len(), 2);
+            assert_eq!(
+                workspace.profile().unwrap().session.notice.as_deref(),
+                Some("Export failed.")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn saving_a_new_connection_keeps_the_active_tabs_edit_error_visible(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite(cx);
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::ReadOnly, "");
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.edit_failed(session.active, "Edit failed.".into());
+        });
+        click_selector(cx, "save-connection");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.form.is_none());
+            assert_eq!(workspace.profiles.len(), 2);
+            assert_eq!(
+                workspace.profile().unwrap().session.shown_notice(),
+                Some("Edit failed.")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+/// With nothing in front, the welcome surface stays and lists it to open.
+#[gpui::test]
+fn saving_the_first_connection_lists_it_on_the_welcome_surface(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_connections(cx, "", "", "");
+        fill_sqlite_form(&workspace, cx, crate::sql::Mode::ReadOnly, "");
+        settle(cx);
+        click_selector(cx, "save-connection");
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.form.is_none() && workspace.profile().is_none());
+            assert!(workspace.welcome_notice.is_none(), "the list says it");
+            assert!(matches!(workspace.profiles[0].state, ProfileState::Idle));
+            let field = workspace.welcome_url.focus_handle(cx);
+            assert!(field.is_focused(window), "the keyboard is handed back");
+        });
+        // The next launch starts here too, connecting nothing.
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!((saved.active, saved.profiles.len()), (None, 1));
+
+        click_selector(cx, "welcome-connection-0");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.profile().unwrap().connection().is_some());
         });
         quit(workspace, cx);
     });
@@ -52068,13 +54942,17 @@ fn a_stored_keep_alive_is_kept_only_where_a_session_stays_open_and_from_ten_seco
             )
         };
         let profiles = [
-            postgres("kept", "keep_alive_seconds = 120"),
+            postgres("kept", "keep_alive_seconds = 120\nauto_reconnect = true"),
             postgres("floor", "keep_alive_seconds = 10"),
             postgres("low", "keep_alive_seconds = 9"),
             postgres("ceiling", "keep_alive_seconds = 3600"),
             postgres("high", "keep_alive_seconds = 3601"),
             postgres("none", ""),
-            sqlite_profile("file", "File", "keep_alive_seconds = 120"),
+            sqlite_profile(
+                "file",
+                "File",
+                "keep_alive_seconds = 120\nauto_reconnect = true",
+            ),
         ]
         .concat();
         let (workspace, cx) = launch_with_profiles(cx, &profiles);
@@ -52086,6 +54964,8 @@ fn a_stored_keep_alive_is_kept_only_where_a_session_stays_open_and_from_ten_seco
                         .iter()
                         .find(|profile| profile.id == id)
                         .expect("the profile is restored");
+                    assert_eq!(profile.behaviour.auto_reconnect, id == "kept");
+                    assert_eq!(profile.stored(cx).auto_reconnect, id == "kept");
                     (
                         profile.behaviour.keep_alive,
                         profile.stored(cx).keep_alive_seconds,
@@ -56122,6 +59002,7431 @@ fn each_key_tree_tab_keeps_its_own_scroll(cx: &mut TestAppContext) {
         assert_eq!(first_scroll.offset().y, gpui::px(-200.0));
         assert_eq!(second_scroll.offset().y, gpui::px(-50.0));
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_database_stages_a_copy_without_overwriting_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(super::DatabaseTool::Duplicate),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        duplicate(cx);
+        let existing = store::dbdelve_directory().unwrap().join("e2e.db");
+        cx.simulate_new_path_selection(|_| Some(existing));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("already exists")
+        );
+        duplicate(cx);
+        let path = store::dbdelve_directory().unwrap().join("copy.sqlite");
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert_eq!(query_tab(&workspace, cx, |tab, _, _| tab.id), before);
+        assert!(
+            shown_notice(&workspace, cx)
+                .unwrap()
+                .contains("connection changed")
+        );
+        duplicate(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        settle(cx);
+        assert!(buffer(&workspace, cx).starts_with("VACUUM main INTO "));
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(!path.exists());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_table_stays_bound_after_switching_databases(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: front_id(workspace),
+                database: Some("e2e".into()),
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "t".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(
+                &node,
+                crate::sidebar::NodeAction::DuplicateTable,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_binding(&workspace, cx).unwrap().database, "e2e");
+        let own = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().connection().unwrap()
+        });
+        own.query("USE other", &CancelToken::default(), Fetch::default())
+            .unwrap();
+        assert_eq!(own_database(&workspace, cx), "other");
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name FROM main.t_copy");
+        assert_eq!(answer(&workspace, cx).as_deref(), Some("own"));
+        assert_eq!(own_database(&workspace, cx), "other");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn duplicate_table_cancel_returns_focus_and_review_opens_only_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        cx.simulate_input("select 42");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        let duplicate = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let id = front_id(workspace);
+                let row = explorer::relation_row("main", "birds");
+                let leaf = workspace.profile().unwrap().session.explorer_leaves[row.as_str()];
+                let node = workspace.row_node(&id, None, &row, Some(leaf)).unwrap();
+                workspace.run_node_action(
+                    &node,
+                    crate::sidebar::NodeAction::DuplicateTable,
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("schema-export"));
+        };
+        duplicate(cx);
+        press(cx, "tab");
+        press(cx, "escape");
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        assert!(editor_has_keyboard(&workspace, cx));
+        duplicate(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(buffer(&workspace, cx).contains("INSERT INTO \"main\".\"birds_copy\""));
+        assert!(editor_has_keyboard(&workspace, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.profile().unwrap().session.history.is_empty());
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_is_bound_to_the_connection_and_requires_confirmation(cx: &mut TestAppContext) {
+    use crate::{db::NativeTool, sql::Mode, workspace::DatabaseTool};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let restore = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(
+                    Command::DatabaseTool(DatabaseTool::Native(NativeTool::Restore)),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+        };
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                super::database_tools(workspace.profile().unwrap()),
+                [DatabaseTool::Duplicate]
+            );
+        });
+        as_postgres(&workspace, cx);
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            profile.mode = Mode::ReadWrite;
+            profile.config.server_mut().unwrap().host = "db.example".into();
+            assert_eq!(super::database_tools(profile).len(), 5);
+        });
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        cx.simulate_input("Database Tools");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace.palette.as_ref().unwrap().read(cx);
+            assert!(palette.matched_labels().contains(&"Restore Database…"));
+        });
+        press(cx, "escape");
+        restore(cx);
+        assert!(!cx.did_prompt_for_paths());
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.notice.as_deref().unwrap().contains("Full"));
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        assert!(cx.did_prompt_for_paths());
+        let path = store::dbdelve_directory().unwrap().join("archive.backup");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        let prompt = platform_prompt(cx).unwrap();
+        assert!(prompt.contains("archive.backup") && prompt.contains("db.example"));
+        answer_platform_prompt(cx, "Cancel");
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().mode = Mode::ReadWrite;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            assert!(profile.session.native_job.is_none());
+            // Distinguish the workspace refusal from the utility's own check.
+            assert_eq!(
+                profile.session.notice.as_deref(),
+                Some("Switch to Full access before restoring a database.")
+            );
+            profile.mode = Mode::Full;
+        });
+        restore(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().generation += 1;
+        });
+        answer_platform_prompt(cx, "Restore");
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.native_job.is_none());
+            assert!(
+                session
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("connection changed")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(feature = "native-clickhouse")]
+#[gpui::test]
+fn native_restore_notice_survives_refresh_errors_until_dismissed(cx: &mut TestAppContext) {
+    use crate::db::clickhouse_mock::Response;
+    store::tests::with_home(|| {
+        let (mock, workspace, cx) = launch_beside_a_clickhouse_mock(cx);
+        cx.executor().allow_parking();
+        connect_clicks(&workspace, cx);
+        mock.on_statement(
+            "relation_kind",
+            [Response::error(
+                500,
+                241,
+                "MEMORY_LIMIT_EXCEEDED",
+                "Memory limit exceeded",
+            )],
+        );
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profiles[index]
+                .session
+                .report_restore("Restore cancelled.".into());
+            workspace.queue_schema_refresh(index, false, cx);
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            let notice = session.notice.as_deref().unwrap();
+            assert!(
+                notice.starts_with("Restore cancelled. Metadata refresh failed."),
+                "{notice}"
+            );
+            session.metadata_error("Routines unavailable.".into());
+            assert_eq!(
+                session.notice.as_deref(),
+                Some("Restore cancelled. Metadata refresh failed. Routines unavailable.")
+            );
+            session.notice = None;
+            session.metadata_error("Catalog unavailable.".into());
+            assert_eq!(session.notice.as_deref(), Some("Catalog unavailable."));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_notice_survives_immediate_and_queued_refreshes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        for already_reading in [false, true] {
+            workspace.update(cx, |workspace, cx| {
+                let index = workspace.active.unwrap();
+                if already_reading {
+                    workspace.refresh_schema_of(index, cx);
+                }
+                workspace.profiles[index]
+                    .session
+                    .report_restore("Restore cancelled. Changes may have been applied.".into());
+                workspace.queue_schema_refresh(index, false, cx);
+                assert!(workspace.profiles[index].refreshing_schema());
+            });
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let profile = workspace.profile().unwrap();
+                assert!(!profile.refreshing_schema() && !profile.reread_after_load);
+                assert_eq!(
+                    profile.session.notice.as_deref(),
+                    Some("Restore cancelled. Changes may have been applied.")
+                );
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn copying_a_table_stages_its_rows_on_the_chosen_connection_only(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let directory = store::dbdelve_directory().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("destination.db");
+        std::fs::write(&destination, []).unwrap();
+        let other = sqlite_profile("b", "Destination", "").replace(
+            "DB_PATH",
+            &format!("{:?}", destination.display().to_string()),
+        );
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "view_mode = \"complex\"",
+            &format!("{}{other}", sqlite_profile("a", "Source", "")),
+        );
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("b", cx)));
+        settle(cx);
+        assert_eq!(profile_state(&workspace, cx, "b"), "connected");
+        cx.simulate_input("select 99");
+        let before = query_tab(&workspace, cx, |tab, _, _| tab.id);
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        cx.simulate_input("select 42");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let node = crate::sidebar::SelectedNode {
+                profile: "a".into(),
+                database: None,
+                kind: crate::sidebar::NodeKind::Relation(crate::db::RelationKind::Table),
+                name: "birds".into(),
+                schema: Some("main".into()),
+                arguments: None,
+                leaf: None,
+            };
+            workspace.run_node_action(&node, crate::sidebar::NodeAction::CopyTableTo, window, cx);
+        });
+        settle(cx);
+        click_selector(cx, "review-table-0");
+        for _ in 0..500 {
+            if front_dialog(&workspace, cx).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(cx);
+        }
+        assert_eq!(front_profile(&workspace, cx), "b");
+        let text = buffer(&workspace, cx);
+        assert!(
+            text.contains("CREATE TABLE") && text.contains("wren") && text.contains("tit"),
+            "{text}"
+        );
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(
+            rusqlite::Connection::open(&destination)
+                .unwrap()
+                .prepare("SELECT * FROM birds")
+                .is_err()
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(Tab::Query(before), window, cx);
+        });
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 99");
+        workspace.update(cx, |workspace, cx| assert!(workspace.make_front("a", cx)));
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_restore_rereads_the_front_bound_preview(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = two_databases_each_holding_t(cx);
+        click_t_under(&workspace, cx, "other");
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "UPDATE other.main.t SET name = 'restored'",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            front_object_database_and_cell(&workspace, cx),
+            Some((Some("other".into()), Some("restored".into())))
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_relation_view(
+                Some("other".into()),
+                "main".into(),
+                "t".into(),
+                RelationKind::Table,
+                true,
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        workspace.update(cx, |workspace, cx| {
+            let index = workspace.active.unwrap();
+            let connection = workspace.profile().unwrap().connection().unwrap();
+            connection
+                .query(
+                    "ALTER TABLE other.main.t ADD COLUMN restored_id INTEGER",
+                    &CancelToken::default(),
+                    Fetch::default(),
+                )
+                .unwrap();
+            workspace.refresh_restored_database(index, "other".into(), cx);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let tab = workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_object()
+                .unwrap();
+            let ObjectBody::Structure {
+                structure: crate::StructureState::Loaded(structure),
+                ..
+            } = &tab.body
+            else {
+                panic!("the bound table's structure should have loaded");
+            };
+            assert!(
+                structure
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "restored_id")
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn native_job_holds_profile_removal_and_quit_confirmation(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let index = workspace.active.unwrap();
+            workspace.profile_mut().unwrap().session.native_job = Some(crate::session::NativeJob {
+                tool: crate::db::NativeTool::Full,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            workspace.quit_prompt = true;
+            workspace.leaving = super::Leaving::Restart(None);
+            workspace.confirm_quit(cx);
+            assert!(workspace.quit_prompt);
+            assert!(matches!(workspace.leaving, super::Leaving::Restart(None)));
+            workspace.remove_profile(index, window, cx);
+            assert!(
+                workspace
+                    .profile_mut()
+                    .unwrap()
+                    .session
+                    .native_job
+                    .take()
+                    .is_some()
+            );
+            workspace.cancel_quit(cx);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_chart_and_its_dashboard_never_rerun_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'Apr' as month, 14 as orders union all select 'May', 27",
+        );
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "chart-line");
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        click_selector(cx, "pin-chart");
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("dashboard-card-0").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 400);
+        assert!(start > top(cx));
+        click_selector(cx, "dashboard-close");
+        click_selector(cx, "dashboard");
+        assert!(cx.debug_bounds("dashboard-card-0").is_some());
+        click_selector(cx, "dashboard-close");
+        click_selector(cx, "table-results");
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert!(query_tab(&workspace, cx, |tab, _, _| tab
+            .result_views
+            .chart
+            .is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1400., false);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        cx.simulate_input("select 42");
+        let before = history_sql(&workspace, cx);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(!editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-enter");
+        settle(cx);
+        assert_eq!(history_sql(&workspace, cx), before);
+        let compact = cx.debug_bounds("chat-composer").unwrap();
+        cx.simulate_input("one\ntwo\nthree\nfour");
+        settle(cx);
+        let expanded = cx.debug_bounds("chat-composer").unwrap();
+        assert!(expanded.size.height > compact.size.height);
+        assert_eq!(expanded.bottom(), compact.bottom());
+        assert!(
+            cx.debug_bounds("agent-chat-input").unwrap().bottom()
+                <= cx.debug_bounds("send-chat").unwrap().top()
+        );
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        assert_eq!(cx.debug_bounds("chat-composer").unwrap(), compact);
+        cx.simulate_input("Draft question");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let edge = gpui::point(panel.left(), panel.center().y);
+        drag(cx, edge, edge - gpui::point(gpui::px(95.), gpui::px(0.)));
+        let wider = cx.debug_bounds("agent-panel").unwrap();
+        assert!(
+            wider.size.width > panel.size.width,
+            "{panel:?} to {wider:?}"
+        );
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-, secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("secondary-shift-p");
+        cx.simulate_input("Toggle agent panel");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            wider.size.width
+        );
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Draft question"
+        );
+        resize_to(&workspace, cx, 700., false);
+        let narrow = cx.debug_bounds("agent-panel").unwrap();
+        assert!(narrow.size.width <= gpui::px(350.));
+        for selector in ["hide-chat", "send-chat"] {
+            let button = cx.debug_bounds(selector).unwrap();
+            assert_eq!(button.intersect(&narrow), button);
+        }
+        resize_to(&workspace, cx, 1400., false);
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            wider.size.width
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn transaction_shortcuts_in_chat_leave_the_open_transaction_alone(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_a_writable_t(cx);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        run_in_front(&workspace, cx, "BEGIN");
+        let before = transaction_state(&workspace, cx);
+        assert!(before.0 && before.1);
+        let sql = buffer(&workspace, cx);
+        let history = history_sql(&workspace, cx);
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(!editor_has_keyboard(&workspace, cx));
+
+        // These actions can be rebound even though they have no default chord.
+        toggle_auto_commit(cx);
+        cx.dispatch_action(crate::actions::CommitTransaction);
+        settle(cx);
+        cx.dispatch_action(crate::actions::RollbackTransaction);
+        settle(cx);
+        assert_eq!(transaction_state(&workspace, cx), before);
+        assert_eq!(buffer(&workspace, cx), sql);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_respects_ai_features_and_hands_focus_back_to_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        settle(cx);
+        assert!(cx.debug_bounds("agent-chat").is_none());
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("send-chat").is_some());
+        cx.simulate_input("What tables do I have?");
+        click_selector(cx, "hide-chat");
+        assert!(editor_has_keyboard(&workspace, cx));
+        click_selector(cx, "agent-chat");
+        workspace.update(cx, |w, cx| w.set_ai_features(false, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("agent-chat").is_none());
+        assert!(cx.debug_bounds("send-chat").is_none());
+        assert!(workspace.read_with(cx, |w, _| w.chat.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_checks_another_windows_ai_switch_before_discovery_or_sign_in(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", ""),
+        );
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1060., false);
+        let disable_elsewhere = || {
+            let mut list = store::peek_profiles(&[]).unwrap();
+            list.settings
+                .get_or_insert_with(Default::default)
+                .ai_features = Some(false);
+            store::save_profiles(&list).unwrap();
+        };
+        assert!(editor_has_keyboard(&workspace, cx));
+        disable_elsewhere();
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| !w.settings.ai_features
+            && !w.chat_open
+            && w.chat.is_none()));
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert!(cx.debug_bounds("agent-chat").is_none());
+
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(super::acp::discovery::Login::SignedOut),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        disable_elsewhere();
+        click_selector(cx, "sign-in");
+        assert!(cx.update(|_, cx| cx.try_global::<BrowserLogin>().is_none()));
+        assert!(workspace.read_with(cx, |w, _| w.chat.is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids(cx: &mut TestAppContext) {
+    use super::acp::{Connection, discovery::Login};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                claude: Some(Login::SignedIn {
+                    email: None,
+                    method: None,
+                }),
+                acp: [true; super::acp::Adapter::ALL.len()],
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Keep this draft");
+        let card = cx.debug_bounds("chat-composer").unwrap();
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        assert!(card.left() > panel.left() && card.right() < panel.right());
+        assert!(card.bottom() < panel.bottom() && card.top() < input.top());
+        let send = cx.debug_bounds("send-chat").unwrap();
+        let mut left = card.left();
+        for id in ["chat-model", "chat-mcp", "send-chat"] {
+            let b = cx.debug_bounds(id).unwrap();
+            assert!(
+                b.left() >= left && b.size.width > gpui::px(0.),
+                "{id}: {b:?}"
+            );
+            assert!(
+                input.bottom() <= b.top() && b.top() < send.bottom() && b.bottom() > send.top()
+            );
+            assert_eq!(b.intersect(&card), b, "{id} clipped in {card:?}");
+            left = b.right();
+        }
+        click_selector(cx, "chat-mcp");
+        assert!(cx.debug_bounds("chat-connection-0").is_none());
+        click_selector(cx, "chat-manage-access");
+        assert!(cx.debug_bounds("settings-policy-open_tabs-ask").is_some());
+        press(cx, "escape");
+        click_selector(cx, "chat-model");
+        click_selector(cx, "chat-model-option-1");
+        assert!(!menu_is_up(cx));
+        click_selector(cx, "chat-model");
+        click_selector(cx, "chat-model-option-4");
+        assert!(cx.debug_bounds("chat-model-id").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-2");
+        assert!(cx.debug_bounds("chat-model-id").is_none());
+        click_selector(cx, "chat-model");
+        click_selector(cx, "chat-model-option-1");
+        click_selector(cx, "chat-model-id");
+        cx.simulate_input("--invalid");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        click_selector(cx, "agent-chat-input");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "chat-model-id");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("provider/model");
+        settle(cx);
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Keep this draft");
+        assert!(cx.debug_bounds("chat-model").is_none());
+        assert!(cx.update(|window, cx| workspace.read(cx).chat_input_focused(window, cx)));
+        quit(workspace, cx);
+    });
+}
+
+// Check that wrapping preserves the full width of each control at the
+// minimum panel width, including with enlarged interface text.
+fn check_chat_toolbar<const N: usize>(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    ids: [&'static str; N],
+) {
+    for size in [17., 13.] {
+        workspace.update(cx, |w, cx| {
+            w.set_font_size(super::FontSlot::Chrome, size, cx)
+        });
+        resize_to(workspace, cx, 1500., false);
+        let widths = ids.map(|id| cx.debug_bounds(id).unwrap().size.width);
+        cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(760.)));
+        settle(cx);
+        let card = cx.debug_bounds("chat-composer").unwrap();
+        let hint = cx.debug_bounds("chat-scope-hint").unwrap();
+        let history = cx.debug_bounds("agent-history").unwrap();
+        assert_eq!(hint.intersect(&history), hint, "notice clipped at {size}");
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        let controls = ids.map(|id| cx.debug_bounds(id).unwrap());
+        for (i, b) in controls.iter().enumerate() {
+            assert_eq!(b.intersect(&card), *b, "{} clipped in {card:?}", ids[i]);
+            assert!(
+                b.top() >= input.bottom() && b.size.width >= widths[i] - gpui::px(1.),
+                "{} squeezed at {size}: {controls:?} vs {widths:?}",
+                ids[i]
+            );
+            assert!(
+                !controls[..i].iter().any(|other| b.intersects(other)),
+                "{} overlaps another control at {size}: {controls:?}",
+                ids[i]
+            );
+        }
+    }
+    resize_to(workspace, cx, 1500., false);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_auto_approval_only_forwards_native_dbdelve_calls(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event, Permission, discovery::Login};
+    use tokio::sync::{mpsc, oneshot};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        cx.update(|_, cx| {
+            cx.global_mut::<InstalledAgents>().codex = Some(Login::SignedIn {
+                email: None,
+                method: None,
+            });
+        });
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_in_front(&workspace, cx, "select 1 as month, 2 as orders");
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-auto").is_none());
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-auto").is_some());
+        for width in [560., 760., 1450.] {
+            resize_to(&workspace, cx, width, true);
+            let composer = cx.debug_bounds("chat-composer").unwrap();
+            let mut top = cx.debug_bounds("agent-chat-input").unwrap().bottom();
+            for row in [["chat-mcp", "chat-auto"], ["chat-model", "send-chat"]] {
+                let mut left = composer.left();
+                let mut bottom = top;
+                for id in row {
+                    let b = cx.debug_bounds(id).unwrap();
+                    assert!(
+                        b.size.width > gpui::px(0.) && b.left() >= left && b.top() >= top,
+                        "{id}: {b:?}"
+                    );
+                    assert_eq!(b.intersect(&composer), b, "{id} clipped in {composer:?}");
+                    left = b.right();
+                    bottom = bottom.max(b.bottom());
+                }
+                top = bottom;
+            }
+        }
+        click_selector(cx, "chat-columns");
+        check_chat_toolbar(
+            &workspace,
+            cx,
+            [
+                "chat-columns",
+                "chat-mcp",
+                "chat-auto",
+                "chat-model",
+                "send-chat",
+            ],
+        );
+        click_selector(cx, "chat-columns");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        let request = |cx: &mut VisualTestContext, event: fn(Permission) -> Event| {
+            let (answer, decision) = oneshot::channel();
+            adapter
+                .try_send(event(Permission {
+                    scope: "Allow this DBDelve tool call".into(),
+                    details: "list_connections\n{}".into(),
+                    answer,
+                }))
+                .unwrap();
+            settle(cx);
+            decision
+        };
+        for automatic in [true, false] {
+            if !automatic {
+                click_selector(cx, "chat-auto");
+                click_selector(cx, "chat-review-each");
+                assert!(cx.debug_bounds("chat-ask").is_some());
+            }
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input("Read schema");
+            click_selector(cx, "send-chat");
+            sent.try_recv().unwrap();
+            let mut native = request(cx, Event::DbDelve);
+            if automatic {
+                assert!(cx.debug_bounds("chat-permission").is_none());
+                assert_eq!(native.try_recv(), Ok(true));
+                // Matching display text cannot turn an ACP request into a native one.
+                let mut foreign = request(cx, Event::Permission);
+                click_selector(cx, "chat-permission-deny");
+                assert_eq!(foreign.try_recv(), Ok(false));
+            } else {
+                click_selector(cx, "chat-permission-deny");
+                assert_eq!(native.try_recv(), Ok(false));
+            }
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_prefers_signed_in_codex_and_reports_all_local_agents(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(Login::SignedIn {
+                    email: Some("user@example.org".into()),
+                    method: Some("chatgpt".into()),
+                }),
+                claude: Some(Login::SignedIn {
+                    email: None,
+                    method: None,
+                }),
+                acp: [true, false, true, false, true, true],
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert!(cx.debug_bounds("agent-guide").is_none());
+        let account = workspace.read_with(cx, |w, _| w.chat.as_ref().unwrap().account_label());
+        assert_eq!(account.as_deref(), Some("user@example.org"));
+        click_selector(cx, "chat-adapter");
+        for selector in [
+            "chat-status-0-Signed in",
+            "chat-status-1-Signed in",
+            "chat-status-2-CLI installed",
+            "chat-status-3-Not installed",
+            "chat-status-4-CLI installed",
+            "chat-status-5-CLI installed",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        press(cx, "escape");
+        // Losing the selected CLI must not silently route the draft via an installed connector.
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().codex = None);
+        click_selector(cx, "check-account");
+        assert!(cx.debug_bounds("chat-sign-in").is_some());
+        assert!(cx.debug_bounds("chat-example").is_none());
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().codex = Some(Login::SignedOut));
+        click_selector(cx, "check-agent");
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "codex login"
+        );
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().codex = Some(Login::ApiKey));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("chat-example").is_none());
+        click_selector(cx, "use-api-key");
+        assert!(cx.debug_bounds("chat-account").is_some());
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("use-api-key").is_some());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_prefers_native_acp_over_connectors_and_api_billing(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        for (index, selected) in [
+            (2, "chat-current-OpenCode"),
+            (3, "chat-current-Antigravity"),
+            (4, "chat-current-Cursor"),
+            (5, "chat-current-GitHub Copilot"),
+        ] {
+            workspace.update(cx, |w, cx| {
+                let mut agents = InstalledAgents {
+                    codex: Some(Login::ApiKey),
+                    ..Default::default()
+                };
+                agents.acp[1] = true;
+                agents.acp[index] = true;
+                cx.set_global(agents);
+                w.set_ai_features(true, cx);
+            });
+            settle(cx);
+            click_selector(cx, "agent-chat");
+            assert!(cx.debug_bounds(selected).is_some(), "{selected}");
+            assert!(cx.debug_bounds("chat-example").is_some());
+            assert!(cx.debug_bounds("agent-guide").is_none());
+            assert!(cx.debug_bounds("chat-account").is_none());
+            assert!(cx.debug_bounds("use-api-key").is_none());
+            assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+            workspace.update(cx, |w, cx| w.set_ai_features(false, cx));
+            settle(cx);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_finishes_a_completed_turn_on_immediate_quit(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use store::chats::{Library, Retention};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_peer, events) = mpsc::channel(1);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Last question");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Last question");
+        // Deliver the final batch and quit without giving detached tasks
+        // another tick. Read from a second connection before pumping GPUI.
+        workspace.update(cx, |w, cx| {
+            w.chat_events(
+                &mut vec![Event::Text("Last answer".into()), Event::Done(true)],
+                cx,
+            );
+            w.end_chat();
+        });
+        drop(workspace);
+        cx.cx.update(|cx| cx.shutdown());
+        let chats = other.search("Last answer", 2).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].count, 1);
+        cx.cx.run_until_parked();
+    });
+}
+
+#[gpui::test]
+fn chat_history_recovers_from_interruption_and_conflicting_appends(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use store::chats::{Library, Retention};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(5);
+        let (peer, events) = mpsc::channel(8);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        for (question, complete) in [
+            ("First", true),
+            ("Interrupted", false),
+            ("Retry", true),
+            ("Conflict", true),
+            ("Still stale", true),
+        ] {
+            cx.simulate_input(question);
+            click_selector(cx, "send-chat");
+            assert_eq!(sent.try_recv().unwrap(), question);
+            peer.try_send(Event::Text(format!("Reply to {question}")))
+                .unwrap();
+            peer.try_send(Event::Done(complete)).unwrap();
+            settle(cx);
+            if question == "Retry" {
+                let id = other.search("retry", 1).unwrap()[0].id;
+                assert_eq!(other.count(id), Ok(2));
+                other
+                    .append(Some(id), 2, "Agent", "Other window", "Other answer")
+                    .unwrap();
+            }
+        }
+        let chats = other.search("", 3).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].count, 3);
+        click_selector(cx, "chat-history");
+        cx.simulate_input("Other answer");
+        press(cx, "enter");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(3));
+        click_selector(cx, "copy-response-2");
+        assert_eq!(clipboard_text(cx), "Other answer");
+        let (prompts, mut sent) = mpsc::channel(2);
+        let (_peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "share-chat-context");
+        cx.simulate_input("Do not forward");
+        other.delete(None).unwrap();
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().is_err());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(3));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_requires_fresh_billing_and_forgets_expired_conversations(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    use store::chats::{Library, Retention};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        let mut other = Library::open().unwrap();
+        other.set_retention(Retention::Forever).unwrap();
+        other
+            .append(None, 0, "Test", "Old thread", "Old reply")
+            .unwrap();
+        let db = rusqlite::Connection::open(
+            store::dbdelve_directory().unwrap().join(store::chats::FILE),
+        )
+        .unwrap();
+        db.execute("UPDATE chats SET updated=unixepoch('subsec')-86400*120", [])
+            .unwrap();
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(Login::ApiKey),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx)
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "use-api-key");
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-open-0");
+        click_selector(cx, "use-api-key");
+        click_selector(cx, "share-chat-context");
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        let (prompts, mut sent) = tokio::sync::mpsc::channel(2);
+        let (peer, events) = tokio::sync::mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(super::acp::Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Switched agent");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Switched agent");
+        peer.try_send(super::acp::Event::Done(false)).unwrap();
+        settle(cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(2));
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        click_selector(cx, "chat-history-back");
+        assert!(cx.debug_bounds("share-chat-context").is_none());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_searches_renames_exports_and_restores_without_sending(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(3);
+        let (peer, events) = mpsc::channel(6);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        let answer = "Here is the query for finches.\n\n```sql\nSELECT 42;\n```";
+        cx.simulate_input("Bird counts");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Bird counts");
+        peer.try_send(Event::Tool("tool-secret".into())).unwrap();
+        peer.try_send(Event::Text(answer.into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+        cx.simulate_input("Keep this draft");
+        click_selector(cx, "chat-history");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        for s in [
+            "chat-history-back",
+            "chat-keep",
+            "chat-search",
+            "chat-open-0",
+            "chat-rename-0",
+            "chat-export-0",
+            "chat-delete-0",
+        ] {
+            let bounds = cx.debug_bounds(s).unwrap_or_else(|| panic!("missing {s}"));
+            assert_eq!(bounds.intersect(&panel), bounds, "{s} clipped");
+        }
+        cx.simulate_input("unmatched");
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("FINCHES");
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        click_selector(cx, "chat-rename-0");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-search").is_some());
+        click_selector(cx, "chat-rename-0");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("Field notes");
+        press(cx, "enter");
+        // Confirming a rename returns focus to search.
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(clipboard_text(cx), "FINCHES");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("birds.md");
+        click_selector(cx, "chat-export-0");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        drive_until(cx, |_| path.exists());
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("# Field notes\n"));
+        assert!(text.contains(answer) && text.contains("Bird counts"));
+        assert!(!text.contains("tool-secret") && !text.contains("Keep this draft"));
+        click_selector(cx, "chat-open-0");
+        assert!(sent.try_recv().is_err());
+        assert!(cx.debug_bounds("share-chat-context").is_some());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(1));
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(clipboard_text(cx), "Keep this draft");
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), answer);
+        let (prompts, mut resent) = mpsc::channel(3);
+        let (peer, events) = mpsc::channel(6);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "share-chat-context");
+        click_selector(cx, "send-chat");
+        let prompt = resent.try_recv().unwrap();
+        assert!(prompt.starts_with("Keep this draft"));
+        assert!(
+            prompt.contains("Bird counts")
+                && prompt.contains("finches")
+                && !prompt.contains("tool-secret")
+        );
+        peer.try_send(Event::Text("Second".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("share-chat-context").is_none());
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-0");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-search").is_some());
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-history").is_some());
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-0");
+        click_selector(cx, "chat-history-confirm");
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        click_selector(cx, "chat-history-back");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        assert!(history_sql(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_history_survives_panel_teardown_only_after_opt_in(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        // Exercise macOS-style symlinked ancestors even on Linux.
+        #[cfg(unix)]
+        {
+            let path = store::dbdelve_directory().unwrap();
+            let real = path.with_extension("real");
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, path).unwrap();
+        }
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1150., false);
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT name AS private_column FROM birds");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(2);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "chat-columns");
+        cx.simulate_input("Explain this result");
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().unwrap().contains("private_column"));
+        peer.try_send(Event::Text("First answer".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "chat-history");
+        cx.simulate_input("answer");
+        settle(cx);
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-open-0").is_some());
+        click_selector(cx, "chat-keep");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        click_selector(cx, "chat-history-confirm");
+        let restart = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |w, cx| {
+                w.end_chat();
+                cx.notify()
+            });
+            settle(cx);
+            click_selector(cx, "agent-chat");
+            click_selector(cx, "chat-history");
+        };
+        restart(cx);
+        click_selector(cx, "chat-open-0");
+        let (prompts, mut resumed) = mpsc::channel(2);
+        let (peer, events) = mpsc::channel(3);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Question only");
+        click_selector(cx, "share-chat-context");
+        // Change the attachment before the queued validation can complete.
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| {
+                w.send_chat(window, cx);
+                w.toggle_chat_columns(window, cx);
+            })
+        });
+        settle(cx);
+        assert!(resumed.try_recv().is_err());
+        click_selector(cx, "chat-columns");
+        click_selector(cx, "send-chat");
+        assert_eq!(resumed.try_recv().unwrap(), "Question only");
+        peer.try_send(Event::Text("Second answer".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        restart(cx);
+        click_selector(cx, "chat-open-0");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(2));
+        click_selector(cx, "chat-history");
+        click_selector(cx, "chat-delete-all");
+        click_selector(cx, "chat-history-confirm");
+        restart(cx);
+        assert!(cx.debug_bounds("chat-open-0").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_sent_prompt_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1150., false);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(2);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        let question = "Show **raw** totals";
+        cx.simulate_input(question);
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        peer.try_send(Event::Text("Done".into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let bounds = cx.debug_bounds("chat-question-0").unwrap();
+        drag(
+            cx,
+            gpui::point(
+                bounds.left() + gpui::px(theme::layout::SPACE_MD + 1.),
+                bounds.center().y,
+            ),
+            gpui::point(
+                bounds.right() - gpui::px(theme::layout::SPACE_MD),
+                bounds.center().y,
+            ),
+        );
+        cx.simulate_keystrokes("secondary-c");
+        settle(cx);
+        assert_eq!(clipboard_text(cx), question);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_code_is_copyable_only_when_complete_and_never_runs(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        let question = "```sql\nSELECT 42;\n```";
+        cx.simulate_input(question);
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        let first = "```json\n  {\"name\": \"π\", \"value\": 42}";
+        peer.try_send(Event::Text(first.into())).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("copy-answer-0-0").is_none());
+        assert!(cx.update(|window, cx| workspace.read(cx).chat_input_focused(window, cx)));
+        let last = "\n```\n\n**Value** is `42`.";
+        peer.try_send(Event::Text(last.into())).unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        for id in ["copy-question-0-0", "copy-answer-0-0", "copy-response-0"] {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(bounds.intersect(&panel), bounds);
+        }
+        click_selector(cx, "copy-question-0-0");
+        assert_eq!(clipboard_text(cx), "SELECT 42;");
+        click_selector(cx, "copy-answer-0-0");
+        assert_eq!(clipboard_text(cx), "  {\"name\": \"π\", \"value\": 42}");
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), format!("{first}{last}"));
+        assert!(history_sql(&workspace, cx).is_empty());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_finds_a_signed_in_claude_and_respects_an_explicit_provider(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    use super::acp::{Connection, Event};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.global_mut::<InstalledAgents>().claude = Some(Login::SignedIn {
+                email: Some("person@example.org".into()),
+                method: Some("claude.ai".into()),
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-current-Claude Code").is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(cx.debug_bounds("agent-guide").is_none());
+        assert!(cx.debug_bounds("chat-account").is_some());
+        let account = workspace.read_with(cx, |w, _| w.chat.as_ref().unwrap().account_label());
+        assert_eq!(account.as_deref(), Some("person@example.org"));
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        cx.simulate_input("Draft");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Draft");
+        click_selector(cx, "hide-chat");
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().claude = Some(Login::SignedOut));
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-account").is_some());
+        assert!(cx.debug_bounds("check-account").is_none());
+        peer.try_send(Event::Model("claude-sonnet-4-5".into()))
+            .unwrap();
+        peer.try_send(Event::Text(
+            "Try this.\n```sql\n  SELECT 1; -- keep this\n```".into(),
+        ))
+        .unwrap();
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-model-current").is_some());
+        click_selector(cx, "copy-answer-0-10");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "  SELECT 1; -- keep this"
+        );
+        assert!(history_sql(&workspace, cx).is_empty());
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("chat-sign-in").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        cx.update(|_, cx| {
+            cx.global_mut::<InstalledAgents>().claude = Some(Login::SignedIn {
+                email: None,
+                method: None,
+            })
+        });
+        click_selector(cx, "hide-chat");
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert!(cx.debug_bounds("chat-account").is_none());
+        assert!(cx.debug_bounds("chat-connector").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_browser_sign_in_cancels_and_rechecks_without_sending_the_draft(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents {
+                codex: Some(Login::SignedOut),
+                claude: Some(Login::SignedOut),
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert!(cx.update(|_, cx| cx.try_global::<BrowserLogin>().is_none()));
+        cx.simulate_input("Keep this draft");
+        let start = |cx: &mut VisualTestContext| {
+            click_selector(cx, "sign-in");
+            assert!(cx.debug_bounds("cancel-sign-in").is_some());
+            assert!(cx.debug_bounds("check-agent").is_none());
+            cx.update(|_, cx| cx.global_mut::<BrowserLogin>().0.take().unwrap())
+        };
+        let canceled = start(cx);
+        click_selector(cx, "cancel-sign-in");
+        assert!(canceled.is_closed());
+        assert!(cx.debug_bounds("copy-sign-in").is_some());
+        let switched = start(cx);
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        assert!(switched.is_closed());
+        assert!(cx.debug_bounds("chat-current-Claude Code").is_some());
+        start(cx).send(false).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-login-failed").is_some());
+        // An exit status alone cannot enable billing or submit a prompt.
+        let login = start(cx);
+        cx.update(|_, cx| cx.global_mut::<InstalledAgents>().claude = Some(Login::ApiKey));
+        login.send(true).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("use-api-key").is_some());
+        assert!(cx.debug_bounds("sign-in").is_none());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        let login = start(cx);
+        cx.update(|_, cx| {
+            cx.global_mut::<InstalledAgents>().codex = Some(Login::SignedIn {
+                email: Some("signed-in@example.org".into()),
+                method: Some("chatgpt".into()),
+            });
+        });
+        login.send(true).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-account").is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Keep this draft"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_rechecks_claude_login_and_never_auto_sends_or_chooses_api_billing(cx: &mut TestAppContext) {
+    use super::acp::discovery::Login;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1060., false);
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents::default());
+            cx.global_mut::<InstalledAgents>().claude = Some(Login::SignedOut);
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-sign-in").is_some());
+        assert!(cx.debug_bounds("agent-guide").is_none());
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "claude auth login"
+        );
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Do not send");
+        for login in [Login::Unknown, Login::Other, Login::ApiKey] {
+            cx.update(|_, cx| cx.global_mut::<InstalledAgents>().claude = Some(login));
+            click_selector(cx, "check-agent");
+            click_selector(cx, "send-chat");
+            assert!(cx.debug_bounds("chat-example").is_none());
+            assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        }
+        click_selector(cx, "use-api-key");
+        let account = workspace.read_with(cx, |w, _| w.chat.as_ref().unwrap().account_label());
+        assert_eq!(account.as_deref(), Some("API key billing"));
+        cx.update(|_, cx| {
+            cx.global_mut::<InstalledAgents>().claude = Some(Login::SignedIn {
+                email: None,
+                method: None,
+            })
+        });
+        click_selector(cx, "check-account");
+        assert!(cx.debug_bounds("chat-example").is_some());
+        assert!(cx.debug_bounds("chat-account").is_some());
+        click_selector(cx, "hide-chat");
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-account").is_some());
+        assert!(cx.debug_bounds("agent-guide").is_none());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Do not send"
+        );
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_checks_the_selected_agent_without_sending_or_losing_a_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| {
+            cx.set_global(InstalledAgents::default());
+            w.set_ai_features(true, cx);
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        assert!(cx.debug_bounds("chat-example").is_none());
+        let install = cx.debug_bounds("agent-guide").unwrap();
+        assert_eq!(install.intersect(&panel), install);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("A private draft");
+        press(cx, "enter");
+        click_selector(cx, "send-chat");
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-still-missing").is_some());
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "codex login"
+        );
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-2");
+        assert!(cx.debug_bounds("agent-guide").is_some());
+        assert!(cx.debug_bounds("agent-still-missing").is_none());
+        click_selector(cx, "copy-sign-in");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "opencode auth login"
+        );
+        cx.update(|_, cx| {
+            cx.set_global(InstalledAgents {
+                acp: [true; super::acp::Adapter::ALL.len()],
+                ..Default::default()
+            })
+        });
+        click_selector(cx, "check-agent");
+        assert!(cx.debug_bounds("agent-installation").is_none());
+        assert!(cx.debug_bounds("chat-example").is_some());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "A private draft"
+        );
+        assert_eq!(workspace.read_with(cx, |w, _| w.chat_read_turn()), Some(0));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft(cx: &mut TestAppContext) {
+    use super::acp::{Adapter, Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1060.), gpui::px(790.)));
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 42 as secret");
+        click_selector(cx, "agent-chat");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        let header = cx.debug_bounds("chat-header").unwrap();
+        let hero = cx.debug_bounds("chat-welcome-mark").unwrap();
+        let small = cx.debug_bounds("chat-provider-mark").unwrap();
+        assert!(hero.size.width > small.size.width && hero.top() > header.bottom());
+        assert_eq!(hero.intersect(&panel), hero);
+        assert!(cx.debug_bounds("copy-agent-command").is_none());
+        let mut bottom = hero.bottom();
+        for (selector, phrase) in [
+            ("chat-sql", "SQL query"),
+            ("chat-explore", "duplicate"),
+            ("chat-example", "dashboard"),
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert_eq!(bounds.intersect(&panel), bounds);
+            assert!(
+                bounds.top() >= bottom,
+                "{selector} overlaps another starter"
+            );
+            bottom = bounds.bottom();
+            click_selector(cx, selector);
+            // The first click focuses the editable draft. A second starter
+            // cannot replace it, even before the user starts typing.
+            click_selector(
+                cx,
+                if selector == "chat-sql" {
+                    "chat-example"
+                } else {
+                    "chat-sql"
+                },
+            );
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            assert!(
+                cx.read_from_clipboard()
+                    .unwrap()
+                    .text()
+                    .unwrap()
+                    .contains(phrase)
+            );
+            cx.simulate_keystrokes("backspace");
+            settle(cx);
+        }
+        cx.simulate_input("Draft question");
+        click_selector(cx, "chat-columns");
+        // GPUI's debug_bounds takes a static selector. Keep the picker test
+        // in sync with the catalog as the adapter list changes.
+        let options: Vec<(&'static str, &'static str, &'static str)> = Adapter::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, adapter)| {
+                let row: &'static str = format!("chat-option-{i}").leak();
+                let current: &'static str = format!("chat-current-{}", adapter.label()).leak();
+                let mark: &'static str = format!("chat-option-mark-{i}").leak();
+                (row, current, mark)
+            })
+            .collect();
+        click_selector(cx, "chat-adapter");
+        press(cx, "escape");
+        assert!(!menu_is_up(cx));
+        for (i, &(row, selected, _)) in options.iter().enumerate() {
+            click_selector(cx, "chat-adapter");
+            for &(option, _, mark) in &options {
+                let bounds = cx.debug_bounds(option).unwrap();
+                let logo = cx.debug_bounds(mark).unwrap();
+                assert!(logo.size.width > gpui::px(0.) && logo.size.width == logo.size.height);
+                assert_eq!(logo.intersect(&bounds), logo, "{mark} clipped in {option}");
+            }
+            click_selector(cx, row);
+            let mut right = header.left();
+            for selector in [
+                "chat-adapter",
+                "chat-history",
+                "chat-setup",
+                "reset-chat",
+                "hide-chat",
+            ] {
+                let button = cx.debug_bounds(selector).unwrap();
+                assert_eq!(button.intersect(&header), button, "{selector} clipped");
+                assert!(button.left() >= right, "{selector} overlaps its neighbor");
+                right = button.right();
+            }
+            let trigger = cx.debug_bounds("chat-adapter").unwrap();
+            let logo = cx.debug_bounds("chat-provider-mark").unwrap();
+            assert_eq!(logo.intersect(&trigger), logo);
+            assert!(
+                logo.right() <= cx.debug_bounds(selected).unwrap().left(),
+                "{selected}"
+            );
+            click_selector(cx, "chat-setup");
+            let details = cx.debug_bounds("chat-setup-details").unwrap();
+            let copy = cx.debug_bounds("copy-agent-command").unwrap();
+            assert_eq!(details.intersect(&panel), details);
+            assert_eq!(copy.intersect(&details), copy);
+            click_selector(cx, "copy-agent-command");
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                Adapter::ALL[i].command_label()
+            );
+            click_selector(cx, "chat-setup");
+            assert!(cx.debug_bounds("copy-agent-command").is_none());
+        }
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Draft question");
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        assert!(cx.debug_bounds("chat-provider-mark").is_some());
+        click_selector(cx, "reset-chat");
+        assert!(adapter.is_closed());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, options[0].0);
+        assert!(cx.debug_bounds(options[0].1).is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects(
+    cx: &mut TestAppContext,
+) {
+    use super::acp::{Adapter, Connection, Event, Permission};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::{mpsc, oneshot};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1180.), gpui::px(812.)));
+        workspace.update(cx, |w, cx| {
+            // Exercise recovery for a separately installed ACP connector.
+            cx.set_global(InstalledAgents {
+                acp: [true, false, false, false, false, false],
+                ..Default::default()
+            });
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 42 as orders");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "chat-columns");
+        let assert_visible = |cx: &mut VisualTestContext, selector: &'static str| {
+            let panel = cx.debug_bounds("agent-panel").unwrap();
+            let button = cx.debug_bounds(selector).unwrap();
+            assert!(
+                button.size.width > gpui::px(0.)
+                    && button.size.height > gpui::px(0.)
+                    && button.intersect(&panel) == button,
+                "{selector} {button:?} clipped by {panel:?}"
+            );
+        };
+        for selector in ["chat-example", "chat-setup", "send-chat"] {
+            assert_visible(cx, selector);
+        }
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        let input = cx.debug_bounds("agent-chat-input").unwrap();
+        for selector in ["chat-mcp", "chat-columns", "send-chat"] {
+            let control = cx.debug_bounds(selector).unwrap();
+            assert_eq!(control.intersect(&composer), control, "{selector}");
+            assert!(input.bottom() <= control.top(), "{selector}");
+        }
+        click_selector(cx, "chat-example");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("orders"));
+        let question = prompt.lines().next().unwrap();
+        assert!(question.contains("dashboard"));
+        assert_visible(cx, "chat-working");
+        click_selector(cx, "hide-chat");
+        let (answer, mut decision) = oneshot::channel();
+        adapter
+            .try_send(Event::Permission(Permission {
+                scope: "Allow once".into(),
+                details: "Inspect".into(),
+                answer,
+            }))
+            .unwrap();
+        settle(cx);
+        click_selector(cx, "agent-chat-pending");
+        assert!(cx.debug_bounds("chat-permission").is_some());
+        assert!(cx.debug_bounds("chat-working").is_none());
+        for selector in [
+            "chat-permission-scope",
+            "chat-permission-allow",
+            "chat-permission-deny",
+            "chat-composer",
+            "stop-chat",
+        ] {
+            assert_visible(cx, selector);
+        }
+        drop(adapter);
+        settle(cx);
+        assert!(cx.debug_bounds("chat-permission").is_none());
+        assert_eq!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(cx.debug_bounds("chat-recovery").is_some());
+        assert_visible(cx, "restore-chat");
+        assert_visible(cx, "copy-agent-command");
+        click_selector(cx, "copy-agent-command");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            Adapter::default().command_label()
+        );
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Do not overwrite");
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-recovery").is_some());
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_keystrokes("secondary-a secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Do not overwrite"
+        );
+        cx.simulate_keystrokes("secondary-a backspace");
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-recovery").is_none());
+        assert!(cx.debug_bounds("chat-adapter").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), question);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::{mpsc, oneshot};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+        });
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'private row' as month, 42 as orders",
+        );
+        let first = workspace.read_with(cx, |w, _| w.profile().unwrap().session.active);
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+        });
+        cx.simulate_input("Chart this result");
+        let check_toolbar = |cx: &mut VisualTestContext| {
+            check_chat_toolbar(
+                &workspace,
+                cx,
+                ["chat-model", "chat-mcp", "chat-columns", "send-chat"],
+            );
+        };
+        check_toolbar(cx);
+        click_selector(cx, "chat-columns");
+        check_toolbar(cx);
+        workspace.update_in(cx, |w, window, cx| w.open_query_tab(None, window, cx));
+        settle(cx);
+        run_in_front(&workspace, cx, "select 10 as salary");
+        check_toolbar(cx);
+        // Enter tests the send path even with the stale attachment's button disabled.
+        click_selector(cx, "agent-chat-input");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update_in(cx, |w, window, cx| w.activate_tab(first, window, cx));
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx)
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat-input");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx)
+        });
+        settle(cx);
+        click_selector(cx, "send-chat");
+        let prompt = sent
+            .try_recv()
+            .expect("only the original result may be sent");
+        assert!(prompt.contains("Chart this result"));
+        assert!(prompt.contains("first 256 valid points"));
+        assert!(prompt.contains("orders"));
+        assert!(!prompt.contains("private row"));
+        assert!(!prompt.contains("salary"));
+        let chart = "Here\n```dbdelve-chart\n{\"kind\":\"bar\",\"x\":0,\"y\":1}\n```\nCheck the source.\n```sql\nSELECT 42;\n```";
+        adapter.try_send(Event::Text(chart.into())).unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "copy-response-0");
+        assert_eq!(clipboard_text(cx), chart);
+        click_selector(cx, "edit-chat-chart");
+        assert!(cx.debug_bounds("pin-chart").is_some());
+
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Explain it");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Explain it");
+        let (answer, mut decision) = oneshot::channel();
+        adapter
+            .try_send(Event::Permission(super::acp::Permission {
+                scope: "Grant for this turn".into(),
+                details: "Read".into(),
+                answer,
+            }))
+            .unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("chat-permission").is_some());
+        click_selector(cx, "stop-chat");
+        assert_eq!(
+            decision.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(adapter.is_closed());
+        assert!(cx.debug_bounds("chat-permission").is_none());
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("edit-chat-chart").is_none());
+        assert!(cx.debug_bounds("send-chat").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_bulk_close_reviews_each_tab_and_saves_distinct_local_copies(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        for _ in 0..2 {
+            workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+            settle(cx);
+            let chips = strip_chips(&workspace, cx);
+            let (owner, tab) = chips.last().unwrap();
+            assert!(chip_part(cx, "dirty", owner, *tab).is_some());
+            workspace.update_in(cx, |w, window, cx| {
+                w.activate_tab(Tab::Query(0), window, cx)
+            });
+            settle(cx);
+        }
+        let close = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| {
+                let tabs = w
+                    .profile()
+                    .unwrap()
+                    .session
+                    .objects
+                    .iter()
+                    .map(|o| Tab::Object(o.id))
+                    .collect();
+                w.close_tabs(tabs, window, cx)
+            });
+            settle(cx);
+        };
+        close(cx);
+        click_selector(cx, "board-leave-discard");
+        click_selector(cx, "board-leave-cancel");
+        assert_eq!(strip_chips(&workspace, cx).len(), 3);
+        close(cx);
+        click_selector(cx, "board-leave-save");
+        click_selector(cx, "board-leave-save");
+        assert_eq!(strip_chips(&workspace, cx).len(), 1);
+        let library = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        assert_eq!(library.entries().count(), 2);
+        assert_ne!(
+            library.load_at(0).unwrap().name,
+            library.load_at(1).unwrap().name
+        );
+        for i in 0..2 {
+            let board = library.load_at(i).unwrap();
+            assert_eq!(board.data.rows.len(), 2);
+            assert!(board.refresh.is_none());
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(String::new(), window, cx);
+            w.edit_profile(w.active.unwrap(), window, cx);
+        });
+        settle(cx);
+        let path = store::dbdelve_directory().unwrap().join("other.db");
+        rusqlite::Connection::open(&path).unwrap();
+        set_form_value(&workspace, cx, |f| &f.path, path.to_str().unwrap());
+        workspace.update_in(cx, |w, window, cx| w.save_form(true, window, cx));
+        settle(cx);
+        click_selector(cx, "board-leave-cancel");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.form.is_some()));
+        workspace.update_in(cx, |w, window, cx| w.save_form(true, window, cx));
+        settle(cx);
+        click_selector(cx, "board-leave-discard");
+        assert!(workspace.read_with(cx, |w, _| w.form.is_none() && w.board().is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_draws_large_lines_and_areas_with_the_whole_input(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1340., true);
+        let mut input = crate::db::result(&["id", "value"], &[]);
+        input.rows = (0..100_000)
+            .map(|i| {
+                crate::db::Row::new([Some(i.to_string()), Some(((i % 721) - 360).to_string())])
+                    .unwrap()
+            })
+            .collect();
+        let (data, _) = board_data::bounded_preview(&input, 100_000).unwrap();
+        let start = std::time::Instant::now();
+        let board = Board {
+            page_offset: None,
+            row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
+            name: "Detail".into(),
+            data,
+            refresh: None,
+            extra: vec![],
+            source: r#"{"title":"Detail","cards":[
+              {"kind":"line","title":"Line","x":"id","y":"value"},
+              {"kind":"area","title":"Area","x":"id","y":"value"},
+              {"kind":"kpi","title":"Last ID","aggregate":"max","y":"id"}
+            ]}"#
+            .into(),
+        };
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_benchmark_board(board, window, cx)
+        });
+        settle(cx);
+        println!(
+            "100k line and area through first GPUI frame: {:?}",
+            start.elapsed()
+        );
+        for id in ["board-coverage-0", "board-coverage-1"] {
+            assert!(cx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            100_000
+        );
+        click_selector(cx, "board-drill-0");
+        cx.simulate_keystrokes("9 9 9 9 9");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert_eq!(board.visible_rows(), 1);
+            assert_eq!(board.projected_cards()[2]["value"], 99_999.);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_searches_beyond_the_first_page_of_filters_and_range_labels(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1340., true);
+        run_in_front(
+            &workspace,
+            cx,
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 750) SELECT i, i*2 AS amount FROM s",
+        );
+        let history = history_sql(&workspace, cx);
+        let source = r#"{"title":"Rows","filter":"i","range":"i","cards":[{"title":"Trend","kind":"line","x":"i","y":"amount"}]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        let count = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(count(cx), 750);
+        for (button, keys, visible) in [
+            ("board-filter-more", "7 5 0", 1),
+            ("board-drill-0", "7 4 9", 1),
+            ("board-range-end", "7 4 8", 748),
+        ] {
+            click_selector(cx, button);
+            assert!(cx.debug_bounds("board-search-list").is_some(), "{button}");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            cx.simulate_keystrokes("0");
+            settle(cx);
+            cx.simulate_keystrokes("backspace");
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(count(cx), visible, "{button}");
+            assert!(cx.debug_bounds("board-search-list").is_none());
+            if visible == 1 {
+                click_selector(cx, "board-filter-all");
+                assert_eq!(count(cx), 750);
+            }
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_warns_on_each_partial_card(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "select name,id as sales from birds order by id",
+        );
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        workspace.update(cx, |w, cx| {
+            w.board_mut().unwrap().hold_refresh(42);
+            let mut data = crate::db::result(
+                &["name", "sales"],
+                &[&[Some("wren"), Some("1")], &[Some("owl"), Some("2")]],
+            );
+            data.capped_from = Some(500);
+            w.board_refreshed(42, Ok(vec![std::sync::Arc::new(data)]), cx);
+        });
+        settle(cx);
+        for id in ["board-warning-0", "board-warning-1", "board-warning-2"] {
+            assert!(cx.debug_bounds(id).is_some(), "{id}");
+        }
+        for id in ["board-coverage-0", "board-coverage-1", "board-coverage-2"] {
+            assert!(
+                cx.debug_bounds(id).is_none(),
+                "a total shows no count: {id}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_refresh_follows_filter_values_and_keeps_its_identity(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        workspace.update(cx, |w, cx| {
+            let board = w.board_mut().unwrap();
+            let id = board.dashboard_id();
+            board.hold_refresh(40);
+            let data = crate::db::result(
+                &["name", "id"],
+                &[
+                    &[Some("owl"), Some("1")],
+                    &[Some("wren"), Some("2")],
+                    &[Some("wren"), Some("3")],
+                ],
+            );
+            w.board_refreshed(40, Ok(vec![std::sync::Arc::new(data)]), cx);
+            let board = w.board().unwrap();
+            assert_eq!(board.visible_rows(), 2);
+            assert_eq!(board.dashboard_id(), id);
+            assert!(!board.live_editing());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_source_edits_are_guarded_even_after_saving_the_snapshot(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        let dirty = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| w.board().unwrap().unsaved(cx))
+        };
+        assert!(!dirty(cx));
+        click_selector(cx, "board-filter-0");
+        assert!(!dirty(cx));
+        click_selector(cx, "board-edit");
+        cx.simulate_input(" ");
+        settle(cx);
+        assert!(dirty(cx));
+        press(cx, "escape");
+        assert!(cx.debug_bounds("board-leave-save").is_none());
+        click_selector(cx, "board-leave-cancel");
+        assert!(dirty(cx));
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
+        assert!(!dirty(cx));
+        click_selector(cx, "board-close");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_none()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn unsaved_dashboard_blocks_close_and_quit_until_decided(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name,id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds("board-leave-save").is_some());
+        press(cx, "escape");
+        assert!(!workspace.update(cx, |w, cx| w.may_quit(cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("board-leave-save").is_some());
+        press(cx, "escape");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dashboard_keeps_the_readout_clear_of_table_paging(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1180., false);
+        open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "dashboard");
+        // debug_bounds gives the layout rectangle before the right
+        // cluster clips its children. Check what can actually be painted.
+        let readout = cx.debug_bounds("query-stats").unwrap();
+        let paging = cx.debug_bounds("table-paging").unwrap();
+        let right = cx.debug_bounds("status-right").unwrap();
+        let visible = readout.intersect(&right);
+        assert!(
+            right.left() >= paging.right() && visible.size.width > gpui::px(0.),
+            "paging {paging:?}, right cluster {right:?}, readout {readout:?}, visible {visible:?}"
+        );
+        assert!(cx.debug_bounds("dashboard-close").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_board_never_refreshes_retained_rows_under_a_new_schema(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(
+            cx,
+            "CREATE TABLE sales AS SELECT 10 AS amount;
+             CREATE SCHEMA other;
+             CREATE TABLE other.sales AS SELECT 20 AS amount;",
+        );
+        let refreshable = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                super::board_data::Source::capture(w.profile().unwrap(), cx).is_some()
+            })
+        };
+        let sql = "SELECT amount FROM sales";
+        run_in_front(&workspace, cx, sql);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("10"));
+        assert!(refreshable(cx));
+        assert!(workspace.update(cx, |w, cx| w.set_schema("other".into(), cx)));
+        settle(cx);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("10"));
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("20"));
+        assert!(refreshable(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_refresh_requires_a_confirmed_schema_throughout_the_read(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_duckdb_holding(cx, "CREATE SCHEMA other");
+        let refreshable = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                super::board_data::Source::capture(w.profile().unwrap(), cx).is_some()
+            })
+        };
+        let sql = "SELECT 42 AS amount";
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // Submit before the switch can report back to the foreground. Either
+        // worker may get the session lock first, but the read must still run.
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.set_schema("other".into(), cx));
+            w.run_query(&crate::actions::RunQuery, window, cx);
+        });
+        settle(cx);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("42"));
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // Returning to the same name does not reauthorize an earlier grid.
+        workspace.update(cx, |w, cx| {
+            assert!(w.set_schema("main".into(), cx));
+            let old = w.profile().unwrap().scope_revision;
+            assert!(w.set_schema("other".into(), cx));
+            let profile = w.profile_mut().unwrap();
+            profile.confirm_scope(old);
+            assert!(profile.confirmed_scope().is_none());
+        });
+        settle(cx);
+        assert!(!refreshable(cx));
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+
+        // A failed USE can restore the requested name without proving where
+        // the session landed. A new connection establishes its own scope.
+        workspace.update(cx, |w, cx| assert!(w.set_schema("missing".into(), cx)));
+        settle(cx);
+        run_in_front(&workspace, cx, sql);
+        assert!(!refreshable(cx));
+        workspace.update(cx, |w, cx| w.reconnect(w.active.unwrap(), cx));
+        settle(cx);
+        run_in_front(&workspace, cx, sql);
+        assert!(refreshable(cx));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn returning_to_the_same_schema_does_not_restore_a_live_grant_or_a_pending_refresh(
+    cx: &mut TestAppContext,
+) {
+    use super::board_data::Source;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "ai_features = true",
+            "agent_visible = true",
+            "CREATE SCHEMA other; CREATE TABLE t AS SELECT 1 AS n UNION ALL SELECT 2;",
+            "",
+        );
+        resize_to(&workspace, cx, 1500., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |w, cx| assert!(w.set_schema("main".into(), cx)));
+        settle(cx);
+        run_in_front(&workspace, cx, "SELECT n FROM t ORDER BY n");
+        let source = workspace.update_in(cx, |w, window, cx| {
+            let source = Source::capture(w.profile().unwrap(), cx).unwrap();
+            w.open_board(String::new(), window, cx);
+            source
+        });
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-live-editing");
+        click_selector(cx, "board-live-confirm");
+        workspace.update(cx, |w, cx| {
+            let board = w.board_mut().unwrap();
+            assert!(board.live_editing());
+            assert_eq!(board.visible_rows(), 1);
+            board.hold_refresh(42);
+            w.refresh_board(vec![source], 42, Some(2000), CancelToken::alongside(), cx);
+            assert!(w.board().unwrap().refreshing(42));
+            assert!(w.set_schema("other".into(), cx));
+            assert!(!w.board().unwrap().live_editing());
+            assert!(w.dashboard_access_scope().is_none());
+            assert!(w.set_schema("main".into(), cx));
+            // Complete the round trip before the refresh worker can land.
+            let p = w.profile_mut().unwrap();
+            p.confirm_scope(p.scope_revision);
+            assert!(w.dashboard_access_scope().is_some());
+        });
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refreshing(42))
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let board = w.board().unwrap();
+            assert!(!board.live_editing());
+            assert_eq!(board.visible_rows(), 1, "kept the filtered snapshot");
+        });
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+        });
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            1
+        );
+        quit(workspace, cx);
+    });
+}
+
+pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
+    let text = sqlite_profile(id, id, "").replace("DB_PATH", &format!("{path:?}"));
+    let list = store::decode_profiles(&text, &[]).unwrap();
+    store::save_profiles(&list).unwrap();
+    super::profiles::stored_target(&list.profiles[0], &[]).unwrap()
+}
+
+#[gpui::test]
+fn switching_panes_from_a_dashboard_does_not_restore_a_removed_connection(cx: &mut TestAppContext) {
+    leave_removed_dashboard(cx, true);
+}
+
+#[gpui::test]
+fn switching_profiles_from_a_dashboard_does_not_restore_a_removed_connection(
+    cx: &mut TestAppContext,
+) {
+    leave_removed_dashboard(cx, false);
+}
+
+fn leave_removed_dashboard(cx: &mut TestAppContext, split: bool) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        resize_to(&workspace, cx, 1800., false);
+        if split {
+            click_selector(cx, "split-menu");
+            click_selector(cx, "split-right");
+        }
+        activate_by_id(&workspace, cx, "b");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles.retain(|p| p.id != "b");
+        saved.active = Some("a".into());
+        store::save_profiles(&saved).unwrap();
+        store::delete_queries("b").unwrap();
+        if split {
+            click_selector(cx, "focus-other-pane");
+        } else {
+            activate_by_id(&workspace, cx, "a");
+        }
+        assert_eq!(front_profile(&workspace, cx), "a");
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+        // Explicitly picking the old connection should not bring it
+        // back in the file either, even when leaving a normal query.
+        activate_by_id(&workspace, cx, "b");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        assert!(!store::query_directory("b").unwrap().exists());
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn removal_finds_profiles_held_back_at_restore_and_the_connections_after_them(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        // The file reader accepts this transport, but restore cannot use
+        // a proxy for SQLite. The saved and displayed indexes then differ.
+        let profiles = sqlite_profile(
+            "held",
+            "Held",
+            "proxy = { kind = 'socks5', host = 'proxy.example.test', port = 1080 }",
+        ) + &sqlite_profile("birds", "Birds", "");
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles[0].id, "held");
+        assert_eq!(saved.profiles[1].id, "birds");
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.unavailable[0].id, "held");
+            assert_eq!(w.profiles[0].id, "birds");
+            w.remove_profile(0, window, cx);
+            assert!(w.profiles.is_empty());
+        });
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(saved.profiles[0].id, "held");
+
+        // A different file under the same id must still be protected.
+        let path = saved.profiles[0].path.replace("/other/held.db".into());
+        store::save_profiles(&saved).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_unavailable(0, cx);
+            assert_eq!(w.unavailable.len(), 1);
+        });
+        saved.profiles[0].path = path;
+        store::save_profiles(&saved).unwrap();
+        workspace.update(cx, |w, cx| {
+            w.remove_unavailable(0, cx);
+            assert!(w.unavailable.is_empty());
+        });
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.is_empty());
+        assert!(saved.active.is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn stale_removal_protects_a_replacement_connections_queries_and_dashboards(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        let directory = store::query_directory("a").unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let files = ["report.sql", ".boards-saved.json", ".dashboard-saved.json"];
+        for file in files {
+            std::fs::write(directory.join(file), "replacement").unwrap();
+        }
+        let remove = |cx: &mut VisualTestContext, saved: &store::ProfileList| {
+            store::save_profiles(saved).unwrap();
+            let before = saved_profiles_text();
+            workspace.update_in(cx, |w, window, cx| w.remove_profile(0, window, cx));
+            assert_eq!(front_profile(&workspace, cx), "a");
+            assert_eq!(saved_profiles_text(), before);
+            for file in files {
+                assert_eq!(
+                    std::fs::read_to_string(directory.join(file)).unwrap(),
+                    "replacement"
+                );
+            }
+        };
+        // A second owner blocks cleanup, even when the original still matches.
+        saved.profiles.push(saved.profiles[0].clone());
+        remove(cx, &saved);
+        saved.profiles.pop();
+        // The name-derived id now belongs to a different SQLite database.
+        saved.profiles[0].path = Some("/other/birds.db".into());
+        remove(cx, &saved);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn removal_preserves_another_windows_connections_and_active_profile(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        // Closing a split pane must not queue a second, stale write for
+        // the next timer or quit.
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles[1].name = "Renamed".into();
+        let mut added = saved.profiles[1].clone();
+        added.id = "new".into();
+        added.name = "New".into();
+        saved.active = Some(added.id.clone());
+        saved.profiles.push(added);
+        store::save_profiles(&saved).unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.remember_profiles_soon(cx);
+            w.remove_profile(0, window, cx);
+            assert!(!w.profiles_unsaved);
+        });
+        assert_eq!(front_profile(&workspace, cx), "b");
+        saved.profiles.remove(0);
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn a_removed_connection_cannot_refresh_or_recreate_dashboard_files(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        // Another window removes the profile before this board's first save.
+        let mut list = store::peek_profiles(&[]).unwrap();
+        list.profiles.clear();
+        list.active = None;
+        store::save_profiles(&list).unwrap();
+        store::delete_queries("e2e").unwrap();
+        let directory = store::query_directory("e2e").unwrap();
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().row_count(), 2));
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        assert!(!directory.exists());
+        click_selector(cx, "board-save-snapshot");
+        assert!(!directory.exists());
+        press(cx, "escape");
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        cx.dispatch_action(crate::actions::NextTab);
+        settle(cx);
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-save");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        assert!(!directory.exists());
+        click_selector(cx, "board-leave-discard");
+        assert!(store::peek_profiles(&[]).unwrap().profiles.is_empty());
+        click_selector(cx, "pin-chart");
+        assert!(!directory.exists());
+        assert!(cx.debug_bounds("dashboard-card-0").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn opening_a_dashboard_cannot_commit_an_unfinished_row(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, THREE_BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        let before = strip_chips(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(super::visual::LUA_EXAMPLE.into(), window, cx);
+        });
+        settle(cx);
+        assert_eq!(strip_chips(&workspace, cx), before);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
+        workspace.read_with(cx, |w, cx| {
+            assert_eq!(w.profile().unwrap().session.active, Tab::Object(id));
+            assert!(w.has_unapplied_edits(Tab::Object(id), cx));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_dashboard_refresh_stays_with_its_tab_across_split_panes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1500., false);
+        run_in_front(&workspace, cx, "select name from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(super::visual::LUA_EXAMPLE.into(), window, cx);
+        });
+        settle(cx);
+        click_selector(cx, "split-menu");
+        click_selector(cx, "split-right");
+        assert!(cx.debug_bounds("split-preview").is_some());
+        click_selector(cx, "board-edit");
+        assert!(cx.debug_bounds("board-editor").is_some());
+        press(cx, "escape");
+        workspace.update(cx, |w, _| w.board_mut().unwrap().hold_refresh(42));
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert!(cx.debug_bounds("focus-other-pane").is_none());
+        assert!(workspace.read_with(cx, |w, _| w.board().unwrap().refreshing(42)));
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        workspace.update(cx, |w, cx| {
+            assert!(w.board().is_none());
+            let rows = crate::db::result(&["name"], &[&[Some("robin")]]);
+            w.board_refreshed(42, Ok(vec![std::sync::Arc::new(rows)]), cx);
+        });
+        settle(cx);
+        assert_eq!(first_cell(&workspace, cx).as_deref(), Some("wren"));
+        cx.dispatch_action(crate::actions::NextTab);
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board().unwrap().row_count(), 1);
+            assert!(!w.board().unwrap().refreshing(42));
+        });
+        cx.dispatch_action(Disconnect);
+        settle(cx);
+        click_selector(cx, "board-leave-cancel");
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        cx.dispatch_action(Disconnect);
+        settle(cx);
+        click_selector(cx, "board-leave-discard");
+        workspace.read_with(cx, |w, _| {
+            assert!(
+                w.profiles
+                    .iter()
+                    .flat_map(|p| &p.session.objects)
+                    .all(|tab| !matches!(tab.body, ObjectBody::Board(_)))
+            );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_tabs_keep_their_own_filters_and_return_focus_to_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        let sql = "select name, id from birds order by id";
+        run_in_front(&workspace, cx, sql);
+        let history = history_sql(&workspace, cx);
+        let open = |cx: &mut VisualTestContext, name: &str| {
+            workspace.update_in(cx, |w, window, cx| {
+                w.open_board(
+                    super::visual::LUA_EXAMPLE.replace("Overview", name),
+                    window,
+                    cx,
+                );
+            });
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+            assert!(cx.debug_bounds("board").is_some());
+            workspace.read_with(cx, |w, cx| {
+                let profile = w.profile().unwrap();
+                assert_eq!(profile.session.active_object().unwrap().label(), name);
+                assert!(profile.session.active_results().is_none());
+                assert!(profile.stored(cx).open_objects.is_empty());
+            });
+        };
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+
+        open(cx, "First board");
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 1);
+        let stale = workspace.read_with(cx, |w, _| w.board().unwrap().queued_filter());
+        let chips = strip_chips(&workspace, cx);
+        assert_eq!(chips.len(), 2);
+        let query = chip_part(cx, "", &chips[0].0, chips[0].1).unwrap();
+        let board = cx.debug_bounds("board").unwrap();
+        assert!(query.bottom() <= board.top());
+        cx.simulate_click(query.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(cx.debug_bounds("board").is_none());
+        assert_eq!(buffer(&workspace, cx), sql);
+
+        open(cx, "Second board");
+        workspace.update(cx, stale);
+        assert_eq!(rows(cx), 2);
+        assert_eq!(strip_chips(&workspace, cx).len(), 3);
+        click_selector(cx, "board-save");
+        let old_review = workspace.read_with(cx, |w, _| w.board().unwrap().still_in_front());
+        assert!(workspace.read_with(cx, |w, _| old_review(w)));
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-save");
+        // A delayed confirmation cannot save the first board on behalf of
+        // the second, even when both are displaying a save review.
+        assert!(!workspace.read_with(cx, |w, _| old_review(w)));
+        press(cx, "escape");
+        click_selector(cx, "board-edit");
+        cx.dispatch_action(crate::actions::NextTab);
+        settle(cx);
+        assert_eq!(rows(cx), 2);
+        assert!(workspace.read_with(cx, |w, _| old_review(w)));
+        press(cx, "escape");
+        click_selector(cx, "board-save");
+        assert!(!workspace.read_with(cx, |w, _| old_review(w)));
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        click_selector(cx, "board-leave-discard");
+        assert_eq!(strip_chips(&workspace, cx), chips);
+        assert!(cx.debug_bounds("board-editor").is_some());
+        press(cx, "escape");
+        assert_eq!(rows(cx), 1);
+        press(cx, "escape");
+        assert_eq!(rows(cx), 1, "Escape never closes a tab");
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        click_selector(cx, "board-leave-save");
+        assert_eq!(strip_chips(&workspace, cx), chips[..1]);
+        assert_eq!(history_sql(&workspace, cx), history);
+        assert_eq!(buffer(&workspace, cx), sql);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("select 42");
+        assert_eq!(buffer(&workspace, cx), "select 42");
+        quit(workspace, cx);
+    });
+}
+
+fn board_loaded(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    workspace.read_with(cx, |w, _| w.board().is_some_and(|b| b.script_ready()))
+}
+
+fn save_front_board(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    click_selector(cx, "board-save");
+    click_selector(cx, "board-save-confirm");
+    drive_until(cx, |cx| {
+        workspace.read_with(cx, |w, _| w.board().unwrap().saved_name().is_some())
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn saved_dashboards_reopen_after_a_restart_and_read_their_rows_only_when_shown(
+    cx: &mut TestAppContext,
+) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        for name in ["Nests", "Eggs", "Never saved"] {
+            cx.dispatch_action(crate::actions::PreviousTab);
+            let query = workspace.read_with(cx, |w, _| w.profile().unwrap().session.queries[0].id);
+            workspace.update_in(cx, |w, window, cx| {
+                w.activate_tab(Tab::Query(query), window, cx);
+                let source = super::visual::LUA_EXAMPLE.replace("Overview", name);
+                w.open_board(source, window, cx);
+            });
+            settle(cx);
+            if name != "Never saved" {
+                save_front_board(&workspace, cx);
+            }
+        }
+        // The one never saved is not written, and the one behind it is
+        // brought to the front the way a click on its chip does.
+        let eggs = workspace.read_with(cx, |w, _| w.profile().unwrap().session.objects[1].id);
+        workspace.update_in(cx, |w, window, cx| {
+            w.activate_tab(Tab::Object(eggs), window, cx)
+        });
+        settle(cx);
+        let stored = store::peek_profiles(&[]).unwrap().profiles[0].clone();
+        assert!(stored.open_objects.is_empty());
+        let board = |name: &str, active| store::StoredBoard {
+            name: name.into(),
+            active,
+        };
+        assert_eq!(
+            stored.open_boards,
+            [board("Nests", false), board("Eggs", true)]
+        );
+        let history = history_sql(&workspace, cx);
+
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("board-card-0").is_some());
+        workspace.read_with(cx, |w, cx| {
+            let session = &w.profile().unwrap().session;
+            let labels: Vec<_> = session.objects.iter().map(|tab| tab.label()).collect();
+            assert_eq!(labels, ["Nests", "Eggs"]);
+            assert_eq!(session.active_object().unwrap().label(), "Eggs");
+            assert!(!w.board().unwrap().unsaved(cx));
+            let ObjectBody::Board(nests) = &session.objects[0].body else {
+                panic!("a dashboard comes back as one");
+            };
+            assert_eq!(nests.row_count(), 0, "not read until it is shown");
+        });
+        assert_eq!(history_sql(&workspace, cx), history, "nothing ran");
+
+        // Quitting again without looking at the other one still keeps it.
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        let nests = workspace.read_with(cx, |w, _| w.profile().unwrap().session.objects[0].id);
+        workspace.update_in(cx, |w, window, cx| {
+            w.activate_tab(Tab::Object(nests), window, cx)
+        });
+        drive_until(cx, |cx| board_loaded(&workspace, cx));
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board().unwrap().title(), "Nests");
+            assert!(w.board().unwrap().row_count() > 0);
+        });
+
+        // A closed one stays closed.
+        cx.simulate_keystrokes("secondary-w");
+        settle(cx);
+        assert_eq!(
+            store::peek_profiles(&[]).unwrap().profiles[0].open_boards,
+            [board("Eggs", false)]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn an_open_dashboard_whose_save_is_gone_says_so_and_offers_the_others(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(super::visual::LUA_EXAMPLE.into(), window, cx)
+        });
+        settle(cx);
+        save_front_board(&workspace, cx);
+        let id = workspace.read_with(cx, |w, _| w.profile().unwrap().id.clone());
+        close_window(workspace, cx);
+        for file in std::fs::read_dir(store::query_directory(&id).unwrap()).unwrap() {
+            let file = file.unwrap().path();
+            if file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("boards")
+            {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        let (workspace, cx) = launch_again(cx);
+        drive_until(cx, |cx| cx.debug_bounds("board-reopen-library").is_some());
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.board().unwrap().title(), "Overview");
+            let error = w.board().unwrap().refresh_error().unwrap();
+            assert!(error.contains("no longer among"), "{error}");
+        });
+        click_selector(cx, "board-reopen-library");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned()),
+            "Saved boards"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_script_file_fills_the_dashboard_editor_and_runs_only_on_apply(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.run_command(crate::palette::Command::NewDashboard, window, cx)
+        });
+        settle(cx);
+        let title = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+        };
+        let source = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, cx| {
+                w.board()
+                    .unwrap()
+                    .source_input()
+                    .read(cx)
+                    .value()
+                    .to_string()
+            })
+        };
+        let before = title(cx);
+        click_selector(cx, "board-edit");
+        let starter = source(cx);
+        let directory = store::dbdelve_directory().unwrap();
+        let script = directory.join("nests.luau");
+        let text = super::visual::LUA_EXAMPLE.replace("Overview", "From a file");
+        std::fs::write(&script, &text).unwrap();
+        let big = directory.join("big.luau");
+        std::fs::write(&big, "-".repeat(super::visual::MAX_SOURCE + 1)).unwrap();
+
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![big.clone()]));
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().refresh_error().is_some())
+        });
+        assert_eq!(source(cx), starter, "a refused file changes nothing");
+
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![script.clone()]));
+        drive_until(cx, |cx| source(cx) == text);
+        settle(cx);
+        assert_eq!(title(cx), before, "nothing runs before Apply");
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        assert_eq!(source(cx), starter, "one Undo brings the old text back");
+        click_selector(cx, "board-open-script");
+        cx.simulate_path_prompt_response(|_| Some(vec![script.clone()]));
+        drive_until(cx, |cx| source(cx) == text);
+        settle(cx);
+        click_selector(cx, "board-apply");
+        drive_until(cx, |cx| title(cx) == "From a file");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn save_and_refresh_let_you_review_all_eight_dashboard_queries(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board, Dataset, Source};
+    use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase, point, px, size};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let mut datasets = Vec::new();
+        for i in 0..8 {
+            run_in_front(
+                &workspace,
+                cx,
+                &format!("SELECT name FROM birds WHERE id > {i} - 8"),
+            );
+            datasets.push(workspace.read_with(cx, |w, cx| {
+                let p = w.profile().unwrap();
+                let grid = p.session.active_results().unwrap().read(cx).delegate();
+                Dataset {
+                    data: board_data::bounded(grid.result()).unwrap(),
+                    refresh: Some(Source::capture(p, cx).unwrap()),
+                }
+            }));
+        }
+        let last = datasets[7].refresh.as_ref().unwrap().description();
+        let first = datasets.remove(0);
+        workspace.update_in(cx, |w, window, cx| {
+            w.sidebar_hidden = true;
+            w.open_benchmark_board(
+                Board {
+                    page_offset: None,
+                    row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
+                    name: "Birds".into(),
+                    source: r#"{"title":"Birds","cards":[{"title":"Names","kind":"table"}]}"#
+                        .into(),
+                    data: first.data,
+                    refresh: first.refresh,
+                    extra: datasets,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        settle(cx);
+        for (open, confirm) in [
+            ("board-save", "board-save-confirm"),
+            ("board-refresh", "board-refresh-confirm"),
+        ] {
+            if open == "board-refresh" {
+                choose_dashboard_timer(cx);
+            } else {
+                click_selector(cx, open);
+            }
+            let board = cx.debug_bounds("board").unwrap();
+            let list = cx.debug_bounds("board-sql-list").unwrap();
+            let button = cx.debug_bounds(confirm).unwrap();
+            assert_eq!(button.intersect(&board), button);
+            assert!(list.bottom() <= button.top());
+            let readable = |cx: &mut VisualTestContext, selector| {
+                let sql = cx.debug_bounds(selector).unwrap();
+                let visible = sql.intersect(&list).intersect(&board);
+                assert!(
+                    visible.size.height >= px(70.),
+                    "{selector}: {sql:?} in {list:?}"
+                );
+            };
+            readable(cx, "board-sql-0");
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(list.left() + px(4.), list.center().y),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+                touch_phase: TouchPhase::Moved,
+                modifiers: gpui::Modifiers::default(),
+            });
+            settle(cx);
+            readable(cx, "board-sql-7");
+            click_selector(cx, "board-sql-7");
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            assert_eq!(clipboard_text(cx), last);
+            assert_eq!(cx.debug_bounds(confirm), Some(button));
+            click_selector(cx, "board-close");
+        }
+        quit(workspace, cx);
+    });
+}
+
+fn choose_dashboard_timer(cx: &mut VisualTestContext) {
+    click_selector(cx, "board-refresh");
+    click_selector(cx, "board-interval");
+    cx.simulate_keystrokes("down down enter");
+    settle(cx);
+}
+
+#[gpui::test]
+fn dashboard_timer_waits_for_review_skips_hidden_tabs_and_stops(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        click_selector(cx, "board-filter-0");
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        let check = |cx: &mut VisualTestContext, rows| {
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!(board.row_count(), rows);
+                assert_eq!(board.visible_rows(), 1);
+            });
+        };
+        choose_dashboard_timer(cx);
+        conn.execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(20));
+        check(cx, 2);
+        press(cx, "escape");
+        check(cx, 2);
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        check(cx, 3);
+        assert!(cx.debug_bounds("board-stop-refresh").is_some());
+        conn.execute_batch("insert into birds values(4,'owl')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(9));
+        check(cx, 3);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        check(cx, 4);
+
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        conn.execute_batch("insert into birds values(5,'jay')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.dispatch_action(crate::actions::NextTab);
+        settle(cx);
+        check(cx, 4);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 5);
+        click_selector(cx, "board-stop-refresh");
+        conn.execute_batch("insert into birds values(6,'raven')")
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(30));
+        check(cx, 5);
+        assert!(cx.debug_bounds("board-refresh").is_some());
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_timer_defers_while_typing_a_custom_limit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, "select name,id from birds");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        let get = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_limit_target().unwrap())
+        };
+        let target = get(cx).0;
+        cx.dispatch_action(crate::actions::CustomRowLimit { target });
+        settle(cx);
+        cx.simulate_input("12");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(10));
+        settle(cx);
+        assert_eq!(get(cx).0, target);
+        cx.simulate_input("34");
+        press(cx, "enter");
+        assert_eq!(get(cx).1, Some(1234));
+        assert!(cx.debug_bounds("board-stop-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_timer_defers_during_range_gestures_and_preserves_undo(cx: &mut TestAppContext) {
+    use gpui_component::slider::{SliderEvent, SliderValue};
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select id, name from birds order by id");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Birds","range":0,"cards":[{"kind":"table","title":"Names"}]}"#.into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let check = |cx: &mut VisualTestContext, rows, visible| {
+            settle(cx);
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!((board.row_count(), board.visible_rows()), (rows, visible));
+            });
+        };
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        check(cx, 2, 2);
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        conn.execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        let slider = workspace.read_with(cx, |w, _| w.board().unwrap().range_slider());
+        let value = SliderValue::Range(1., 1.);
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Change(value)));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 2, 1);
+        let stale_reset = workspace.read_with(cx, |w, _| w.board().unwrap().queued_range_reset());
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Release(value)));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        check(cx, 3, 1);
+        workspace.update(cx, stale_reset);
+        check(cx, 3, 1);
+        click_selector(cx, "board-back");
+        check(cx, 3, 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_timer_stops_after_a_scope_change_or_failed_read(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name from birds order by id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        let conn =
+            rusqlite::Connection::open(store::dbdelve_directory().unwrap().join("e2e.db")).unwrap();
+        for changed in [true, false] {
+            choose_dashboard_timer(cx);
+            click_selector(cx, "board-refresh-confirm");
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            assert!(cx.debug_bounds("board-stop-refresh").is_some());
+            if changed {
+                // Even a switch back to the original namespace voids consent.
+                workspace.update(cx, |w, _| {
+                    let p = w.profile_mut().unwrap();
+                    let revision = p.invalidate_scope();
+                    p.confirm_scope(revision);
+                });
+                conn.execute_batch("insert into birds values(3,'robin')")
+                    .unwrap();
+            } else {
+                conn.execute_batch("alter table birds rename to other")
+                    .unwrap();
+            }
+            cx.executor().advance_clock(Duration::from_secs(10));
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+            });
+            settle(cx);
+            assert!(cx.debug_bounds("board-stop-refresh").is_none());
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.board().unwrap().row_count(), if changed { 2 } else { 3 })
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE ticks(n INTEGER); WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2001) INSERT INTO ticks SELECT n FROM seq;",
+        );
+        resize_to(&workspace, cx, 1450., false);
+        cx.dispatch_action(crate::actions::SetQueryLimit { rows: Some(2000) });
+        run_in_front(&workspace, cx, "SELECT n FROM ticks");
+        workspace.update_in(cx, |w,window,cx|w.open_board(r#"return dashboard{title="Rows",cards={data_table{title="All",data={columns={"n"},rows=rows(0)}}}}"#.into(),window,cx));
+        wait_for_board_script(&workspace, cx);
+        workspace.update(cx, |w, cx| {
+            w.board_mut().unwrap().hold_refresh(123);
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "board-cancel-refresh");
+        workspace.update(cx, |w, cx| w.board_refreshed(123, Ok(vec![]), cx));
+        settle(cx);
+        let target = workspace.read_with(cx, |w, _| {
+            let studio = w.board().unwrap();
+            assert_eq!(studio.refresh_error(), Some(super::board_data::CANCELLED));
+            assert_eq!(studio.row_count(), 2000);
+            studio.row_limit_target().unwrap().0
+        });
+        let crate::actions::LimitTarget::Board(revision) = target else {
+            panic!()
+        };
+        cx.dispatch_action(crate::actions::SetBoardLimit {
+            revision,
+            rows: None,
+        });
+        settle(cx);
+        choose_dashboard_timer(cx);
+        click_selector(cx, "board-refresh-confirm");
+        wait_for_board_script(&workspace, cx);
+        workspace.read_with(cx, |w, _| {
+            let studio = w.board().unwrap();
+            assert_eq!(studio.row_count(), 2000);
+            assert!(
+                studio
+                    .refresh_error()
+                    .is_some_and(|s| s.contains("Kept the previous rows"))
+            );
+        });
+        assert!(cx.debug_bounds("board-stop-refresh").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_clean_tab_cannot_close_during_a_snapshot_save(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1450., false);
+        run_in_front(&workspace, cx, "SELECT id,name FROM birds ORDER BY id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-save");
+        workspace.update_in(cx, |w, window, cx| {
+            w.start_snapshot_save(cx);
+            w.close_board(window, cx);
+            assert!(!w.may_quit(cx));
+            w.close_tab(&crate::actions::CloseTab, window, cx);
+            assert!(w.board().is_some());
+            assert!(w.board_leave.is_none());
+        });
+        settle(cx);
+        workspace.read_with(cx, |w, _| {
+            let library = super::board_data::Library::load(w.profile().unwrap()).unwrap();
+            assert_eq!(library.entries().count(), 1);
+            assert!(library.load_at(0).unwrap().refresh.is_none());
+            assert!(w.board().unwrap().row_limit_target().is_none());
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_grid_page_refresh_removes_only_generated_pagination(cx: &mut TestAppContext) {
+    use crate::actions::{NextPage, SetRowLimit};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, FIVE_BIRDS);
+        resize_to(&workspace, cx, 1450., false);
+        let id = open_own_table(&workspace, cx, "birds");
+        cx.dispatch_action(SetRowLimit { rows: Some(2) });
+        settle(cx);
+        cx.dispatch_action(NextPage);
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).3, 2);
+        let open = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+            settle(cx);
+        };
+        let refresh = |cx: &mut VisualTestContext| {
+            click_selector(cx, "board-row-limit");
+            cx.simulate_keystrokes("down enter");
+            settle(cx);
+            click_selector(cx, "board-refresh");
+            click_selector(cx, "board-refresh-confirm");
+            settle(cx);
+        };
+        let state = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let b = w.board().unwrap();
+                (
+                    b.row_limit_target().unwrap().1,
+                    b.row_count(),
+                    b.grid_page_label(),
+                )
+            })
+        };
+        open(cx);
+        assert_eq!(state(cx), (Some(2), 2, Some("Grid rows 3–4".to_owned())));
+        refresh(cx);
+        assert_eq!(state(cx), (None, 5, None));
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
+        assert_eq!(relation_view(&workspace, cx, id).3, 2);
+        cx.dispatch_action(crate::actions::PreviousTab);
+        settle(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT id,name FROM birds ORDER BY id LIMIT 3",
+        );
+        open(cx);
+        refresh(cx);
+        assert_eq!(state(cx), (None, 3, None));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_manual_limits_use_the_shared_control_and_no_limit_keeps_every_row(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{CustomRowLimit, LimitTarget, SetBoardLimit, SetQueryLimit};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE ticks(n INTEGER, note TEXT);
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100005)
+        INSERT INTO ticks SELECT n,printf('%060d',n) FROM seq;",
+        );
+        resize_to(&workspace, cx, 1350., false);
+        cx.dispatch_action(SetQueryLimit { rows: Some(2000) });
+        run_in_front(&workspace, cx, "SELECT n,note FROM ticks");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Rows","cards":[{"kind":"kpi","title":"Rows","aggregate":"count"}]}"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let state = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let b = w.board().unwrap();
+                let (LimitTarget::Board(revision), limit) = b.row_limit_target().unwrap() else {
+                    panic!()
+                };
+                (revision, limit, b.row_count())
+            })
+        };
+        let (id, limit, n) = state(cx);
+        assert_eq!((limit, n), (Some(2000), 2000));
+        cx.dispatch_action(CustomRowLimit {
+            target: LimitTarget::Board(id),
+        });
+        settle(cx);
+        cx.simulate_input("100_003");
+        press(cx, "enter");
+        let (_, limit, n) = state(cx);
+        assert_eq!((limit, n), (Some(100003), 2000));
+        click_selector(cx, "board-refresh");
+        cx.dispatch_action(SetBoardLimit {
+            revision: id,
+            rows: None,
+        });
+        settle(cx);
+        assert_eq!(state(cx).1, Some(100003));
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(state(cx).2, 100003);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-row-limit");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(state(cx).1, None);
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(state(cx).2, 100005);
+        assert!(cx.debug_bounds("board-refresh-limits").is_none());
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        let (_, limit, rows) = state(cx);
+        assert_eq!((limit, rows), (None, 100005));
+        click_selector(cx, "board-row-limit");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        assert_eq!(state(cx).1, Some(100));
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        assert_eq!(state(cx).2, 100);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_damaged_snapshot_requires_explicit_removal(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "SELECT name, id FROM birds ORDER BY id");
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        let key = workspace.read_with(cx, |w, _| w.profile().unwrap().config.snapshot_key());
+        let hash = ring::digest::digest(&ring::digest::SHA256, format!("{key}:e2e").as_bytes());
+        let damaged = store::query_directory("e2e").unwrap().join(format!(
+            ".boards-v3-{}-{:032x}.jsonl",
+            hex::encode(hash),
+            1
+        ));
+        std::fs::write(&damaged, b"broken\n").unwrap();
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        assert!(cx.debug_bounds("board-load-0").is_none());
+        assert!(cx.debug_bounds("board-load-1").is_some());
+        click_selector(cx, "remove-board-0");
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"broken\n");
+        click_selector(cx, "board-remove-confirm");
+        assert!(!damaged.exists());
+        click_selector(cx, "board-load-0");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
+            2
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_live_board_opens_saved_rows_and_refreshes_only_after_review(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1350., false);
+        run_in_front(&workspace, cx, "select name, id from birds order by id");
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("board").is_some());
+        cx.simulate_keystrokes("secondary-shift-p");
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.palette.is_some()));
+        press(cx, "escape");
+        cx.dispatch_action(crate::actions::RunQuery);
+        settle(cx);
+        assert_eq!(history_sql(&workspace, cx), history);
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-clear");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-confirm");
+        click_selector(cx, "board-close");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("insert into birds values(3,'robin')")
+            .unwrap();
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_count())
+        };
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        press(cx, "escape");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(rows(cx), 3);
+        press(cx, "escape");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        new_query_tab(&workspace, cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert_eq!(saved.profiles[0].open_queries.len(), 2);
+        assert!(saved.profiles[0].open_objects.is_empty());
+        quit(workspace, cx);
+    });
+}
+
+fn wait_for_board_script(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    drive_until(cx, |cx| {
+        workspace.read_with(cx, |w, _| w.board().is_some_and(|b| b.script_ready()))
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn dashboard_inspection_reports_draw_problems_after_paint(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        resize_to(&workspace, cx, 1200., true);
+        run_in_front(&workspace, cx, "SELECT name FROM birds");
+        let source = r#"return dashboard {title="Layout",cards={draw { title="Labels", shapes={
+            {kind="text",x=20,y=20,label="Sales"},
+            {kind="text",x=20,y=20,label="Orders"},
+            {kind="rect",x=20,y=35,w=0.001,h=10},
+            {kind="text",x=1,y=80,label="LONG"}
+        }}}}"#
+            .replace("LONG", &"W".repeat(195));
+        workspace.update_in(cx, |w, win, cx| w.open_board(source, win, cx));
+        wait_for_board_script(&workspace, cx);
+        let inspection = workspace.read_with(cx, |w, _| w.board().unwrap().projected_cards());
+        let report = &inspection[0]["drawing"];
+        assert_eq!(report["overlapping_text"][0], 0, "{report}");
+        assert_eq!(report["overlapping_text"][1], 1);
+        assert_eq!(report["tiny_marks"][0], 2);
+        assert_eq!(report["clipped_text"][0], 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_drawing_and_drill_down_work_from_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region UNION ALL SELECT 'Asia'",
+        );
+        let source = r#"return dashboard {title="Regions",cards={
+            draw { title="Click", shapes={
+                {kind="rect",x=20,y=35,w=10,h=10,filter="region",value="Europe"}
+            }},
+            bar {title="By region",x="region",aggregate="count"}
+        }}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        wait_for_board_script(&workspace, cx);
+        for i in 0..2 {
+            assert!(
+                cx.debug_bounds(if i == 0 {
+                    "board-drill-0"
+                } else {
+                    "board-drill-1"
+                })
+                .is_some()
+            );
+            let in_menu = |cx: &mut VisualTestContext| {
+                cx.update(|window, _| {
+                    window
+                        .context_stack()
+                        .iter()
+                        .any(|k| k.contains("BoardDrill"))
+                })
+            };
+            for _ in 0..80 {
+                if in_menu(cx) {
+                    break;
+                }
+                cx.update(|window, cx| window.focus_next(cx));
+                settle(cx);
+            }
+            assert!(in_menu(cx));
+            press(cx, "enter");
+            assert!(menu_is_up(cx));
+            press(cx, "down");
+            press(cx, "enter");
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().visible_rows(), 1));
+            if i == 0 {
+                click_selector(cx, "board-back");
+                wait_for_board_script(&workspace, cx);
+                cx.update(|window, cx| window.focus_next(cx));
+                settle(cx);
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_values_cte_runs_whole_from_the_editor_without_a_selection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let query = "WITH sales(month,revenue) AS (VALUES ('Jan',1),('Feb',2)) SELECT * FROM sales";
+        run_in_front(&workspace, cx, query);
+        assert_eq!(history_sql(&workspace, cx), [query]);
+        assert_eq!(buffer(&workspace, cx), query);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "new-board");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            2
+        );
+        assert_eq!(history_sql(&workspace, cx), [query]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_exports_and_filters_series_after_empty_groups(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "
+            CREATE TABLE sales (month TEXT, channel TEXT, revenue INTEGER);
+            INSERT INTO sales VALUES
+            ('Jan','Missing 1',NULL),('Jan','Missing 2',NULL),('Jan','Missing 3',NULL),
+            ('Jan','Missing 4',NULL),('Jan','Missing 5',NULL),('Jan','Missing 6',NULL),
+            ('Jan','Direct',12400),('Jan','Retail',8100),('Feb','Direct',14600),('Feb','Retail',9900),
+            ('Mar','Direct',13800),('Mar','Retail',10800),('Apr','Direct',19200),('Apr','Retail',11500),
+            ('May','Direct',20400),('May','Retail',15100),('Jun','Direct',23100),('Jun','Retail',14200);");
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT month, channel, revenue FROM sales ORDER BY rowid",
+        );
+        let history = history_sql(&workspace, cx);
+        let source = r#"{"title":"Channel revenue · First half","cards":[
+            {"kind":"bar","title":"Monthly revenue","x":0,"group":1,"y":2,"aggregate":"sum"},
+            {"kind":"line","title":"Revenue trend","x":0,"group":1,"y":2,"aggregate":"sum"},
+            {"kind":"ranking","title":"Revenue by channel","x":1,"y":2,"aggregate":"sum","format":"usd"}
+        ]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("board-series-0-1").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        for (file, keys) in [
+            ("channels.png", "down enter"),
+            ("channels.svg", "down down down enter"),
+        ] {
+            let path = dir.path().join(file);
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            drive_until(cx, |_| path.exists());
+            if file.ends_with("svg") {
+                let svg = std::fs::read_to_string(path).unwrap();
+                assert!(svg.contains("Direct") && svg.contains("Retail"));
+                assert!(!svg.contains("Missing"));
+                assert_eq!(
+                    svg.matches("6 skipped · Sum").count(),
+                    3,
+                    "one warning per card"
+                );
+                for month in ["Jan", "Feb", "Mar", "Apr", "May", "Jun"] {
+                    assert_eq!(svg.matches(&format!(">{month}</text>")).count(), 2);
+                }
+            } else {
+                let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
+                assert!(image.width() >= 1000);
+            }
+        }
+        click_selector(cx, "board-series-0-1");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows()),
+            6
+        );
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_exports_only_the_filtered_snapshot_in_each_format(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region, 'tea, hot' AS item UNION ALL SELECT 'Asia','coffee'",
+        );
+        let source =
+            r#"{"title":"Orders","filter":"region","cards":[{"kind":"table","title":"Orders"}]}"#;
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-0");
+        let history = history_sql(&workspace, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let before = profile_notice(&workspace, cx);
+        click_selector(cx, "board-export");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(profile_notice(&workspace, cx), before);
+        for (file, keys) in [
+            ("orders.png", "down enter"),
+            ("orders.html", "down down enter"),
+            ("orders.svg", "down down down enter"),
+            ("orders.csv", "up enter"),
+        ] {
+            let path = dir.path().join(file);
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            let chosen = path.clone();
+            cx.simulate_new_path_selection(|_| Some(chosen));
+            drive_until(cx, |_| path.exists());
+            if file.ends_with("png") {
+                let image = resvg::tiny_skia::Pixmap::load_png(path).unwrap();
+                assert!(image.width() >= 1000 && image.height() >= 200);
+            } else if file.ends_with("html") || file.ends_with("svg") {
+                let document = std::fs::read_to_string(path).unwrap();
+                assert!(document.contains("tea, hot") && document.contains("Europe"));
+                assert!(!document.contains("coffee") && !document.contains("SELECT"));
+                if file.ends_with("html") {
+                    assert!(document.starts_with("<!doctype html>"));
+                    assert!(document.contains("<td>tea, hot</td>"));
+                } else {
+                    resvg::usvg::Tree::from_str(&document, &Default::default()).unwrap();
+                }
+            } else {
+                let csv = std::fs::read_to_string(path).unwrap();
+                assert_eq!(
+                    csv.lines().collect::<Vec<_>>(),
+                    ["region,item", "Europe,\"tea, hot\""]
+                );
+            }
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_ring_respects_the_hole_and_exports_the_selected_sector(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Delivered' AS status, 58 AS orders UNION ALL SELECT 'Transit',27 UNION ALL SELECT 'Delayed',10 UNION ALL SELECT 'Returned',5",
+        );
+        let source = include_str!("../../docs/examples/order-status.luau");
+        workspace.update_in(cx, |w, win, cx| w.open_board(source.into(), win, cx));
+        wait_for_board_script(&workspace, cx);
+        let history = history_sql(&workspace, cx);
+        let dir = tempfile::tempdir().unwrap();
+        for (file, rows) in [("all.html", 4), ("delivered.svg", 1)] {
+            let plot = cx.debug_bounds("board-drawing-0").unwrap();
+            let radius = plot.size.width.min(plot.size.height);
+            let cursor = gpui::point(
+                plot.left() + plot.size.width * 0.30 + radius * if rows == 4 { 0. } else { 0.33 },
+                plot.top() + plot.size.height * 0.5,
+            );
+            cx.simulate_click(cursor, gpui::Modifiers::default());
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| {
+                assert_eq!(w.board().unwrap().visible_rows(), rows)
+            });
+            click_selector(cx, "board-export");
+            cx.simulate_keystrokes(if rows == 4 {
+                "down down enter"
+            } else {
+                "down down down enter"
+            });
+            settle(cx);
+            let path = dir.path().join(file);
+            cx.simulate_new_path_selection(|_| Some(path.clone()));
+            drive_until(cx, |_| path.exists());
+            let doc = std::fs::read_to_string(&path).unwrap();
+            assert!(doc.contains("Ring = On"));
+            assert!(doc.contains("<title>Delivered · 58</title>"));
+            assert_eq!(doc.contains("Transit"), rows == 4);
+            assert_eq!(doc.matches("<polygon ").count(), 2 * rows);
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn sensor_dashboard_example_filters_a_drawing_and_recalculates_on_reopen(cx: &mut TestAppContext) {
+    const DEMO: &str = include_str!("../../dev/sqlite/001-dbdelve-demo.sql");
+    const SOURCE: &str = include_str!("../../docs/examples/sensor-dashboard.luau");
+    const QUERY: &str = "SELECT 1 + (id - 1) / 24 AS cycle, sensor, temperature_c, pressure_kpa,
+        CASE WHEN healthy THEN 0 ELSE 1 END AS fault
+        FROM measurements WHERE id BETWEEN 1 AND 720 ORDER BY id";
+    const ALL: &str = "Sensor health · 6 of 720 unhealthy";
+    store::tests::with_home(|| {
+        let measurements = &DEMO[DEMO.find("CREATE TABLE measurements").unwrap()
+            ..DEMO.find("CREATE TABLE documents").unwrap()];
+        let (workspace, cx) = launch_on_sqlite_holding(cx, measurements);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(&workspace, cx, QUERY);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_board(SOURCE.into(), window, cx));
+        let check = |cx: &mut VisualTestContext, rows: usize, title: &str| {
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                assert_eq!(board.row_count(), 720);
+                assert_eq!(board.visible_rows(), rows);
+                assert_eq!(board.title(), title);
+            });
+            assert!(cx.debug_bounds("board-drawing-0").is_some());
+            assert_eq!(history_sql(&workspace, cx), history);
+        };
+        check(cx, 720, ALL);
+
+        // Hit the third sensor's status bar at (34–37%, 8–21%).
+        let plot = cx.debug_bounds("board-drawing-0").unwrap();
+        let marker = gpui::point(
+            plot.left() + plot.size.width * 0.355,
+            plot.top() + plot.size.height * 0.145,
+        );
+        assert!(cx.debug_bounds("board").unwrap().contains(&marker));
+        cx.simulate_click(marker, gpui::Modifiers::default());
+        settle(cx);
+        check(cx, 30, "sensor-03 · 1 of 30 unhealthy");
+
+        let points = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().control_value(0))
+        };
+        use super::visual::controls::Setting;
+        assert_eq!(points(cx), Setting::Toggle(true));
+        click_selector(cx, "board-control-0");
+        wait_for_board_script(&workspace, cx);
+        assert_eq!(points(cx), Setting::Toggle(false));
+
+        // Save while filtered. Only the original snapshots and the script
+        // persist. On reopen the series is recomputed from all sensors.
+        click_selector(cx, "board-save");
+        if cx.debug_bounds("board-save-snapshot").is_some() {
+            click_selector(cx, "board-save-snapshot");
+        } else {
+            click_selector(cx, "board-save-confirm");
+        }
+        let saved = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        let board = saved.load_at(0).unwrap();
+        assert_eq!(board.name, ALL);
+        assert_eq!(board.source, SOURCE);
+        assert!(board.refresh.is_none() && board.extra.is_empty());
+        let sensor = super::visual::script::Input {
+            data: board.data.clone(),
+            rows: (2..720).step_by(24).collect(),
+        };
+        let result = super::visual::evaluate(SOURCE, &[sensor]).unwrap();
+        assert!(
+            result.errors.iter().all(Option::is_none),
+            "{:?}",
+            result.errors
+        );
+        let trend = &result.computed[0].rows;
+        // The first three temperatures are 18.3, 20.7 and 23.1 °C.
+        assert!((trend[2].get(1).unwrap().parse::<f64>().unwrap() - 20.7).abs() < 1e-9);
+        click_selector(cx, "board-close");
+        click_selector(cx, "dashboard");
+        click_selector(cx, "open-boards");
+        click_selector(cx, "board-load-0");
+        check(cx, 720, ALL);
+        assert_eq!(points(cx), Setting::Toggle(true));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_proposes_luau_without_opening_a_board_until_clicked(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1350., false);
+        workspace.update(cx, |w, cx| {
+            w.set_ai_features(true, cx);
+            w.open_agent_visibility(0, cx);
+            w.confirm_agent_visibility(cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx);
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+        });
+        settle(cx);
+        run_in_front(&workspace, cx, "select 'January' as month, 42 as revenue");
+        click_selector(cx, "agent-chat");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        cx.simulate_input("Build a dashboard");
+        click_selector(cx, "chat-columns");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.contains("dbdelve-dashboard"));
+        assert!(!prompt.contains("January"));
+        adapter
+            .try_send(Event::Text(format!(
+                "```dbdelve-dashboard\n{}\n```",
+                super::visual::LUA_EXAMPLE
+            )))
+            .unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-source").is_some());
+        assert!(cx.debug_bounds("board").is_none());
+        click_selector(cx, "open-chat-dashboard");
+        wait_for_board_script(&workspace, cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("board-filter-0").is_some());
+        click_selector(cx, "board-edit");
+        let editor = workspace.read_with(cx, |w, _| w.board().unwrap().source_input().clone());
+        let check_editor = |cx: &mut VisualTestContext, language: &str| {
+            cx.update(|window, cx| {
+                assert!(editor.focus_handle(cx).is_focused(window));
+                assert_eq!(editor.read(cx).language_name(), language);
+            });
+        };
+        check_editor(cx, "luau");
+        let before = editor.read_with(cx, |input, _| input.value());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("  {}".into()));
+        cx.simulate_keystrokes("secondary-a secondary-v");
+        settle(cx);
+        check_editor(cx, "json");
+        assert_eq!(editor.read_with(cx, |input, _| input.value()), "  {}");
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        check_editor(cx, "luau");
+        assert_eq!(editor.read_with(cx, |input, _| input.value()), before);
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Follow up");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("board-editor").is_some());
+        click_selector(cx, "board-apply");
+        wait_for_board_script(&workspace, cx);
+        assert!(cx.debug_bounds("board-card-0").is_some());
+        click_selector(cx, "board-close");
+        click_selector(cx, "board-leave-discard");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        quit(workspace, cx);
+    });
+}
+
+/// The only simulated participant is the ACP peer. Its database call goes
+/// through the MCP handshake, socket, approval and agent's own SQLite reader.
+#[cfg(unix)]
+#[gpui::test]
+fn an_mcp_read_opens_a_board_without_a_grid_and_refreshes_only_on_confirmation(
+    cx: &mut TestAppContext,
+) {
+    exercise_mcp_board(cx, false)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn approved_mcp_results_filter_and_refresh_together(cx: &mut TestAppContext) {
+    exercise_mcp_board(cx, true)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn dashboard_tools_validate_reuse_and_render_only_in_their_chat(cx: &mut TestAppContext) {
+    exercise_dashboard_tool(cx, false)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn auto_approval_tests_samples_but_never_opens_a_dashboard_without_a_click(
+    cx: &mut TestAppContext,
+) {
+    exercise_dashboard_tool(cx, true)
+}
+
+#[cfg(unix)]
+fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
+    use super::acp::{Connection, Event};
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::call_through_chat_shim,
+    };
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let (prompts, mut sent) = mpsc::channel(2);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        let send = |cx: &mut VisualTestContext, question: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(question);
+            click_selector(cx, "send-chat");
+        };
+        send(cx, "hi");
+        assert_eq!(sent.try_recv().unwrap(), "hi");
+        let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let call = |cx: &mut VisualTestContext,
+                    key: &str,
+                    tool: &str,
+                    args: serde_json::Value,
+                    approval: bool| {
+            let call = call_through_chat_shim(
+                crate::agent::socket_path().unwrap(),
+                tool,
+                args,
+                key.into(),
+            );
+            drive_until(cx, |cx| {
+                call.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            if approval {
+                assert!(!call.is_finished());
+                approve_front(cx);
+                drive_until(cx, |_| call.is_finished());
+            } else {
+                assert!(pending_calls(&workspace, cx).is_empty());
+            }
+            let reply = call.join().unwrap();
+            settle(cx);
+            reply["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let stale_preview = call(
+            cx,
+            "0123456789abcdef0123456789abcdef",
+            "execute_sql",
+            json!({"connection":"Birds","sql":"SELECT name FROM birds","preview":true}),
+            false,
+        );
+        assert!(stale_preview.contains("refused_by_gate"), "{stale_preview}");
+        let theme = call(cx, &session, "get_theme", json!({}), false);
+        assert!(
+            theme.contains("follow_system") && theme.contains("warning"),
+            "{theme}"
+        );
+        let empty = call(
+            cx,
+            &session,
+            "execute_sql",
+            json!({"connection":"Birds","sql":"SELECT name FROM birds WHERE 1=0"}),
+            false,
+        );
+        assert!(empty.contains("result_id: none (zero rows)"), "{empty}");
+        let answer = call(
+            cx,
+            &session,
+            "execute_sql",
+            json!({"connection":"Birds","sql":"WITH n(i) AS (VALUES(1),(2),(3),(4),(5),(6)) SELECT i AS amount, CASE WHEN i=6 THEN 'hidden-row' WHEN i=1 THEN printf('%02000d',i)||'hidden-tail' ELSE 'shown' END AS note FROM n ORDER BY i","preview":true}),
+            false,
+        );
+        assert!(
+            answer.contains("Preview only") && !answer.contains("[6]"),
+            "{answer}"
+        );
+        let id = answer
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap();
+        assert_eq!(id.len(), 32);
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        send(cx, "Plot that result");
+        assert_eq!(sent.try_recv().unwrap(), "Plot that result");
+        let layout = r#"{"title":"Readings","tone":"warning","cards":[{"kind":"kpi","title":"Total","aggregate":"sum","y":"amount"}]}"#;
+        let render = |cx: &mut VisualTestContext, key: &str, layout: &str, approve: bool| {
+            call(
+                cx,
+                key,
+                "render_dashboard",
+                json!({"connection":"Birds","result_ids":[id],"layout":layout}),
+                approve,
+            )
+        };
+        if auto_scripts {
+            workspace.update(cx, |w, cx| {
+                w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx);
+            });
+            assert!(answer.contains("[clipped from") && !answer.contains("hidden-"));
+            // The same invalid filter on all six rows would quote both secrets.
+            let probe = r#"local r = rows(0)
+                local tail = substring(r[1].note,2001,2040)
+                local last = r[6] and r[6].note or "sample"
+                return dashboard {title="Test", filter=last .. tail,
+                    cards={data_table {title="Data"}}}"#;
+            let error = render(cx, &session, probe, false);
+            assert!(
+                error.starts_with("status: failed")
+                    && error.contains("sample [clipped from")
+                    && !error.contains("hidden-"),
+                "{error}"
+            );
+            let bad = render(cx, &session, "return dashboard {", false);
+            assert!(
+                bad.starts_with("status: failed") && bad.contains("5 sample rows"),
+                "{bad}"
+            );
+
+            let failed = render(cx, &session, "local x = nil\nreturn x.value", false);
+            assert!(
+                failed.starts_with("status: failed")
+                    && failed.contains(":2")
+                    && failed.contains("5 sample rows"),
+                "{failed}"
+            );
+            let mixed = r#"return dashboard {title="Mixed",cards={
+                kpi {title="Count",aggregate="count"},
+                bar {title="Missing",x="absent",y="amount"}
+            }}"#;
+            let feedback = render(cx, &session, mixed, false);
+            assert!(
+                feedback.contains("Sample card 1")
+                    && feedback.contains("Missing")
+                    && feedback.contains("Unknown column"),
+                "{feedback}"
+            );
+            assert!(feedback.contains("Open dashboard"));
+            assert!(cx.debug_bounds("board").is_none());
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            adapter.try_send(Event::Done(false)).unwrap();
+            settle(cx);
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            assert!(cx.debug_bounds("board").is_none());
+            send(cx, "Try again");
+            assert_eq!(sent.try_recv().unwrap(), "Try again");
+
+            let script = r#"return dashboard {
+                title = "Rows " .. #rows(0), filter = "amount",
+                cards = {kpi {title="Total", aggregate="sum", y="amount"}},
+            }"#;
+            let inject = |cx: &mut VisualTestContext, layout: &str| {
+                inject_call_with(
+                    &workspace,
+                    cx,
+                    crate::agent::tools::Tool::RenderDashboard,
+                    Some("Birds"),
+                    crate::agent::CallArgs {
+                        chat_session: Some(session.clone()),
+                        result_ids: Some(vec![id.to_owned()]),
+                        layout: Some(layout.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .1
+            };
+            let replaced = inject(cx, mixed);
+            let newer = inject(cx, script);
+            settle(cx);
+            assert_eq!(
+                replaced.try_recv().unwrap().status,
+                crate::agent::Status::Rejected
+            );
+            let staged = newer.try_recv().unwrap().text;
+            assert!(
+                staged.contains("Test passed") && staged.contains("Open dashboard"),
+                "{staged}"
+            );
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), None);
+            assert!(cx.debug_bounds("board").is_none());
+            assert!(cx.debug_bounds("chat-dashboard-source").is_some());
+            assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+            click_selector(cx, "open-chat-dashboard");
+            let title = |cx: &mut VisualTestContext| {
+                wait_for_board_script(&workspace, cx);
+                workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+            };
+            assert_eq!(title(cx), "Rows 6");
+            click_selector(cx, "board-filter-0");
+            assert_eq!(title(cx), "Rows 1");
+            click_selector(cx, "board-back");
+            assert_eq!(title(cx), "Rows 6");
+            assert!(
+                sent.try_recv().is_err(),
+                "local runs never prompt the agent"
+            );
+            send(cx, "Show problems");
+            let _ = sent.try_recv().unwrap();
+            let partial = r#"return dashboard {title="Needs review",cards={
+                data_table {title="Details"},
+                bar {title="Bad",x=rows(0)[6] and rows(0)[6].note or "missing",y="amount"}
+            }}"#;
+            let report = render(cx, &session, partial, false);
+            assert!(
+                report.contains("Sample card 1") && !report.contains("hidden-row"),
+                "{report}"
+            );
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            click_selector(cx, "open-chat-dashboard");
+            wait_for_board_script(&workspace, cx);
+            assert_eq!(title(cx), "Needs review");
+            click_selector(cx, "board-ask-fix");
+            assert!(sent.try_recv().is_err());
+            cx.simulate_keystrokes("secondary-a secondary-c");
+            settle(cx);
+            let draft = clipboard_text(cx);
+            assert!(
+                draft.contains(partial)
+                    && draft.contains("Unknown column")
+                    && draft.contains("hidden-row"),
+                "{draft}"
+            );
+            cx.simulate_keystrokes("secondary-a backspace");
+            send(cx, "Again");
+            let _ = sent.try_recv().unwrap();
+            let ended = inject(cx, script);
+            workspace.update(cx, |w, cx| {
+                w.end_chat_turn(cx);
+                w.end_chat();
+            });
+            settle(cx);
+            assert_eq!(
+                ended.try_recv().unwrap().status,
+                crate::agent::Status::Rejected
+            );
+            click_selector(cx, "agent-chat");
+            assert!(cx.debug_bounds("open-chat-dashboard").is_none());
+            assert!(cx.debug_bounds("board-ask-fix").is_none());
+            quit(workspace, cx);
+            return;
+        }
+        assert!(
+            render(cx, "0123456789abcdef0123456789abcdef", layout, false)
+                .starts_with("status: refused_by_gate")
+        );
+        assert!(
+            render(cx, &session, &layout.replace("amount", "missing"), false)
+                .contains("Unknown column")
+        );
+        assert!(
+            render(cx, &session, &layout.replace("warning", "#aa0000"), false)
+                .contains("Invalid dashboard")
+        );
+        assert!(cx.debug_bounds("board").is_none());
+        let opened = render(cx, &session, layout, true);
+        assert!(opened.contains("opened in a tab"), "{opened}");
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
+            6
+        );
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Deny, cx)
+        });
+        assert!(render(cx, &session, layout, false).contains("refused_by_policy"));
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn dashboard_mcp_reply(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    task: std::thread::JoinHandle<serde_json::Value>,
+) -> String {
+    drive_until(cx, |cx| {
+        task.is_finished() || !pending_calls(workspace, cx).is_empty()
+    });
+    assert!(
+        pending_calls(workspace, cx).is_empty(),
+        "unexpected approval"
+    );
+    let reply = task.join().unwrap();
+    settle(cx);
+    reply["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .to_owned()
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn dashboard_preview_expansion_requires_a_fresh_choice_and_never_sends_extra_rows(
+    cx: &mut TestAppContext,
+) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 560., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let sql = "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 100001) SELECT i, CASE WHEN i > 5 THEN 'private-value' ELSE 'public-value' END AS label FROM s";
+        cx.simulate_resize(gpui::size(gpui::px(560.), gpui::px(600.)));
+        settle(cx);
+        let request = |rows: usize| {
+            call(
+                "execute_sql",
+                json!({"connection":"Birds","sql":sql,"preview":true,"preview_rows":rows,
+                    "reason":"Check the detailed distribution.\n".repeat(8)}),
+            )
+        };
+        for (button, rows) in [
+            ("preview-aggregate", 2001),
+            ("preview-default", 10001),
+            ("agent-approval-approve", 100000),
+            ("agent-approval-0", 100000),
+        ] {
+            let task = request(rows);
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            settle(cx);
+            assert!(!task.is_finished(), "an extended read ran without review");
+            assert!(cx.debug_bounds("preview-cost").is_some());
+            assert!(cx.debug_bounds("agent-approval-reason").is_some());
+            let block = cx.debug_bounds("agent-approval-sql").unwrap();
+            assert!(block.size.height >= gpui::px(30.), "{block:?}");
+            for id in [
+                "preview-aggregate",
+                "preview-default",
+                "agent-approval-approve",
+                "agent-approval-0",
+            ] {
+                let bounds = cx.debug_bounds(id).unwrap();
+                assert!(
+                    bounds.left() >= gpui::px(0.)
+                        && bounds.right() <= gpui::px(560.)
+                        && bounds.bottom() <= gpui::px(600.),
+                    "{id} {bounds:?}"
+                );
+            }
+            click_selector(cx, "preview-default");
+            assert!(
+                !pending_calls(&workspace, cx).is_empty(),
+                "early click approved"
+            );
+            cx.executor().advance_clock(super::agent::ARM_DELAY);
+            settle(cx);
+            click_selector(cx, button);
+            let reply = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(!reply.contains("private-value"), "{reply}");
+            if button == "preview-aggregate" || button == "agent-approval-0" {
+                assert!(
+                    reply.starts_with("status: rejected") && !reply.contains("result_id:"),
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply.contains("SQL aggregation"),
+                    button == "preview-aggregate"
+                );
+                continue;
+            }
+            assert_eq!(reply.matches("public-value").count(), 5, "{reply}");
+            assert_eq!(
+                reply.contains("user chose the 2,000-row limit"),
+                button == "preview-default",
+                "{reply}"
+            );
+            let expected = if button == "preview-default" || reply.contains("memory headroom") {
+                2000
+            } else {
+                rows
+            };
+            assert!(
+                reply.contains(&format!("Dashboard has {expected} fetched rows (capped)")),
+                "{reply}"
+            );
+            let id = reply
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .unwrap();
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    w.agent.mcp_results.iter().any(|(_, r)| r.id == id)
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                let (_, read) = w
+                    .agent
+                    .mcp_results
+                    .iter()
+                    .find(|(_, r)| r.id == id)
+                    .unwrap();
+                assert_eq!(read.data.rows.len(), expected);
+                assert_eq!(read.sql, sql);
+                assert_eq!(read.sample_input().data.rows.len(), 5);
+            });
+            if button == "agent-approval-approve" {
+                workspace.update(cx, |w, cx| {
+                    w.set_agent_policy(PolicyRow::OpenTabs, PolicyLevel::Auto, cx)
+                });
+                settle(cx);
+                let reply = dashboard_mcp_reply(
+                    &workspace,
+                    cx,
+                    call(
+                        "render_dashboard",
+                        json!({
+                            "connection":"Birds", "result_ids":[id],
+                            "layout":r#"{"title":"Detail","cards":[{"kind":"bar","title":"Rows by label","x":"label","aggregate":"count"}]}"#
+                        }),
+                    ),
+                );
+                assert!(reply.starts_with("status: executed"), "{reply}");
+                assert_eq!(
+                    workspace.read_with(cx, |w, _| w.board().unwrap().row_count()),
+                    expected
+                );
+                assert!(cx.debug_bounds("board-count").is_some());
+                if expected > 2000 {
+                    assert!(cx.debug_bounds("board-refresh-limits").is_some());
+                }
+            }
+        }
+        let wide = call(
+            "execute_sql",
+            json!({"connection":"Birds","sql":
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 10000) SELECT i, printf('%01500d',i) AS value FROM s",
+            "preview":true,"preview_rows":10000}),
+        );
+        drive_until(cx, |cx| !pending_calls(&workspace, cx).is_empty());
+        approve_front(cx);
+        let reply = dashboard_mcp_reply(&workspace, cx, wide);
+        let kept: usize = reply
+            .split_once("Dashboard has ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if reply.contains("memory headroom") {
+            assert_eq!(kept, 2000);
+        } else {
+            assert!((2001..10_000).contains(&kept), "{reply}");
+            assert!(
+                reply.contains(&format!("Kept the first {kept} of")),
+                "{reply}"
+            );
+        }
+        assert!(reply.contains("fetched rows (capped)"), "{reply}");
+        let small = dashboard_mcp_reply(&workspace, cx, request(7));
+        assert!(
+            small.contains("Dashboard has 7 fetched rows (capped)"),
+            "{small}"
+        );
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Deny, cx)
+        });
+        settle(cx);
+        let refused = dashboard_mcp_reply(&workspace, cx, request(5000));
+        assert!(
+            !refused.contains("result_id:") && !refused.contains("public-value"),
+            "{refused}"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn dashboard_preview_keeps_the_full_local_page_and_sends_only_five_rows(cx: &mut TestAppContext) {
+    use crate::agent::shim::testing::standalone_session;
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        for count in [101, 2000, 2001] {
+            let sql = format!(
+                "WITH RECURSIVE series(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM series WHERE i < {count}) SELECT i, CASE WHEN i > 5 THEN 'local-only' ELSE 'visible' END AS label FROM series"
+            );
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call(
+                    "execute_sql",
+                    json!({"connection":"Birds","sql":sql,"preview":true}),
+                ),
+            );
+            let rows = count.min(2000);
+            assert!(
+                reply.contains(&format!("Dashboard has {rows} fetched rows")),
+                "{reply}"
+            );
+            assert_eq!(reply.contains("(capped)"), count > rows, "{reply}");
+            assert!(!reply.contains("local-only"), "{reply}");
+            assert_eq!(reply.matches("visible").count(), 5, "{reply}");
+            let id = reply
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .unwrap();
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    w.agent.mcp_results.iter().any(|(_, r)| r.id == id)
+                })
+            });
+            workspace.read_with(cx, |w, _| {
+                let (_, read) = w
+                    .agent
+                    .mcp_results
+                    .iter()
+                    .find(|(_, r)| r.id == id)
+                    .unwrap();
+                assert_eq!(read.sql, sql);
+                assert_eq!(read.sample_input().data.rows.len(), 5);
+                assert_eq!(read.data.rows.len(), rows);
+                assert_eq!(
+                    read.data.rows[rows - 1].get(0),
+                    Some(rows.to_string().as_str())
+                );
+                assert_eq!(
+                    read.data.stopped.is_some() || read.data.capped_from.is_some(),
+                    count > rows
+                );
+            });
+        }
+        // Exactly 16 rows of 256 KiB reach the byte guard. JSON overhead
+        // puts the last row over budget. The first 15 still get a receipt.
+        let wide = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({"connection":"Birds","preview":true,
+                "sql":"WITH RECURSIVE series(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM series WHERE i < 50) SELECT printf('%0262144d', i) AS payload FROM series"}),
+            ),
+        );
+        assert!(
+            wide.contains("Dashboard has 15 fetched rows (capped)"),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("Kept the first 15 of 16 fetched rows"),
+            "{wide}"
+        );
+        let id = wide
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap();
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| {
+                w.agent
+                    .mcp_results
+                    .iter()
+                    .any(|(_, r)| r.id == id && r.data.rows.len() == 15)
+            })
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut TestAppContext) {
+    use crate::agent::{
+        policy::{PolicyLevel, PolicyRow},
+        shim::testing::standalone_session,
+    };
+    use serde_json::json;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1500., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        let policy = |cx: &mut VisualTestContext, level| {
+            workspace.update(cx, |w, cx| {
+                w.set_agent_policy(PolicyRow::OpenTabs, level, cx)
+            });
+            settle(cx);
+        };
+        policy(cx, PolicyLevel::Auto);
+        let call = standalone_session(crate::agent::socket_path().unwrap());
+        let preview = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            call(
+                "execute_sql",
+                json!({
+                    "connection":"Birds", "sql":"SELECT id, name FROM birds ORDER BY id", "preview":true
+                }),
+            ),
+        );
+        let result = preview
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{preview}"));
+        // Another process must not be able to evict this session's receipt.
+        let other = standalone_session(crate::agent::socket_path().unwrap());
+        for _ in 0..=super::chat::RECENT_RESULTS {
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                other(
+                    "execute_sql",
+                    json!({"connection":"Birds","sql":"SELECT name FROM birds","preview":true}),
+                ),
+            );
+            assert!(reply.contains("DBDelve result_id:"), "{reply}");
+        }
+        let render = |layout: &str| {
+            call(
+                "render_dashboard",
+                json!({
+                    "connection":"Birds", "result_ids":[result], "layout":layout
+                }),
+            )
+        };
+        let title = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned())
+        };
+        let opened = dashboard_mcp_reply(
+            &workspace,
+            cx,
+            render(r#"{"title":"First","cards":[{"kind":"table","title":"Birds"}]}"#),
+        );
+        assert!(opened.starts_with("status: executed"), "{opened}");
+        assert_eq!(title(cx), "First");
+        let held = |cx: &mut VisualTestContext, layout: &str| {
+            let task = render(layout);
+            drive_until(cx, |cx| {
+                task.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            settle(cx);
+            assert!(!task.is_finished(), "a new script needs approval");
+            assert!(cx.debug_bounds("agent-approval-approve").is_some());
+            assert_eq!(title(cx), "First");
+            task
+        };
+        let failed = dashboard_mcp_reply(&workspace, cx, render("while true do end"));
+        assert!(
+            failed.starts_with("status: failed")
+                && failed.contains("execution limit")
+                && failed.contains("2 sample rows"),
+            "{failed}"
+        );
+        let valid = r#"return dashboard {title="Birds", cards={data_table{title="Rows"}}}"#;
+        let key = workspace.read_with(cx, |w, _| {
+            w.agent
+                .mcp_results
+                .iter()
+                .find(|(_, r)| r.id == result)
+                .unwrap()
+                .0
+                .clone()
+        });
+        let inject = |cx: &mut VisualTestContext| {
+            inject_call_with(
+                &workspace,
+                cx,
+                crate::agent::tools::Tool::RenderDashboard,
+                Some("Birds"),
+                crate::agent::CallArgs {
+                    mcp_session: Some(key.clone()),
+                    result_ids: Some(vec![result.to_owned()]),
+                    layout: Some(valid.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let (gone, receiver) = inject(cx);
+        workspace.update(cx, |w, cx| {
+            w.on_agent_message(crate::agent::Inbound::Hangup { id: gone }, cx)
+        });
+        settle(cx);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(pending_calls(&workspace, cx).is_empty());
+        let (id, during) = inject(cx);
+        workspace.update(cx, |w, cx| {
+            w.finish_call(id, crate::agent::Status::Expired, "Expired".into(), cx);
+        });
+        settle(cx);
+        assert_eq!(
+            during.try_recv().unwrap().status,
+            crate::agent::Status::Expired
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+
+        // A disconnected caller must also withdraw an already-visible request.
+        let (pending, reply) = inject(cx);
+        settle(cx);
+        assert_eq!(pending_calls(&workspace, cx).len(), 1);
+        workspace.update(cx, |w, cx| {
+            w.on_agent_message(crate::agent::Inbound::Hangup { id: pending }, cx);
+        });
+        settle(cx);
+        assert!(pending_calls(&workspace, cx).is_empty());
+        assert!(reply.try_recv().is_err());
+        assert!(workspace.read_with(cx, |w, _| w.agent.sample_reports.is_empty()));
+
+        let rejected = held(cx, valid);
+        press(cx, "escape");
+        let refusal = dashboard_mcp_reply(&workspace, cx, rejected);
+        assert!(
+            refusal.starts_with("status: rejected") && refusal.contains("Test passed"),
+            "{refusal}"
+        );
+        assert_eq!(title(cx), "First");
+        let invalid_card = held(
+            cx,
+            r#"return dashboard {title="Check",cards={
+            data_table {title="Rows"}, bar {title="Problem",x="missing",y="id"}
+        }}"#,
+        );
+        assert!(cx.debug_bounds("dashboard-sample-report").is_some());
+        workspace.update(cx, |w, cx| {
+            let id = w.front_approval_id().unwrap();
+            w.finish_call(id, crate::agent::Status::Expired, "Expired".into(), cx);
+        });
+        let expired = dashboard_mcp_reply(&workspace, cx, invalid_card);
+        assert!(
+            expired.contains("status: expired")
+                && expired.contains("Sample card 1")
+                && expired.contains("Problem"),
+            "{expired}"
+        );
+
+        // Changing a filter binding after a selection is a script error.
+        let script = r#"return dashboard {title="Birds " .. rows(0)[1].name .. " " .. #rows(0),
+            filter=#rows(0)==2 and "name" or "id",
+            cards={kpi {title="Sum",y="id",aggregate="sum"}}}"#;
+        let request = held(cx, script);
+        approve_front(cx);
+        let answer = dashboard_mcp_reply(&workspace, cx, request);
+        assert!(answer.starts_with("status: executed"), "{answer}");
+        wait_for_board_script(&workspace, cx);
+        assert!(
+            answer.contains("Test passed") && answer.contains("2 sample rows"),
+            "{answer}"
+        );
+        assert_eq!(title(cx), "Birds wren 2");
+        assert!(workspace.read_with(cx, |w, _| !w.board().unwrap().live_editing()));
+        // A title can contain arbitrary values from the source data.
+        // Ordinary tab metadata must never expose it, even for shared tabs.
+        let check_tabs = |cx: &mut VisualTestContext| {
+            let reply = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call("list_tabs", json!({"connection":"Birds"})),
+            );
+            let listed: serde_json::Value =
+                serde_json::from_str(reply.strip_prefix("status: executed\n").unwrap()).unwrap();
+            let dashboards: Vec<_> = listed["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tab| tab["kind"] == "dashboard")
+                .collect();
+            assert_eq!(dashboards.len(), 2, "{listed}");
+            for tab in dashboards {
+                assert_eq!(tab["title"], "Dashboard");
+                assert!(tab.get("table").is_none() && tab.get("rows").is_none());
+            }
+            assert!(
+                !reply.contains("First") && !reply.contains("wren"),
+                "{reply}"
+            );
+        };
+        check_tabs(cx);
+        click_selector(cx, "board-live-editing");
+        click_selector(cx, "board-live-confirm");
+        check_tabs(cx);
+        let id = workspace.read_with(cx, |w, _| w.board().unwrap().dashboard_id());
+        let inspection = |cx: &mut VisualTestContext| {
+            dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call(
+                    "inspect_dashboard",
+                    json!({"connection":"Birds","dashboard_id":id}),
+                ),
+            )
+        };
+        let inspect = |cx: &mut VisualTestContext| -> serde_json::Value {
+            let reply = inspection(cx);
+            serde_json::from_str(reply.strip_prefix("status: executed\n").unwrap()).unwrap()
+        };
+        assert_eq!(inspect(cx)["cards"][0]["value"], 3.);
+        click_selector(cx, "board-filter-0");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().live_revision().is_some())
+        });
+        let failure = inspect(cx);
+        assert_eq!(failure["status"], "failed");
+        assert!(
+            failure["error"].as_str().unwrap().contains("same filter"),
+            "{failure}"
+        );
+        assert!(failure.get("cards").is_none());
+        click_selector(cx, "board-filter-all");
+        wait_for_board_script(&workspace, cx);
+        let restored = inspect(cx);
+        assert_eq!(restored["cards"][0]["value"], 3.);
+        assert!(restored.get("error").is_none());
+
+        let (_, revoked) = inject(cx);
+        workspace.update(cx, |w, cx| w.reject_calls_for("birds", cx));
+        settle(cx);
+        assert_eq!(
+            revoked.try_recv().unwrap().status,
+            crate::agent::Status::Rejected
+        );
+        assert!(pending_calls(&workspace, cx).is_empty());
+        policy(cx, PolicyLevel::Deny);
+        assert!(cx.debug_bounds("board-live-editing").is_none());
+        assert!(!inspection(cx).starts_with("status: executed"));
+        policy(cx, PolicyLevel::Auto);
+        assert!(cx.debug_bounds("board-live-editing").is_some());
+        assert!(!inspection(cx).starts_with("status: executed"));
+        assert_eq!(title(cx), "Birds wren 2");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
+    exercise_live_dashboard(cx, true);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
+    exercise_live_dashboard(cx, false);
+}
+
+// Drive the MCP handshake, real SQLite read, dashboard tab and local edit
+// history through both clients. Only the in-app chat's ACP peer is simulated.
+#[cfg(unix)]
+fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
+    use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{
+        call_through_chat_shim, call_through_the_shim, standalone_session,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    const SOURCE: &str = r#"{"title":"Flock","filter":"name","range":"id","cards":[
+        {"kind":"kpi","title":"Count","aggregate":"count"},
+        {"kind":"table","title":"Details"}]}"#;
+    const JSON: &str = r#"{"title":"Totals","filter":"name","range":"id","cards":[
+        {"kind":"kpi","title":"Sum","y":"id","aggregate":"sum","format":"usd"},
+        {"kind":"ranking","title":"By bird","x":"name","y":"id","aggregate":"sum"}]}"#;
+    const SCRIPT: &str = r#"local totals = group_by(rows(1),"name","score","sum")
+        return dashboard {title="Scores", filter="name", range="id", cards={
+            kpi {title="Score", data=totals, y="value", aggregate="sum"},
+            bar {title="By name", dataset=1, x="name", y="score"}
+        }}"#;
+
+    fn parsed(reply: &str) -> Value {
+        let body = reply
+            .strip_prefix("status: executed\n")
+            .unwrap_or_else(|| panic!("{reply}"));
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("Expected a JSON reply, got {body}"))
+    }
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1850., true);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT id, name, 'private-cell' AS notes FROM birds ORDER BY id",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_board(SOURCE.into(), window, cx));
+        settle(cx);
+        click_selector(cx, "board-filter-1");
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        click_selector(cx, "board-live-editing");
+        assert!(workspace.read_with(cx, |w, _| w.board().unwrap().live_inspect().is_null()));
+        click_selector(cx, "board-live-confirm");
+        let id = workspace.read_with(cx, |w, _| w.board().unwrap().dashboard_id());
+        let (adapter, events) = mpsc::channel(4);
+        let (prompts, mut sent) = mpsc::channel(2);
+        let ask = |cx: &mut VisualTestContext, message: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(message);
+            click_selector(cx, "send-chat");
+        };
+        let session = chat.then(|| {
+            click_selector(cx, "agent-chat");
+            click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-connection-0");
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx)
+            });
+            ask(cx, "Calculate totals");
+            let prompt = sent.try_recv().unwrap();
+            assert!(
+                prompt.contains(&id) && prompt.contains("revision"),
+                "{prompt}"
+            );
+            for private in ["Flock", "private-cell", "SELECT", "Count"] {
+                assert!(!prompt.contains(private), "{prompt}");
+            }
+            workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned())
+        });
+        let path = crate::agent::socket_path().unwrap();
+        let standalone = standalone_session(path.clone());
+        let call = |cx: &mut VisualTestContext, tool: &str, args: Value| {
+            let task = match &session {
+                Some(key) => call_through_chat_shim(path.clone(), tool, args, key.clone()),
+                None => standalone(tool, args),
+            };
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        let list = |cx: &mut VisualTestContext| {
+            parsed(&call(cx, "list_dashboards", json!({"connection":"Birds"})))
+        };
+        let inspect = |cx: &mut VisualTestContext| {
+            call(
+                cx,
+                "inspect_dashboard",
+                json!({"connection":"Birds","dashboard_id":id}),
+            )
+        };
+        let update = |revision: &Value, layout: &str| {
+            json!({
+                "connection":"Birds", "dashboard_id":id, "revision":revision, "layout":layout
+            })
+        };
+        let listed = list(cx);
+        assert_eq!(
+            listed["dashboards"].as_array().unwrap().len(),
+            1,
+            "{listed}"
+        );
+        let summary = &listed["dashboards"][0];
+        assert_eq!(summary["dashboard_id"], id);
+        assert_eq!(summary["active"], true);
+        assert!(summary.get("layout").is_none());
+        let first = parsed(&inspect(cx));
+        assert_eq!(first["revision"], summary["revision"]);
+        assert!(first["revision"].is_string());
+        assert_eq!(first["layout"], SOURCE);
+        assert_eq!(first["datasets"][0]["row_count"], 2);
+        assert_eq!(first["datasets"][0]["visible_rows"], 1);
+        assert_eq!(first["datasets"][0]["columns"][1]["name"], "name");
+        assert_eq!(first["filters"][0]["value"], "tit");
+        assert_eq!(first["filters"][1]["start"], "2");
+        assert_eq!(first["cards"][0]["value"], 1.0);
+        for private in ["private-cell", "wren", "SELECT id"] {
+            assert!(!first.to_string().contains(private));
+        }
+        if let Some(key) = &session {
+            // End the admitting turn before the worker can land. Keep the
+            // same session busy, as it would be during the next prompt.
+            let (_, answers) = inject_call_with(
+                &workspace,
+                cx,
+                crate::agent::tools::Tool::UpdateDashboard,
+                Some("Birds"),
+                crate::agent::CallArgs {
+                    chat_session: Some(key.clone()),
+                    dashboard_id: Some(id.clone()),
+                    revision: Some(first["revision"].as_str().unwrap().into()),
+                    layout: Some(JSON.into()),
+                    ..Default::default()
+                },
+            );
+            workspace.update(cx, |w, cx| {
+                assert!(w.agent.dashboard_jobs.contains(&id));
+                w.end_chat_turn(cx);
+                assert_eq!(w.chat_read_session(), Some(key.as_str()));
+            });
+            assert_eq!(
+                answer_of(cx, &answers).status,
+                crate::agent::Status::RefusedByGate
+            );
+            assert_eq!(parsed(&inspect(cx)), first);
+        }
+        let edited = parsed(&call(
+            cx,
+            "update_dashboard",
+            update(&first["revision"], JSON),
+        ));
+        assert_eq!(edited["dashboard_id"], id);
+        assert_ne!(edited["revision"], first["revision"]);
+        assert_eq!(edited["render_status"], "projected");
+        assert_eq!(edited["changes"]["added"][0]["title"], "Sum");
+        assert_eq!(edited["changes"]["removed"][0]["title"], "Count");
+        assert!(cx.debug_bounds("board-changes").is_some());
+        assert_eq!(edited["cards"][0]["value"], 2.0);
+        assert_eq!(edited["cards"][0]["display"], "$2.00");
+        let current = parsed(&inspect(cx));
+        assert_eq!(current["layout"], JSON);
+        assert_eq!(current["filters"], first["filters"]);
+        assert_eq!(current["cards"][1]["entries"][0]["label"], "tit");
+        assert_eq!(current["cards"][1]["entries"][0]["value"], 2.0);
+        let rev = &edited["revision"];
+        let rejected = |cx: &mut VisualTestContext, args: Value| {
+            let text = call(cx, "update_dashboard", args);
+            assert!(!text.starts_with("status: executed"), "{text}");
+        };
+        rejected(cx, update(&first["revision"], SOURCE));
+        rejected(
+            cx,
+            update(rev, &JSON.replace("\"y\":\"id\"", "\"y\":\"missing\"")),
+        );
+        rejected(cx, update(rev, "return dashboard {"));
+        rejected(
+            cx,
+            update(
+                rev,
+                r#"return dashboard {title="Broken",cards={
+            data_table {title="OK"}, kpi {title="Bad",aggregate="sum",y="missing"}
+        }}"#,
+            ),
+        );
+        assert_eq!(parsed(&inspect(cx)), current);
+        let extra = call(
+            cx,
+            "execute_sql",
+            json!({
+                "connection":"Birds","preview":true,
+                "sql":"SELECT name, id * 10 AS score FROM birds ORDER BY id"
+            }),
+        );
+        let result = extra
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("DBDelve result_id: ")
+            .unwrap_or_else(|| panic!("{extra}"));
+        let mut append = update(rev, SCRIPT);
+        append["result_ids"] = json!([result]);
+        // An independent client can see the shared tab, but cannot reuse
+        // another client's data receipt.
+        let other = call_through_the_shim(path.clone(), "update_dashboard", append.clone());
+        assert!(!dashboard_mcp_reply(&workspace, cx, other).starts_with("status: executed"));
+        assert_eq!(parsed(&inspect(cx)), current);
+        let changed = parsed(&call(cx, "update_dashboard", append));
+        assert_eq!(changed["language"], "luau");
+        assert_eq!(changed["dataset_count"], 2);
+        assert_eq!(changed["cards"][0]["value"], 20.0);
+        assert_eq!(changed["cards"][1]["points"], 1);
+        let scores = parsed(&inspect(cx));
+        assert_eq!(scores["layout"], SCRIPT);
+        assert_eq!(scores["filters"], first["filters"]);
+        assert_eq!(scores["datasets"][1]["visible_rows"], 1);
+        assert_eq!(scores["datasets"][2]["computed"], true);
+
+        for (selector, title, layout, datasets) in [
+            ("board-undo", "Totals", JSON, 1),
+            ("board-redo", "Scores", SCRIPT, 2),
+        ] {
+            click_selector(cx, selector);
+            drive_until(cx, |cx| {
+                workspace.read_with(cx, |w, _| {
+                    let board = w.board().unwrap();
+                    board.live_revision().is_some() && board.title() == title
+                })
+            });
+            let restored = parsed(&inspect(cx));
+            assert_eq!(restored["dashboard_id"], id);
+            assert_eq!(restored["layout"], layout);
+            assert_eq!(restored["filters"], first["filters"]);
+            assert_eq!(restored["dataset_count"], datasets);
+            assert_ne!(restored["revision"], scores["revision"]);
+        }
+        let revision = parsed(&inspect(cx))["revision"].clone();
+        click_selector(cx, "board-live-editing");
+        assert_eq!(list(cx)["dashboards"], json!([]));
+        assert!(!inspect(cx).starts_with("status: executed"));
+        rejected(cx, update(&revision, SOURCE));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.board().unwrap().title().to_owned()),
+            "Scores"
+        );
+        if chat {
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            ask(cx, "Next question");
+            assert_eq!(sent.try_recv().unwrap(), "Next question");
+            adapter.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+fn exercise_mcp_board(cx: &mut TestAppContext, multi: bool) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::ExecuteSqlReads, PolicyLevel::Ask, cx);
+        });
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        assert!(!workspace.read_with(cx, |w, cx| {
+            w.profile().unwrap().session.offers_result_views(cx)
+        }));
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Make a dashboard of the birds");
+        click_selector(cx, "send-chat");
+        let prompt = sent.try_recv().unwrap();
+        assert_eq!(prompt, "Make a dashboard of the birds");
+        let session = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let sql = "SELECT name, id FROM birds ORDER BY id";
+        let path = crate::agent::socket_path().unwrap();
+        let standalone = crate::agent::shim::testing::standalone_session(path.clone());
+        let read = |cx: &mut VisualTestContext, chat: bool, sql: &str| {
+            let args = serde_json::json!({ "connection": "Birds", "sql": sql });
+            let call = if chat {
+                crate::agent::shim::testing::call_through_chat_shim(
+                    path.clone(),
+                    "execute_sql",
+                    args,
+                    session.clone(),
+                )
+            } else {
+                standalone("execute_sql", args)
+            };
+            drive_until(cx, |cx| {
+                call.is_finished() || !pending_calls(&workspace, cx).is_empty()
+            });
+            assert!(!call.is_finished(), "the MCP read needs user approval");
+            approve_front(cx);
+            drive_until(cx, |_| call.is_finished());
+            let reply = call.join().unwrap();
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("wren"), "{reply}");
+            settle(cx);
+            text.to_owned()
+        };
+        // An independent shim can request the very same approved read,
+        // but is not allowed to attach its result to this conversation.
+        let unrelated = read(cx, false, sql);
+        assert!(!unrelated.contains("result_id:"));
+        let receipt = |sql: &str, cx: &mut VisualTestContext| {
+            read(cx, true, sql)
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("DBDelve result_id: ")
+                .expect("read receipt")
+                .to_owned()
+        };
+        let mut id = receipt(sql, cx);
+        if multi {
+            id.push(' ');
+            id.push_str(&receipt(
+                "SELECT id * 10 AS score, name FROM birds ORDER BY id DESC",
+                cx,
+            ));
+        }
+        settle(cx);
+
+        // A third row appears before the board even exists. Opening and
+        // filtering must use only the two rows from this tool response.
+        let database = store::dbdelve_directory().unwrap().join("e2e.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("INSERT INTO birds VALUES (3,'robin')")
+            .unwrap();
+        let source = if multi {
+            r#"return dashboard {title="Birds", filter=0, cards={
+                ranking {title="By name",dataset=1,x=1,y=0,aggregate="sum"},
+                heatmap {title="Sightings",x=0,group=1,aggregate="count"}
+            }}"#
+        } else {
+            r#"{"title":"Birds","filter":0,"cards":[
+                {"kind":"ranking","title":"By name","x":0,"aggregate":"count"},
+                {"kind":"heatmap","title":"Sightings","x":0,"group":1,"aggregate":"count"}
+            ]}"#
+        };
+        adapter
+            .try_send(Event::Text(format!(
+                "```dbdelve-dashboard\nresult_id: {id}\n{source}\n```"
+            )))
+            .unwrap();
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("chat-dashboard-source").is_some());
+        assert!(cx.debug_bounds("chat-dashboard-sql").is_some());
+        if multi {
+            assert!(cx.debug_bounds("chat-dashboard-sql-1").is_some());
+        }
+        assert!(cx.debug_bounds("board").is_none());
+        click_selector(cx, "open-chat-dashboard");
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert!(cx.debug_bounds("board").is_some());
+        let rows = |cx: &mut VisualTestContext| {
+            if multi {
+                wait_for_board_script(&workspace, cx);
+            }
+            workspace.read_with(cx, |w, _| {
+                let board = w.board().unwrap();
+                let n = board.visible_rows();
+                if multi {
+                    assert_eq!(board.visible_in(1), n);
+                }
+                n
+            })
+        };
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-rank-0-0");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2, "restore both original result snapshots");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "clear the name even when ranked in dataset 1");
+        assert!(cx.debug_bounds("board-heat-1-0-1").is_none());
+        click_selector(cx, "board-heat-1-1-1");
+        assert_eq!(rows(cx), 1);
+        click_selector(
+            cx,
+            if multi {
+                "board-selection-0-1"
+            } else {
+                "board-selection-1"
+            },
+        );
+        assert_eq!(rows(cx), 1, "the name filter remains");
+        click_selector(cx, "board-filter-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        press(cx, "escape");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        if multi {
+            assert!(cx.debug_bounds("board-sql-1").is_some());
+        }
+        click_selector(cx, "board-refresh-confirm");
+        settle(cx);
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "Back restores the previous name on new rows");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 3);
+        assert!(sent.try_recv().is_err(), "refresh never prompts the agent");
+        click_selector(cx, "board-save");
+        click_selector(cx, "board-save-snapshot");
+        let saved = workspace.read_with(cx, |w, _| {
+            super::board_data::Library::load(w.profile().unwrap()).unwrap()
+        });
+        let snapshot = saved.load_at(0).unwrap();
+        assert_eq!(snapshot.data.rows.len(), 3);
+        assert!(snapshot.refresh.is_none());
+        if multi {
+            assert_eq!(snapshot.extra[0].data.rows.len(), 3);
+            assert!(snapshot.extra[0].refresh.is_none());
+            click_selector(cx, "board-library");
+            click_selector(cx, "board-load-0");
+            wait_for_board_script(&workspace, cx);
+            click_selector(cx, "board-filter-1");
+            assert_eq!(rows(cx), 1);
+        }
+        click_selector(cx, "board-close");
+        assert!(!workspace.read_with(cx, |w, cx| {
+            w.profile().unwrap().session.offers_result_views(cx)
+        }));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_wide_board_table_pages_through_every_column(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1,2,3,4,5,6,7,8,9,10,11,12,13");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Wide","cards":[{"title":"Details","kind":"table"}]}"#.into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("board-column-0-0").is_some());
+        assert!(cx.debug_bounds("board-column-0-12").is_none());
+        click_selector(cx, "board-next-columns-0");
+        assert!(cx.debug_bounds("board-column-0-12").is_some());
+        assert!(cx.debug_bounds("board-column-0-0").is_none());
+        click_selector(cx, "board-prev-columns-0");
+        assert!(cx.debug_bounds("board-column-0-0").is_some());
+        click_selector(cx, "board-close");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn grouped_ratios_rank_weighted_totals_and_filter_local_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 9 AS amount, 1 AS items
+             UNION ALL SELECT 'Jan','West',1,9 UNION ALL SELECT 'Feb','West',10,10
+             UNION ALL SELECT 'Jan','East',2,1 UNION ALL SELECT 'Feb','North',3,0",
+        );
+        resize_to(&workspace, cx, 1350., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Refund per item", cards={
+                    ranking {title="Regions", x=1, y=2, denominator=3, aggregate="ratio"},
+                    heatmap {title="Months", x=0, group=1, y=2, denominator=3, aggregate="ratio", relative=true}
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 5);
+        let card = cx.debug_bounds("board-card-1").unwrap();
+        let legend = cx.debug_bounds("board-heat-legend-1").unwrap();
+        assert!(legend.size.width > gpui::px(0.) && legend.size.height > gpui::px(0.));
+        assert!(legend.left() >= card.left() && legend.right() <= card.right());
+        assert!(legend.bottom() <= cx.debug_bounds("board-heat-1-0-0").unwrap().top());
+        // North has no defined rate and cannot be clicked.
+        assert!(cx.debug_bounds("board-rank-0-2").is_none());
+        assert!(cx.debug_bounds("board-heat-1-2-1").is_none());
+        // West ranks second at 20/20, behind East at 2/1. Averaging
+        // individual rates would put West first.
+        click_selector(cx, "board-rank-0-1");
+        assert_eq!(rows(cx), 3);
+        assert!(cx.debug_bounds("board-heat-1-1-0").is_none());
+        click_selector(cx, "board-heat-1-0-0");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 5);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+fn advance_motion(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[gpui::test]
+fn dashboard_charts_enter_and_respond_to_filters_without_querying_again(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'A' AS team, 8 AS n UNION ALL SELECT 'B', 3",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Orders","filter":0,"cards":[
+                    {"kind":"bar","title":"Totals","x":0,"y":1},
+                    {"kind":"line","title":"Trend","x":0,"y":1}]}"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("board-card-0").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 110);
+        let middle = top(cx);
+        advance_motion(cx, 400);
+        let end = top(cx);
+        assert!(
+            start > middle && middle > end,
+            "{start:?} {middle:?} {end:?}"
+        );
+        click_selector(cx, "board-filter-0");
+        assert!(top(cx) > end);
+        advance_motion(cx, 400);
+        assert_eq!(top(cx), end);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "board-clear");
+        assert_eq!(top(cx), end);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        advance_motion(cx, 16);
+        assert_eq!(top(cx), end);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn chat_composer_enters_once_without_moving_on_input(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1400., false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("chat-composer").unwrap().top();
+        let start = top(cx);
+        advance_motion(cx, 75);
+        let middle = top(cx);
+        advance_motion(cx, 200);
+        let end = top(cx);
+        assert!(
+            start > middle && middle > end,
+            "{start:?} {middle:?} {end:?}"
+        );
+        cx.simulate_input("Hi");
+        settle(cx);
+        assert_eq!(top(cx), end);
+        click_selector(cx, "hide-chat");
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "agent-chat");
+        assert_eq!(top(cx), end);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn ranking_widths_interpolate_only_while_the_same_categories_hold_rank(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region, 10 AS sales
+             UNION ALL SELECT 'Jan','East',2 UNION ALL SELECT 'Feb','West',2
+             UNION ALL SELECT 'Feb','East',6",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard { title="Sales", filter=0, animate=true, cards={
+                    ranking { title="Regions", x=1, y=2, aggregate="sum" }
+                } }"#
+                    .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("board-rank-fill-0-1").unwrap().size.width;
+        let advance = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(125));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            width(cx)
+        };
+        // East moves from 8/12 to 2/10 of the leading bar.
+        let initial = width(cx);
+        click_selector(cx, "board-filter-0");
+        let midway = advance(cx);
+        let january = advance(cx);
+        assert!(initial > midway && midway > january);
+        // February puts West in second place. Never reuse East's width.
+        click_selector(cx, "board-filter-1");
+        click_selector(cx, "board-filter-0");
+        let february = width(cx);
+        assert!(february > january && february < initial);
+        assert_eq!(advance(cx), february);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        click_selector(cx, "board-clear");
+        assert_eq!(width(cx), initial);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(width(cx), january);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_filter_toggles_multiple_values_and_keeps_them_on_refresh(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Europe' AS region UNION ALL SELECT 'Asia' UNION ALL SELECT 'Americas'",
+        );
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Orders",filter="region",cards={
+                kpi {title="Orders",aggregate="count"}
+            }}"#
+                .into(),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        click_selector(cx, "board-filter-0");
+        click_selector(cx, "board-filter-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-refresh");
+        click_selector(cx, "board-refresh-confirm");
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, _| !w.board().unwrap().refresh_pending())
+        });
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 3);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &mut TestAppContext) {
+    use gpui_component::slider::{SliderEvent, SliderValue};
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1120., false);
+        run_in_front(&workspace, cx, "SELECT 1 AS n");
+        let history = history_sql(&workspace, cx);
+        let source = r#"local n=slider_control{id="n",label="Window",min=0,max=100,step=1,default=7}
+            local m=select_control{id="m",label="Metric",options={"A","B"},default="A"}
+            local b=toggle_control{id="b",label="Smooth",default=true}
+            if n==9 then local missing=nil return missing.value end
+            return dashboard{title=m .. n .. (b and " on" or " off"),cards={kpi{title="Rows", aggregate="count"}}}"#;
+        workspace.update_in(cx, |w, window, cx| w.open_board(source.into(), window, cx));
+        let check = |cx: &mut VisualTestContext, expected: &str| {
+            wait_for_board_script(&workspace, cx);
+            workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), expected));
+        };
+        check(cx, "A7 on");
+        let current = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().control_slider())
+        };
+        let (focus, _, _) = current(cx);
+        let focused = |cx: &mut VisualTestContext| cx.update(|window, _| focus.is_focused(window));
+        for _ in 0..100 {
+            if focused(cx) {
+                break;
+            }
+            cx.update(|window, cx| window.focus_next(cx));
+            settle(cx);
+        }
+        assert!(focused(cx), "slider is in the tab order");
+        press(cx, "right");
+        check(cx, "A8 on");
+        assert!(focused(cx));
+        press(cx, "right");
+        assert!(workspace.read_with(cx, |w, _| !w.board().unwrap().script_ready()));
+        assert!(focused(cx));
+        press(cx, "left");
+        check(cx, "A8 on");
+        assert!(focused(cx));
+
+        let (_, slider, before) = current(cx);
+        slider.update(cx, |_, cx| {
+            for i in 10..=87 {
+                cx.emit(SliderEvent::Change(SliderValue::Single(i as f32 / 100.)));
+            }
+            cx.emit(SliderEvent::Release(SliderValue::Single(0.87)));
+        });
+        check(cx, "A87 on");
+        assert!(current(cx).2 - before <= 2);
+        let projected = current(cx).2;
+        for _ in 0..5 {
+            advance_motion(cx, 60);
+        }
+        assert_eq!(current(cx).2, projected, "motion must not rerun Luau");
+        assert!(focused(cx));
+        click_selector(cx, "board-back");
+        check(cx, "A8 on");
+        click_selector(cx, "board-forward");
+        check(cx, "A87 on");
+
+        // A select returns focus to its trigger. The next tab stop is the switch.
+        cx.update(|window, cx| {
+            focus.focus(window, cx);
+            window.focus_next(cx);
+        });
+        settle(cx);
+        press(cx, "enter");
+        press(cx, "down");
+        press(cx, "enter");
+        check(cx, "B87 on");
+        cx.update(|window, cx| window.focus_next(cx));
+        settle(cx);
+        press(cx, "space");
+        check(cx, "B87 off");
+        click_selector(cx, "board-clear");
+        check(cx, "A7 on");
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_history_restores_ranges_and_two_axis_filters_without_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'Jan' AS month, 'West' AS region
+             UNION ALL SELECT 'Jan','East' UNION ALL SELECT 'Feb','West'
+             UNION ALL SELECT 'Feb','East' UNION ALL SELECT 'Mar','West'
+             UNION ALL SELECT 'Mar','East'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Orders", range=0, filter=1, cards={
+                    heatmap {title="Counts", x=0, group=1, aggregate="count", wide=true}
+                }}"#
+                .into(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-heat-0-1-1");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 4, "one step removes both dimensions");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-filter-all");
+        assert_eq!(rows(cx), 2, "both regions in the selected month");
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 4, "the date range still applies");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "restore the region in one step");
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-selection-0");
+        assert_eq!(rows(cx), 2, "the restored range and region still apply");
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "a new selection replaces the forward path");
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_filter_menus_stay_closed_during_refresh_and_recover_on_failure(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 'A' AS store, 'Jan' AS month
+             UNION ALL SELECT 'B','Jan' UNION ALL SELECT 'C','Jan'
+             UNION ALL SELECT 'D','Feb' UNION ALL SELECT 'E','Feb'
+             UNION ALL SELECT 'F','Feb'",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Orders","filter":0,"cards":[
+                    {"kind":"bar","title":"By month","x":1,"aggregate":"count"}
+                ]}"#
+                .into(),
+                window,
+                cx,
+            );
+            w.board_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        // A disabled button alone does not stop its dropdown wrapper opening.
+        for trigger in ["board-filter-more", "board-drill-0"] {
+            click_selector(cx, trigger);
+            assert!(!menu_is_up(cx), "{trigger} opened during refresh");
+        }
+        assert_eq!(rows(cx), 6);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-filter-more");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("up");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 1);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-drill-0");
+        assert!(menu_is_up(cx));
+        cx.simulate_keystrokes("down");
+        press(cx, "enter");
+        assert_eq!(rows(cx), 3);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn board_range_tracks_labels_and_resets_without_rerunning_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "CREATE TABLE traffic (month TEXT, region TEXT, orders INTEGER, visits INTEGER);
+             INSERT INTO traffic VALUES
+                ('Jan','West',5,20), ('Jan','East',5,20),
+                ('Feb','West',5,20), ('Feb','East',5,20),
+                ('Mar','West',5,20), ('Mar','East',5,20),
+                ('Apr','West',5,20), ('Apr','East',5,20),
+                ('May','West',5,20), ('May','East',5,20);",
+        );
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT month, region, orders, visits FROM traffic ORDER BY rowid",
+        );
+        resize_to(&workspace, cx, 1180., false);
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"{"title":"Rates","filter":1,"range":0,"cards":[
+                    {"kind":"kpi","title":"Rate","aggregate":"ratio","y":2,"denominator":3,"format":"percent"},
+                    {"kind":"table","title":"Records"}
+                ]}"#.into(), window, cx)
+        });
+        settle(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-range-end");
+        click_selector(cx, "board-range-end-2");
+        assert_eq!(rows(cx), 6);
+        click_selector(cx, "board-filter-0");
+        assert_eq!(rows(cx), 3);
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 3);
+        // Hold the refresh across clicks without racing a real SQLite query.
+        workspace.update(cx, |w, cx| {
+            w.board_mut().unwrap().hold_refresh(1);
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "board-range-start");
+        assert!(cx.debug_bounds("board-range-start-1").is_none());
+        click_selector(cx, "board-range-end");
+        assert!(cx.debug_bounds("board-range-end-2").is_none());
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        let click_april = |cx: &mut VisualTestContext| {
+            let track = cx.debug_bounds("board-range-track").unwrap();
+            let mut point = track.center();
+            point.x = track.left() + track.size.width * 0.75;
+            cx.simulate_click(point, gpui::Modifiers::default());
+            settle(cx);
+        };
+        click_april(cx);
+        assert_eq!(rows(cx), 3);
+        workspace.update(cx, |w, cx| {
+            w.board_refreshed(1, Err("Read failed".into()), cx)
+        });
+        settle(cx);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 2, "failed refresh preserves the forward path");
+        // Accessibility actions write just the end thumb, without a release.
+        for (end, expected) in [(1., 1), (2., 2)] {
+            let slider = workspace.read_with(cx, |w, _| w.board().unwrap().range_slider());
+            cx.update(|window, cx| {
+                slider.update(cx, |state, cx| state.set_value(end, window, cx));
+            });
+            settle(cx);
+            assert_eq!(rows(cx), expected, "keep the February start");
+        }
+        click_april(cx);
+        assert_eq!(rows(cx), 3, "both thumbs still work after increment");
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 1, "each accessibility action is one history step");
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 5, "reset keeps the selected region");
+        click_april(cx);
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-back");
+        assert_eq!(rows(cx), 5);
+        click_selector(cx, "board-forward");
+        assert_eq!(rows(cx), 4);
+        click_selector(cx, "board-clear");
+        assert_eq!(rows(cx), 10);
+        click_selector(cx, "board-close");
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn ending_chat_withdraws_its_queued_read_and_pending_write(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::{CallArgs, Inbound, Status, tools::Tool};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, r#"mode = "read-write""#);
+        cx.executor().allow_parking();
+        resize_to(&workspace, cx, 1450., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (peer, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx)
+        });
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Check orders");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Check orders");
+        let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+        let chat_call = |cx: &mut VisualTestContext, sql: &str| {
+            inject_call_with(
+                &workspace,
+                cx,
+                Tool::ExecuteSql,
+                Some("Orders"),
+                CallArgs {
+                    sql: Some(sql.into()),
+                    chat_session: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // Keep the lane occupied until the adapter has ended its turn.
+        workspace.update(cx, |w, _| {
+            w.agent.opener = Some(|executor, _, _| executor.spawn(std::future::pending()));
+        });
+        let (first, _answers) = inject_orders_read(&workspace, cx, "SELECT 1");
+        let (queued, read) = chat_call(cx, "SELECT email FROM t");
+        let (waiting, write) = chat_call(cx, UPDATE_ONE);
+        assert_eq!(pending_calls(&workspace, cx), [waiting]);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.agent.lanes["orders"].waiting[0].id, queued);
+        });
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        assert!(pending_calls(&workspace, cx).is_empty());
+        workspace.update(cx, |w, cx| {
+            let lane = &w.agent.lanes["orders"];
+            assert!(lane.waiting.is_empty());
+            assert_eq!(lane.running.as_ref().unwrap().id, first);
+            w.on_agent_message(Inbound::Hangup { id: first }, cx);
+        });
+        assert_eq!(answer_of(cx, &read).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &write).status, Status::Rejected);
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        // This time chat owns the lane. Stop must release it to the
+        // standalone caller without starting the other chat read.
+        click_selector(cx, "agent-chat-input");
+        cx.simulate_input("Check again");
+        click_selector(cx, "send-chat");
+        assert_eq!(sent.try_recv().unwrap(), "Check again");
+        let (running, first) = chat_call(cx, "SELECT 1");
+        let (queued, second) = chat_call(cx, "SELECT 2");
+        let (external, standalone) = inject_orders_read(&workspace, cx, "SELECT 3");
+        workspace.update(cx, |w, _| {
+            let lane = &w.agent.lanes["orders"];
+            assert_eq!(lane.running.as_ref().unwrap().id, running);
+            assert_eq!(lane.waiting[0].id, queued);
+            assert_eq!(lane.waiting[1].id, external);
+            w.agent.opener = None;
+        });
+        click_selector(cx, "stop-chat");
+        assert_eq!(answer_of(cx, &first).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &second).status, Status::Rejected);
+        assert_eq!(answer_of(cx, &standalone).status, Status::Executed);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_custom_acp_tests_an_empty_session_then_sends_only_on_request(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    store::tests::with_home(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("local agent");
+        let log = dir.path().join("requests");
+        std::fs::write(&agent, r#"#!/bin/sh
+[ "$1" = "--stdio" ] && [ "$2" = "two words" ] && [ "$EXAMPLE" = "one=two" ] || exit 1
+echo $$ > "$LOG.pid"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    case "$line" in
+      *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+      *session/new*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}' ;;
+      *session/prompt*)
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello!"}}}}'
+        echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Draft kept private");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let open = |cx: &mut VisualTestContext| {
+            click_selector(cx, "chat-adapter");
+            click_selector(cx, "chat-option-6");
+            assert!(cx.debug_bounds("custom-acp-editor").is_some());
+        };
+        let wait = |cx: &mut VisualTestContext, id: &'static str| {
+            for _ in 0..300 {
+                settle(cx);
+                if cx.debug_bounds(id).is_some() {
+                    return;
+                }
+                assert!(cx.debug_bounds("custom-acp-error").is_none());
+                assert!(cx.debug_bounds("chat-recovery").is_none());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("did not see {id}");
+        };
+        open(cx);
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("custom-acp-error").is_some());
+        for (id, value) in [
+            ("custom-acp-name", "Example"),
+            ("custom-acp-path", agent.to_str().unwrap()),
+            ("custom-acp-args", "--stdio\ntwo words"),
+            (
+                "custom-acp-env",
+                &format!("EXAMPLE=one=two\nLOG={}", log.display()),
+            ),
+        ] {
+            click_selector(cx, id);
+            cx.simulate_input(value);
+            settle(cx);
+        }
+        assert!(!log.exists());
+        click_selector(cx, "custom-acp-test");
+        wait(cx, "custom-acp-ok");
+        let agent_exited = || {
+            let pid = std::fs::read_to_string(log.with_extension("pid")).unwrap();
+            let pid: libc::pid_t = pid.trim().parse().unwrap();
+            // SAFETY: signal zero only checks if the test process still exists.
+            unsafe { libc::kill(pid, 0) == -1 }
+        };
+        assert!(
+            agent_exited(),
+            "connection test left an agent process behind"
+        );
+        let wire = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(wire.lines().count(), 2);
+        assert!(wire.contains("initialize") && wire.contains("session/new"));
+        assert!(wire.contains(r#""mcpServers":[]"#));
+        assert!(!wire.contains("Draft") && !wire.contains("one=two"));
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("chat-current-Custom ACP").is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input(" @birds");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        open(cx);
+        click_selector(cx, "custom-acp-name");
+        press(cx, "secondary-a");
+        cx.simulate_input("Renamed");
+        click_selector(cx, "custom-acp-save");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(cx.debug_bounds("chat-detach-0").is_none());
+        click_selector(cx, "hide-chat");
+        click_selector(cx, "agent-chat");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), wire);
+        press(cx, "enter");
+        wait(cx, "copy-response-0");
+        wait(cx, "send-chat");
+        let wire = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(wire.lines().count(), 5);
+        assert_eq!(wire.matches(r#""mcpServers":[]"#).count(), 2);
+        assert!(wire.contains("Draft kept private"));
+        assert!(!wire.contains("birds"));
+        assert!(cx.debug_bounds("chat-adapter").is_none());
+        click_selector(cx, "reset-chat");
+        open(cx);
+        press(cx, "escape");
+        assert!(cx.debug_bounds("custom-acp-editor").is_none());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        assert!(cx.debug_bounds("chat-current-Codex").is_some());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), wire);
+        for _ in 0..100 {
+            if agent_exited() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(agent_exited(), "reset left an agent process behind");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_mentions_attach_only_selected_objects_for_one_turn(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::policy::{PolicyLevel, PolicyRow};
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let profiles = sqlite_profile("birds", "Birds", "agent_visible = true")
+            + &sqlite_profile("other", "Other", "agent_visible = true");
+        let schema = format!(
+            "{BIRDS} create view flocks as select * from birds; create table unrelated (secret text);"
+        );
+        let (workspace, cx) = launch_connections(cx, &schema, "ai_features = true", &profiles);
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        cx.simulate_input("Compare @");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-0").is_none());
+        press(cx, "backspace");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input("a@b");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-picker").is_none());
+        cx.simulate_input(" @");
+        settle(cx);
+        assert!(cx.debug_bounds("chat-object-1").is_some());
+        press(cx, "down");
+        press(cx, "escape");
+        assert!(cx.debug_bounds("chat-object-picker").is_none());
+        cx.simulate_input("main.bir");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        cx.simulate_input("@flock");
+        settle(cx);
+        click_selector(cx, "chat-object-0");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        click_selector(cx, "chat-detach-0");
+        cx.simulate_input("@birds");
+        settle(cx);
+        press(cx, "tab");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Deny, cx);
+        });
+        settle(cx);
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update(cx, |w, cx| {
+            w.set_agent_policy(PolicyRow::Schema, PolicyLevel::Ask, cx)
+        });
+        settle(cx);
+        press(cx, "enter");
+        let prompt = sent.try_recv().unwrap();
+        assert!(prompt.starts_with("Compare a@b\n\n"), "{prompt}");
+        for expected in [
+            r#""connection":"Birds""#,
+            r#""schema":"main""#,
+            r#""kind":"view""#,
+            r#""name":"flocks""#,
+            r#""kind":"table""#,
+            r#""name":"birds""#,
+        ] {
+            assert!(prompt.contains(expected), "{prompt}");
+        }
+        for private in ["Other", "unrelated", "secret", "wren", "select *"] {
+            assert!(!prompt.contains(private), "{prompt}");
+        }
+        assert!(cx.debug_bounds("chat-detach-0").is_none());
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        cx.simulate_input("Next");
+        press(cx, "enter");
+        assert_eq!(sent.try_recv().unwrap(), "Next");
+        adapter.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_mentions_page_through_overloads_and_refuse_a_moved_catalog(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_with(cx, "ai_features = true", "agent_visible = true");
+        workspace.update(cx, |w, cx| w.activate(0, cx));
+        settle(cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        workspace.update(cx, |w, cx| {
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                panic!("expected the loaded catalog");
+            };
+            catalog.schemas[0].routines = (0..7)
+                .map(|n| crate::db::Routine {
+                    name: "revenue".into(),
+                    kind: crate::db::RoutineKind::Function,
+                    identity_arguments: format!("amount{n} INTEGER"),
+                    result_type: "INTEGER".into(),
+                    language: "sql".into(),
+                    definition: "private body".into(),
+                })
+                .collect();
+            cx.notify();
+        });
+        settle(cx);
+        click_selector(cx, "agent-chat");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        cx.simulate_input("Explain @rev");
+        settle(cx);
+        click_selector(cx, "chat-objects-next");
+        assert!(cx.debug_bounds("chat-object-5").is_some());
+        press(cx, "down");
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-0").is_some());
+        cx.simulate_input("@revamount5");
+        settle(cx);
+        press(cx, "enter");
+        assert!(cx.debug_bounds("chat-detach-1").is_some());
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        let original = workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                unreachable!()
+            };
+            catalog.database.replace("another".into())
+        });
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        workspace.update(cx, |w, _| {
+            let CatalogState::Loaded(catalog, _) = &mut w.profiles[0].catalog else {
+                unreachable!()
+            };
+            catalog.database = original;
+        });
+        press(cx, "enter");
+        let prompt = sent.try_recv().unwrap();
+        assert!(
+            prompt.contains("amount6 INTEGER") && prompt.contains("amount5 INTEGER"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("private body") && !prompt.contains("amount4"));
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_mentions_recheck_catalog_and_clear_when_access_changes(cx: &mut TestAppContext) {
+    use super::acp::Connection;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        for reset in [true, false] {
+            click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-connection-0");
+            cx.simulate_input("@birds");
+            settle(cx);
+            press(cx, "enter");
+            assert!(cx.debug_bounds("chat-detach-0").is_some());
+            if reset {
+                click_selector(cx, "reset-chat");
+                assert!(cx.debug_bounds("chat-detach-0").is_none());
+            }
+        }
+        let (prompts, mut sent) = mpsc::channel(1);
+        let (_adapter, events) = mpsc::channel(4);
+        workspace.update(cx, |w, cx| {
+            w.chat
+                .as_mut()
+                .unwrap()
+                .listen(Connection { prompts, events }, cx);
+            w.profiles[0].catalog = CatalogState::Loading;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_input("What columns?");
+        press(cx, "enter");
+        assert!(sent.try_recv().is_err());
+        click_selector(cx, "chat-detach-0");
+        press(cx, "enter");
+        assert_eq!(sent.try_recv().unwrap(), "What columns?");
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections(
+    cx: &mut TestAppContext,
+) {
+    use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{call_through_chat_shim, call_through_the_shim};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let sales =
+            "Sales warehouse for international retail and enterprise reporting — Production";
+        let profiles = sqlite_profile("birds", "Birds", "agent_visible = true")
+            + &sqlite_profile("sales", sales, "agent_visible = true")
+            + &sqlite_profile("private", "Private", "");
+        let (workspace, cx) = launch_connections(cx, BIRDS, "ai_features = true", &profiles);
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1400., false);
+        run_command(&workspace, cx, Command::TurnOnAgentAccess);
+        click_selector(cx, "agent-chat");
+        let path = crate::agent::socket_path().unwrap();
+        for all in [false, true] {
+            assert!(cx.debug_bounds("chat-tools-off").is_some());
+            cx.simulate_input("Keep my draft");
+            click_selector(cx, "chat-mcp");
+            assert!(cx.debug_bounds("chat-connection-2").is_none());
+            let option = cx.debug_bounds("chat-connection-1").unwrap();
+            assert!(
+                option.right() <= cx.debug_bounds("agent-panel").unwrap().right(),
+                "{option:?}"
+            );
+            click_selector(cx, "chat-connection-0");
+            click_selector(cx, "chat-mcp");
+            click_selector(cx, "chat-no-database");
+            assert!(cx.debug_bounds("chat-tools-off").is_some());
+            click_selector(cx, "chat-mcp");
+            click_selector(
+                cx,
+                if all {
+                    "chat-connections-all"
+                } else {
+                    "chat-connection-1"
+                },
+            );
+            resize_to(&workspace, cx, 560., true);
+            let database = cx.debug_bounds("chat-mcp").unwrap();
+            let card = cx.debug_bounds("chat-composer").unwrap();
+            assert_eq!(database.intersect(&card), database);
+            assert!(!database.intersects(&cx.debug_bounds("send-chat").unwrap()));
+            resize_to(&workspace, cx, 1400., false);
+            let (prompts, mut sent) = mpsc::channel(1);
+            let (peer, events) = mpsc::channel(4);
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx);
+                if all {
+                    w.open_agent_visibility(2, cx);
+                    w.confirm_agent_visibility(cx);
+                }
+            });
+            settle(cx);
+            click_selector(cx, "send-chat");
+            assert_eq!(sent.try_recv().unwrap(), "Keep my draft");
+            let key = workspace.read_with(cx, |w, _| w.chat_read_session().unwrap().to_owned());
+            let call = |cx: &mut VisualTestContext, tool: &str, args| {
+                dashboard_mcp_reply(
+                    &workspace,
+                    cx,
+                    call_through_chat_shim(path.clone(), tool, args, key.clone()),
+                )
+            };
+            let listed = call(cx, "list_connections", json!({}));
+            assert!(
+                listed.contains(sales) && !listed.contains("Private"),
+                "{listed}"
+            );
+            assert_eq!(listed.contains("Birds"), all, "{listed}");
+            let conn = if all { "Private" } else { "Birds" };
+            for (tool, args) in [
+                ("list_tabs", json!({"connection":conn})),
+                ("execute_sql", json!({"connection":conn,"sql":"SELECT 1"})),
+                (
+                    "open_query_tab",
+                    json!({"connection":conn,"sql":"SELECT 1"}),
+                ),
+            ] {
+                let reply = call(cx, tool, args);
+                assert!(reply.starts_with("status: refused_by_gate"), "{reply}");
+            }
+            let listed = dashboard_mcp_reply(
+                &workspace,
+                cx,
+                call_through_the_shim(path.clone(), "list_connections", json!({})),
+            );
+            assert!(listed.contains(conn), "{listed}");
+            peer.try_send(Event::Done(true)).unwrap();
+            settle(cx);
+            if all {
+                workspace.update(cx, |w, cx| w.set_agent_visible("sales", false, cx));
+                settle(cx);
+                click_selector(cx, "agent-chat-input");
+                cx.simulate_input("Keep this when access changes");
+                press(cx, "enter");
+                click_selector(cx, "send-chat");
+                assert!(sent.try_recv().is_err());
+            }
+            click_selector(cx, "reset-chat");
+            if all {
+                click_selector(cx, "agent-chat-input");
+                cx.simulate_keystrokes("secondary-a secondary-c");
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().unwrap(),
+                    "Keep this when access changes"
+                );
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn database_tools_stay_scoped_to_the_selected_chat_and_provider(cx: &mut TestAppContext) {
+    use super::acp::{Connection, Event};
+    use crate::agent::shim::testing::{call_through_chat_shim, call_through_the_shim};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_connections(
+            cx,
+            BIRDS,
+            "ai_features = true",
+            &sqlite_profile("birds", "Birds", "agent_visible = true"),
+        );
+        cx.executor().allow_parking();
+        front_saved_sqlite(&workspace, cx);
+        resize_to(&workspace, cx, 1450., false);
+        let connect = |cx: &mut VisualTestContext| {
+            let (prompts, sent) = mpsc::channel(4);
+            let (peer, events) = mpsc::channel(4);
+            workspace.update(cx, |w, cx| {
+                w.chat
+                    .as_mut()
+                    .unwrap()
+                    .listen(Connection { prompts, events }, cx)
+            });
+            (peer, sent)
+        };
+        let send = |cx: &mut VisualTestContext, text: &str| {
+            click_selector(cx, "agent-chat-input");
+            cx.simulate_input(text);
+            click_selector(cx, "send-chat");
+        };
+        let session = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.chat_read_session().map(str::to_owned))
+        };
+        click_selector(cx, "agent-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (plain, mut sent) = connect(cx);
+        send(cx, "Explain GROUP BY");
+        assert_eq!(sent.try_recv().unwrap(), "Explain GROUP BY");
+        assert_eq!(agent_mark_state(&workspace, cx), None);
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+
+        // Existing sessions never gain tools, even after the user starts
+        // serving agents and the current profile is already shared.
+        workspace.update(cx, |w, cx| w.turn_on_agent_access(cx));
+        settle(cx);
+        assert!(agent_mark_state(&workspace, cx).is_some());
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        send(cx, "Show an example");
+        assert_eq!(sent.try_recv().unwrap(), "Show an example");
+        assert!(session(cx).is_none());
+        plain.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        assert!(cx.debug_bounds("chat-tools-on").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-1");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        let (peer, mut sent) = connect(cx);
+        send(cx, "Keep it plain");
+        assert_eq!(sent.try_recv().unwrap(), "Keep it plain");
+        assert!(session(cx).is_none());
+        peer.try_send(Event::Failed("Disconnected")).unwrap();
+        settle(cx);
+        click_selector(cx, "restore-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        assert!(agent_mark_state(&workspace, cx).is_some());
+
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let (peer, mut sent) = connect(cx);
+        click_selector(cx, "send-chat");
+        assert!(sent.try_recv().unwrap().starts_with("Keep it plain"));
+        let key = session(cx).unwrap();
+        let path = crate::agent::socket_path().unwrap();
+        let tools = [
+            (
+                "execute_sql",
+                json!({"connection":"Birds","sql":"SELECT name FROM birds"}),
+            ),
+            ("list_connections", json!({})),
+            ("list_tabs", json!({"connection":"Birds"})),
+        ];
+        let chat_call = |cx: &mut VisualTestContext, tool: &str, args| {
+            let task = call_through_chat_shim(path.clone(), tool, args, key.clone());
+            dashboard_mcp_reply(&workspace, cx, task)
+        };
+        for (tool, args) in &tools {
+            let reply = chat_call(cx, tool, args.clone());
+            assert!(reply.starts_with("status: executed"), "{tool}: {reply}");
+        }
+        peer.try_send(Event::Done(true)).unwrap();
+        settle(cx);
+        click_selector(cx, "reset-chat");
+        assert!(cx.debug_bounds("chat-tools-off").is_some());
+        click_selector(cx, "chat-adapter");
+        click_selector(cx, "chat-option-0");
+        click_selector(cx, "chat-mcp");
+        click_selector(cx, "chat-connection-0");
+        let (_peer, mut sent) = connect(cx);
+        send(cx, "Show sales");
+        assert_eq!(sent.try_recv().unwrap(), "Show sales");
+        assert_ne!(session(cx).unwrap(), key);
+        // A lingering provider shim is bound to its own chat, even while
+        // a new conversation has tools and the standalone bridge is open.
+        for (tool, args) in tools {
+            let reply = chat_call(cx, tool, args.clone());
+            assert!(
+                reply.starts_with("status: refused_by_gate"),
+                "{tool}: {reply}"
+            );
+            let task = call_through_the_shim(path.clone(), tool, args);
+            let reply = dashboard_mcp_reply(&workspace, cx, task);
+            assert!(reply.starts_with("status: executed"), "{tool}: {reply}");
+        }
+        let reply = chat_call(
+            cx,
+            "open_query_tab",
+            json!({"connection":"Birds","sql":"SELECT 1"}),
+        );
+        assert!(reply.starts_with("status: refused_by_gate"), "{reply}");
+        workspace.update(cx, |w, cx| w.disconnect_agents(cx));
+        settle(cx);
+        assert!(session(cx).is_none());
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn failed_profile_removal_preserves_the_connection_and_its_snapshots(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let profiles = format!(
+            "[[projects]]\nname = \"Lab\"\nconnections = [\"dev\", \"future\"]\n{}\
+             [[profiles]]\nid = \"future\"\nname = \"Future\"\nengine = \"future\"\n",
+            sqlite_profile("dev", "Dev", "")
+        );
+        let (workspace, cx) = launch_connections(cx, "", "", &profiles);
+        front_saved_sqlite(&workspace, cx);
+        let active = workspace.read_with(cx, |w, _| w.active.unwrap());
+        let folders = ["dev", "future"].map(|id| store::query_directory(id).unwrap());
+        let files = ["report.sql", ".dashboard-test.json", ".boards-test.json"];
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            for file in files {
+                std::fs::write(folder.join(file), "saved").unwrap();
+            }
+        }
+        let path = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let remove = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| {
+                w.remove_unavailable(0, cx);
+                w.remove_profile(active, window, cx);
+            });
+        };
+        remove(cx);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        // The ordinary save path treats this intentional skip as success.
+        workspace.update(cx, |w, _| w.store_unreadable = true);
+        remove(cx);
+        workspace.update(cx, |w, _| {
+            w.store_unreadable = false;
+            assert_eq!(w.profile().unwrap().id, "dev");
+            assert_eq!(w.unavailable[0].id, "future");
+            assert_eq!(w.projects[0].connections, ["dev", "future"]);
+        });
+        for folder in &folders {
+            for file in files {
+                assert_eq!(std::fs::read_to_string(folder.join(file)).unwrap(), "saved");
+            }
+        }
+        remove(cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.iter().all(|profile| profile.id != "dev"));
+        assert!(saved.unavailable.is_empty());
+        assert!(saved.projects[0].connections.is_empty());
+        assert!(folders.iter().all(|folder| !folder.exists()));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn dashboard_scatter_keeps_late_outliers_and_filters_by_series(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1480., false);
+        run_in_front(
+            &workspace,
+            cx,
+            "with recursive seq(n) as (select 1 union all select n+1 from seq where n<1000)
+             select n, case when n=1000 then 5000 else n end as value,
+             case when n=1000 then 'late' else 'usual' end as class from seq order by n",
+        );
+        let history = history_sql(&workspace, cx);
+        workspace.update_in(cx, |w, win, cx| {
+            w.open_board(
+                r#"{"title":"Outliers","cards":[
+            {"kind":"scatter","title":"By class","x":"n","y":"value","group":"class","span":5},
+            {"kind":"scatter","title":"All","x":"n","y":"value"}
+        ]}"#
+                .into(),
+                win,
+                cx,
+            )
+        });
+        settle(cx);
+        let check = |cx: &mut VisualTestContext, n: usize, series: usize| {
+            let cards = workspace.read_with(cx, |w, _| w.board().unwrap().projected_cards());
+            assert_eq!(cards[0]["points"], n);
+            assert_eq!(cards[0]["series"], series);
+            assert_eq!(cards[1]["points"], n);
+        };
+        check(cx, 1000, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outliers.html");
+        click_selector(cx, "board-export");
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        drive_until(cx, |_| path.exists());
+        let html = std::fs::read_to_string(path).unwrap();
+        assert_eq!(html.matches("<circle ").count(), 2000);
+        assert!(html.contains(">late</text>") && html.contains(">usual</text>"));
+        click_selector(cx, "board-series-0-1");
+        check(cx, 1, 1);
+        assert!(cx.debug_bounds("board-series-0-1").is_some());
+        click_selector(cx, "board-back");
+        check(cx, 1000, 2);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn themed_dashboard_charts_filter_and_switch_appearance_without_sql(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(1050.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'A' as sensor, 1 as day, -79 as lon, 45 as lat
+             union all select 'B', 1, -75, 42
+             union all select 'A', 2, -78, 46",
+        );
+        let history = history_sql(&workspace, cx);
+        click_selector(cx, "chart-results");
+        click_selector(cx, "chart-scatter");
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(
+                r#"return dashboard {title="Sensors", tone="warning", cards={
+                    line {title="Tracks", x="day", y="lon", group="sensor"},
+                    map {title="Sites", x="lon", y="lat", tone="accent"},
+                    scatter {title="Readings", x="lon", y="lat", tone="positive"},
+                    heatmap {title="Daily", x="day", group="sensor", aggregate="count"}
+                }}"#
+                .into(),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("board-heat-3-0-0").is_some());
+        click_selector(cx, "map-decline");
+        click_selector(cx, "board-series-0-1");
+        for t in theme::Theme::built_in().into_iter().filter(|t| {
+            matches!(
+                t.name,
+                "DBDelve Dark" | "DBDelve Light" | "DBDelve Dark Glass" | "DBDelve Light Glass"
+            )
+        }) {
+            workspace.update_in(cx, |w, window, cx| {
+                w.set_match_system_appearance(false, window, cx);
+                w.set_theme(None, t, window, cx);
+            });
+            settle(cx);
+            workspace.read_with(cx, |w, cx| {
+                assert_eq!(theme::theme(cx).name, t.name);
+                assert_eq!(w.board().unwrap().visible_rows(), 1);
+            });
+            assert!(cx.debug_bounds("board-series-0-1").is_some());
+            assert!(cx.debug_bounds("map-allow").is_none());
+        }
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+// GPUI strips debug selectors in release builds. Capture the real button
+// bounds and scroll handle only while the timing test is running.
+#[derive(Clone, Default)]
+pub(super) struct BoardProbe {
+    pub(super) eager: bool,
+    pub(super) list: Rc<RefCell<Option<gpui::ListState>>>,
+    pub(super) built: Rc<std::cell::Cell<usize>>,
+    pub(super) scroll: gpui::ScrollHandle,
+    pub(super) filter: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    pub(super) frames: Rc<std::cell::Cell<usize>>,
+}
+impl gpui::Global for BoardProbe {}
+
+#[gpui::test]
+fn dashboard_rows_reflow_without_losing_the_range_or_hiding_the_last_card(cx: &mut TestAppContext) {
+    use gpui::{point, px, size};
+    use serde_json::json;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(size(px(1480.), px(900.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 'Jan' as month union all select 'Feb' union all select 'Mar'",
+        );
+        let history = history_sql(&workspace, cx);
+        let probe = BoardProbe::default();
+        cx.update(|_, cx| cx.set_global(probe.clone()));
+        let cards: Vec<_> = (0..36)
+            .map(|i| {
+                let mut card = match i % 7 {
+                    1 => json!({"kind":"table"}),
+                    5 => json!({"kind":"kpi","aggregate":"count"}),
+                    _ => json!({"kind":"bar","x":"month","aggregate":"count"}),
+                };
+                card["title"] = json!(format!("Card {i}"));
+                card["wide"] = json!(i % 6 == 0);
+                card
+            })
+            .collect();
+        let source = json!({"title":"Months","range":"month","cards":cards});
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_board(source.to_string(), window, cx)
+        });
+        settle(cx);
+        let viewport = || probe.list.borrow().clone().unwrap();
+        let first = "board-card-0";
+        let last = "board-card-35";
+        let visible = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = viewport().viewport_bounds();
+            cx.debug_bounds(id)
+                .is_some_and(|card| card.intersects(&bounds))
+        };
+        let reach = |cx: &mut VisualTestContext, id: &'static str, dy: f32| {
+            let bounds = viewport().viewport_bounds();
+            for _ in 0..80 {
+                if visible(cx, id) {
+                    return;
+                }
+                cx.simulate_event(gpui::ScrollWheelEvent {
+                    position: point(bounds.left() + px(6.), bounds.center().y),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                });
+                settle(cx);
+            }
+            panic!("{id} was unreachable at {bounds:?}");
+        };
+        assert!(visible(cx, first));
+        assert!(cx.debug_bounds(last).is_none());
+        click_selector(cx, "board-range-start");
+        click_selector(cx, "board-range-start-1");
+        let rows = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.board().unwrap().visible_rows())
+        };
+        assert_eq!(rows(cx), 2);
+        let wide = viewport().item_count();
+        reach(cx, last, -260.);
+        assert!(cx.debug_bounds(first).is_none());
+        cx.simulate_resize(size(px(820.), px(900.)));
+        settle(cx);
+        assert!(viewport().item_count() > wide);
+        assert_eq!(rows(cx), 2);
+        reach(cx, last, -260.);
+        let card = cx.debug_bounds(last).unwrap();
+        let bounds = viewport().viewport_bounds();
+        assert!(card.left() >= bounds.left() && card.right() <= bounds.right() + px(1.));
+        reach(cx, first, 260.);
+        cx.simulate_resize(size(px(1480.), px(900.)));
+        settle(cx);
+        assert_eq!(viewport().item_count(), wide);
+        assert!(visible(cx, first));
+        assert_eq!(rows(cx), 2);
+        click_selector(cx, "board-range-reset");
+        assert_eq!(rows(cx), 3);
+        assert_eq!(history_sql(&workspace, cx), history);
+        quit(workspace, cx);
+    });
+}
+
+/// cargo test --release --locked --no-default-features --features desktop benchmark_full_board -- --ignored --nocapture --test-threads=1
+/// Timings include GPUI event dispatch, projection, layout and paint in the
+/// normal workspace. The headless platform does not present to a GPU.
+#[gpui::test]
+#[ignore = "measures dashboard scrolling and linked filters across 2,000 rows"]
+fn benchmark_full_board(cx: &mut TestAppContext) {
+    use super::board_data::{self, Board, Dataset};
+    use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px};
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn dataset(id: usize) -> Dataset {
+        let mut result = crate::db::result(&["segment", "day", "site", "value"], &[]);
+        // Each half contains a complete 12 by 8 grid, so filtering never
+        // turns the heatmaps into a cheaper sparse layout.
+        for i in 0..250 {
+            result.rows.push(
+                crate::db::Row::new([
+                    Some(format!("Zone {}", i % 2)),
+                    Some((i / 2 % 12).to_string()),
+                    Some(format!("S{}", i / 24 % 8)),
+                    Some((((i * 17 + id * 29) % 251) as i32 - 125).to_string()),
+                ])
+                .unwrap(),
+            );
+        }
+        Dataset {
+            data: board_data::bounded(&result).unwrap(),
+            refresh: None,
+        }
+    }
+
+    fn report(kind: &str, action: &str, mut samples: Vec<f64>) {
+        samples.sort_unstable_by(f64::total_cmp);
+        let n = samples.len();
+        let median = (samples[(n - 1) / 2] + samples[n / 2]) / 2.;
+        let p95 = samples[(n * 95).div_ceil(100) - 1];
+        let slow = samples.iter().filter(|&&t| t > 1000. / 60.).count();
+        println!(
+            "{kind} {action} n={n} median={median:.2}ms p95={p95:.2}ms max={:.2}ms over_16.67ms={slow}",
+            samples[n - 1]
+        );
+    }
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(px(1440.), px(960.)));
+        settle(cx);
+        let data: Vec<_> = (0..8).map(dataset).collect();
+        assert_eq!(data.iter().map(|d| d.data.rows.len()).sum::<usize>(), 2_000);
+        let heatmap =
+            json!({"kind":"heatmap","x":"day","group":"site","y":"value","aggregate":"avg"});
+        let mixed = [
+            json!({"kind":"kpi","y":"value","aggregate":"avg"}),
+            json!({"kind":"bar","x":"day","y":"value","aggregate":"sum"}),
+            json!({"kind":"line","x":"day","group":"site","y":"value","aggregate":"avg"}),
+            json!({"kind":"scatter","x":"day","y":"value"}),
+            json!({"kind":"area","x":"day","y":"value","aggregate":"sum"}),
+            json!({"kind":"ranking","x":"site","y":"value","aggregate":"avg"}),
+            json!({"kind":"table"}),
+            json!({"kind":"line","x":"day","y":"value","aggregate":"max"}),
+            heatmap.clone(),
+        ];
+        for kind in ["mixed", "heatmaps"] {
+            let cards: Vec<_> = (0..36)
+                .map(|i| {
+                    let mut card = if kind == "mixed" {
+                        mixed[i % mixed.len()].clone()
+                    } else {
+                        heatmap.clone()
+                    };
+                    card["title"] = json!(format!("Reading {i}"));
+                    card["dataset"] = json!(i % data.len());
+                    card
+                })
+                .collect();
+            let board = Board {
+                page_offset: None,
+                row_limit: Some(crate::agent::tools::DEFAULT_PREVIEW_ROWS),
+                name: kind.into(),
+                source: json!({"title":kind,"filter":"segment","cards":cards}).to_string(),
+                data: data[0].data.clone(),
+                refresh: None,
+                extra: data[1..].to_vec(),
+            };
+            for eager in [true, false] {
+                let label = format!("{kind} {}", if eager { "eager" } else { "virtual" });
+                let probe = BoardProbe {
+                    eager,
+                    ..Default::default()
+                };
+                cx.update(|_, cx| cx.set_global(probe.clone()));
+                workspace.update_in(cx, |w, window, cx| {
+                    w.open_benchmark_board(board.clone(), window, cx)
+                });
+                settle(cx);
+                // This platform has no display clock. Finish the entrance
+                // before scrolling or every wheel tick includes a second draw.
+                advance_motion(cx, 400);
+                settle(cx);
+                let list = probe.list.borrow().clone();
+                assert_eq!(list.is_none(), eager);
+                let scroll = &probe.scroll;
+                let viewport = list
+                    .as_ref()
+                    .map_or_else(|| scroll.bounds(), gpui::ListState::viewport_bounds);
+                let top = || {
+                    list.as_ref()
+                        .map_or_else(
+                            || scroll.offset(),
+                            gpui::ListState::scroll_px_offset_for_scrollbar,
+                        )
+                        .y
+                };
+                let wheel = |cx: &mut VisualTestContext, delta: f32| {
+                    // The left padding stays inside the grid but outside nested
+                    // horizontal table and heatmap scroll targets.
+                    let position = point(viewport.left() + px(6.), viewport.center().y);
+                    let start = Instant::now();
+                    cx.simulate_event(ScrollWheelEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                    });
+                    settle(cx);
+                    start.elapsed().as_secs_f64() * 1000.
+                };
+                let click = |cx: &mut VisualTestContext, expected: usize| {
+                    let at = probe.filter.get().center();
+                    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+                    settle(cx);
+                    // Mouse-up dispatches the event and draws the new result.
+                    // Time the next requested frame separately so we see the
+                    // cost of painting motion as well as time to first result.
+                    let frames = probe.frames.get();
+                    let start = Instant::now();
+                    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    assert!(probe.frames.get() > frames);
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(100));
+                    let frames = probe.frames.get();
+                    let start = Instant::now();
+                    settle(cx);
+                    let paint = start.elapsed().as_secs_f64() * 1000.;
+                    assert!(probe.frames.get() > frames);
+                    advance_motion(cx, 300);
+                    settle(cx);
+                    workspace.read_with(cx, |w, _| {
+                        let board = w.board().unwrap();
+                        for id in 0..8 {
+                            assert_eq!(board.visible_in(id), expected);
+                        }
+                    });
+                    (elapsed, paint)
+                };
+                // Visit all rows once to resolve the full content height. Both
+                // paths then traverse that same extent in 48 ticks each way.
+                for _ in 0..36 {
+                    let before = top();
+                    wheel(cx, -10_000.);
+                    if top() == before {
+                        break;
+                    }
+                }
+                wheel(cx, 100_000.);
+                let distance = f32::from(
+                    list.as_ref()
+                        .map_or_else(
+                            || scroll.max_offset(),
+                            gpui::ListState::max_offset_for_scrollbar,
+                        )
+                        .y,
+                );
+                assert!(
+                    viewport.size.height > px(0.)
+                        && distance > 2. * f32::from(viewport.size.height)
+                );
+                println!(
+                    "{label} 36 cards, 8 datasets, 2000 rows, viewport {:?}, scroll travel {distance:.0}px",
+                    viewport.size
+                );
+                let step = distance / 48.;
+                for _ in 0..3 {
+                    wheel(cx, -step);
+                    wheel(cx, step);
+                    click(cx, 125);
+                    click(cx, 250);
+                }
+                let mut ticks = Vec::new();
+                let mut mounted = 0;
+                let mut motion = Vec::new();
+                let mut filter = Vec::new();
+                let mut clear = Vec::new();
+                for direction in [-1., 1.] {
+                    for _ in 0..48 {
+                        let before = top();
+                        let count = probe.built.get();
+                        let frames = probe.frames.get();
+                        let elapsed = wheel(cx, direction * step);
+                        assert_ne!(
+                            top(),
+                            before,
+                            "a wheel tick must actually move the viewport"
+                        );
+                        assert!(
+                            probe.frames.get() > frames,
+                            "a wheel tick must render the grid"
+                        );
+                        mounted += probe.built.get() - count;
+                        ticks.push(elapsed);
+                    }
+                    let target = if direction < 0. { -distance } else { 0. };
+                    assert!((f32::from(top()) - target).abs() < 2.);
+                    for _ in 0..12 {
+                        let (elapsed, paint) = click(cx, 125);
+                        filter.push(elapsed);
+                        motion.push(paint);
+                        let (elapsed, paint) = click(cx, 250);
+                        clear.push(elapsed);
+                        motion.push(paint);
+                    }
+                }
+                println!(
+                    "{label} mean cards built per wheel tick {:.2}",
+                    mounted as f64 / ticks.len() as f64
+                );
+                report(&label, "scroll", ticks);
+                report(&label, "filter", filter);
+                report(&label, "clear", clear);
+                report(&label, "animation frame", motion);
+                cx.simulate_keystrokes("secondary-w");
+                settle(cx);
+                click_selector(cx, "board-leave-discard");
+                assert!(workspace.read_with(cx, |w, _| w.board().is_none()));
+            }
+        }
         quit(workspace, cx);
     });
 }

@@ -26,6 +26,7 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
+pub(crate) mod data_file;
 mod databricks;
 #[cfg(all(test, target_os = "linux"))]
 mod driver_benchmark;
@@ -34,16 +35,19 @@ mod driver_capabilities;
 #[cfg(feature = "desktop")]
 mod duckdb;
 mod duckdb_info;
+mod duplicate_database;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
+pub(crate) mod maintenance;
 mod mongo;
 mod mssql;
 mod mysql;
 mod mysql_roles;
+mod native_tools;
 pub(crate) mod odbc_string;
 mod oracle;
 mod password_command;
@@ -55,6 +59,8 @@ mod redis;
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
+mod server_activity;
+mod server_status;
 mod snowflake;
 mod spec;
 #[cfg(test)]
@@ -80,22 +86,26 @@ pub(crate) use clickhouse::mock as clickhouse_mock;
 #[cfg(all(test, feature = "native-databricks"))]
 pub(crate) use databricks::mock as databricks_mock;
 pub use duckdb_info::{IN_MEMORY as DUCKDB_IN_MEMORY, is_in_memory as duckdb_in_memory};
-pub use external::ExternalConfig;
 #[cfg(test)]
 pub(crate) use external::echo;
+pub use external::{ExternalConfig, SessionOptions as OdbcOptions};
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
-pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
+pub(crate) use include::{is_pattern, lists_only_itself, same_name};
+pub(crate) use native_tools::NativeTool;
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
+pub(crate) use server_activity::ServerReport;
 #[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
+#[cfg(windows)]
+pub(crate) use ssh::kill_on_close_job;
 
 pub use aws::aws_profiles;
 pub use databricks::{DatabricksConfig, normalize_host as databricks_host};
@@ -124,8 +134,7 @@ pub use target::{Driver, Levels, Target, cancel_cost, is_cancel};
 /// statement of its own in flight on the one connection at once, so a cancel
 /// has to know whose to stop. Postgres, MySQL and SQLite run one statement at
 /// a time behind their mutex and stop that one, whoever's it is. A plugin
-/// runs one at a time too, but every lane of a queue run at once waits on its
-/// one process, so it stops only the request its run sent.
+/// stops a request on the process that received it, including on parallel lanes.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<Cancelling>>);
 
@@ -134,7 +143,17 @@ pub struct CancelToken(Arc<Mutex<Cancelling>>);
 #[derive(Default)]
 struct Cancelling {
     asked: bool,
+    #[cfg(any(
+        test,
+        feature = "native-clickhouse",
+        feature = "native-databricks",
+        feature = "native-mongodb",
+        feature = "native-snowflake"
+    ))]
     handles: Vec<String>,
+    // Request numbers are process-local. A parallel ODBC query can have
+    // the same id as an unrelated statement on the main session.
+    plugin_requests: Vec<(external::Connection, u64)>,
     /// `Some` for a run made by [`CancelToken::alongside`]: the connections
     /// its statements are running on, each emptied once its statement ends.
     alongside: Option<Vec<Option<Connection>>>,
@@ -1888,9 +1907,23 @@ pub enum ConnectionConfig {
 }
 
 /// What an agent is told when its write is aimed at a DuckDB database.
-pub const DUCKDB_WRITE_REFUSED: &str = "An agent's write is not run on a DuckDB database: a write from a second connection to the file is lost.";
+pub const DUCKDB_WRITE_REFUSED: &str = "Agents cannot write to DuckDB. Shared data files are read-only, and writes through a second connection to a database file could be lost.";
 
 impl ConnectionConfig {
+    /// The configured driver must support bounded snapshot fetches. Recheck
+    /// the live transport with Connection::bounds_preview_bytes before use.
+    pub(crate) fn supports_dashboard_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres(_)
+                | Self::MySql(_)
+                | Self::MariaDb(_)
+                | Self::SqlServer(_)
+                | Self::Sqlite { .. }
+                | Self::DuckDb { .. }
+        )
+    }
+
     /// A Postgres profile that names no connection service.
     pub fn postgres(server: ServerConfig) -> Self {
         Self::Postgres(PostgresConfig {
@@ -1902,36 +1935,23 @@ impl ConnectionConfig {
     /// A DuckDB profile on the database `path` opens, with nothing picked.
     pub fn duckdb(path: String, statement_timeout: u32) -> Self {
         Self::DuckDb {
-            path,
+            // A name-only edit must not reconnect and lose the tables of
+            // a stored profile that used a blank or padded temporary path.
+            path: if duckdb_in_memory(&path) {
+                DUCKDB_IN_MEMORY.to_owned()
+            } else {
+                path
+            },
             statement_timeout,
             database: String::new(),
             schema: None,
         }
     }
 
-    /// Whether this is a DuckDB database that lives only inside the user's own
-    /// instance: a blank path or [`DUCKDB_IN_MEMORY`].
-    fn is_duckdb_in_memory(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. }
-            if matches!(path.trim(), "" | DUCKDB_IN_MEMORY))
-    }
-
-    /// Whether an agent's connection is opened for each call and dropped when
-    /// it ends, rather than kept: true only for a DuckDB file. A second DuckDB
-    /// instance's view of the file is frozen at open, so a kept one would read
-    /// a copy that goes stale as the user commits.
+    /// Each DuckDB agent call gets a fresh instance. A file-backed instance
+    /// would otherwise go stale, and file grants belong only to this call.
     pub fn agent_opens_per_call(&self) -> bool {
-        matches!(self, Self::DuckDb { .. }) && !self.is_duckdb_in_memory()
-    }
-
-    /// Why an agent may not read this profile at all, when it may not: an
-    /// in-memory DuckDB database exists only inside the user's own instance,
-    /// so an agent's connection would open an empty one and read it as the
-    /// user's. Asked before anything opens.
-    pub fn agent_refusal(&self) -> Option<&'static str> {
-        self.is_duckdb_in_memory().then_some(
-            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read.",
-        )
+        matches!(self, Self::DuckDb { .. })
     }
 
     /// Whether the agent's read connection to this profile is held to reads by
@@ -2156,7 +2176,10 @@ impl ConnectionConfig {
 
     /// The command a login runs in place of the Keychain's password.
     pub fn password_command(&self) -> Option<&PasswordCommand> {
-        self.server()?.password_command.as_ref()
+        match self {
+            Self::External(config) => config.options.password_command.as_ref(),
+            _ => self.server()?.password_command.as_ref(),
+        }
     }
 
     /// The workspace a Databricks token belongs to in the Keychain.
@@ -2238,6 +2261,10 @@ impl ConnectionConfig {
                 *database = name;
                 *schema = None;
             }
+            Self::External(c) if c.speaks == Engine::Postgres && c.plugin.id == "odbc" => {
+                c.options.database = Some(name);
+                c.options.schema = None;
+            }
             Self::SshFile { .. } | Self::Sqlite { .. } | Self::Turso { .. } | Self::External(_) => {
             }
         }
@@ -2256,6 +2283,9 @@ impl ConnectionConfig {
         match self {
             Self::Snowflake(account) => Some(&account.database),
             Self::Databricks(config) => Some(&config.catalog),
+            Self::External(c) if self.target().switches_database() => {
+                Some(c.options.database.as_deref().unwrap_or_default())
+            }
             Self::DuckDb { database, .. } => Some(database),
             _ => self.server().map(|server| server.database.as_str()),
         }
@@ -2270,10 +2300,11 @@ impl ConnectionConfig {
             Self::Postgres(postgres) if database.is_empty() && postgres.service.is_none() => {
                 Some("postgres".into())
             }
-            Self::Redis(_) => Some(format!(
-                "db{}",
-                if database.is_empty() { "0" } else { database }
-            )),
+            // One that is no number is refused at connect, which names it as typed.
+            Self::Redis(_) => Some(match redis::database_number(database) {
+                Ok(number) => format!("db{number}"),
+                Err(_) => database.to_string(),
+            }),
             _ => Some(database.to_string()).filter(|name| !name.is_empty()),
         }
     }
@@ -2285,6 +2316,7 @@ impl ConnectionConfig {
             Self::Postgres(postgres) => postgres.server.schema.as_deref(),
             Self::Snowflake(account) => account.schema.as_deref(),
             Self::Databricks(config) => config.schema.as_deref(),
+            Self::External(c) => c.options.schema.as_deref(),
             Self::DuckDb { schema, .. } => schema.as_deref(),
             _ => None,
         }
@@ -2295,6 +2327,9 @@ impl ConnectionConfig {
             Self::Postgres(postgres) => postgres.server.schema = schema,
             Self::Snowflake(account) => account.schema = schema,
             Self::Databricks(config) => config.schema = schema,
+            Self::External(c) if c.speaks == Engine::Postgres && c.plugin.id == "odbc" => {
+                c.options.schema = schema
+            }
             Self::DuckDb { schema: picked, .. } => *picked = schema,
             _ => {}
         }
@@ -2609,6 +2644,19 @@ impl ConnectionConfig {
             || self.reaches() != edited.reaches()
     }
 
+    /// A stable file key for local snapshots. Use the same boundary as
+    /// `retargets`, without putting connection details in a filename.
+    pub(crate) fn snapshot_key(&self) -> String {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(&[u8::from(matches!(self, Self::External(_)))]);
+        let engine = self.engine().as_str();
+        for part in std::iter::once(engine).chain(self.reaches().iter().map(String::as_str)) {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        hex::encode(digest.finish().as_ref())
+    }
+
     /// What [`Self::retargets`] compares, one string per part of the target.
     fn reaches(&self) -> Vec<String> {
         let tunnel = [
@@ -2672,7 +2720,19 @@ impl ConnectionConfig {
                 account.user.clone(),
             ],
             Self::External(external) => {
-                vec![external.plugin.id.to_string(), external.connection.clone()]
+                let mut parts = vec![
+                    external.plugin.id.to_string(),
+                    external.connection.clone(),
+                    // Distinguish even a tunnel-shaped login from an old snapshot
+                    // whose key went straight from connection string to tunnel.
+                    format!("user {}", external.user),
+                ];
+                // A driver can override the DSN's database without changing the
+                // connection string. Keep existing keys for unmodified DSNs.
+                if let Some(database) = self.database().filter(|name| !name.is_empty()) {
+                    parts.push(format!("database {database}"));
+                }
+                parts
             }
         };
         place
@@ -2685,7 +2745,13 @@ impl ConnectionConfig {
     /// a DuckDB in memory does: closing the connection for being idle would
     /// throw away every table in it.
     pub fn lives_with_its_connection(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. } if duckdb_info::is_in_memory(path))
+        matches!(self, Self::DuckDb { path, .. } if duckdb_in_memory(path))
+    }
+
+    /// A file named memory.duckdb and an attached database on a temporary
+    /// connection must both keep their real names.
+    pub fn is_temporary_catalog(&self, database: &str) -> bool {
+        self.lives_with_its_connection() && database == "memory"
     }
 
     /// The database file the profile opens, as its driver reads what is
@@ -2694,7 +2760,7 @@ impl ConnectionConfig {
         match self {
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
             // DuckDB trims what it opens; SQLite opens a name with spaces.
-            Self::DuckDb { path, .. } if !duckdb_info::is_in_memory(path) => Some(path.trim()),
+            Self::DuckDb { path, .. } if !duckdb_in_memory(path) => Some(path.trim()),
             _ => None,
         }
     }
@@ -2712,7 +2778,7 @@ impl ConnectionConfig {
             Self::MongoDb(mongo) => mongo.endpoint(),
             Self::SshFile { host, path, .. } => format!("{host}:{path}"),
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
-            Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
+            Self::DuckDb { path, .. } if duckdb_in_memory(path) => "Temporary database".to_string(),
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
             Self::Databricks(config) => config.host.clone(),
@@ -2938,6 +3004,25 @@ impl Connection {
         }
     }
 
+    pub(crate) fn open_agent_files(
+        files: &[data_file::DataFile],
+        sql: Option<&str>,
+        timeout: u32,
+    ) -> Result<(Self, Vec<String>), DbError> {
+        #[cfg(feature = "desktop")]
+        {
+            duckdb::Connection::open_agent_files(files, sql, timeout)
+                .map(|(connection, problems)| (Self::DuckDb(connection), problems))
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = (files, sql, timeout);
+            Err(plain_error(
+                "DuckDB requires the desktop application.".into(),
+            ))
+        }
+    }
+
     /// Open the connection an agent reads through, held to reads: SQLite and
     /// DuckDB are opened read-only by the engine itself, Turso takes
     /// `PRAGMA query_only` (its read-only open is shared process-wide, see
@@ -3133,6 +3218,9 @@ impl Connection {
                 ..fetch
             };
             match self {
+                Self::External(connection) if connection.postgres() => {
+                    connection.query_bound(schema, sql, cancel, fetch)
+                }
                 Self::Postgres(connection) => connection.query_bound(schema, sql, fetch),
                 Self::MySql(connection) => connection.query_bound(sql, fetch),
                 #[cfg(feature = "desktop")]
@@ -3336,8 +3424,8 @@ impl Connection {
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
                 | Self::Oracle(_)
-                | Self::Redis(_)
-                | Self::External(_) => unverifiable(),
+                | Self::Redis(_) => unverifiable(),
+                Self::External(connection) => connection.apply_verified(steps, cancel, &proceed),
             }
         })
     }
@@ -3346,9 +3434,8 @@ impl Connection {
     /// one was (its tunnel and side session shared), so the statement runs
     /// beside whatever this one is running rather than queued behind it, and
     /// closed once it ends. Snowflake and MongoDB need no second one: they
-    /// already run statements side by side, and stop them by `cancel`. Nor
-    /// does a plugin's, which queues it on its one process rather than start
-    /// another per statement.
+    /// already run statements side by side, and stop them by `cancel`. The
+    /// packaged ODBC bridge opens an independent process for each lane.
     ///
     /// `cancel` is made by [`CancelToken::alongside`]. `read_only` puts the
     /// profile's Read-only hold on the new session as well.
@@ -3360,7 +3447,11 @@ impl Connection {
         read_only: bool,
     ) -> Result<QueryResult, DbError> {
         let opened = match self {
-            Self::Databricks(_) | Self::Snowflake(_) | Self::MongoDb(_) | Self::External(_) => {
+            Self::External(connection) if !connection.is_odbc() => {
+                return self.query(sql, cancel, fetch);
+            }
+            Self::External(connection) => connection.apart().map(Self::External),
+            Self::Databricks(_) | Self::Snowflake(_) | Self::MongoDb(_) => {
                 return self.query(sql, cancel, fetch);
             }
             // Never joined to the arm above: that would put every statement
@@ -3436,6 +3527,13 @@ impl Connection {
         }
     }
 
+    fn access_change(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
+        match self {
+            Self::External(connection) => connection.access_change(sql, cancel),
+            _ => self.generated(sql, cancel, None, None),
+        }
+    }
+
     /// [`Self::generated`] on a session of its own ([`Self::apart`]), for a
     /// statement that must not run inside a transaction open on this one: a
     /// role change, which is the server's and not the database's. It fails
@@ -3444,7 +3542,7 @@ impl Connection {
     pub fn generated_apart(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
         let side = self.apart()?;
         running_on(cancel, &side, |hold, _| match hold() {
-            true => side.generated(sql, cancel, None, None),
+            true => side.access_change(sql, cancel),
             false => Err(plain_error("Cancelled before it was sent.".into())),
         })
     }
@@ -3459,7 +3557,7 @@ impl Connection {
             Err(error) => return ApartOutcome::Failed(error),
         };
         let result = running_on(cancel, &side, |hold, _| match hold() {
-            true => side.generated(sql, cancel, None, None).map(|_| true),
+            true => side.access_change(sql, cancel).map(|_| true),
             false => Ok(false),
         });
         match result {
@@ -3470,6 +3568,51 @@ impl Connection {
         }
     }
 
+    /// For a schema dump, let PostgreSQL render temporal values itself.
+    /// An ODBC timestamp can lose the offset, BC era or infinity marker.
+    /// Only the generated whole-table read uses this projection.
+    pub(crate) fn schema_export_read(
+        &self,
+        schema: &str,
+        table: &str,
+        structure: &Structure,
+        original: String,
+    ) -> Result<String, &'static str> {
+        if !matches!(self, Self::External(c) if c.postgres()) {
+            return Ok(original);
+        }
+        let engine = Engine::Postgres;
+        let mut changed = false;
+        let projection = structure
+            .columns
+            .iter()
+            .map(|column| {
+                let name = engine.quote_identifier(&column.name);
+                let base = column.data_type.split(['(', ' ']).next().unwrap_or("");
+                if matches!(
+                    base,
+                    "timestamp" | "timestamptz" | "time" | "timetz" | "date" | "interval"
+                ) {
+                    changed = true;
+                    format!("CAST({name} AS pg_catalog.text) AS {name}")
+                } else {
+                    name
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !changed {
+            return Ok(original);
+        }
+        let sql = format!(
+            "SELECT {projection} FROM {}",
+            engine.qualified(schema, table)
+        );
+        crate::sql::is_generated_select(engine, &sql)
+            .then_some(sql)
+            .ok_or("DBDelve cannot safely read this table for export.")
+    }
+
     /// [`Self::apart`] for reading what a file will run elsewhere: on Postgres
     /// its `search_path` is empty, so the catalog's text names every schema
     /// ([`postgres::Connection::alongside_unpathed`]). Every other
@@ -3477,6 +3620,11 @@ impl Connection {
     /// schema.
     pub fn apart_unpathed(&self) -> Result<Self, DbError> {
         match self {
+            Self::External(connection) if connection.postgres() => {
+                let own = connection.apart()?;
+                own.internal_query("SELECT pg_catalog.set_config('search_path', '', false)")?;
+                Ok(Self::External(own))
+            }
             Self::Postgres(connection) => connection.alongside_unpathed().map(Self::Postgres),
             _ => self.apart(),
         }
@@ -3506,16 +3654,13 @@ impl Connection {
             Self::MongoDb(connection) => connection.on_database(database).map(Self::MongoDb),
             #[cfg(feature = "native-mongodb")]
             Self::MongoDb(connection) => Ok(Self::MongoDb(connection.on_database(database))),
+            Self::External(connection) => connection.on_database(database).map(Self::External),
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::SshFile(..)
-            | Self::Sqlite(_)
-            | Self::Turso(_)
-            | Self::Oracle(_)
-            | Self::External(_) => Err(plain_error(
-                "This connection has no other database to open a session on.".into(),
-            )),
+            Self::SshFile(..) | Self::Sqlite(_) | Self::Turso(_) | Self::Oracle(_) => Err(
+                plain_error("This connection has no other database to open a session on.".into()),
+            ),
         }
     }
 
@@ -3538,6 +3683,9 @@ impl Connection {
             Self::Turso(connection) => connection.with_startup(statements).map(Self::Turso),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.with_startup(statements).map(Self::DuckDb),
+            Self::External(connection) if connection.is_odbc() => {
+                connection.with_startup(statements).map(Self::External)
+            }
             other if statements.is_empty() => Ok(other),
             _ => Err(plain_error(
                 "This connection runs no startup script.".into(),
@@ -3549,6 +3697,19 @@ impl Connection {
     pub fn warm(&self) {
         if let Self::Postgres(connection) = self {
             connection.warm();
+        }
+    }
+
+    /// An import has a dedicated session. ODBC controls its transaction
+    /// through the driver so a server cannot autocommit reviewed chunks.
+    pub(crate) fn import_step(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        match self {
+            Self::External(connection) => connection.import(sql, cancel),
+            _ => self.generated(sql, cancel, None, None),
         }
     }
 
@@ -3760,6 +3921,10 @@ impl Connection {
             return Err(plain_error(CANCELLED_UNSENT.into()));
         }
         let routines = match self {
+            Self::External(connection) if connection.postgres() => {
+                let reader = connection.pg()?;
+                with_sequences(Engine::Postgres, reader.routines(), || reader.sequences())
+            }
             Self::Postgres(connection) => {
                 with_sequences(Engine::Postgres, connection.routines(), || {
                     if cancel.is_asked() {
@@ -3814,6 +3979,9 @@ impl Connection {
             return Err(plain_error(CANCELLED_UNSENT.into()));
         }
         match self {
+            Self::External(connection) if connection.postgres() => {
+                connection.apart()?.pg()?.sizes()
+            }
             Self::Postgres(connection) => connection.sizes(),
             Self::MySql(connection) => {
                 connection.sizes_of_cancellable(&[schema.to_string()], cancel)
@@ -3880,6 +4048,10 @@ impl Connection {
     /// come back through the merge.
     pub fn routines(&self, shown: &Shown) -> Result<Catalog, DbError> {
         let routines = match self {
+            Self::External(connection) if connection.postgres() => {
+                let reader = connection.pg()?;
+                with_sequences(Engine::Postgres, reader.routines(), || reader.sequences())
+            }
             Self::Postgres(connection) => {
                 with_sequences(Engine::Postgres, connection.routines(), || {
                     connection.sequences()
@@ -3932,6 +4104,9 @@ impl Connection {
     /// database; the upgrade is the same per-engine push-down the catalog's.
     pub fn sizes(&self, shown: &Shown) -> Result<Sizes, DbError> {
         let sizes = match self {
+            Self::External(connection) if connection.postgres() => {
+                connection.apart()?.pg()?.sizes()
+            }
             Self::Postgres(connection) => connection.sizes(),
             Self::MySql(connection) => connection.sizes(shown),
             Self::MongoDb(connection) => connection.sizes(),
@@ -4042,6 +4217,7 @@ impl Connection {
     pub fn databases(&self, engine: Engine, shown: &Shown) -> Result<Databases, DbError> {
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
+            Self::External(connection) if connection.postgres() => connection.pg()?.databases(),
             Self::MySql(connection) => connection.databases(),
             Self::SqlServer(connection) => connection.databases(),
             Self::Oracle(connection) => connection.databases(&CancelToken::default()),
@@ -4101,6 +4277,7 @@ impl Connection {
     pub fn set_schema(&self, schema: Option<&str>) {
         match self {
             Self::Postgres(connection) => connection.set_schema(schema),
+            Self::External(connection) if connection.postgres() => connection.set_schema(schema),
             Self::Snowflake(connection) => connection.set_schema(schema),
             Self::Databricks(connection) => connection.set_schema(schema),
             #[cfg(feature = "desktop")]
@@ -4129,6 +4306,7 @@ impl Connection {
     pub fn apply_schema(&self) -> Result<(), DbError> {
         match self {
             Self::Postgres(connection) => connection.apply_schema(),
+            Self::External(connection) if connection.postgres() => connection.apply_schema(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.apply_pick(),
             _ => Ok(()),
@@ -4140,6 +4318,7 @@ impl Connection {
     pub fn current_schema(&self) -> Option<&str> {
         match self {
             Self::Postgres(connection) => connection.current_schema(),
+            Self::External(connection) if connection.postgres() => connection.current_schema(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => Some(connection.current_schema()),
             Self::SqlServer(connection) => connection.current_schema(),
@@ -4175,6 +4354,7 @@ impl Connection {
         match self {
             Self::SqlServer(connection) => Some(connection.current_database()),
             Self::Postgres(connection) => Some(connection.current_database()),
+            Self::External(connection) => connection.current_database(),
             _ => None,
         }
     }
@@ -4280,6 +4460,7 @@ impl Connection {
     pub fn roles(&self) -> Result<roles::Roles, DbError> {
         match self {
             Self::Postgres(connection) => connection.roles(),
+            Self::External(connection) if connection.postgres() => connection.pg()?.roles(),
             Self::MySql(connection) => connection.roles(),
             _ => Err(plain_error("This connection lists no roles.".into())),
         }
@@ -4289,6 +4470,9 @@ impl Connection {
     pub fn object_grants(&self, schema: &str, name: &str) -> Result<roles::ObjectGrants, DbError> {
         match self {
             Self::Postgres(connection) => connection.object_grants(schema, name),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.object_grants(schema, name)
+            }
             Self::MySql(connection) => connection.object_grants(schema, name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
@@ -4299,6 +4483,9 @@ impl Connection {
     pub fn role_reach(&self, name: &str) -> Result<roles::Reach, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_reach(name),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.role_reach(name)
+            }
             Self::MySql(connection) => connection.role_reach(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
@@ -4311,6 +4498,9 @@ impl Connection {
     pub fn role_access(&self, name: &str) -> Result<roles::RoleAccess, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_access(name),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.role_access(name)
+            }
             Self::MySql(connection) => connection.role_access(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
@@ -4322,6 +4512,9 @@ impl Connection {
     pub fn role_grants(&self, name: &str) -> Result<roles::RoleGrants, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_grants(name),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.role_grants(name)
+            }
             Self::MySql(connection) => connection.role_grants(name),
             _ => Err(plain_error("This connection lists no grants.".into())),
         }
@@ -4331,6 +4524,9 @@ impl Connection {
     pub fn role_reports(&self, roles: &roles::Roles) -> Result<roles::Reports, DbError> {
         match self {
             Self::Postgres(connection) => connection.role_reports(roles),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.role_reports(roles)
+            }
             Self::MySql(connection) => connection.role_reports(roles),
             _ => Err(plain_error("This connection lists no roles.".into())),
         }
@@ -4367,7 +4563,8 @@ impl Connection {
             Self::ClickHouse(connection) => connection.ddl(schema, relation, kind),
             Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
-            Self::Databricks(_) | Self::External(_) => Err(plain_error(
+            Self::External(connection) => connection.ddl(schema, relation, kind),
+            Self::Databricks(_) => Err(plain_error(
                 "Copy DDL is not offered through this driver.".into(),
             )),
         }
@@ -4417,6 +4614,7 @@ impl Connection {
         }
         let mut databases = match self {
             Self::Postgres(connection) => connection.databases(),
+            Self::External(connection) if connection.postgres() => connection.pg()?.databases(),
             Self::MySql(connection) => connection.databases_cancellable(cancel),
             Self::SqlServer(connection) => connection.databases_cancellable(cancel),
             Self::Oracle(connection) => connection.databases(cancel),
@@ -4467,7 +4665,8 @@ impl Connection {
             Self::Oracle(connection) => connection.ddl(schema, relation, kind, cancel),
             Self::MongoDb(connection) => connection.ddl(schema, relation),
             Self::Redis(connection) => connection.ddl(schema, relation),
-            Self::Databricks(_) | Self::External(_) => Err(plain_error(
+            Self::External(connection) => connection.ddl(schema, relation, kind),
+            Self::Databricks(_) => Err(plain_error(
                 "Copy DDL is not offered through this driver.".into(),
             )),
         }
@@ -4480,6 +4679,9 @@ impl Connection {
     pub fn sequence_ddl(&self, schema: &str, name: &str) -> Result<String, DbError> {
         match self {
             Self::Postgres(connection) => connection.sequence_ddl(schema, name),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.sequence_ddl(schema, name)
+            }
             Self::MySql(connection) => connection.sequence_ddl(schema, name),
             Self::SqlServer(connection) => connection.sequence_ddl(schema, name),
             #[cfg(feature = "desktop")]
@@ -4528,6 +4730,9 @@ impl Connection {
                 .is_some_and(|export| export.foreign_keys == spec::ForeignKeyReplay::AddedAfterRows)
         };
         match self {
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.export_ddl(schema, relation)
+            }
             Self::Postgres(connection) if apart(Engine::Postgres) => {
                 connection.export_ddl(schema, relation)
             }
@@ -4546,6 +4751,9 @@ impl Connection {
     pub fn export_sequences(&self, schema: &str, tables: &[String]) -> Result<Sequences, DbError> {
         match self {
             Self::Postgres(connection) => connection.export_sequences(schema, tables),
+            Self::External(connection) if connection.postgres() => {
+                connection.pg()?.export_sequences(schema, tables)
+            }
             _ => Ok(Sequences::default()),
         }
     }
@@ -4613,20 +4821,35 @@ impl Connection {
         }
     }
 
+    /// Larger dashboard previews need a byte check as rows arrive. A remote
+    /// worker or plugin would need to enforce the budget on its own end.
+    pub(crate) fn bounds_preview_bytes(&self) -> bool {
+        match self {
+            Self::Postgres(_) | Self::MySql(_) | Self::SqlServer(_) | Self::Sqlite(_) => true,
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => true,
+            _ => false,
+        }
+    }
+
     /// A session-scoped agent grant needs the original live SSH transport.
     pub(crate) fn supports_session_grant(&self) -> bool {
         matches!(self, Self::SshFile(..)) && !self.is_lost()
     }
 
-    /// A late Cancel can retire an Oracle session even on success. Checking
-    /// the flag costs no round trip and cannot wait on the next statement.
+    /// A late Oracle Cancel or a failed ODBC session reset can retire a
+    /// connection even on success. Both checks use only local state.
     pub fn lost_after_query(&self, failed: bool, alongside: bool) -> bool {
         // SSH files and worker-backed Turso share a process across tabs. Loss
         // ends the main session, including any transaction it held.
         if failed && (!alongside || matches!(self, Self::SshFile(..) | Self::Turso(_))) {
             self.is_lost()
         } else {
-            matches!(self, Self::Oracle(connection) if connection.retired())
+            match self {
+                Self::Oracle(connection) => connection.retired(),
+                Self::External(connection) => connection.is_lost(),
+                _ => false,
+            }
         }
     }
 
@@ -4670,6 +4893,7 @@ impl Connection {
     /// alone. MySQL's ping and Redis's are no statement and take no snapshot.
     pub fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
         match self {
+            Self::External(connection) if connection.is_odbc() => connection.ping(idle),
             Self::Postgres(connection) => connection.ping(idle),
             Self::MySql(connection) => connection.ping(),
             Self::SqlServer(connection) => connection.ping(idle),
@@ -5682,7 +5906,7 @@ pub struct Reference {
 }
 
 /// The most result grids shown for one submission, including its first set.
-pub(crate) const RESULT_GRID_LIMIT: usize = 16;
+pub(crate) const RESULT_GRID_LIMIT: usize = dbdelve_plugin_protocol::MAX_RESULT_SETS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueryResult {
@@ -5785,12 +6009,23 @@ pub fn applied(engine: Engine, error: &DbError) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PreviewBudget {
+    pub bytes: usize,
+    pub columns: usize,
+    pub sample_rows: usize,
+}
+
 /// How a user statement's rows are taken: how many are kept, where they go as
 /// they arrive, and whether the statement may be stopped once there are
 /// enough of them.
 #[derive(Clone, Copy, Default)]
 pub struct Fetch<'a> {
     pub limit: Option<usize>,
+    /// On drivers with `bounds_preview_bytes`, keep the row that hits the
+    /// byte budget so oversized snapshots fail validation. If the schema
+    /// alone is too wide, keep only the sample the reply can use.
+    pub preview: Option<PreviewBudget>,
     pub feed: Option<&'a Feed>,
     /// The submission is one statement that only reads, as `sql::stoppable`
     /// judges it, so stopping it at the limit loses nothing it was going to
@@ -5812,6 +6047,20 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
+    fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
+        self.limit.is_some_and(|limit| rows >= limit)
+            || self.preview.is_some_and(|p| {
+                // Even an empty string needs quotes and a separator in a saved
+                // row. Stop impossible snapshots before collecting millions of
+                // cell offsets for empty or NULL values on a wide result.
+                bytes >= p.bytes
+                    || (rows >= p.sample_rows
+                        && (columns > p.columns
+                            || rows.saturating_mul(columns.saturating_mul(3).saturating_add(2))
+                                >= p.bytes))
+            })
+    }
+
     /// [`Fetch::held`], as the error an engine returns before sending. What it
     /// hands back calls [`Fetch::let_go`] when dropped, so it is bound where
     /// it is dropped before the engine's lock on the connection is.
@@ -5848,7 +6097,9 @@ struct Shared {
     fed: Mutex<Fed>,
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
+    ready: Condvar,
     bound: Option<usize>,
+    copy_computed: Option<Vec<String>>,
 }
 
 /// What a [`Feed`] holds since it was last taken from.
@@ -5883,6 +6134,16 @@ impl Feed {
     pub fn bounded(rows: usize) -> Self {
         Self(Arc::new(Shared {
             bound: Some(rows),
+            ..Shared::default()
+        }))
+    }
+
+    /// An INSERT draft needs to reject values that cannot be reconstructed
+    /// from the column type before the driver loses their storage class.
+    pub(crate) fn for_table_copy(rows: usize, computed: &[String]) -> Self {
+        Self(Arc::new(Shared {
+            bound: Some(rows),
+            copy_computed: Some(computed.to_vec()),
             ..Shared::default()
         }))
     }
@@ -5923,6 +6184,9 @@ impl Feed {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         fed.rows.push(row);
+        if self.0.bound == Some(fed.rows.len()) {
+            self.0.ready.notify_one();
+        }
     }
 
     /// Keep the consumer's bound even when a worker delivers many rows
@@ -5942,7 +6206,30 @@ impl Feed {
                 .unwrap_or_else(PoisonError::into_inner);
             let room = bound - fed.rows.len();
             fed.rows.extend(rows.by_ref().take(room));
+            if fed.rows.len() == bound {
+                self.0.ready.notify_one();
+            }
         }
+    }
+
+    /// A worker consuming a bounded feed needs neither a copy of the
+    /// column metadata nor a wake-up for each row. Flush partial batches
+    /// on timeout so the worker can also poll for cancellation.
+    pub(crate) fn drain_batch(&self, wait: bool) -> (usize, usize, Vec<Row>) {
+        let mut fed = self.lock();
+        if wait {
+            fed = self
+                .0
+                .ready
+                .wait_timeout_while(fed, std::time::Duration::from_millis(10), |f| {
+                    Some(f.rows.len()) != self.0.bound
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let rows = std::mem::take(&mut fed.rows);
+        self.0.room.notify_all();
+        (fed.set, fed.columns.len(), rows)
     }
 
     /// The rows since the last take, under the set's columns, typed once the
@@ -6020,6 +6307,25 @@ impl Feed {
     pub(crate) fn types(&self) -> Option<Vec<String>> {
         let fed = self.lock();
         (!fed.types.is_empty()).then(|| fed.types.clone())
+    }
+}
+
+/// A dashboard consumes its feed off the UI thread. Once column types
+/// arrive, finish any early spatial rows in place without copying the grid.
+pub(crate) fn render_fed_spatial(engine: Engine, result: &mut QueryResult) {
+    if engine != Engine::Postgres {
+        return;
+    }
+    let spatial: Vec<_> = result
+        .columns
+        .iter()
+        .map(|c| c.data_type.as_deref().is_some_and(is_spatial_type))
+        .collect();
+    if spatial.contains(&true) {
+        for row in &mut result.rows {
+            postgres::format_spatial_row(row, &spatial);
+        }
+        result.bytes = result.rows.iter().map(Row::text_len).sum();
     }
 }
 
@@ -7559,17 +7865,25 @@ pub(super) mod at_once {
     /// their own, and a moment more for them to reach the server. A fixed
     /// wait loses to a slow connect, and the cancel then lands before
     /// anything was sent.
-    fn connected(cancel: &CancelToken, count: usize) {
+    fn connected(cancel: &CancelToken, target: Target, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline
-            && cancel.0.lock().map_or(0, |running| {
-                running
-                    .alongside
-                    .as_ref()
-                    .map_or(0, |alongside| alongside.iter().flatten().count())
-                    + running.handles.len()
-            }) < count
+        while cancel.0.lock().map_or(0, |running| {
+            // ODBC registers both the connection and its request. Count
+            // only sent requests so a single lane cannot count twice.
+            if target.odbc() {
+                return running.plugin_requests.len();
+            }
+            running
+                .alongside
+                .as_ref()
+                .map_or(0, |alongside| alongside.iter().flatten().count())
+                + running.handles.len()
+        }) < count
         {
+            assert!(
+                Instant::now() < deadline,
+                "waiting for {count} queries on {target:?}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -7582,24 +7896,24 @@ pub(super) mod at_once {
         engine: Engine,
         runaway: &str,
     ) {
+        cancel_all_on(connection, Target::built_in(engine), runaway);
+    }
+
+    pub(in crate::db) fn cancel_all_on(connection: &Connection, target: Target, runaway: &str) {
         let cancel = CancelToken::alongside();
         let (elapsed, outcomes) = std::thread::scope(|scope| {
             scope.spawn(|| {
-                connected(&cancel, 2);
+                connected(&cancel, target, 2);
                 connection
                     .cancel(&cancel)
                     .expect("the cancel should reach each connection");
             });
             run(connection, &[runaway, runaway], &cancel)
         });
-        eprintln!("{engine:?}: two runaways cancelled after {elapsed:?}");
+        eprintln!("{target:?}: two runaways cancelled after {elapsed:?}");
         for outcome in outcomes {
             let error = outcome.expect_err("the statement should have been stopped");
-            assert!(
-                is_cancel(Target::built_in(engine), &error),
-                "{}",
-                error.message
-            );
+            assert!(is_cancel(target, &error), "{}", error.message);
         }
         assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
         connection
@@ -7616,14 +7930,23 @@ pub(super) mod at_once {
         runaway: &str,
         slow: &str,
     ) {
+        cancel_one_on(connection, Target::built_in(engine), runaway, slow);
+    }
+
+    pub(in crate::db) fn cancel_one_on(
+        connection: &Connection,
+        target: Target,
+        runaway: &str,
+        slow: &str,
+    ) {
         let (theirs, mine) = (CancelToken::alongside(), CancelToken::alongside());
         let (stopped, finished) = std::thread::scope(|scope| {
             let stopped = scope
                 .spawn(|| connection.query_alongside(runaway, &theirs, Fetch::default(), false));
             let finished =
                 scope.spawn(|| connection.query_alongside(slow, &mine, Fetch::default(), false));
-            connected(&theirs, 1);
-            connected(&mine, 1);
+            connected(&theirs, target, 1);
+            connected(&mine, target, 1);
             connection
                 .cancel(&theirs)
                 .expect("the cancel should reach its connection");
@@ -7635,11 +7958,7 @@ pub(super) mod at_once {
             (join(stopped), join(finished))
         });
         let error = stopped.expect_err("the statement cancelled should have been stopped");
-        assert!(
-            is_cancel(Target::built_in(engine), &error),
-            "{}",
-            error.message
-        );
+        assert!(is_cancel(target, &error), "{}", error.message);
         finished.expect("the statement beside it should run to its end");
     }
 }
@@ -7726,6 +8045,7 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
         ConnectionConfig::MongoDb(MongoConfig::default()),
         ConnectionConfig::Redis(ServerConfig::default()),
         ConnectionConfig::External(ExternalConfig {
+            options: Default::default(),
             plugin: crate::store::tests::odbc_plugin(),
             speaks: Engine::Generic,
             connection: "DSN=x".into(),
@@ -8704,6 +9024,7 @@ mod tests {
     #[test]
     fn identifying_text_of_a_connection_string_holds_where_and_who_but_not_the_switches() {
         let config = ConnectionConfig::External(ExternalConfig {
+            options: Default::default(),
             plugin: crate::store::tests::odbc_plugin(),
             speaks: Engine::Generic,
             connection: "Driver={ODBC Driver 18};Server=tcp:db.internal,1433;UID=svc;PWD={p w};\
@@ -9326,6 +9647,50 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_login_retargets_snapshots_even_on_the_same_dsn() {
+        let config = every_shape()
+            .into_iter()
+            .find_map(|config| match config {
+                ConnectionConfig::External(external) => Some(external),
+                _ => None,
+            })
+            .unwrap();
+        let login = |user: &str, password: &str| {
+            ConnectionConfig::External(ExternalConfig {
+                user: user.into(),
+                password: password.into(),
+                ..config.clone()
+            })
+        };
+        let stored = login("alice@example.test", "");
+        let rotated = login("alice@example.test", "new password");
+        assert!(!stored.retargets(&rotated));
+        assert_eq!(stored.snapshot_key(), rotated.snapshot_key());
+        for other in [login("bob", ""), login("", "")] {
+            assert!(stored.retargets(&other));
+            assert_ne!(stored.snapshot_key(), other.snapshot_key());
+        }
+    }
+
+    #[test]
+    fn odbc_snapshot_key_follows_the_selected_database() {
+        let mut profile = every_shape()
+            .into_iter()
+            .find(|c| matches!(c, ConnectionConfig::External(_)))
+            .unwrap();
+        let ConnectionConfig::External(external) = &mut profile else {
+            unreachable!()
+        };
+        external.speaks = Engine::Postgres;
+        let mut other = profile.clone();
+        other.set_database("other".into());
+        let switched = profile.target().switches_database();
+        assert_eq!(other.database() == Some("other"), switched);
+        assert_eq!(profile.retargets(&other), switched);
+        assert_eq!(profile.snapshot_key() != other.snapshot_key(), switched);
+    }
+
+    #[test]
     fn an_edit_retargets_only_for_where_it_connects() {
         let stored = ConnectionConfig::postgres(ServerConfig {
             host: "db.example.test".into(),
@@ -9339,6 +9704,19 @@ mod tests {
             change(&mut server);
             ConnectionConfig::postgres(server)
         };
+
+        assert_eq!(
+            stored.snapshot_key(),
+            edited(|server| server.password = "new password".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.database = "another".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.user = "another".into()).snapshot_key()
+        );
 
         // The same server and database, reached another way.
         assert!(!stored.retargets(&stored.clone()));
@@ -10140,7 +10518,11 @@ mod tests {
                 engine,
                 driver: Driver::Plugin(plugin),
             };
-            assert!(!through_a_plugin.abilities().lists_sequences, "{engine:?}");
+            assert_eq!(
+                through_a_plugin.abilities().lists_sequences,
+                engine == Engine::Postgres,
+                "{engine:?}"
+            );
         }
     }
 
@@ -10285,6 +10667,17 @@ mod tests {
             ..PostgresConfig::default()
         });
         assert_eq!(config.database_name(), None);
+    }
+
+    #[test]
+    fn a_redis_database_is_named_as_the_server_lists_it_however_it_was_typed() {
+        for (typed, listed) in [("", "db0"), ("3", "db3"), ("db3", "db3"), ("03", "db3")] {
+            let config = ConnectionConfig::Redis(ServerConfig {
+                database: typed.into(),
+                ..ServerConfig::default()
+            });
+            assert_eq!(config.database_name().as_deref(), Some(listed), "{typed:?}");
+        }
     }
 
     #[test]
@@ -10931,37 +11324,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_duckdb_file_is_opened_per_call_and_only_in_memory_is_refused() {
-        let in_memory = |path: &str| ConnectionConfig::duckdb(path.to_string(), 0);
-        let mut per_call = vec![];
-        let mut refused = vec![];
-        for config in every_shape().into_iter().chain([
-            in_memory(""),
-            in_memory("  "),
-            in_memory(DUCKDB_IN_MEMORY),
-        ]) {
-            let name = format!(
-                "{:?} {}",
-                config.engine(),
-                config.identifying_text().join(",")
+    fn duckdb_is_always_opened_per_call() {
+        for config in every_shape().into_iter().chain(
+            ["", "  ", DUCKDB_IN_MEMORY].map(|path| ConnectionConfig::duckdb(path.into(), 0)),
+        ) {
+            assert_eq!(
+                config.agent_opens_per_call(),
+                matches!(config, ConnectionConfig::DuckDb { .. })
             );
-            if config.agent_opens_per_call() {
-                per_call.push(name.clone());
-            }
-            if config.agent_refusal().is_some() {
-                refused.push(name);
-            }
         }
-        assert_eq!(per_call, ["DuckDb /tmp/c.duckdb"]);
-        assert_eq!(refused.len(), 3, "{refused:?}");
-        assert!(refused.iter().all(|name| name.starts_with("DuckDb")));
-        assert_eq!(
-            in_memory(DUCKDB_IN_MEMORY).agent_refusal(),
-            Some(
-                "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
-            )
-        );
-        assert!(!in_memory("").agent_opens_per_call());
     }
 
     #[test]
@@ -10983,6 +11354,7 @@ mod tests {
         // A plugin opens these dialects with no read-only hold of its own.
         for speaks in [Engine::Sqlite, Engine::Turso, Engine::DuckDb] {
             let config = ConnectionConfig::External(ExternalConfig {
+                options: Default::default(),
                 plugin: crate::store::tests::odbc_plugin(),
                 speaks,
                 connection: "Driver={SQLite3};Database=/tmp/a.db".into(),

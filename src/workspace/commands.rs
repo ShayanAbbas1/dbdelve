@@ -476,6 +476,7 @@ impl Workspace {
             PaletteMode::MoveToProject(index) => self.profiles.get(index).and_then(|profile| {
                 crate::palette::current_project_row(index, &profile.id, &self.projects)
             }),
+            PaletteMode::NestProject(at) => crate::palette::current_parent_row(at, &self.projects),
             PaletteMode::Database => self.profile().and_then(|profile| {
                 let databases = &profile.databases;
                 databases
@@ -503,7 +504,8 @@ impl Workspace {
         // it would take the first key typed after it closes.
         self.cancel_rebind(cx);
         if let Some(current) = self.current_group().map(str::to_string) {
-            self.collapsed_projects.remove(&current);
+            self.collapsed_projects
+                .retain(|folded| *folded != current && !projects::within(&current, folded));
         }
         let handle = cx.weak_entity();
         let palette = cx.new(|cx| Palette::new(mode, self, handle, window, cx));
@@ -1018,8 +1020,21 @@ impl Workspace {
             Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
+            Command::ServerReport {
+                profile,
+                generation,
+                report,
+            } => {
+                if self.profile().is_some_and(|current| {
+                    current.id == profile && current.generation == generation
+                }) {
+                    self.open_server_report(&profile, report, window, cx);
+                }
+            }
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
             Command::ExplainQuery(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            Command::NewDashboard => self.open_board(String::new(), window, cx),
+            Command::SavedDashboards => self.open_board_library(window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ExpandStar => self.expand_star(&ExpandStar, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
@@ -1120,6 +1135,9 @@ impl Workspace {
             Command::MoveToProject(index, project) => {
                 self.move_to_project(index, project.as_deref(), cx)
             }
+            Command::ChooseParentProject(at) => {
+                self.open_palette(PaletteMode::NestProject(at), window, cx)
+            }
             Command::Confirm(target) => self.open_palette(PaletteMode::Confirm(target), window, cx),
             Command::RemoveConnection(index) => self.remove_profile(index, window, cx),
             Command::RemoveUnavailable(at) => self.remove_unavailable(at, cx),
@@ -1128,6 +1146,9 @@ impl Workspace {
                 self.open_palette(PaletteMode::Projects(verb), window, cx)
             }
             Command::NameProject(at) => self.open_palette(PaletteMode::NameProject(at), window, cx),
+            Command::NameProjectIn(at) => {
+                self.open_palette(PaletteMode::NameProjectIn(at), window, cx)
+            }
             Command::CreateProject(name) => self.create_project(name, cx),
             Command::RenameProject(old, name) => self.rename_project(&old, name, cx),
             Command::DeleteProject(name) => self.remove_project(&name, cx),
@@ -1177,6 +1198,7 @@ impl Workspace {
             },
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
+            Command::DatabaseTool(tool) => self.run_database_tool(tool, None, window, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
             Command::MatchSystemColors => self.match_system_colors(window, cx),
@@ -1221,6 +1243,7 @@ impl Workspace {
             Command::PickFont(slot) => self.open_palette(PaletteMode::Font(slot), window, cx),
             Command::SetFont(slot, family) => self.set_font(slot, family, cx),
             Command::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            Command::ToggleAgentPanel => self.toggle_chat(&ToggleAgentPanel, window, cx),
             Command::FocusSidebar => self.focus_sidebar(&FocusSidebar, window, cx),
             Command::ExpandAllSchemas => self.expand_all_schemas(&ExpandAllSchemas, window, cx),
             Command::CollapseAllSchemas => {
@@ -1314,6 +1337,9 @@ impl Workspace {
                     }
                     Some((LimitTarget::Relation(_), _)) => {
                         self.set_row_limit(&SetRowLimit { rows }, window, cx)
+                    }
+                    Some((LimitTarget::Board(revision), _)) => {
+                        self.choose_board_limit(revision, rows, cx)
                     }
                     Some((LimitTarget::Default, _)) | None => {}
                 }

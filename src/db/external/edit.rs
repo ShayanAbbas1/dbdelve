@@ -34,16 +34,31 @@ pub(super) fn target(
     sql: &str,
     columns: &[Column],
     said: &[Said],
+    verified_postgres: bool,
     describe: impl Fn(&str, &str) -> Result<WireStructure, DbError>,
 ) -> (Option<EditTarget>, Option<String>) {
     if columns.is_empty() {
         return (None, None);
     }
     let refused = |reason: String| (None, Some(reason));
-    let (read, shadows, quoting) = match table_read_quoted(engine, sql) {
+    let (mut read, shadows, mut quoting) = match table_read_quoted(engine, sql) {
         Ok(read) => read,
         Err(why) => return refused(why.reason().into()),
     };
+    // A search path can include temporary or shadowing tables. Use the
+    // schema the driver actually read, and only with complete provenance.
+    if verified_postgres
+        && read.table.len() == 1
+        && said.len() == columns.len()
+        && let Some(schema) = said.first().and_then(|s| s.base.as_ref()?.schema.as_ref())
+        && !schema.is_empty()
+        && said
+            .iter()
+            .all(|s| s.base.as_ref().and_then(|b| b.schema.as_ref()) == Some(schema))
+    {
+        read.table.insert(0, schema.clone());
+        quoting.table.insert(0, true);
+    }
     let ([schema, table], [schema_quoted, table_quoted]) =
         (read.table.as_slice(), quoting.table.as_slice())
     else {
@@ -97,7 +112,8 @@ pub(super) fn target(
             ));
         }
     };
-    if structure.primary_key.is_empty() {
+    let keyless = structure.primary_key.is_empty();
+    if keyless && (!verified_postgres || structure.columns.len() != columns.len()) {
         return refused(format!(
             "{schema}.{table} has no primary key, so DBDelve cannot name one of its rows to \
              change it. New rows can still be inserted."
@@ -113,8 +129,19 @@ pub(super) fn target(
     if let Err(reason) = agrees(said, columns, &origins, &schema, &table) {
         return refused(reason);
     }
-    let mut keys = Vec::with_capacity(structure.primary_key.len());
-    for key in &structure.primary_key {
+    // A keyless match needs the complete row and exactly the same
+    // provenance, type and round-trip guarantees as each part of a key.
+    let names: Vec<_> = if keyless {
+        structure
+            .columns
+            .iter()
+            .map(|column| &column.name)
+            .collect()
+    } else {
+        structure.primary_key.iter().collect()
+    };
+    let mut keys = Vec::with_capacity(names.len());
+    for key in names {
         let Some(position) = origins.iter().position(|origin| origin == key) else {
             return refused(format!(
                 "The key column {key} is not among these rows' columns, so DBDelve cannot name \
@@ -163,6 +190,11 @@ pub(super) fn target(
         table,
         columns: origins.into_iter().map(Some).collect(),
         keys,
+        row_match: if keyless {
+            crate::db::RowMatch::EveryColumn { fixed: vec![] }
+        } else {
+            Default::default()
+        },
         ..EditTarget::default()
     };
     (Some(target), None)
@@ -348,7 +380,7 @@ mod tests {
             .iter()
             .map(|&exact| Said { exact, base: None })
             .collect();
-        super::target(engine, sql, columns, &said, describe)
+        super::target(engine, sql, columns, &said, false, describe)
     }
 
     /// [`target`] of a plugin that also names each column's base as the
@@ -373,7 +405,7 @@ mod tests {
                 }),
             })
             .collect();
-        super::target(engine, sql, columns, &said, describe)
+        super::target(engine, sql, columns, &said, false, describe)
     }
 
     fn structure(columns: &[(&str, &str)], key: &[&str]) -> WireStructure {
@@ -381,6 +413,7 @@ mod tests {
             columns: columns
                 .iter()
                 .map(|(name, data_type)| WireColumn {
+                    comment: None,
                     name: (*name).into(),
                     data_type: (*data_type).into(),
                     nullable: true,
@@ -595,7 +628,8 @@ mod tests {
             },
         ];
         let sql = "SELECT current_schema, label FROM public.t";
-        let (function, reason) = super::target(Engine::Postgres, sql, &columns, &said, &describe);
+        let (function, reason) =
+            super::target(Engine::Postgres, sql, &columns, &said, false, &describe);
         assert_eq!(function, None);
         assert!(
             reason
@@ -625,6 +659,7 @@ mod tests {
                 "SELECT id, label FROM app.accounts",
                 &columns,
                 &said,
+                false,
                 &describe,
             )
         };
