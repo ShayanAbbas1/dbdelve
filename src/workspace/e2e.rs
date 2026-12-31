@@ -5168,6 +5168,58 @@ fn a_table_that_loads_behind_another_connection_has_its_enum_marked(cx: &mut Tes
 }
 
 #[gpui::test]
+fn hovering_a_table_in_either_sidebar_says_its_comment(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            &format!(
+                "CREATE TABLE plain (id INTEGER); CREATE TABLE blank (id INTEGER); \
+                 COMMENT ON TABLE blank IS '   '; CREATE TABLE said (id INTEGER); \
+                 COMMENT ON TABLE said IS '{}';",
+                "a long story ".repeat(40)
+            ),
+            "",
+        );
+        let hover = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            settle(cx);
+            let tooltip = cx.debug_bounds("leaf-tooltip").expect("it shows");
+            tooltip.size.height
+        };
+        let row = |name: &str| explorer::relation_row("main", name);
+
+        let connections = ["plain", "blank", "said"].map(|name| {
+            let id = scoped_row("e2e", Some("e2e"), &row(name));
+            reveal_connections_row(&workspace, cx, &id);
+            let index = connections_row(&workspace, cx, &id).expect("it is listed");
+            let selector: &'static str = format!("connections-row-{index}").leak();
+            let at = cx.debug_bounds(selector).expect("it is drawn").center();
+            hover(at, cx)
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view_mode(ViewMode::Simple, cx);
+        });
+        settle(cx);
+        let simple = ["plain", "blank", "said"].map(|name| {
+            let at = explorer_row(&workspace, &row(name), cx).center();
+            hover(at, cx)
+        });
+        for [plain, blank, said] in [connections, simple] {
+            assert_eq!(plain, blank, "whitespace alone adds no gap");
+            assert!(
+                said > plain * 3.,
+                "a long comment wraps: {plain:?}, {said:?}"
+            );
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_schema_filter_hides_a_schema_of_the_own_database_and_its_sequence_does_not_bring_it_back(
     cx: &mut TestAppContext,
 ) {

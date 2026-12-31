@@ -986,6 +986,7 @@ mod tests {
             partition_of: partition_of.map(str::to_string),
             size: None,
             rows: None,
+            comment: None,
         }
     }
 

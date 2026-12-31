@@ -39,7 +39,13 @@ use crate::sidebar::{
     self as model, Content, Listed, Node, NodeAction, NodeKind, OPEN_ROWS_CAP, SelectedNode,
     Selection, SelectionAction, node_actions, schema_row_is_a_database, shown_size,
 };
-use crate::ui::{Status, row_icon_tinted, status_dot};
+use crate::ui::{Status, clipped_line, row_icon_tinted, status_dot};
+
+/// How wide a row's tooltip grows before it wraps, and how much of a comment it
+/// holds: a tooltip has no width of its own and does not scroll, and a comment
+/// can be any length.
+const TOOLTIP_MAX_WIDTH: f32 = 480.0;
+const TOOLTIP_COMMENT_CHARS: usize = 300;
 
 /// What a pinned or foldered object the connection's filter hides says when
 /// hovered, so it is not taken for one the server dropped.
@@ -1315,7 +1321,17 @@ impl Workspace {
                 )
                 .debug_selector(move || format!("connections-row-{index}"))
                 .when_some(leaf.filter(|_| !hidden), |row, leaf| {
-                    leaf_tip(row, entry.item(), leaf)
+                    let (id, workspace) = (entry.item().id.clone(), workspace.clone());
+                    leaf_tip(row, entry.item(), leaf, move |cx| {
+                        let scoped = model::unscoped(&id)?;
+                        let workspace = workspace.upgrade()?;
+                        let comment = workspace.read(cx).relation_comment(
+                            scoped.profile,
+                            scoped.database,
+                            leaf.target,
+                        )?;
+                        Some(comment.to_string())
+                    })
                 })
                 .when_some(file.clone(), |row, path| {
                     row.tooltip(move |window, cx| {
@@ -1503,13 +1519,35 @@ impl Workspace {
     }
 }
 
-/// Preserve the full name of a clipped row. Wait until hover to format
-/// the label, since most rows of a large schema are only scrolled past.
-pub(super) fn leaf_tip(row: ListItem, item: &TreeItem, leaf: ExplorerLeaf) -> ListItem {
+/// Preserve the full name of a clipped row, over its relation's comment. Wait
+/// until hover to read the comment and format the label, since most rows of a
+/// large schema are only scrolled past.
+pub(super) fn leaf_tip(
+    row: ListItem,
+    item: &TreeItem,
+    leaf: ExplorerLeaf,
+    comment: impl Fn(&App) -> Option<String> + 'static,
+) -> ListItem {
     let name = item.label.clone();
     row.tooltip(move |window, cx| {
         let kind = crate::palette::kind_label(leaf.kind);
-        Tooltip::new(format!("{name}  ·  {kind}")).build(window, cx)
+        let title = SharedString::from(format!("{name}  ·  {kind}"));
+        let comment = comment(cx)
+            .map(|text| SharedString::from(clipped_line(&text, TOOLTIP_COMMENT_CHARS)))
+            .filter(|text| !text.is_empty());
+        // Bounded in here because the tooltip's own `max_w` cuts its text off
+        // rather than wrapping it.
+        Tooltip::element(move |_, _| {
+            div()
+                .debug_selector(|| "leaf-tooltip".into())
+                .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .child(title.clone())
+                .children(comment.clone())
+        })
+        .build(window, cx)
     })
 }
 

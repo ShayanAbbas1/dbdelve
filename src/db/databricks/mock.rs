@@ -267,11 +267,16 @@ fn answer(
                     assert!(sql.contains("s.catalog_name = current_catalog()"));
                     assert!(sql.contains("t.table_catalog = s.catalog_name"));
                     result(
-                        &["schema_name", "relation_name", "relation_kind"],
+                        &[
+                            "schema_name",
+                            "relation_name",
+                            "relation_kind",
+                            "relation_comment",
+                        ],
                         json!([
-                            ["empty", null, "table"],
-                            ["main", "people", "table"],
-                            ["main", "roster", "view"]
+                            ["empty", null, "table", null],
+                            ["main", "people", "table", "Who works here"],
+                            ["main", "roster", "view", null]
                         ]),
                     )
                 }

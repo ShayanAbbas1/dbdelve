@@ -101,13 +101,16 @@ WHERE SCHEMA_NAME NOT IN {system} OR SCHEMA_NAME = DATABASE()
 ORDER BY SCHEMA_NAME
 ";
 
+// A view keeps no comment: its `TABLE_COMMENT` is the word `VIEW`, or why the
+// view is broken.
 const RELATIONS_SQL: &str = "
 SELECT TABLE_SCHEMA AS schema_name,
        TABLE_NAME AS relation_name,
        CASE
            WHEN TABLE_TYPE IN {tables} THEN 'table'
            WHEN TABLE_TYPE IN {views} THEN 'view'
-       END AS relation_kind
+       END AS relation_kind,
+       CASE WHEN TABLE_TYPE IN {tables} THEN TABLE_COMMENT END AS relation_comment
 FROM information_schema.TABLES
 WHERE {schemas}
   AND (TABLE_TYPE IN {tables} OR TABLE_TYPE IN {views})
@@ -825,6 +828,7 @@ fn assemble_show_tables(schema: &str, result: &QueryResult) -> Catalog {
             partition_of: None,
             size: None,
             rows: None,
+            comment: None,
         });
     }
     relations.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4216,7 +4220,8 @@ SELECT TABLE_SCHEMA AS schema_name,
        CASE
            WHEN TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') THEN 'table'
            WHEN TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW') THEN 'view'
-       END AS relation_kind
+       END AS relation_kind,
+       CASE WHEN TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') THEN TABLE_COMMENT END AS relation_comment
 FROM information_schema.TABLES
 WHERE (TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') OR TABLE_SCHEMA = DATABASE())
   AND (TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') OR TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW'))
@@ -7381,13 +7386,20 @@ ORDER BY 1, 2
         let connection = live(engine);
         for statement in [
             "DROP TABLE IF EXISTS dbdelve_test_comments",
-            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text)",
+            "DROP VIEW IF EXISTS dbdelve_test_comments_view",
+            "CREATE TABLE dbdelve_test_comments (id bigint COMMENT 'The row''s key', note text) \
+             COMMENT 'What was said'",
+            "CREATE VIEW dbdelve_test_comments_view AS SELECT 1 AS one",
         ] {
             connection
                 .query(statement, Fetch::default())
                 .expect("the fixture table should be created");
         }
         let structure = connection.structure("dbdelve_dev", "dbdelve_test_comments");
+        let catalog = connection.catalog(&Shown::everything());
+        connection
+            .query("DROP VIEW dbdelve_test_comments_view", Fetch::default())
+            .expect("the fixture view should be cleaned up");
         connection
             .query("DROP TABLE dbdelve_test_comments", Fetch::default())
             .expect("the fixture table should be cleaned up");
@@ -7402,6 +7414,13 @@ ORDER BY 1, 2
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "dbdelve_dev"),
+            [
+                ("dbdelve_test_comments", Some("What was said")),
+                ("dbdelve_test_comments_view", None),
             ]
         );
     }

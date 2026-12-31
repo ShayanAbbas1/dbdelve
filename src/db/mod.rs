@@ -5394,6 +5394,9 @@ pub struct Relation {
     /// also wherever the statistics were never gathered. An estimate unless
     /// [`Target::exact_row_estimates`] says otherwise.
     pub rows: Option<u64>,
+    /// As the server stores it; `None` where there is none or the engine's
+    /// catalog reads none, never an empty string.
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -7087,6 +7090,12 @@ pub(super) fn assemble_catalog(
             partition_of: optional_cell(&relations, row, "partition_of").map(str::to_string),
             size: optional_cell(&relations, row, "size_bytes").and_then(|v| v.parse().ok()),
             rows: optional_cell(&relations, row, "row_estimate").and_then(|v| v.parse().ok()),
+            comment: optional_cell(&relations, row, "relation_comment")
+                .map(str::to_string)
+                .or_else(|| {
+                    let encoding = optional_cell(&relations, row, "relation_comment_encoding");
+                    hex_cell(&relations, row, "relation_comment_hex", encoding)
+                }),
         });
     }
 
@@ -7463,6 +7472,40 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
     row.get(index).filter(|value| !value.is_empty())
 }
 
+/// Free text a server sent as hex bytes, since it may not be UTF-8 there: a
+/// byte that is no character shows as `�` rather than failing the whole read.
+/// `encoding` is what the bytes are in, as Postgres names it; `None` is UTF-8.
+fn hex_cell(
+    result: &QueryResult,
+    row: &Row,
+    column_name: &str,
+    encoding: Option<&str>,
+) -> Option<String> {
+    let bytes = hex::decode(optional_cell(result, row, column_name)?).ok()?;
+    let encoding = encoding.map_or(encoding_rs::UTF_8, postgres_encoding);
+    Some(encoding.decode_without_bom_handling(&bytes).0.into_owned())
+}
+
+/// UTF-8 for `SQL_ASCII`, which says nothing of its bytes, and for the few
+/// encodings with no decoder here (`EUC_TW`, `MULE_INTERNAL`).
+fn postgres_encoding(name: &str) -> &'static encoding_rs::Encoding {
+    let label = match name {
+        "LATIN7" => "iso-8859-13".into(),
+        "LATIN8" => "iso-8859-14".into(),
+        "LATIN9" => "iso-8859-15".into(),
+        "LATIN10" => "iso-8859-16".into(),
+        "KOI8R" => "koi8-r".into(),
+        "KOI8U" => "koi8-u".into(),
+        "EUC_CN" => "gb2312".into(),
+        "WIN866" => "ibm866".into(),
+        _ => match name.strip_prefix("WIN") {
+            Some(page) => format!("windows-{page}"),
+            None => name.replace('_', "-"),
+        },
+    };
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
 }
@@ -7768,6 +7811,23 @@ pub(super) fn result(columns: &[&str], rows: &[&[Option<&str>]]) -> QueryResult 
             .collect(),
         ..Default::default()
     }
+}
+
+/// The relations of `schema` the `live_` comment tests make, with the comment
+/// the catalog read for each.
+#[cfg(test)]
+pub(super) fn table_comments<'a>(
+    catalog: &'a Catalog,
+    schema: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    catalog
+        .schemas
+        .iter()
+        .filter(|found| found.name == schema)
+        .flat_map(|found| &found.relations)
+        .filter(|relation| relation.name.starts_with("dbdelve_test_comments"))
+        .map(|relation| (relation.name.as_str(), relation.comment.as_deref()))
+        .collect()
 }
 
 /// The live checks every engine's `live_` tests make of a queue run at once,
@@ -10515,6 +10575,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 })
                 .collect(),
             routines: routines
@@ -10738,6 +10799,53 @@ mod tests {
     }
 
     #[test]
+    fn a_postgres_encoding_is_decoded_as_itself_and_an_unknown_one_as_utf8() {
+        for (name, decoder) in [
+            ("UTF8", "UTF-8"),
+            ("SQL_ASCII", "UTF-8"),
+            ("EUC_TW", "UTF-8"),
+            ("LATIN1", "windows-1252"),
+            ("LATIN2", "ISO-8859-2"),
+            ("LATIN9", "ISO-8859-15"),
+            ("ISO_8859_5", "ISO-8859-5"),
+            ("WIN1251", "windows-1251"),
+            ("WIN874", "windows-874"),
+            ("WIN866", "IBM866"),
+            ("KOI8R", "KOI8-R"),
+            ("EUC_JP", "EUC-JP"),
+            ("EUC_KR", "EUC-KR"),
+            ("EUC_CN", "GBK"),
+        ] {
+            assert_eq!(postgres_encoding(name).name(), decoder, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_relations_comment_reads_as_text_or_bytes_and_a_blank_one_is_none() {
+        for (column, stored, shown) in [
+            ("relation_comment", "What was said", "What was said"),
+            ("relation_comment_hex", "63697474c3a0", "città"),
+            ("relation_comment_hex", "63616666e8", "caff\u{fffd}"),
+        ] {
+            let relations = result(
+                &["schema_name", "relation_name", "relation_kind", column],
+                &[
+                    &[Some("public"), Some("said"), Some("table"), Some(stored)],
+                    &[Some("public"), Some("blank"), Some("table"), Some("")],
+                    &[Some("public"), Some("none"), Some("table"), None],
+                ],
+            );
+            let catalog = assemble_catalog(relations, QueryResult::default()).unwrap();
+            let comments: Vec<_> = catalog.schemas[0]
+                .relations
+                .iter()
+                .map(|relation| relation.comment.as_deref())
+                .collect();
+            assert_eq!(comments, [Some(shown), None, None]);
+        }
+    }
+
+    #[test]
     fn catalog_groups_relations_and_routines_by_schema() {
         let relations = result(
             &[
@@ -10828,6 +10936,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 },
                 Relation {
                     name: "events_2026".into(),
@@ -10835,6 +10944,7 @@ mod tests {
                     partition_of: Some("events".into()),
                     size: Some(8192),
                     rows: Some(1200),
+                    comment: None,
                 },
             ]
         );

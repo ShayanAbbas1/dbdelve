@@ -710,11 +710,11 @@ impl Connection {
         };
         let relations = read(
             "SELECT schema_name, table_name AS relation_name, 'table' AS relation_kind,
-                    estimated_size AS row_estimate
+                    estimated_size AS row_estimate, comment AS relation_comment
              FROM duckdb_tables()
              WHERE NOT internal AND database_name = current_database()
              UNION ALL
-             SELECT schema_name, view_name, 'view', NULL
+             SELECT schema_name, view_name, 'view', NULL, comment
              FROM duckdb_views()
              WHERE NOT internal AND database_name = current_database()
              ORDER BY schema_name, relation_name",
@@ -3414,13 +3414,21 @@ mod tests {
              CREATE INDEX facturas_cliente ON facturas (cliente);
              CREATE UNIQUE INDEX facturas_par ON facturas (cliente, coalesce(id, 0));
              CREATE VIEW v AS SELECT id FROM clientes;
-             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';",
+             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';
+             COMMENT ON TABLE clientes IS 'Quien compra';
+             COMMENT ON VIEW v IS 'Sólo los ids';",
         );
         let catalog = connection.catalog().unwrap();
         let main = &catalog.schemas[0];
         assert_eq!(main.name, "main");
         let names: Vec<&str> = main.relations.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["clientes", "facturas", "v"]);
+        let comments: Vec<_> = main
+            .relations
+            .iter()
+            .map(|r| r.comment.as_deref())
+            .collect();
+        assert_eq!(comments, [Some("Quien compra"), None, Some("Sólo los ids")]);
 
         let clientes = connection.structure("main", "clientes").unwrap();
         let columns: Vec<_> = clientes

@@ -3465,6 +3465,7 @@ mod tests {
             partition_of: None,
             size: None,
             rows: None,
+            comment: None,
         }
     }
 
