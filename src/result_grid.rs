@@ -1427,15 +1427,19 @@ impl ResultGrid {
         if position < self.pinned {
             self.pinned -= 1;
         }
+        self.leave_hidden_columns(|active| active == col);
+    }
+
+    fn leave_hidden_columns(&mut self, hidden: impl Fn(usize) -> bool) {
         // The ring on a hidden column would act on a cell nobody can see, and
         // an input there would keep the keyboard for a cell nobody can see.
-        if self.active.is_some_and(|(_, active)| active == col) {
+        if self.active.is_some_and(|(_, active)| hidden(active)) {
             self.active = None;
         }
         if self
             .editing
             .as_ref()
-            .is_some_and(|editing| editing.col == col)
+            .is_some_and(|editing| hidden(editing.col))
         {
             self.editing = None;
         }
@@ -1529,6 +1533,50 @@ impl ResultGrid {
             .map(|(col, _)| col)
     }
 
+    fn hide_columns(&mut self, hidden: &[ColumnKey]) {
+        // As in column_view, avoid an index for just a few keys.
+        if hidden.len() <= 32 {
+            for key in hidden {
+                if let Some(col) = self.column_keyed(key) {
+                    self.hide_column(col);
+                }
+            }
+            return;
+        }
+
+        // Names repeat in joins. Resolve occurrences in fetch order, then
+        // compact the drawn columns once, without disturbing the pins.
+        let mut positions =
+            std::collections::HashMap::<_, Vec<usize>>::with_capacity(self.result.columns.len());
+        for (col, column) in self.result.columns.iter().enumerate() {
+            positions.entry(column.name.as_str()).or_default().push(col);
+        }
+        let mut visible = vec![false; self.result.columns.len()];
+        for &col in &self.view {
+            visible[col] = true;
+        }
+        // The new result may have lost every column we used to show.
+        // Keep the same last survivor as successive hide_column calls.
+        let mut left = self.view.len();
+        for (name, nth) in hidden {
+            if left <= 1 {
+                break;
+            }
+            if let Some(&col) = positions.get(name.as_str()).and_then(|cols| cols.get(*nth))
+                && visible[col]
+            {
+                visible[col] = false;
+                left -= 1;
+            }
+        }
+        self.pinned = self.view[..self.pinned]
+            .iter()
+            .filter(|&&col| visible[col])
+            .count();
+        self.view.retain(|&col| visible[col]);
+        self.leave_hidden_columns(|col| visible.get(col) == Some(&false));
+    }
+
     /// What a later result keeps of this one's hidden, pinned and parsed
     /// columns, by name, so a refresh or the next page does not undo them.
     pub fn column_view(&self) -> ColumnView {
@@ -1591,11 +1639,7 @@ impl ResultGrid {
                 self.toggle_pinned(col);
             }
         }
-        for key in &view.hidden {
-            if let Some(col) = self.column_keyed(key) {
-                self.hide_column(col);
-            }
-        }
+        self.hide_columns(&view.hidden);
         self.binary_forms = view
             .parsed
             .iter()
@@ -10049,6 +10093,23 @@ mod tests {
             view.hidden,
             (0..33).map(|i| ("x".into(), i)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn restoring_many_hidden_columns_keeps_the_last_distinct_column() {
+        let mut view = ColumnView {
+            pinned: vec![("x".into(), 39), ("x".into(), 2)],
+            hidden: (0..40).rev().map(|i| ("x".into(), i)).collect(),
+            ..Default::default()
+        };
+        view.hidden.insert(1, ("x".into(), 39));
+        view.hidden.insert(2, ("gone".into(), 0));
+        let mut grid = filled(&["x"; 40]);
+        grid.set_active(0, 1);
+        let restored = grid.with_column_view(&view);
+        assert_eq!(restored.view, [0]);
+        assert_eq!(restored.pinned, 0);
+        assert_eq!(restored.active, None);
     }
 
     #[test]
