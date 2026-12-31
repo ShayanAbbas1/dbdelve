@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, Read, Write},
     net::Shutdown,
-    os::windows::fs::OpenOptionsExt,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
@@ -31,8 +31,10 @@ use windows_sys::Win32::{
         TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, FILE_SHARE_READ, FileDispositionInfo, PIPE_ACCESS_DUPLEX, ReadFile,
+        SECURITY_IDENTIFICATION, SetFileInformationByHandle, WriteFile,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -128,10 +130,14 @@ fn pipe_name(id: &str) -> String {
     format!(r"\\.\pipe\dbdelve-mcp-{id}")
 }
 
+fn valid_id(id: &[u8]) -> bool {
+    id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit)
+}
+
 pub(super) fn endpoint(path: &Path) -> io::Result<PathBuf> {
     let mut id = String::new();
     File::open(path)?.take(33).read_to_string(&mut id)?;
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_id(id.as_bytes()) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(PathBuf::from(pipe_name(&id)))
@@ -231,6 +237,46 @@ pub(super) struct ServingLock {
     _lock: File,
 }
 
+// The serving lock rules out a live publisher. An abrupt system shutdown
+// can leave the ID or a zero-filled file before delete-on-close runs.
+// Delete by the inspected handle so a path swap cannot remove another file.
+fn clear_stale_discovery(path: &Path) -> io::Result<()> {
+    let file = match OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut bytes = Vec::new();
+    (&file).take(33).read_to_end(&mut bytes)?;
+    if !valid_id(&bytes) && (bytes.len() > 32 || bytes.iter().any(|&b| b != 0)) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let discard = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle stays open and discard has the layout and size
+    // required by FileDispositionInfo until the synchronous call returns.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const discard).cast(),
+            size_of_val(&discard) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) fn bind_if(path: &Path, permitted: impl FnOnce() -> bool) -> Result<Bound, Declined> {
     let failed = |e| Declined::Failed(format!("Could not start the agent pipe: {e}."));
     if let Some(parent) = path.parent() {
@@ -272,8 +318,8 @@ pub(super) fn bind_if(path: &Path, permitted: impl FnOnce() -> bool) -> Result<B
         security,
         stop: Event::new().map_err(failed)?,
     };
-    // Only the handle we create can remove this file, including on a crash.
-    // A pre-existing file belongs to someone else and must be left intact.
+    clear_stale_discovery(path).map_err(failed)?;
+    // If anything else appeared in the meantime, leave it untouched.
     let mut discovery = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -522,12 +568,44 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_or_interrupted_discovery_file_does_not_block_restart() {
+        let path = short_socket_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for stale in [
+            b"0123456789abcdef0123456789abcdef".as_slice(),
+            &[],
+            &[0; 32],
+        ] {
+            fs::write(&path, stale).unwrap();
+            assert!(matches!(bind_if(&path, || false), Err(Declined::Withdrawn)));
+            assert_eq!(fs::read(&path).unwrap(), stale);
+            let Ok(bound) = bind_if(&path, || true) else {
+                panic!("the next window recovers the discovery file")
+            };
+            let id = fs::read(&path).unwrap();
+            assert!(valid_id(&id));
+            assert_ne!(id, stale);
+            drop(bound);
+            assert!(!path.exists());
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn an_unrelated_discovery_file_is_never_replaced() {
         let path = short_socket_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "keep this").unwrap();
-        assert!(matches!(bind_if(&path, || true), Err(Declined::Failed(_))));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "keep this");
+        for other in [
+            b"keep this".as_slice(),
+            &[0; 33],
+            &[b'a'; 31],
+            &[b'a'; 33],
+            &[b'x'; 32],
+        ] {
+            fs::write(&path, other).unwrap();
+            assert!(matches!(bind_if(&path, || true), Err(Declined::Failed(_))));
+            assert_eq!(fs::read(&path).unwrap(), other);
+        }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

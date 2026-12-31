@@ -522,7 +522,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   this: a socket with a full backlog refuses a connect as a stale one does. A
   Windows listener holds an exclusive file lock and publishes a fresh local
   pipe name beside it, so a stale name cannot route a call to another variant
-  or a previous session. Its DACL grants only the current user access, and
+  or a previous session. While holding the lock it can reclaim a leftover
+  32-digit hex ID or an empty or zero-filled discovery file up to 32 bytes.
+  It leaves the file alone if it is a reparse point or has unrecognized
+  content. The pipe DACL
+  grants only the current user access, and
   the shim checks the pipe owner before sending SQL. On every platform a
   connection's first frame must arrive whole within its time, not each read
   within it, so a peer sending a byte at a time is closed as a silent one is.
