@@ -103,13 +103,24 @@ impl PasswordPreset {
         if self != Self::RdsIam {
             return None;
         }
-        let endpoint = rds_region(host);
-        if endpoint.is_none() && !host.trim().is_empty() {
-            return Some(
-                "RDS accepts only a token signed for the database's own endpoint name, ending in \
-                 amazonaws.com. Enter that as Host, not another name or address for it."
-                    .into(),
-            );
+        // A variable's value is the shell's to know.
+        let known = |value: &&str| !value.contains(['$', '%', '`']);
+        // One the user wrote in is what gets signed, whatever Host says.
+        let signed_host = match flag_value(command, "--hostname") {
+            None | Some("%HOSTNAME%") => Some(host),
+            Some(written) => Some(written).filter(known),
+        }
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+        let region = signed_host.and_then(|host| {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            rds_region(&host).map(str::to_string)
+        });
+        if let (Some(host), None) = (signed_host, &region) {
+            return Some(format!(
+                "{host} does not look like an RDS endpoint. RDS accepts only a token signed for \
+                 the database's own endpoint name, not another name or address for it."
+            ));
         }
         let Some(signed) = flag_value(command, REGION_FLAG) else {
             return Some(
@@ -118,13 +129,12 @@ impl PasswordPreset {
                     .into(),
             );
         };
-        // A variable's value is the shell's to know.
-        endpoint
-            .filter(|region| *region != signed && !signed.contains(['$', '%', '`']))
+        region
+            .filter(|region| region != signed && known(&signed))
             .map(|region| {
                 format!(
-                    "The command signs for {signed}, but Host is in {region}: the login will be \
-                     refused until --region matches."
+                    "The command signs for {signed}, but the endpoint is in {region}: the login \
+                     will be refused until --region matches."
                 )
             })
     }
@@ -772,6 +782,13 @@ mod tests {
         assert_eq!(note(&format!("{bare} --region $AWS_REGION"), moved), None);
         let other_name = note(&command(&named), "db.example.test").unwrap();
         assert!(other_name.contains("own endpoint name"));
+        // What the command names is signed, not Host.
+        let signs = |name: &str| bare.replace("%HOSTNAME%", name) + " --region eu-west-1";
+        assert_eq!(note(&signs(&named.host), "127.0.0.1"), None);
+        assert_eq!(note(&signs("$DB_HOST"), "127.0.0.1"), None);
+        assert!(note(&signs("db.example.test"), &named.host).is_some());
+        let spelled = "DB.abc.eu-west-1.RDS.amazonaws.com.";
+        assert_eq!(note(&command(&named), spelled), None);
         // A service may hold the host.
         assert_eq!(note(&command(&named), ""), None);
     }

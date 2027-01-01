@@ -34344,7 +34344,7 @@ fn a_pasted_password_clears_a_preset_hidden_by_another_engine(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn undo_brings_back_the_command_a_preset_replaced(cx: &mut TestAppContext) {
+fn undo_brings_back_the_command_and_expiry_a_preset_replaced(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch(cx);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -34357,6 +34357,7 @@ fn undo_brings_back_the_command_a_preset_replaced(cx: &mut TestAppContext) {
             |form| &form.password_command,
             "my-token --team x",
         );
+        set_form_value(&workspace, cx, |form| &form.password_expires, "60");
         workspace.update_in(cx, |workspace, window, cx| {
             let form = workspace.form.as_mut().unwrap();
             form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
@@ -34368,6 +34369,10 @@ fn undo_brings_back_the_command_a_preset_replaced(cx: &mut TestAppContext) {
         assert_eq!(
             form_value(&workspace, cx, |form| &form.password_command),
             "my-token --team x"
+        );
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.password_expires),
+            "60"
         );
         quit(workspace, cx);
     });
