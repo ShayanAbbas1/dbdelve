@@ -1831,9 +1831,10 @@ impl Canvas {
         window: &Window,
         cx: &Context<Workspace>,
     ) -> AnyElement {
-        // Refresh preserves the bindings for Luau before the new projections
-        // are available. Old computed cards must not read the new rows.
-        if self.views.is_empty() || (self.program.running() && !self.program.controls.is_empty()) {
+        // Refresh creates a new canvas with no views. During a control change
+        // keep the last complete grid mounted, with chart input disabled by
+        // draw_card until the worker publishes its replacement.
+        if self.views.is_empty() {
             return div().into_any_element();
         }
         let frame = self.entrance.sample(window, cx);
@@ -2171,11 +2172,12 @@ impl Canvas {
                     .child(message),
             );
         }
-        // Luau can still be showing the previous projection while evaluating
-        // a new filter. Do not pair its marks with the new input count.
+        // Row indexes and marks now advance together, so a pending filter
+        // can keep its old coverage label without changing card height.
         let coverage = self
             .program
-            .ready()
+            .failure
+            .is_none()
             .then(|| self.shown_row_label(card, view))
             .flatten()
             .map(|label| {
@@ -2623,15 +2625,23 @@ impl Studio {
             Page::Save => "Save board",
             Page::View => current?.spec.title.as_str(),
         };
+        // A separate status item can push toolbar buttons onto another row,
+        // moving every card twice even when motion is disabled.
+        let calculating = self.page == Page::View
+            && current.is_some_and(|c| c.program.running() || self.edits.pending());
+        let heading = strip()
+            .flex_1()
+            .min_w(px(100.))
+            .child(title(name.to_owned()))
+            .when(calculating, |heading| {
+                heading.child(line("Calculating…").flex_none().text_color(t.text_muted))
+            });
         let mut header = strip()
             .flex_wrap()
             .child(icon(icon::CHART).size(px(20.)).text_color(t.accent))
-            .child(title(name.to_owned()).flex_1().min_w(px(100.)));
+            .child(heading);
         if self.page == Page::View {
             let canvas = current?;
-            if canvas.program.running() || self.edits.pending() {
-                header = header.child(line("Calculating…").text_color(t.text_muted));
-            }
             let linked = canvas.board.refresh.is_some();
             let busy = self.pending.is_some() || self.edits.pending();
             let filter_button = |id: &'static str, path, label: &'static str, available: bool| {

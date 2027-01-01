@@ -86,7 +86,8 @@ impl Frame {
         let (t, lift, fade) = match self {
             Self::Still => return card,
             Self::Open(ms) => ((ms - delay_ms(index)) / RISE_MS, 12., 0.75),
-            Self::Filter(ms) => (ms / FILTER_MS, 6., 0.48),
+            // Existing cards must stay under the pointer when a filter changes.
+            Self::Filter(ms) => (ms / FILTER_MS, 0., 0.16),
         };
         let rest = (1. - t.clamp(0., 1.)).powi(2);
         card.relative()
@@ -126,10 +127,16 @@ mod tests {
         assert!(tick(cx, 100) > 0);
         assert_eq!(tick(cx, 250), 1);
         assert_eq!(tick(cx, 16), 0);
-        for (animate, reduced) in [(false, false), (true, true)] {
+        for (animate, enabled, reduced) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
             window
                 .update(cx, |board, window, cx| {
                     cx.set_reduce_motion(reduced);
+                    cx.set_animations_enabled(enabled);
+                    assert_eq!(cx.reduce_motion(), reduced);
                     board.0 = Entrance::new(usize::from(animate), false);
                     window.refresh();
                 })

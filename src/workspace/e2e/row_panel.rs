@@ -20,6 +20,9 @@ fn the_row_panel_stays_where_it_was_scrolled_when_the_row_changes(cx: &mut TestA
         let grid = relation_grid(&workspace, cx, id);
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 0);
+        // Finish the reveal before aiming the wheel at the first field.
+        // settle() draws frames without advancing the test clock.
+        advance_motion(cx, 200);
         let top = |cx: &mut VisualTestContext| cx.debug_bounds("row-field-0").unwrap().top();
 
         let opened = top(cx);
@@ -94,6 +97,81 @@ fn the_row_panel_follows_a_field_the_filter_puts_elsewhere_in_the_next_row(
         );
         let field = cx.debug_bounds("row-field-59").unwrap();
         assert!(field.bottom() <= px(800.), "its field is followed");
+        quit(workspace, cx);
+    });
+}
+
+/// A result that just fits gains a scrollbar as the inspector opens. Its
+/// last cell must follow the moving edge on that frame, including handoff.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn query_row_panel_keeps_the_last_column_in_view_throughout_the_slide(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        cx.simulate_resize(size(px(1500.), px(900.)));
+        run_in_front(
+            &workspace,
+            cx,
+            "select 1 as a, 2 as b, 3 as c, 4 as d, 5 as e, 6 as f, 7 as g, 8 as h, 9 as i",
+        );
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        let track =
+            |cx: &mut VisualTestContext| cx.debug_bounds("table-scrollbar-horizontal").unwrap();
+        let last = |cx: &mut VisualTestContext| cx.debug_bounds("column-header-8").unwrap().right();
+        let cells = grid.read_with(cx, |table, _| {
+            (1..=9)
+                .map(|i| table.col_width(i).unwrap())
+                .sum::<gpui::Pixels>()
+        });
+        let inset = track(cx).left() + cells - last(cx);
+        let slack = track(cx).size.width - cells;
+        cx.simulate_resize(size(px(1500.) - slack + px(60.), px(900.)));
+        settle(cx);
+        let original = last(cx) + inset;
+        let bottom = track(cx).bottom();
+        let status = cx.debug_bounds("status-bar").unwrap();
+        let scroll = grid.read_with(cx, |table, _| table.horizontal_scroll_handle.clone());
+        assert_eq!(scroll.offset().x, px(0.));
+        ring_on(&grid, cx, 0, 8);
+        for ms in [40, 40, 40, 80, 250] {
+            advance_motion(cx, ms);
+            assert_eq!(cx.debug_bounds("row-panel-slide").is_some(), ms == 40);
+            assert!(
+                (last(cx) + inset - track(cx).right()).abs() <= px(1.),
+                "selected cell tracks the panel"
+            );
+            assert_eq!(track(cx).bottom(), bottom);
+            assert_eq!(cx.debug_bounds("status-bar"), Some(status));
+        }
+        assert!(scroll.offset().x < px(0.));
+        grid.update(cx, |table, cx| table.clear_selection(cx));
+        settle(cx);
+        for ms in [40, 40, 40, 80] {
+            advance_motion(cx, ms);
+            assert_eq!(cx.debug_bounds("row-panel-slide").is_some(), ms == 40);
+            let expected = original.min(track(cx).right());
+            if expected == original {
+                assert!(cx.debug_bounds("column-header-0").is_some());
+            }
+            assert!((last(cx) + inset - expected).abs() <= px(1.));
+            assert_eq!(track(cx).bottom(), bottom);
+            assert_eq!(cx.debug_bounds("status-bar"), Some(status));
+        }
+        assert_eq!(scroll.offset().x, px(0.));
+
+        // No animation frame or pointer movement to finish the scroll.
+        cx.update(|_, cx| cx.set_animations_enabled(false));
+        ring_on(&grid, cx, 0, 8);
+        assert!(cx.debug_bounds("row-panel-slide").is_none());
+        assert!((last(cx) + inset - track(cx).right()).abs() <= px(1.));
+        grid.update(cx, |table, cx| table.clear_selection(cx));
+        settle(cx);
+        assert!(cx.debug_bounds("row-panel-slide").is_none());
+        assert!(cx.debug_bounds("column-header-0").is_some());
+        assert_eq!(scroll.offset().x, px(0.));
         quit(workspace, cx);
     });
 }

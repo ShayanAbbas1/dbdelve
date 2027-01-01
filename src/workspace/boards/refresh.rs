@@ -65,6 +65,26 @@ impl Studio {
         editing: Option<&(LimitTarget, Entity<InputState>)>,
         t: Theme,
     ) -> Option<AnyElement> {
+        // Keep the toolbar the same width during a filter run. The disabled
+        // trigger has no menu and the action target stays unavailable.
+        if let Some(canvas) = &self.canvas
+            && canvas.program.running()
+            && canvas.board.refresh.is_some()
+            && self.page == Page::View
+        {
+            return Some(
+                div()
+                    .child(
+                        crate::views::row_limit_button(
+                            "board-limit-pending".into(),
+                            canvas.board.row_limit,
+                            t,
+                        )
+                        .disabled(true),
+                    )
+                    .into_any_element(),
+            );
+        }
         let (target, rows) = self.row_limit_target()?;
         let input = editing
             .filter(|(owner, _)| *owner == target)

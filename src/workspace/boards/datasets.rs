@@ -9,6 +9,7 @@ pub(super) struct Projection {
     // A map, an export and a Luau worker can all outlive this filter.
     // Give them the same immutable index instead of copying it per frame.
     pub(super) rows: Arc<[usize]>,
+    pub(super) pending_rows: Option<Arc<[usize]>>,
     pub(super) page: usize,
     pub(super) column_page: usize,
     // Unlinked datasets ignore the range. An unmatched row in a linked
@@ -26,6 +27,7 @@ impl Projection {
         Self {
             data: data.clone(),
             rows: Arc::default(),
+            pending_rows: None,
             page: 0,
             column_page: 0,
             range_rows: vec![],
@@ -328,8 +330,16 @@ impl Canvas {
     pub(super) fn recompute_rows(&mut self) {
         for i in 0..self.sets.len() {
             self.sets[i].checked = self.checked_filters(i);
-            self.sets[i].rows = self.filtered(i);
-            self.sets[i].page = 0;
+            let rows = self.filtered(i);
+            let set = &mut self.sets[i];
+            // Keep raw tables and maps on the same revision as computed cards
+            // until the worker accepts this selection.
+            if self.program.active && !self.views.is_empty() {
+                set.pending_rows = Some(rows);
+            } else {
+                set.rows = rows;
+                set.page = 0;
+            }
         }
     }
 

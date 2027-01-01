@@ -12,6 +12,7 @@ for i, order in orders do
 end
 local sales = series({"month", "region", "amount"}, monthly)
 return dashboard {
+    animate = true,
     title = "Monthly revenue",
     filter = "region",
     cards = {
