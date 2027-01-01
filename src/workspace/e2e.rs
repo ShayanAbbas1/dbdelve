@@ -34161,7 +34161,8 @@ fn a_direct_preset_says_the_server_is_not_checked(cx: &mut TestAppContext) {
                 (Transport::Proxy, SslMode::Require, "", true),
                 // Any publicly trusted server passes this one.
                 (Transport::Direct, SslMode::VerifyCa, "", true),
-                (Transport::Direct, SslMode::VerifyCa, "/ca.pem", false),
+                // Enough only where that CA is the instance's own.
+                (Transport::Direct, SslMode::VerifyCa, "/ca.pem", true),
                 (Transport::Direct, SslMode::VerifyFull, "", false),
                 (Transport::Ssh, SslMode::Prefer, "", true),
                 (Transport::Ssh, SslMode::VerifyFull, "", false),
@@ -34175,6 +34176,25 @@ fn a_direct_preset_says_the_server_is_not_checked(cx: &mut TestAppContext) {
                     form.password_preset_notes(cx).len(),
                     usize::from(warned),
                     "{sslmode:?} {root:?}"
+                );
+            }
+
+            // Which CA the file holds is the user's to know, and only some
+            // engines can check the name a shared one needs.
+            form.sslmode = SslMode::VerifyCa;
+            form.root_certificate
+                .update(cx, |input, cx| input.set_value("/ca.pem", window, cx));
+            for (engine, transport, said) in [
+                (Engine::Postgres, Transport::Ssh, "choose Verify Full"),
+                (Engine::MySql, Transport::Direct, "choose Verify Full"),
+                (Engine::MySql, Transport::Proxy, "cannot be checked"),
+            ] {
+                form.set_target(crate::db::Target::built_in(engine));
+                form.transport = transport;
+                let notes = form.password_preset_notes(cx);
+                assert!(
+                    notes.len() == 1 && notes[0].contains(said),
+                    "{said}: {notes:?}"
                 );
             }
 

@@ -2039,8 +2039,24 @@ impl ConnectionForm {
         // Verify CA reads no name, so a CA that signs everyone's servers
         // leaves the question open.
         let shared_ca = preset == PasswordPreset::RdsIam;
-        if self.sslmode == SslMode::VerifyFull || (pinned && !shared_ca) {
+        if self.sslmode == SslMode::VerifyFull {
             return None;
+        }
+        let checks_names =
+            transport == Transport::Direct || self.target().checks_names_through_a_tunnel();
+        // Cloud SQL has both kinds of CA, and the form cannot tell which the
+        // file holds, so this also shows where all is well.
+        if pinned && !shared_ca {
+            let otherwise = if checks_names {
+                "for it, choose Verify Full with the instance's DNS name as Host."
+            } else {
+                "the name that would tell them apart cannot be checked through a tunnel or proxy \
+                 on this engine."
+            };
+            return Some(format!(
+                "Verify CA is enough only with the instance's own CA. A shared CA signs every \
+                 instance in the region: {otherwise}"
+            ));
         }
         // The service may set either, which the form cannot see.
         if self.typed_service(cx).is_some() {
@@ -2061,8 +2077,6 @@ impl ConnectionForm {
             }
             _ => "The token goes to whatever server answers.",
         };
-        let checks_names =
-            transport == Transport::Direct || self.target().checks_names_through_a_tunnel();
         let advice = match (shared_ca, checks_names) {
             (false, true) => {
                 "To check it first, choose Verify CA under Encryption with the instance's own CA \
