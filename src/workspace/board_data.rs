@@ -37,7 +37,7 @@ const LARGE: &str = "Use up to 100,000 approved rows per dataset and 512 columns
 const CHANGED: &str =
     "The connection, database or schema changed. Reopen the original connection to refresh.";
 const NOT_SHARED: &str = "This board's files are no longer shared, or are missing. Share them again in AI Features to refresh.";
-const NO_OWNER: &str =
+pub(super) const NO_OWNER: &str =
     "The saved connection is missing, ambiguous or changed. Reopen it before saving or refreshing.";
 const REFUSED: &str =
     "Each result needs a single verified read to refresh. Run the query in the editor instead.";

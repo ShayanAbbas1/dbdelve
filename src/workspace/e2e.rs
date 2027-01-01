@@ -59,6 +59,14 @@ fn launch_with<'a>(
     cx: &'a mut TestAppContext,
     plugins: Vec<&'static crate::db::Plugin>,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    launch_opening(cx, plugins, Vec::new())
+}
+
+fn launch_opening<'a>(
+    cx: &'a mut TestAppContext,
+    plugins: Vec<&'static crate::db::Plugin>,
+    paths: Vec<std::path::PathBuf>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         cx.text_system()
             .add_fonts(
@@ -86,7 +94,7 @@ fn launch_with<'a>(
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, paths, window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -2718,9 +2726,21 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
 
 #[gpui::test]
 fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
+    check_blocked_file_switch(cx, &sqlite_profile("b", "Flocks", ""));
+}
+
+#[gpui::test]
+fn split_screen_refused_switch_names_files_on_an_existing_files_connection(
+    cx: &mut TestAppContext,
+) {
+    let memory = std::path::Path::new(crate::db::DUCKDB_IN_MEMORY);
+    check_blocked_file_switch(cx, &duckdb_profile("b", "Files", memory, ""));
+}
+
+fn check_blocked_file_switch(cx: &mut TestAppContext, other: &str) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
-        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let profiles = sqlite_profile("a", "Birds", "") + other;
         let (workspace, cx) = launch_connections(cx, THREE_BIRDS, "", &profiles);
         cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
         click_selector(cx, "split-menu");
@@ -2734,7 +2754,41 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
             w.open_data_files(vec!["birds.csv".into()], window, cx);
             assert_eq!(w.profiles.len(), count);
         });
-        settle(cx);
+        let home = store::home().unwrap();
+        let database = home.join("other.sqlite");
+        let csv = home.join("visits.csv");
+        let totals = home.join("totals.csv");
+        std::fs::write(&database, "").unwrap();
+        std::fs::write(&csv, "site,visits\nPark,42\n").unwrap();
+        std::fs::write(&totals, "total\n42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_sorted(
+                vec![csv.clone(), totals],
+                Vec::new(),
+                Vec::new(),
+                window,
+                cx,
+            );
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("totals.csv"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
+        workspace.update_in(cx, |w, window, cx| {
+            let paths = vec![database, csv, home.join("missing.csv")];
+            w.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("other.sqlite"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("missing.csv was not found."), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
+        assert_eq!(workspace.read_with(cx, |w, _| w.profiles.len()), 2);
+        assert_eq!(pending_of(&grid, cx), 1);
         assert_eq!(front_profile(&workspace, cx), "a");
         assert_eq!(strip_chips(&workspace, cx), before);
         assert!(refused_row(&grid, cx).is_some());
@@ -39465,7 +39519,7 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
                     .profile()
                     .and_then(|profile| profile.session.notice.clone())
             }),
-            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            Some("archive.db is not a regular file.".to_string()),
             "a database refused stays said after the SQL file dropped with it opens"
         );
         quit(workspace, cx);
@@ -39570,6 +39624,95 @@ fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAp
         // The app borrowed and no window updating, as in `run`'s closure.
         cx.cx.update(|cx| opener.ready(window, weak, cx));
         wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn desktop_data_files_run_in_the_same_duckdb_at_launch_and_while_running(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let home = store::home().unwrap();
+        let csv = home.join("Ada's [birds].CSV");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        let opener = super::Opener::default();
+        opener.open(super::paths_from_urls(vec![
+            url::Url::from_file_path(&csv).unwrap().to_string(),
+        ]));
+        let (workspace, cx) = launch_opening(cx, Vec::new(), opener.take_waiting());
+        cx.executor().allow_parking();
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("wren")
+        });
+        assert!(buffer(&workspace, cx).contains("read_csv("));
+        let files = front_profile(&workspace, cx);
+        let parked = workspace.update(cx, |w, _| {
+            let profile = w.profile_mut().unwrap();
+            let parked = (profile.session.active, profile.generation);
+            profile.session.parked.push(parked);
+            parked
+        });
+        let window = cx.update(|window, _| window.window_handle());
+        cx.cx
+            .update(|cx| opener.ready(window, workspace.downgrade(), cx));
+
+        let sqlite = home.join("shop.sqlite");
+        std::fs::write(&sqlite, "").unwrap();
+        let json = home.join("more birds.jsonl");
+        std::fs::write(&json, "{\"name\":\"robin\"}\n").unwrap();
+        let parquet = home.join("birds.parquet");
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY (SELECT 'finch' AS name) TO {} (FORMAT PARQUET)",
+                Engine::DuckDb.quote_literal(parquet.to_str().unwrap())
+            ))
+            .unwrap();
+        opener.open(vec![
+            sqlite.clone(),
+            json,
+            parquet,
+            home.join("missing.csv"),
+        ]);
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, cx| {
+                let Some(profile) = w.profile() else {
+                    return false;
+                };
+                let rows = profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(|tab| {
+                        tab.results
+                            .read(cx)
+                            .delegate()
+                            .cell(0, 0)
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                rows == ["wren", "robin", "finch"]
+                    && profile
+                        .session
+                        .queries
+                        .iter()
+                        .filter_map(QueryTab::data_file)
+                        .count()
+                        == 3
+            })
+        });
+        assert_eq!(front_profile(&workspace, cx), files);
+        assert!(buffer(&workspace, cx).contains("read_parquet("));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("missing.csv was not found.")
+        );
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 2);
+            assert_eq!(w.profiles[1].config.file(), sqlite.to_str());
+            assert_eq!(w.profiles[0].session.parked, [parked]);
+            assert!(w.profiles[0].agent_files().next().is_none());
+        });
         quit(workspace, cx);
     });
 }
@@ -61445,6 +61588,12 @@ fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
         settle(cx);
         click_selector(cx, "board-leave-discard");
         assert!(workspace.read_with(cx, |w, _| w.form.is_none() && w.board().is_none()));
+        assert_eq!(
+            store::peek_profiles(&[]).unwrap().profiles[0]
+                .path
+                .as_deref(),
+            path.to_str()
+        );
         quit(workspace, cx);
     });
 }
@@ -61849,6 +61998,122 @@ pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
     let list = store::decode_profiles(&text, &[]).unwrap();
     store::save_profiles(&list).unwrap();
     super::profiles::stored_target(&list.profiles[0], &[]).unwrap()
+}
+
+#[gpui::test]
+fn a_desktop_file_cannot_restore_a_removed_dashboard_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles.retain(|p| p.id != "a");
+        saved.active = Some("b".into());
+        store::save_profiles(&saved).unwrap();
+        store::delete_queries("a").unwrap();
+
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        let database = file.with_extension("sqlite");
+        std::fs::write(&database, "").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            let refused = w.open_data_tabs(vec![file.clone()], window, cx);
+            assert!(refused[0].contains("saved connection is missing"));
+            w.open_sorted(vec![file, database], Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("saved connection is missing"))
+        });
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.profiles.len() == 2));
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn a_failed_file_switch_reports_the_save_error_and_unsupported_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = store::home().unwrap();
+        let csv = home.join("good.csv");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        // The file becomes unreadable between launch and the switch.
+        let settings = store::dbdelve_directory().unwrap().join("profiles.toml");
+        std::fs::write(&settings, "[broken").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![csv, home.join("notes.md")], window, cx);
+            assert!(w.runs_on_connect.is_empty());
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("notes.md"), "{notice}");
+        assert!(
+            notice.contains("Could not read profiles.toml before saving"),
+            "{notice}"
+        );
+        quit(workspace, cx);
+        assert_eq!(std::fs::read_to_string(settings).unwrap(), "[broken");
+    });
+}
+
+#[gpui::test]
+fn a_file_switch_rechecks_the_dashboard_owner_before_saving_tabs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b_with(cx, "", "agent_visible = true");
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![file.clone()], window, cx);
+        });
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("Park")
+        });
+        let files = workspace.read_with(cx, |w, _| w.active.unwrap());
+        activate_by_id(&workspace, cx, "a");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.board().is_some());
+            w.check_file_board_owner().unwrap();
+            // The other window removes the connection after preflight.
+            let mut saved = store::peek_profiles(&[]).unwrap();
+            saved.profiles.retain(|p| p.id != "a");
+            saved.active = Some(w.profiles[files].id.clone());
+            store::save_profiles(&saved).unwrap();
+            assert!(!w.activate_connection(files, false, cx));
+            assert_eq!(w.active, Some(files));
+            assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+            // Files is now in front. Even a retry or a deferred save can
+            // no longer see the outgoing dashboard through w.board().
+            w.projects.push(store::StoredProject {
+                name: "Birds".into(),
+                connections: vec!["a".into(), "b".into()],
+                ..Default::default()
+            });
+            assert!(saved_visible("b"));
+            w.set_agent_visible("b", false, cx);
+            assert!(!saved_visible("b"));
+            let before = w.profiles[files].session.queries.len();
+            w.open_data_files(vec![file], window, cx);
+            assert_eq!(w.profiles[files].session.queries.len(), before + 1);
+            // The removed profile can still be selected locally. Closing
+            // its board before the deferred save must not revive its ID.
+            let old = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            w.activate(old, cx);
+            assert!(w.board().is_some());
+            w.drop_board_tabs(old, cx);
+            assert!(w.board().is_none());
+            w.remember_profiles_soon(cx);
+        });
+        quit(workspace, cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.iter().all(|p| p.id != "a"));
+        assert!(saved.active.is_none());
+        assert_eq!(saved.projects.last().unwrap().connections, ["b"]);
+        assert!(!saved_visible("b"));
+    });
 }
 
 #[gpui::test]

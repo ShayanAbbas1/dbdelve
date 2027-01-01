@@ -60,8 +60,8 @@ pub(crate) fn reader(path: &Path) -> Option<&'static str> {
     match name.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "csv" | "tsv" | "tab" | "txt" => Some("read_csv"),
         "parquet" | "pq" | "parq" if !compressed => Some("read_parquet"),
-        "json" | "jsonl" | "ndjson" => Some("read_json"),
-        "xlsx" | "xlsm" | "xls" | "ods" if !compressed => Some("read_xlsx"),
+        "json" | "jsonl" | "ndjson" | "geojson" | "geojsonl" => Some("read_json"),
+        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" if !compressed => Some("read_xlsx"),
         _ => None,
     }
 }

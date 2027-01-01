@@ -948,10 +948,12 @@ mod tests {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/linux");
         let installer = fs::read(assets.join("install.sh")).unwrap();
         let desktop = fs::read(assets.join("dbdelve.desktop")).unwrap();
+        let mime = fs::read(assets.join("dbdelve.xml")).unwrap();
         let mut entries = vec![
             (format!("{top}/dbdelve"), b"new binary".to_vec(), 0o755),
             (format!("{top}/install.sh"), installer, 0o755),
             (format!("{top}/dbdelve.desktop"), desktop, 0o644),
+            (format!("{top}/dbdelve.xml"), mime.clone(), 0o644),
             (
                 format!("{top}/plugins/odbc/manifest.toml"),
                 b"odbc".to_vec(),
@@ -980,7 +982,7 @@ mod tests {
         );
         let release = unpack(&at, &directory.join("unpacked"), &top).unwrap();
 
-        let home = directory.join("home");
+        let home = directory.join("home with spaces");
         let bin = home.join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
         let installed = bin.join("dbdelve");
@@ -1001,10 +1003,14 @@ mod tests {
         let bridge = home.join(".local/share/dbdelve/plugins/odbc/bin/dbdelve-odbc");
         assert_eq!(fs::read_to_string(&bridge).unwrap(), "bridge");
         assert_eq!(mode(&bridge), 0o755);
+        assert_eq!(
+            fs::read(home.join(".local/share/mime/packages/dbdelve.xml")).unwrap(),
+            mime
+        );
         let entry =
             fs::read_to_string(home.join(".local/share/applications/dbdelve.desktop")).unwrap();
         assert!(
-            entry.contains(&format!("Exec={} ", installed.display())),
+            entry.contains(&format!("Exec=env \"{}\" %F", installed.display())),
             "{entry}"
         );
         assert!(

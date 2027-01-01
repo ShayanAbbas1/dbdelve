@@ -133,6 +133,8 @@ rustPlatform.buildRustPackage {
 
         install -Dm644 assets/linux/dbdelve.desktop \
           "$out/share/applications/dbdelve.desktop"
+        install -Dm644 assets/linux/dbdelve.xml \
+          "$out/share/mime/packages/dbdelve.xml"
         for size in 16 32 64 128 256 512; do
           install -Dm644 "assets/linux/icons/dbdelve-$size.png" \
             "$out/share/icons/hicolor/''${size}x''${size}/apps/dbdelve.png"
