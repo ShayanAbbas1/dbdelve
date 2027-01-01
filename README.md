@@ -116,7 +116,9 @@ SQL Server, Oracle, MongoDB, [Redis](docs/redis.md), ClickHouse, Snowflake
 and Databricks SQL. The [ODBC bridge](docs/odbc.md) adds BigQuery, Amazon
 Redshift, IBM Db2, SAP HANA, Microsoft Access and more.
 
-Query CSV, Excel, JSON and Parquet files in DuckDB, or work with
+[Open data files](docs/install.md#opening-data-files) such as CSV, Excel,
+JSON and Parquet directly from your file manager to query them in DuckDB.
+You can also work with
 [remote SQLite and Turso files](docs/remote-sqlite.md) over SSH.
 [Connection options](docs/connections.md) include SSH tunnels, AWS Session
 Manager, Kubernetes, Google Cloud SQL and proxies.

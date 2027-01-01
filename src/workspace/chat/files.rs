@@ -682,6 +682,11 @@ impl Workspace {
         }
     }
 
+    pub(in crate::workspace) fn check_file_board_owner(&self) -> Result<(), String> {
+        self.active_file_board_owner()
+            .map_or(Ok(()), |owner| owner.check_saved())
+    }
+
     fn active_file_board_owner(&self) -> Option<board_data::Owner> {
         let p = self.profile()?;
         self.board()?;

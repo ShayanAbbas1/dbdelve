@@ -50,7 +50,7 @@ fn changed_message() -> &'static str {
 fn not_shared_message() -> &'static str {
     crate::i18n::t("board_data.this_board_s_files_are_no_longer")
 }
-fn no_owner_message() -> &'static str {
+pub(super) fn no_owner_message() -> &'static str {
     crate::i18n::t("board_data.the_saved_connection_is_missing_ambiguous_or")
 }
 fn refused_message() -> &'static str {

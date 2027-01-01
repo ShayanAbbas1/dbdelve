@@ -2,7 +2,8 @@
 
 [macOS](#macos) · [Linux](#linux) · [Windows](#windows) · [Nix](#nix) · [Nightly](#nightly) · [Updating](#updating)
 
-After installation, [add a connection](connections.md) or [open a local file](connections.md#local-files).
+After installation, [add a connection](connections.md), [open a local file](connections.md#local-files)
+or [set DBDelve as the default for data files](#opening-data-files).
 
 ## macOS
 
@@ -221,6 +222,36 @@ A Nix install doesn't update itself. Update it with Nix:
 
 `nix develop` opens a shell with the pinned Rust toolchain and the libraries
 the build needs.
+
+## Opening data files
+
+Right-click a file and choose **Open With → DBDelve**. To open that file
+type in DBDelve on every double-click, choose it as the default once per type.
+
+- **macOS** — Install the updated app in Applications. In Finder select a
+  file, press **⌘I**, choose **DBDelve** under **Open with**, then click
+  **Change All…**.
+- **Windows** — After running Setup, right-click the file, select **Open
+  with → Choose another app**, pick **DBDelve**, then **Always**. For a
+  portable copy, browse to `dbdelve.exe`.
+- **Linux** — Run the tarball's `install.sh` or install the desktop package.
+  Pick DBDelve under the file's **Properties → Open With** and set it as
+  default. The exact menu depends on the desktop. A standalone AppImage
+  needs desktop integration to appear in the menu.
+
+DBDelve opens delimited text (`.csv`, `.tsv`, `.tab`, `.txt`), Parquet (`.parquet`,
+`.parq`, `.pq`), JSON (`.json`, `.jsonl`, `.ndjson`, `.geojson`, `.geojsonl`)
+and spreadsheets (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) in DuckDB.
+Each file opens in its own query tab. Only Windows registers `.txt`
+specifically. On macOS and Linux, drop delimited `.txt` files on the window
+to avoid assigning all plain text to DBDelve. You can also drop gzip or
+Zstandard compressed text and JSON files such as `events.csv.gz`.
+
+When you open a [CSV file](../assets/screenshots/open-csv.png) and then
+open another file from the desktop, the first tab stays open. Here the
+active tab shows a Parquet file in the same read-only DuckDB connection.
+
+![DBDelve showing four rows from a Parquet file opened from the desktop](../assets/screenshots/open-parquet.png)
 
 ## Database drivers
 

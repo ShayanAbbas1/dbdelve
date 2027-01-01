@@ -68,6 +68,9 @@ pub(crate) type IdleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// retargeted at another — it does not exist outside its profile.
 pub(crate) struct Profile {
     pub(crate) id: String,
+    /// This window saw the dashboard's connection removed elsewhere.
+    /// Closing its last board must not let a deferred save recreate it.
+    pub(crate) board_owner_removed: bool,
     pub(crate) name: String,
     pub(crate) config: ConnectionConfig,
     pub(crate) color: Option<ConnectionColor>,
