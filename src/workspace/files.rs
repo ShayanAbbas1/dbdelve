@@ -142,7 +142,7 @@ impl Workspace {
                     && workspace.would_switch_database_file(&resolved)
                     && workspace.pane_switch_blocked(cx)
                 {
-                    return None;
+                    return Err(workspace.blocked_file_refusals(&resolved));
                 }
                 let (database, files, refused) = workspace.take_files(resolved, window, cx);
                 data.extend(files);
@@ -162,25 +162,18 @@ impl Workspace {
                     }
                     None => front,
                 };
-                Some((front, refused))
+                Ok((front, refused))
             }) else {
                 return;
             };
-            let scripts = match target {
-                Some((front, refused)) => Some((front, refused, read.await)),
-                None => None,
+            let (scripts, mut refused) = match target {
+                Ok((front, refused)) => (Some((front, read.await)), refused),
+                Err(refused) => (None, refused),
             };
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                let mut refused = match scripts {
-                    Some((front, mut refused, read)) => {
-                        refused.extend(workspace.open_sql_tabs(front, read, window, cx));
-                        refused
-                    }
-                    None => vec![
-                        "Finish editing the row, then reopen the database and its scripts."
-                            .to_string(),
-                    ],
-                };
+                if let Some((front, read)) = scripts {
+                    refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                }
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
                 }

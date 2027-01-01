@@ -320,6 +320,25 @@ impl Workspace {
             .unwrap_or(false)
     }
 
+    /// A blocked switch leaves the whole desktop request unopened. Use the
+    /// resolved paths to distinguish files to retry from outright refusals.
+    pub(super) fn blocked_file_refusals(&self, resolved: &Resolved) -> Vec<String> {
+        let mut retry = Vec::new();
+        let mut refused = Vec::new();
+        for handed in &resolved.handed {
+            let configs = self.profiles.iter().map(|profile| &profile.config);
+            match opening(handed, configs, &resolved.saved) {
+                Opening::Refuse(message) => refused.push(message),
+                _ => retry.push(file_name(&handed.path)),
+            }
+        }
+        refused.push(format!(
+            "Finish editing the row, then reopen {} and any accompanying scripts or data files.",
+            retry.join(", ")
+        ));
+        refused
+    }
+
     /// Register databases first so opening the data tabs can bring their
     /// shared profile to the front without losing any refusals.
     pub(super) fn take_files(

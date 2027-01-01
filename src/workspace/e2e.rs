@@ -2742,7 +2742,24 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
             w.open_data_files(vec!["birds.csv".into()], window, cx);
             assert_eq!(w.profiles.len(), count);
         });
-        settle(cx);
+        let home = store::home().unwrap();
+        let database = home.join("other.sqlite");
+        let csv = home.join("visits.csv");
+        std::fs::write(&database, "").unwrap();
+        std::fs::write(&csv, "site,visits\nPark,42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            let paths = vec![database, csv, home.join("missing.csv")];
+            w.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("other.sqlite"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("missing.csv was not found."), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
+        assert_eq!(workspace.read_with(cx, |w, _| w.profiles.len()), 2);
+        assert_eq!(pending_of(&grid, cx), 1);
         assert_eq!(front_profile(&workspace, cx), "a");
         assert_eq!(strip_chips(&workspace, cx), before);
         assert!(refused_row(&grid, cx).is_some());
