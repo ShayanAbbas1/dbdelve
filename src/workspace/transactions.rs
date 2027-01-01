@@ -312,7 +312,8 @@ impl Workspace {
     }
 
     /// Quit, unless a transaction is open that quitting would roll back or a
-    /// text editor holds unsaved text: then ask first. Quit again, or its button, quits whatever is open.
+    /// text editor holds unsaved text: then ask first. Quit again, or its
+    /// button, quits whatever is open.
     pub(crate) fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         self.leave(Leaving::Quit, cx);
     }
@@ -327,8 +328,19 @@ impl Workspace {
         }
     }
 
-    /// Whether the app may go now: nothing a quit would roll back or lose is open, or
-    /// the user was asked and asked again. Otherwise the question goes up.
+    /// [`Self::leave`] for work that ended in the background. Landing under the
+    /// question it is not the user asking again: the answer then carries it out.
+    pub(crate) fn leave_when_done(&mut self, leaving: Leaving, cx: &mut Context<Self>) {
+        if self.quit_prompt {
+            self.leaving = leaving;
+        } else {
+            self.leave(leaving, cx);
+        }
+    }
+
+    /// Whether the app may go now: nothing a quit would roll back or lose is
+    /// open, or the user was asked and asked again. Otherwise the question goes
+    /// up.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(profile) = self
             .profiles

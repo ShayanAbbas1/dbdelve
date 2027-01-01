@@ -1066,3 +1066,41 @@ fn leaving_the_app_asks_about_unsaved_text(cx: &mut TestAppContext) {
         quit(workspace, cx);
     });
 }
+
+/// An update done installing is not the user asking a second time, and a
+/// question whose cause is gone does not wait for the next one.
+#[gpui::test]
+fn the_quit_question_is_answered_only_by_the_user(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_notes(cx);
+        let grid = open_notes(&workspace, cx);
+        on_cell(&grid, cx, (1, 1), EditText);
+        retype(cx, "draft");
+        press(cx, "secondary-q");
+        workspace.update(cx, |workspace, cx| {
+            workspace.leave_when_done(crate::workspace::Leaving::Restart(None), cx)
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("quit"), "still asked");
+        workspace.read_with(cx, |workspace, _| {
+            assert!(
+                matches!(workspace.leaving, crate::workspace::Leaving::Restart(None)),
+                "its Quit restarts"
+            );
+        });
+
+        // As a Commit landing under it ends the transaction it was over.
+        workspace.update(cx, |workspace, cx| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.text_editors.clear();
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        on_cell(&grid, cx, (1, 1), EditText);
+        retype(cx, "another");
+        assert_eq!(front_dialog(&workspace, cx), EDITOR);
+        assert_eq!(text(&workspace, cx), "another");
+        quit(workspace, cx);
+    });
+}

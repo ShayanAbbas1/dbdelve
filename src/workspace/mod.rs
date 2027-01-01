@@ -1796,7 +1796,7 @@ impl Workspace {
             _ = workspace.update(cx, |workspace, cx| match installed {
                 Ok(installed) => {
                     tracing::info!("restarting into the update");
-                    workspace.leave(Leaving::Restart(Some(installed)), cx);
+                    workspace.leave_when_done(Leaving::Restart(Some(installed)), cx);
                 }
                 Err(reason) => {
                     if let Some(update) = workspace.update.as_mut() {
@@ -2413,6 +2413,13 @@ impl Render for Workspace {
                 .is_some_and(|palette| palette.read(cx).mode() != PaletteMode::ImportProject)
         {
             self.close_palette(window, cx);
+        }
+        // What the quit question was over can end without an answer, a Commit
+        // landing under it. Left set, the question would come up unasked over
+        // the next thing it is about. A dashboard's own question still needs it.
+        if self.quit_prompt && self.board_leave.is_none() && self.render_quit(cx).is_none() {
+            self.quit_prompt = false;
+            self.leaving = Leaving::Quit;
         }
         // All four deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
