@@ -1475,7 +1475,7 @@ impl ResultGrid {
     }
 
     /// How wide a row's cells run: the gutter and the columns drawn.
-    fn content_width(&self) -> f32 {
+    pub(crate) fn content_width(&self) -> f32 {
         self.gutter_width()
             + self
                 .view
@@ -3092,6 +3092,11 @@ impl ResultGrid {
         if was == width {
             return None;
         }
+        let (col, left, right) = self.active_span()?;
+        (right + offset_x > Pixels::ZERO && left + offset_x < was).then_some(col)
+    }
+
+    fn active_span(&self) -> Option<(usize, Pixels, Pixels)> {
         let (_, col) = self.active?;
         // A pinned column never scrolls out of view, and the ones pinned
         // before a column take no room from the viewport it scrolls in.
@@ -3100,8 +3105,36 @@ impl ResultGrid {
             .iter()
             .map(|&shown| self.columns[shown].width)
             .sum();
-        let right = left + self.columns[col].width;
-        (right + offset_x > Pixels::ZERO && left + offset_x < was).then_some(col)
+        Some((col, left, left + self.columns[col].width))
+    }
+
+    /// The panel already supplies the easing. Move the header, cells and thumb
+    /// together before layout instead of chasing each new edge with a glide.
+    pub(crate) fn follow_panel(&self, table: &TableState<Self>, width: Pixels, overflow: Pixels) {
+        let handle = &table.horizontal_scroll_handle;
+        let mut offset = handle.offset();
+        // On close the header chooses its visible columns before the list
+        // clamps the offset. Do that here so they agree on the first column.
+        if offset.x < -overflow {
+            offset.x = -overflow;
+            handle.set_offset(offset);
+        }
+        let Some((_, left, right)) = self.active_span() else {
+            return;
+        };
+        let old = handle.bounds().size.width;
+        if left + offset.x >= old || right + offset.x <= Pixels::ZERO {
+            return; // The user scrolled the active column away.
+        }
+        let pinned: Pixels = self.view[..self.pinned]
+            .iter()
+            .map(|&col| self.columns[col].width)
+            .sum();
+        let viewport = width - px(self.gutter_width()) - pinned;
+        if viewport > Pixels::ZERO && viewport < old && right + offset.x > viewport {
+            offset.x = (viewport - right).max(-left);
+            handle.set_offset(offset);
+        }
     }
 
     /// The row the row panel shows.

@@ -163,14 +163,15 @@ impl RowReveal {
 
     fn sample(
         &self,
-        grid: &ResultGrid,
+        table: &TableState<ResultGrid>,
         folded: bool,
         width: gpui::Pixels,
         editing: bool,
         window: &Window,
         cx: &App,
-    ) -> (Option<usize>, Option<f32>) {
+    ) -> (Option<usize>, Option<f32>, f32) {
         use crate::workspace::panel_slide::PanelSlide;
+        let grid = table.delegate();
         let rows = grid.rows_id();
         let selected = grid.selected_row();
         let target = match selected {
@@ -207,7 +208,29 @@ impl RowReveal {
             target,
             slide: fraction.and(slide),
         }));
-        (row, fraction)
+        // Include the handoff frame and instant changes. With motion off
+        // there may be no subsequent redraw to correct a hidden cell.
+        let mut opacity = 1.;
+        if fraction.is_some()
+            || prior.is_some_and(|frame| frame.slide.is_some() || frame.target != target)
+        {
+            let shown = width * fraction.unwrap_or(target);
+            let full = self.available.get() - Scrollbar::width();
+            let slack = full - px(grid.content_width());
+            grid.follow_panel(table, full - shown, (shown - slack).max(px(0.)));
+            // Fade only a bar that appears because of this reveal. An
+            // already scrollable result keeps its thumb throughout.
+            // If even the folded strip needs it, finish fading by that stop.
+            let end = if slack < folded_width() {
+                folded_width()
+            } else {
+                width
+            };
+            if slack >= px(0.) && slack < end {
+                opacity = ((shown - slack) / (end - slack)).clamp(0., 1.);
+            }
+        }
+        (row, fraction, opacity)
     }
 }
 
@@ -3292,6 +3315,42 @@ fn render_result_body(
         _ => None,
     };
 
+    let mut max_width = px(layout::INSPECTOR_MAX_WIDTH);
+    let mut body = div().size_full().flex().min_h_0();
+    if let Some(panel) = row_panel {
+        let available = panel.reveal.available.clone();
+        if available.get() > px(0.) {
+            max_width = (available.get() - gpui_base::PANEL_MIN_SIZE)
+                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
+        }
+        body = body.on_prepaint(move |bounds, _, _| available.set(bounds.size.width));
+    }
+    let mut bar_opacity = 1.;
+    let reveal = row_panel
+        .filter(|_| form.is_none() && !query_tab.is_some_and(QueryTab::messages_shown))
+        .map(|panel| {
+            let width = split
+                .read(cx)
+                .sizes()
+                .get(1)
+                .copied()
+                .filter(|width| *width > px(0.))
+                .unwrap_or(px(layout::INSPECTOR_WIDTH))
+                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
+            let grid = results.read(cx).delegate();
+            let closing = folded || grid.selected_row().is_none();
+            let (row, fraction, opacity) = panel.reveal.sample(
+                results.read(cx),
+                folded,
+                width,
+                edit == Some(true),
+                window,
+                cx,
+            );
+            bar_opacity = opacity;
+            (panel, width, row, fraction, closing)
+        });
+
     // Values are read by comparing them down a column, which only lines up in
     // a monospaced face -- and the header inherits it, so the heading of a
     // column sits in the same rhythm as its values. The library's table sets
@@ -3365,6 +3424,7 @@ fn render_result_body(
                 // The library's medium row, held in proportion to the grid's text.
                 .child(
                     DataTable::new(results)
+                        .horizontal_scrollbar_opacity(bar_opacity)
                         // The active cell's ring is where the keyboard is; a
                         // second ring around the whole grid says nothing more.
                         .focus_ring(false)
@@ -3446,37 +3506,13 @@ fn render_result_body(
     // empty table and Delete's refusal is visible after a failed preview.
     // The split is absent while folded. Track available space even then,
     // so a remount after a window resize uses the same width as the reveal.
-    let mut max_width = px(layout::INSPECTOR_MAX_WIDTH);
-    let mut body = div().size_full().flex().min_h_0();
-    if let Some(panel) = row_panel {
-        let available = panel.reveal.available.clone();
-        if available.get() > px(0.) {
-            max_width = (available.get() - gpui_base::PANEL_MIN_SIZE)
-                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
-        }
-        body = body.on_prepaint(move |bounds, _, _| available.set(bounds.size.width));
-    }
     let panel = match form {
         _ if query_tab.is_some_and(QueryTab::messages_shown) => None,
         Some(form) => Some((render_new_row_panel(engine, form, scope, cx), false)),
         None => {
-            let Some(panel) = row_panel else {
+            let Some((panel, width, row, fraction, closing)) = reveal else {
                 return body.child(content).into_any_element();
             };
-            let width = split
-                .read(cx)
-                .sizes()
-                .get(1)
-                .copied()
-                .filter(|width| *width > px(0.))
-                .unwrap_or(px(layout::INSPECTOR_WIDTH))
-                .clamp(px(layout::INSPECTOR_MIN_WIDTH), max_width);
-            let grid = results.read(cx).delegate();
-            let closing = folded || grid.selected_row().is_none();
-            let (row, fraction) =
-                panel
-                    .reveal
-                    .sample(grid, folded, width, edit == Some(true), window, cx);
             let strip = folded && fraction.is_none();
             let Some(inspector) = row
                 .and_then(|row| render_row_inspector(results, row, strip, edit, panel, scope, cx))
