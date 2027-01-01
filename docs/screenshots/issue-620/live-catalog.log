@@ -1,0 +1,10 @@
+
+running 5 tests
+test db::mysql::tests::on_mariadb::live_catalog_round_trip ... ok
+test db::mysql::tests::on_mysql::live_catalog_round_trip ... ok
+test db::postgres::tests::live_catalog_round_trip ... ok
+test db::postgres::tests::live_the_side_session_sizes_opens_is_read_only ... ok
+test db::postgres::tests::live_the_startup_script_holds_on_every_user_session ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 6129 filtered out; finished in 3.27s
+

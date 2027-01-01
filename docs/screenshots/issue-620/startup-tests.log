@@ -1,0 +1,8 @@
+
+running 3 tests
+test store::catalog::tests::only_the_same_login_database_script_and_filter_reuse_names ... ok
+test workspace::board_data::tests::snapshot_ownership_requires_one_saved_profile_on_the_same_target ... ok
+test workspace::e2e::cached_names_yield_to_live_objects_without_interrupting_the_editor ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6131 filtered out; finished in 0.92s
+

@@ -6756,6 +6756,9 @@ impl Workspace {
         let shared_files = profile.agent_files().count() + profile.absent_files().count();
         let message = match &profile.catalog {
             CatalogState::Loading => Some(("Loading database objects…".to_string(), t.text_muted)),
+            _ if profile.showing_cached_catalog() => {
+                Some(("Refreshing cached schema…".to_string(), t.text_muted))
+            }
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
             // Their tables are on the agents' own connection, so without this
             // a connection made to share files looks like it holds nothing.

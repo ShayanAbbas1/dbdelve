@@ -1,0 +1,8 @@
+
+running 3 tests
+test db::mysql::tests::on_mariadb::live_the_editor_runs_while_the_initial_catalog_holds_its_session ... ok
+test db::mysql::tests::on_mysql::live_the_editor_runs_while_the_initial_catalog_holds_its_session ... ok
+test db::postgres::tests::live_the_editor_runs_while_the_initial_catalog_holds_its_session ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6131 filtered out; finished in 0.72s
+

@@ -1,0 +1,14 @@
+
+running 9 tests
+test store::catalog::tests::only_the_same_login_database_script_and_filter_reuse_names ... ok
+test workspace::e2e::a_depth_saved_during_a_failed_initial_catalog_read_is_applied_once ... ok
+test workspace::e2e::a_depth_saved_while_the_catalog_loads_is_read_once_it_lands ... ok
+test workspace::e2e::a_filter_saved_while_the_first_catalog_read_runs_is_not_left_waiting_when_that_read_fails ... ok
+test workspace::e2e::a_stored_routine_waits_for_the_catalog_read_under_the_saved_filter ... ok
+test workspace::e2e::cached_names_yield_to_live_objects_without_interrupting_the_editor ... ok
+test workspace::e2e::failed_profile_removal_preserves_the_connection_and_its_snapshots ... ok
+test workspace::e2e::removing_a_connection_takes_its_stored_rows_and_leaves_the_others ... ok
+test workspace::e2e::saving_the_filter_while_the_catalog_loads_is_not_lost ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 6125 filtered out; finished in 7.62s
+

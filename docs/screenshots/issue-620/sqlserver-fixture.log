@@ -1,0 +1,16 @@
+Synthetic TDS fixture listening on 127.0.0.1:51433
+10:51:05 UTC session 1 test session open
+10:51:06 UTC session 2 test session open
+10:51:06 UTC session 2 RELATIONS_SQL received, waiting for release
+10:51:26 UTC session 1 SELECT 620 returned 620
+10:51:35 UTC session 2 RELATIONS_SQL returned accounts and orders
+10:51:49 UTC session 3 test session open
+10:51:50 UTC session 4 test session open
+10:51:50 UTC session 4 RELATIONS_SQL received, waiting for release
+10:52:05 UTC session 3 SELECT 620 returned 620
+10:52:18 UTC session 4 RELATIONS_SQL returned accounts and orders
+11:04:02 UTC session 5 test session open
+11:04:02 UTC session 6 test session open
+11:04:02 UTC session 6 RELATIONS_SQL received, waiting for release
+11:04:02 UTC session 6 RELATIONS_SQL returned accounts and orders
+11:04:02 UTC session 5 SELECT 620 returned 620

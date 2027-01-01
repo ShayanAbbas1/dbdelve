@@ -1,0 +1,8 @@
+ pid |        state        | wait_event | blocked_by |                                                   request                                                    
+-----+---------------------+------------+------------+--------------------------------------------------------------------------------------------------------------
+ 293 | idle in transaction | ClientRead | {}         | LOCK TABLE pg_catalog.pg_inherits IN ACCESS EXCLUSIVE MODE;
+ 303 | idle                | ClientRead | {}         | select 620 as ready, count(*) as customers from public.accounts
+ 304 | idle                | ClientRead | {}         | select 620 as ready, count(*) as customers from public.accounts
+ 305 | active              | relation   | {293}      |  SELECT namespace.nspname AS schema_name, class.relname AS relation_name, CASE class.relkind WHEN 'r' THEN '
+(4 rows)
+

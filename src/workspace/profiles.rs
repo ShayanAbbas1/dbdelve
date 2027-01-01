@@ -24,6 +24,7 @@ use crate::session::{
 };
 use crate::sidebar::OPEN_ROWS_CAP;
 use crate::sql::{Destructive, Mode};
+use crate::store::catalog::Cache as CatalogCache;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -653,6 +654,7 @@ impl Workspace {
             unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
+            catalog_write: Arc::default(),
             schema_refresh: None,
             reread_after_load: false,
             databases: Databases::default(),
@@ -785,6 +787,7 @@ impl Workspace {
             unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
+            catalog_write: Arc::default(),
             schema_refresh: None,
             reread_after_load: false,
             databases: Databases::default(),
@@ -1979,6 +1982,7 @@ impl Workspace {
         let (id, generation) = (profile.id.clone(), profile.generation);
         let in_transaction = profile.in_transaction;
         let (shown, include) = (profile.shown(), profile.include.clone());
+        let cache = catalog_cache(profile, &connection, &shown);
         let depth = profile.behaviour.depth;
         #[cfg(test)]
         if depth >= Depth::Routines {
@@ -2067,7 +2071,7 @@ impl Workspace {
                     profile.catalog_include = include;
                     profile.session.structure_requests.clear();
                     mark_objects_stale(profile);
-                    workspace.catalog_replaced(&id, generation, true, cx);
+                    workspace.catalog_replaced(&id, generation, true, cache, None, cx);
                     workspace.reload_front_object(&id, cx);
                     workspace.load_sizes(&id, generation, cx);
                     workspace.reload_databases(&id, generation, cx);
@@ -3413,7 +3417,7 @@ impl Workspace {
             return;
         };
         let database = profile.active_database();
-        self.catalog_replaced(id, generation, false, cx);
+        self.catalog_replaced(id, generation, false, None, None, cx);
         if let Some(database) = database {
             self.read_schema(id, &database, cx);
         }
@@ -3444,8 +3448,28 @@ impl Workspace {
             return;
         };
         let (shown, include) = (profile.shown(), profile.include.clone());
-        let catalog_task =
-            spawn_blocking(cx.background_executor(), move || connection.catalog(&shown));
+        let cache = catalog_cache(profile, &connection, &shown);
+        if let Some(cache) = cache.clone() {
+            let cached = spawn_blocking(cx.background_executor(), move || cache.read());
+            let (id, shown) = (id.to_string(), shown.clone());
+            cx.spawn(async move |workspace, cx| {
+                if let Some(catalog) = cached.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_cached_catalog(&id, generation, &shown, catalog, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // A clone owns the same session lock. Keep one independent login
+        // through the routines and database list, then let it go. Sizes
+        // already have a session of their own where they need one.
+        let catalog_task = spawn_blocking(cx.background_executor(), move || {
+            let reader = connection.initial_catalog_reader()?;
+            let catalog = reader.catalog(&shown);
+            Ok::<_, DbError>((reader, catalog))
+        });
 
         let id = id.to_string();
         cx.spawn(async move |workspace, cx| {
@@ -3455,6 +3479,12 @@ impl Workspace {
                     let Some(profile) = workspace.issued_to(&id, generation) else {
                         return;
                     };
+                    let (reader, result) = match result {
+                        Ok((reader, result)) => (Some(reader), result),
+                        Err(error) => (None, Err(error)),
+                    };
+                    let keep = profile.showing_cached_catalog();
+                    profile.schema_refresh = None;
                     let failed = result.is_err();
                     profile.catalog = match result {
                         Ok(catalog) => {
@@ -3463,21 +3493,53 @@ impl Workspace {
                         }
                         Err(error) => CatalogState::Failed(error.message),
                     };
-                    workspace.catalog_replaced(&id, generation, false, cx);
+                    workspace.catalog_replaced(&id, generation, keep, cache, reader.as_ref(), cx);
                     cx.notify();
                     if failed {
                         // No routines will land to consume a queued refresh. Take
                         // it once here, even if the next read also fails.
                         workspace.reread_if_saved(&id, cx);
-                    } else {
-                        workspace.load_routines(&id, generation, cx);
+                    } else if let Some(reader) = &reader {
+                        workspace.load_routines(&id, generation, reader.clone(), cx);
                         workspace.load_sizes(&id, generation, cx);
                     }
-                    workspace.list_databases(&id, generation, cx);
+                    if let Some(reader) = reader {
+                        workspace.list_databases_using(&id, generation, Some(reader), cx);
+                    }
                 })
                 .ok();
         })
         .detach();
+    }
+
+    pub(super) fn show_cached_catalog(
+        &mut self,
+        id: &str,
+        generation: u64,
+        shown: &crate::db::Shown,
+        catalog: Catalog,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(id, generation) else {
+            return;
+        };
+        // Disk may finish last. Only a still-waiting connection can take
+        // this answer, never a new filter or a completed server read.
+        if !matches!(profile.state, ProfileState::Connected(_))
+            || !matches!(profile.catalog, CatalogState::Loading)
+            || profile.shown() != *shown
+        {
+            return;
+        }
+        profile.schema_refresh = Some(generation);
+        profile.catalog_include = profile.include.clone();
+        profile.catalog = CatalogState::Loaded(catalog, Routines::Loading);
+        // Leave restored tabs and lazy reads to the live catalog.
+        profile.session.completion_columns = completion::ColumnCaches::default();
+        self.install_completions(id, cx);
+        self.refresh_explorer(id, cx);
+        self.catalog_landed(id, cx);
+        cx.notify();
     }
 
     /// Ask the server which databases it holds, into `profile.databases`, for
@@ -3488,6 +3550,16 @@ impl Workspace {
     /// A failure is said on the profile and leaves the tree as it was: the
     /// connection's own database is still all there to read.
     pub(crate) fn list_databases(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+        self.list_databases_using(id, generation, None, cx);
+    }
+
+    fn list_databases_using(
+        &mut self,
+        id: &str,
+        generation: u64,
+        reader: Option<Connection>,
+        cx: &mut Context<Self>,
+    ) {
         if self.view_mode() != crate::sidebar::ViewMode::Complex {
             return;
         }
@@ -3497,10 +3569,12 @@ impl Workspace {
         if !profile.config.target().levels().lists_other_databases() {
             return;
         }
-        let Some(connection) = profile.connection() else {
+        let separate = reader.as_ref().is_some_and(Connection::reads_catalog_apart);
+        let Some(connection) = reader.or_else(|| profile.connection()) else {
             return;
         };
-        let (engine, in_transaction) = (profile.config.engine(), profile.in_transaction);
+        let (engine, in_transaction) =
+            (profile.config.engine(), profile.in_transaction && !separate);
         // A refresh lists them again, and inside the user's transaction a
         // failed read would fail it on Postgres, as `refresh_schema` says.
         let shown = profile.shown();
@@ -3992,7 +4066,15 @@ impl Workspace {
 
     /// Bring everything read from the catalog up to the one just put in place.
     /// `keep` holds on to what the user folded and selected in the sidebar.
-    fn catalog_replaced(&mut self, id: &str, generation: u64, keep: bool, cx: &mut Context<Self>) {
+    fn catalog_replaced(
+        &mut self,
+        id: &str,
+        generation: u64,
+        keep: bool,
+        cache: Option<CatalogCache>,
+        reader: Option<&Connection>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.issued_to(id, generation) else {
             return;
         };
@@ -4018,10 +4100,10 @@ impl Workspace {
         // cleared one, so a fetch still out writes into the one left behind:
         // a refresh keeps the generation that would otherwise turn it away.
         profile.session.completion_columns = completion::ColumnCaches::default();
-        self.install_completions(id, cx);
+        self.install_catalog(id, cache, cx);
         self.rebuild_explorer(id, keep, cx);
         self.catalog_landed(id, cx);
-        self.read_open_schemas(id, cx);
+        self.read_open_schemas(id, reader, cx);
     }
 
     /// Fill the routines in behind the relations already on screen.
@@ -4033,7 +4115,13 @@ impl Workspace {
     /// A failure here leaves the relations alone and is said once in the status
     /// bar. Replacing a working explorer with an error because the functions
     /// could not be listed would cost more than it reports.
-    pub(crate) fn load_routines(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+    pub(crate) fn load_routines(
+        &mut self,
+        id: &str,
+        generation: u64,
+        connection: Connection,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.issued_to(id, generation) else {
             return;
         };
@@ -4041,12 +4129,6 @@ impl Workspace {
             self.skip_routines(id, generation, cx);
             return;
         }
-        let Some(connection) = profile.connection() else {
-            if let CatalogState::Loaded(_, routines) = &mut profile.catalog {
-                *routines = Routines::Failed;
-            }
-            return;
-        };
         let shown = profile.shown();
         #[cfg(test)]
         {
@@ -4194,6 +4276,16 @@ impl Workspace {
     /// read or being read. A failure is said in the schema's row, and opening
     /// the row again reads it again.
     pub(crate) fn read_schema(&mut self, id: &str, schema: &str, cx: &mut Context<Self>) {
+        self.read_schema_using(id, schema, None, cx);
+    }
+
+    fn read_schema_using(
+        &mut self,
+        id: &str,
+        schema: &str,
+        reader: Option<&Connection>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(profile) = self.profiles.iter_mut().find(|found| found.id == id) else {
             return;
         };
@@ -4201,7 +4293,7 @@ impl Workspace {
         if profile.schema_reads.get(schema) == Some(&generation) {
             return;
         }
-        let Some(connection) = profile.connection() else {
+        let Some(connection) = reader.cloned().or_else(|| profile.connection()) else {
             return;
         };
         let CatalogState::Loaded(catalog, _) = &mut profile.catalog else {
@@ -4261,7 +4353,9 @@ impl Workspace {
     /// Read every unread schema of `id`'s catalog whose row is open: one the
     /// user left open in either tree comes back open, and no `Expanded` is
     /// heard for a row that was built open.
-    fn read_open_schemas(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// On startup use the same reader for these restored rows as for the
+    /// initial catalog, even if they were left unread until expansion.
+    fn read_open_schemas(&mut self, id: &str, reader: Option<&Connection>, cx: &mut Context<Self>) {
         let Some(profile) = self.profiles.iter().find(|found| found.id == id) else {
             return;
         };
@@ -4281,7 +4375,7 @@ impl Workspace {
             .cloned()
             .collect();
         for schema in open {
-            self.read_schema(id, &schema, cx);
+            self.read_schema_using(id, &schema, reader, cx);
         }
     }
 
@@ -4384,19 +4478,38 @@ impl Workspace {
     }
 
     pub(crate) fn install_completions(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.install_catalog(id, None, cx);
+    }
+
+    fn install_catalog(&mut self, id: &str, cache: Option<CatalogCache>, cx: &mut Context<Self>) {
         let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
             return;
         };
         let engine = profile.config.engine();
         profile.session.completions = match &profile.catalog {
-            CatalogState::Loaded(catalog, _) => Some(Rc::new(SchemaCompletions::new(
-                engine,
-                Arc::new(catalog.clone()),
-                profile.session.completion_columns.of(None),
-                self.settings.qualify_completions,
-                self.settings.alias_completions,
-                cx.weak_entity(),
-            ))),
+            CatalogState::Loaded(catalog, _) => {
+                // The completion provider already needs an immutable copy.
+                // Share it so a large catalog isn't copied twice on a frame.
+                let catalog = Arc::new(catalog.clone());
+                if let Some(cache) = cache {
+                    let catalog = catalog.clone();
+                    profile.catalog_write = Arc::default();
+                    let current = Arc::downgrade(&profile.catalog_write);
+                    let owner = board_data::Owner::new(id, &profile.config);
+                    spawn_blocking(cx.background_executor(), move || {
+                        cache.write(&catalog, &current, || owner.lock().ok())
+                    })
+                    .detach();
+                }
+                Some(Rc::new(SchemaCompletions::new(
+                    engine,
+                    catalog,
+                    profile.session.completion_columns.of(None),
+                    self.settings.qualify_completions,
+                    self.settings.alias_completions,
+                    cx.weak_entity(),
+                )))
+            }
             _ => None,
         };
         let session = &profile.session;
@@ -4984,6 +5097,9 @@ impl Workspace {
             forget(&mut saved.projects);
         }
         self.save_removal(&mut saved, cx)?;
+        if let Removal::Profile(index) = removal {
+            self.profiles[index].catalog_write = Arc::default();
+        }
         if owners > 1 {
             return Ok(removal_note(name, 0, None));
         }
@@ -5102,6 +5218,22 @@ enum ProjectChoice {
     /// An existing project, or `None` for No project.
     In(Option<String>),
     New,
+}
+
+fn catalog_cache(
+    profile: &Profile,
+    connection: &Connection,
+    shown: &crate::db::Shown,
+) -> Option<CatalogCache> {
+    if !connection.reads_catalog_apart() || profile.session_changed || profile.in_transaction {
+        return None;
+    }
+    CatalogCache::new(
+        &profile.id,
+        &profile.config,
+        shown,
+        &profile.connected_script,
+    )
 }
 
 /// The connection a read of a database's metadata goes on: its session, or,

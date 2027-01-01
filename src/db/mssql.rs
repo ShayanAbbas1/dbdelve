@@ -7380,6 +7380,25 @@ mod tests {
 
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_the_editor_runs_while_the_initial_catalog_holds_its_session() {
+        let editor = live();
+        let primary = crate::db::Connection::SqlServer(editor.clone());
+        let crate::db::Connection::SqlServer(reader) = primary.initial_catalog_reader().unwrap()
+        else {
+            unreachable!()
+        };
+        reader.catalog().unwrap();
+        // Hold exactly the lock an unfinished catalog read holds. Check
+        // before querying so a regression fails instead of hanging CI.
+        let _held = reader.session.lock().unwrap();
+        assert!(editor.session.try_lock().is_ok());
+        assert!(!Arc::ptr_eq(&reader.in_flight, &editor.in_flight));
+        let answer = editor.query("SELECT 620", Fetch::default()).unwrap();
+        assert_eq!(answer.rows[0].get(0), Some("620"));
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_cancel_while_queued_behind_a_catalog_load_stops_the_statement_not_the_load() {
         let connection = live();
         let loader = connection.clone();

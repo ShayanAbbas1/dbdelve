@@ -173,6 +173,9 @@ pub(crate) struct Profile {
     /// lists saved now lands, the catalog lacks what a newly shown schema
     /// holds, so it cannot say a routine there is gone.
     pub(crate) catalog_include: Include,
+    /// Replaced at each save so a late writer cannot replace a newer list
+    /// or recreate the cache after this profile has been removed.
+    pub(crate) catalog_write: Arc<()>,
     /// The generation a schema refresh was started on. Compared rather than
     /// cleared, so a reconnect that drops the refresh's answer takes the
     /// refresh with it.
@@ -947,6 +950,13 @@ impl Profile {
 
     pub(crate) fn refreshing_schema(&self) -> bool {
         self.schema_refresh == Some(self.generation)
+    }
+
+    /// A manual refresh keeps the last complete catalog. Only a startup
+    /// snapshot has a refresh in flight before its routines have arrived.
+    pub(crate) fn showing_cached_catalog(&self) -> bool {
+        self.refreshing_schema()
+            && matches!(self.catalog, CatalogState::Loaded(_, Routines::Loading))
     }
 
     /// Whether this profile's schemas can be drawn. Asked of the live

@@ -6374,6 +6374,50 @@ fn open_the_picker_from_the_menu(workspace: &Entity<Workspace>, cx: &mut VisualT
 }
 
 #[gpui::test]
+fn cached_names_yield_to_live_objects_without_interrupting_the_editor(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, "CREATE TABLE birds (id int)");
+        let (generation, shown, cached) = workspace.update(cx, |workspace, _| {
+            let profile = workspace.profile_mut().unwrap();
+            let CatalogState::Loaded(mut cached, _) =
+                std::mem::replace(&mut profile.catalog, CatalogState::Loading)
+            else {
+                panic!("the first catalog loaded")
+            };
+            cached.schemas[0].relations[0].name = "old_birds".into();
+            (profile.generation, profile.shown(), cached)
+        });
+        let deliver = |generation, cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_cached_catalog("e2e", generation, &shown, cached.clone(), cx);
+            });
+        };
+        deliver(generation + 1, cx);
+        workspace.read_with(cx, |w, _| assert!(w.catalog().is_none()));
+        deliver(generation, cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(w.profile().unwrap().showing_cached_catalog());
+            assert_eq!(
+                w.catalog().unwrap().schemas[0].relations[0].name,
+                "old_birds"
+            );
+        });
+        run_in_front(&workspace, cx, "SELECT 620");
+        workspace.update(cx, |w, cx| w.load_catalog("e2e", generation, cx));
+        settle(cx);
+        deliver(generation, cx);
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.profile().unwrap().refreshing_schema());
+            assert_eq!(w.catalog().unwrap().schemas[0].relations[0].name, "birds");
+        });
+        assert_eq!(buffer(&workspace, cx), "SELECT 620");
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.results.clone());
+        assert_eq!(first_column(&grid, cx), ["620"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn saving_the_filter_while_the_catalog_loads_is_not_lost(cx: &mut TestAppContext) {
     use crate::session::Routines;
     store::tests::with_home(|| {
@@ -6394,7 +6438,8 @@ fn saving_the_filter_while_the_catalog_loads_is_not_lost(cx: &mut TestAppContext
                 panic!("the catalog has loaded");
             };
             *routines = Routines::Loading;
-            workspace.load_routines(&id, generation, cx);
+            let reader = profile.connection().unwrap();
+            workspace.load_routines(&id, generation, reader, cx);
             workspace.save_filter(cx);
             let profile = workspace.profile().expect("the connection is in front");
             assert_eq!(
@@ -8392,7 +8437,8 @@ fn a_depth_saved_while_the_catalog_loads_is_read_once_it_lands(cx: &mut TestAppC
                 panic!("the catalog has loaded");
             };
             *routines = Routines::Loading;
-            workspace.load_routines(&id, generation, cx);
+            let reader = profile.connection().unwrap();
+            workspace.load_routines(&id, generation, reader, cx);
             workspace.set_behaviour(
                 &id,
                 Behaviour {
