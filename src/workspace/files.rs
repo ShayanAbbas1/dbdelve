@@ -1062,12 +1062,20 @@ impl Workspace {
             return refused;
         }
 
+        let blocked = || {
+            let files = statements
+                .iter()
+                .map(|(path, _)| file_name(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Finish editing the row, then reopen {files}.")
+        };
         let index = match self.profiles.iter().position(|profile| {
             matches!(&profile.config, ConnectionConfig::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY)
         }) {
             Some(index) => index,
             None if self.split.is_some() && self.pane_switch_blocked(cx) => {
-                refused.push("Finish editing the row, then reopen the data files.".into());
+                refused.push(blocked());
                 return refused;
             }
             // Activation saves under the dashboard ownership check.
@@ -1085,7 +1093,7 @@ impl Workspace {
         // unrelated batch parked on this profile just to read a file.
         let saved = self.activate_connection(index, false, cx);
         if self.active != Some(index) {
-            refused.push("Could not switch to the Files connection.".into());
+            refused.push(blocked());
             return refused;
         }
         if !saved {

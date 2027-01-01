@@ -2726,9 +2726,21 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
 
 #[gpui::test]
 fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
+    check_blocked_file_switch(cx, &sqlite_profile("b", "Flocks", ""));
+}
+
+#[gpui::test]
+fn split_screen_refused_switch_names_files_on_an_existing_files_connection(
+    cx: &mut TestAppContext,
+) {
+    let memory = std::path::Path::new(crate::db::DUCKDB_IN_MEMORY);
+    check_blocked_file_switch(cx, &duckdb_profile("b", "Files", memory, ""));
+}
+
+fn check_blocked_file_switch(cx: &mut TestAppContext, other: &str) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
-        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let profiles = sqlite_profile("a", "Birds", "") + other;
         let (workspace, cx) = launch_connections(cx, THREE_BIRDS, "", &profiles);
         cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
         click_selector(cx, "split-menu");
@@ -2745,8 +2757,25 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
         let home = store::home().unwrap();
         let database = home.join("other.sqlite");
         let csv = home.join("visits.csv");
+        let totals = home.join("totals.csv");
         std::fs::write(&database, "").unwrap();
         std::fs::write(&csv, "site,visits\nPark,42\n").unwrap();
+        std::fs::write(&totals, "total\n42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_sorted(
+                vec![csv.clone(), totals],
+                Vec::new(),
+                Vec::new(),
+                window,
+                cx,
+            );
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("totals.csv"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
         workspace.update_in(cx, |w, window, cx| {
             let paths = vec![database, csv, home.join("missing.csv")];
             w.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
