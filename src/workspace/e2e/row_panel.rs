@@ -20,6 +20,9 @@ fn the_row_panel_stays_where_it_was_scrolled_when_the_row_changes(cx: &mut TestA
         let grid = relation_grid(&workspace, cx, id);
         focus_grid(&grid, cx);
         ring_on(&grid, cx, 0, 0);
+        // Finish the reveal before aiming the wheel at the first field.
+        // settle() draws frames without advancing the test clock.
+        advance_motion(cx, 200);
         let top = |cx: &mut VisualTestContext| cx.debug_bounds("row-field-0").unwrap().top();
 
         let opened = top(cx);
