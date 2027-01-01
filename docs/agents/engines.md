@@ -702,6 +702,8 @@ Decided, and not to be re-litigated:
   Postgres sends it as hex bytes, read with `�` for a byte that is not UTF-8:
   a SQL_ASCII database stores whatever bytes it is given, and one such comment
   would otherwise fail the whole tab.
+  A relation tab shows it, clipped, as the tooltip of the column's header
+  (`ResultGrid::mark_tooltips`), above an enum's values.
 - **An enum column's values (`ColumnDefinition::choices`) come from the
   catalog, never from the rows**, in the server's own order. Postgres reads
   `pg_enum` in the structure query, through every domain the column's type is
@@ -719,8 +721,9 @@ Decided, and not to be re-litigated:
   type is read beside it; ClickHouse numbers each value, escapes with
   backslashes, wraps a nullable one in `Nullable(…)` and lists by number.
   An array of enums and a MySQL `SET` hold several values, and offer none.
-  A relation tab shows them as the tooltip of the column's header and of its
-  type in the row panel (`ResultGrid::mark_enums`). The label there, and in
+  A relation tab shows them in the tooltip of the column's header
+  (`ResultGrid::mark_tooltips`) and as that of its type in the row panel
+  (`ResultGrid::mark_enums`). The label there, and in
   the palette's column list, is `enum` where the type spells its values out
   (`ColumnDefinition::enum_label`): the driver says `char` on MySQL and
   MariaDB and `varchar` on DuckDB, and ClickHouse the whole list. A Postgres
@@ -729,6 +732,15 @@ Decided, and not to be re-litigated:
   type and has the same tooltip on it. `enum` is a label only:
   `Column::data_type` keeps the driver's word, which filtering, editing and
   export go by, and a query's result, with no structure behind it, shows it.
+- **A relation's comment rides on the catalog's relations query**
+  (`Relation::comment`), from the engines a column's comment is read on, so
+  hovering its row in the sidebar (`sidebar::leaf_tip`) reads nothing. Postgres
+  sends it as hex bytes in the database's own encoding, decoded here
+  (`postgres_encoding`): asking the server for UTF-8 fails on a byte with no
+  character there, and one such comment would cost the whole sidebar. MySQL and MariaDB answer `VIEW` for a
+  view, so only a table's is read; MySQL before 8.0 lists relations with `SHOW
+  FULL TABLES`, which carries none, and `SHOW TABLE STATUS` would open every
+  table for it.
 - **A SQLite generated column's expression is parsed out of the `CREATE
   TABLE`**, the only place SQLite keeps it. `pragma_table_xinfo` says which
   columns are generated (`table_info` leaves them out); one whose `CREATE`

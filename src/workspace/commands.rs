@@ -1109,7 +1109,7 @@ impl Workspace {
             Command::CopyAgentRegistration => match std::env::current_exe() {
                 Ok(executable) => match crate::agent::shim::registration_line(
                     &executable,
-                    std::env::var_os("APPIMAGE").as_deref(),
+                    crate::agent::shim::appimage_path().as_deref(),
                     std::env::var("DBDELVE_VARIANT").ok().as_deref(),
                 ) {
                     Some(line) => {

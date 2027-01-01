@@ -1,7 +1,7 @@
 # <img src="assets/icon/dbdelve.svg" alt="" width="48" align="absmiddle"> DBDelve
 
 DBDelve is a **fast, native database client** for macOS, Linux and Windows.
-Built in Rust with GPUI. It comes with an AI assistant panel, MCP server (on linux and mac, windows coming soon), native dashboards using LUAU and JSON that you or your agents can write and the app renders them.
+Built in Rust with GPUI. It comes with an AI assistant panel, MCP server, native dashboards using LUAU and JSON that you or your agents can write and the app renders them.
 
 Connect to [13 database engines](#supported-databases) natively or use ODBC.
 Work with your own [AI agents through chat or MCP, use your own sub and harness](#ai-agents-and-mcp)
@@ -147,6 +147,15 @@ The [latest release][releases] also includes a tarball and an AppImage.
 
 Download the [installer or portable ZIP][releases]. For the portable build,
 extract the ZIP and run `dbdelve.exe`.
+
+Or install the portable build with [Scoop](https://scoop.sh/) and Git.
+
+```powershell
+scoop bucket add dbdelve https://github.com/ShayanAbbas1/scoop-dbdelve
+scoop install dbdelve/dbdelve
+```
+
+To update a Scoop installation, close DBDelve and run `scoop update dbdelve`.
 
 **Nix** · Linux or Apple Silicon macOS
 

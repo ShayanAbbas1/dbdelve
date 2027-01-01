@@ -658,9 +658,10 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
                     tables.name AS table_name,
                     columns.name AS column_name,
                     columns.type AS data_type,
-                    CASE WHEN upper(columns.type) = 'ANY' THEN (
-                        SELECT strict FROM pragma_table_list
-                        WHERE schema = {schema_literal} AND name = tables.name
+                    -- A correlated pragma_table_list scans every table per ANY column.
+                    CASE WHEN upper(columns.type) = 'ANY' THEN tables.name IN (
+                        SELECT name FROM pragma_table_list
+                        WHERE schema = {schema_literal} AND strict
                     ) ELSE 0 END AS strict_any,
                     CASE
                         WHEN columns.\"notnull\" THEN 'no'
@@ -3214,6 +3215,23 @@ SELECT count(*) FROM counting
                 table: 2,
                 columns: vec![0]
             }
+        );
+    }
+
+    #[test]
+    fn strict_any_is_specific_to_the_schema_and_column() {
+        let connection = memory(
+            "CREATE TABLE t (a ANY, b TEXT);
+             ATTACH ':memory:' AS other;
+             CREATE TABLE other.t (a ANY, b TEXT) STRICT;",
+        );
+        let [columns, _, _] = connection
+            .schema()
+            .graph_results(&["main".into(), "other".into()])
+            .unwrap();
+        assert_eq!(
+            column_of(&columns, "strict_any").unwrap(),
+            ["0", "0", "1", "0"]
         );
     }
 

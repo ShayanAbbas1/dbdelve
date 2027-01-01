@@ -3291,7 +3291,6 @@ fn secure(path: &Path) -> Result<(), String> {
 
 /// Where what an agent's approved statements did is recorded, beside
 /// `profiles.toml`.
-#[cfg(unix)]
 pub(crate) const AGENT_AUDIT_FILE: &str = "agent-audit.jsonl";
 
 // ponytail: the audit is rewritten to its newest `AUDIT_KEEP` lines once it
@@ -3302,37 +3301,29 @@ pub(crate) const AGENT_AUDIT_FILE: &str = "agent-audit.jsonl";
 // outlives the bridge that started it), so every append and rewrite holds
 // [`AGENT_AUDIT_LOCK`], and a kept count is trusted only while the file is the
 // one it was counted on.
-#[cfg(unix)]
 pub(crate) const AUDIT_KEEP: usize = 2_000;
 /// Locked for the whole of an append and the rewrite it may make, beside the
 /// audit and not the audit itself: a rewrite replaces the audit's file, and a
 /// lock on the old one would no longer keep anyone out.
-#[cfg(unix)]
 const AGENT_AUDIT_LOCK: &str = ".agent-audit.lock";
-#[cfg(unix)]
 pub(crate) const AUDIT_SLACK: usize = 4_000;
 
 /// The record of agent calls: append-only, one JSON object per line, never a
 /// row value.
-///
-/// Unix only, as the bridge that feeds it is: on Windows nothing reads it, and
-/// CI's Windows clippy denies dead code.
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct AuditLog {
     /// How many lines the file holds, read from it by the first append and
-    /// kept from then on, with the length and inode the file had when it was
+    /// kept from then on, with the length and file stamp the file had when it was
     /// last written here: a file another window has written since is counted
     /// again. `None` until then, and again after a write that failed, which
     /// may have left the end of the file cut.
     lines: Option<(usize, u64, u64)>,
 }
 
-#[cfg(unix)]
 impl AuditLog {
     /// Append `line`, which must hold no newline, as one line of the file.
     ///
-    /// Created `0600` and kept there. The line and its newline go out in a
+    /// Private as profiles.toml is. The line and its newline go out in a
     /// single `write_all`: two writes could leave a line without its end. A
     /// file whose last line a crash left without one is ended first, so the
     /// two never run together, and the cut line stays where it is: lines are
@@ -3350,6 +3341,7 @@ impl AuditLog {
     /// and its decision. The upgrade is moving the cut back to the first line
     /// no earlier unmatched `started` line precedes.
     pub(crate) fn append(&mut self, line: &str) -> Result<(), String> {
+        #[cfg(unix)]
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let directory = dbdelve_directory()?;
@@ -3358,10 +3350,17 @@ impl AuditLog {
         // Held to the end of this call, the rewrite included.
         let _locked = lock_audit(&directory.join(AGENT_AUDIT_LOCK))?;
         let path = directory.join(AGENT_AUDIT_FILE);
-        let stamp = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.len(), meta.ino()));
+        let stamp = || {
+            let meta = fs::metadata(&path).ok()?;
+            #[cfg(unix)]
+            let version = meta.ino();
+            #[cfg(windows)]
+            let version = std::os::windows::fs::MetadataExt::last_write_time(&meta);
+            Some((meta.len(), version))
+        };
         let known = self
             .lines
-            .filter(|&(_, len, ino)| stamp(&path) == Some((len, ino)));
+            .filter(|&(_, len, version)| stamp() == Some((len, version)));
         let (mut lines, cut) = match known {
             Some((lines, _, _)) => (lines, false),
             None => match fs::read(&path) {
@@ -3376,10 +3375,12 @@ impl AuditLog {
                 }
             },
         };
-        let mut file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(&path)
             .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
         // A file that existed before with looser bits keeps none of them.
@@ -3394,38 +3395,34 @@ impl AuditLog {
             self.lines = None;
             return Err(format!("Could not write {}: {error}", path.display()));
         }
+        drop(file);
         lines += 1;
         if lines > AUDIT_SLACK
             && let Some(kept) = keep_newest_audit_lines(&path)
         {
             lines = kept;
         }
-        self.lines = stamp(&path).map(|(len, ino)| (lines, len, ino));
+        self.lines = stamp().map(|(len, version)| (lines, len, version));
         Ok(())
     }
 }
 
-/// Open `path` and hold an exclusive `flock` on it until the file is dropped.
-#[cfg(unix)]
 fn lock_audit(path: &Path) -> Result<fs::File, String> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-
-    let file = fs::OpenOptions::new()
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
         .create(true)
-        .append(true)
-        .mode(0o600)
+        .truncate(false)
+        .write(true)
         .open(path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-    loop {
-        // SAFETY: `file` is an open descriptor for the length of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("Could not lock {}: {error}", path.display()));
-        }
-    }
+    file.lock()
+        .map_err(|error| format!("Could not lock {}: {error}", path.display()))?;
+    Ok(file)
 }
 
 /// Rewrite the audit to its newest [`AUDIT_KEEP`] lines, through
@@ -3436,7 +3433,6 @@ fn lock_audit(path: &Path) -> Result<fs::File, String> {
 ///
 /// The text is read lossily: only a line cut by a crash can end in half a
 /// character, and it is not a line anything reads.
-#[cfg(unix)]
 fn keep_newest_audit_lines(path: &Path) -> Option<usize> {
     let bytes = fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -4408,7 +4404,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_counts_again_a_file_another_window_wrote() {
         with_home(|| {
@@ -4425,21 +4420,19 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     fn audit_path() -> PathBuf {
         dbdelve_directory()
             .expect("the test home has a data directory")
             .join(AGENT_AUDIT_FILE)
     }
 
-    #[cfg(unix)]
     fn audit_text() -> String {
         fs::read_to_string(audit_path()).expect("the audit is readable")
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_keeps_its_newest_lines_once_past_its_slack() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         with_home(|| {
@@ -4456,6 +4449,7 @@ user = ""
             assert_eq!(lines.len(), AUDIT_KEEP);
             // Not `assert_eq!`: its failure would print two thousand lines.
             assert!(lines == kept, "the newest lines, in order and verbatim");
+            #[cfg(unix)]
             assert_eq!(
                 fs::metadata(audit_path())
                     .expect("the file exists")
@@ -4474,7 +4468,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_counts_an_existing_file_once() {
         with_home(|| {
@@ -4500,7 +4493,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_ends_a_cut_line_before_the_next() {
         with_home(|| {
@@ -4515,7 +4507,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_starts_a_missing_file() {
         with_home(|| {

@@ -66,6 +66,13 @@ lsp-types = "=0.97.0"
 # actions caught are the ones its keymap dispatches.
 gpui-base = "=0.8.0"
 
+# The dates and times gpui-component's `Calendar` and `TimeField` are set to and
+# answer with (`date_card.rs`), and nothing else: `time` is the crate for the
+# rest. `clock` is the card's Now, in the user's own zone. Already in the graph
+# through gpui-component, pinned to the locked version so naming it links no
+# second copy.
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+
 # The pool every blocking connection, network, disk and Keychain call runs on
 # (`workspace::spawn_blocking`), so the background executor only awaits them.
 # smol's: capped, and it lowers the cap rather than panicking when the OS will
@@ -390,7 +397,8 @@ time = { version = "=0.3.55", default-features = false, features = [
     "macros",
 ] }
 
-# Import Rows' UTF-16 and Windows-1252 files; std decodes only UTF-8. Already
+# Import Rows' UTF-16 and Windows-1252 files, and comments in a Postgres
+# database that is not UTF-8; std decodes only UTF-8. Already
 # in the graph; pinned to the locked version so naming it links no second copy.
 encoding_rs = "=0.8.35"
 
@@ -497,6 +505,9 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_SystemServices",
     "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
@@ -514,6 +525,8 @@ zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 # Pinned to the version already locked.
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 # The MCP server of the `dbdelve mcp` shim process only. `macros` is off
 # because the tool table is written by hand, and the exact pin follows the
 # rest of the manifest.
@@ -521,7 +534,6 @@ rmcp = { version = "=3.7.0", default-features = false, features = ["server", "tr
 
 # Checking a downloaded update against the key releases are signed with. Zero
 # dependencies. The platforms that update themselves.
-[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 minisign-verify = "=0.3.0"
 
 # Driver downloads on every desktop platform, and Linux updates.

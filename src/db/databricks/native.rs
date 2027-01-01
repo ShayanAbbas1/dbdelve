@@ -350,7 +350,8 @@ impl Connection {
         // of the join and keep visible schemas even without visible tables.
         let sql = "SELECT s.schema_name AS schema_name, t.table_name AS relation_name, \
             CASE WHEN t.table_type = 'VIEW' THEN 'view' WHEN t.table_type = 'MATERIALIZED_VIEW' \
-            THEN 'materialized_view' ELSE 'table' END AS relation_kind \
+            THEN 'materialized_view' ELSE 'table' END AS relation_kind, \
+            t.comment AS relation_comment \
             FROM information_schema.schemata s LEFT JOIN information_schema.tables t \
             ON t.table_catalog = s.catalog_name AND t.table_schema = s.schema_name \
             WHERE s.catalog_name = current_catalog() ORDER BY s.schema_name, t.table_name";
@@ -906,6 +907,12 @@ mod tests {
             catalog.schemas[1].relations[1].kind,
             crate::db::RelationKind::View
         );
+        let comments: Vec<_> = catalog.schemas[1]
+            .relations
+            .iter()
+            .map(|relation| relation.comment.as_deref())
+            .collect();
+        assert_eq!(comments, [Some("Who works here"), None]);
         let structure = connection
             .structure_cancellable("main", "people", &cancel)
             .unwrap();

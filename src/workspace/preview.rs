@@ -196,7 +196,7 @@ fn available() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
 }
 
-// The local MCP transport is Unix-only. Unknown capacity never grants an increase.
+// Unknown capacity never grants an increase.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn available() -> Option<u64> {
     None

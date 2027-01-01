@@ -68,7 +68,7 @@ use crate::{
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
-    scroller::{SmoothScrollable, scroll_to, smooth_for, smooth_scoped},
+    scroller::{SmoothScrollable, in_view, scroll_to, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
@@ -124,11 +124,16 @@ pub struct RowPanel {
     /// value typed out of the filter's reach does not take the focused input
     /// off screen with it.
     pub typing: Option<usize>,
-    /// The tab and grid cell the panel last scrolled to, so it scrolls once
-    /// per click or arrow key and then leaves the panel to the wheel. Cleared
-    /// whenever the panel is folded or off screen, so reopening it scrolls
-    /// again.
+    /// The tab and grid cell the panel last followed, so it scrolls at most
+    /// once per click or arrow key and then leaves the panel to the wheel. It
+    /// stays put on a move to another row once the user has scrolled the
+    /// cell's field away. Cleared whenever the panel is folded or off screen,
+    /// so reopening it scrolls again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// Where the last frame drew that cell's field among the panel's, `None`
+    /// if the filter left it out. The filter matches values, so the next row
+    /// may have it elsewhere.
+    pub revealed_at: std::cell::Cell<Option<usize>>,
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
     pub maps: Option<RowMaps>,
@@ -278,6 +283,9 @@ pub struct RowInput {
     /// The values offered under the input, where the column has any, from
     /// when the field is first entered.
     pub choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times, from then too.
+    pub date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2248,6 +2256,15 @@ fn render_new_row_panel(
                         .child(Input::new(&field.input).small())
                         .children(
                             field
+                                .date_card
+                                .as_ref()
+                                .filter(|card| {
+                                    form.typing == Some(index) && card.read(cx).is_shown()
+                                })
+                                .map(|card| crate::date_card::under_input(card, &t, cx)),
+                        )
+                        .children(
+                            field
                                 .choices
                                 .as_ref()
                                 .filter(|choices| form.typing == Some(index) && choices.is_shown())
@@ -3314,14 +3331,14 @@ fn render_result_body(
                 // handler steps from its stale column.
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectNextColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, 1, cx))
+                    move |_: &SelectNextColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, 1, window, cx))
                     }
                 })
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectPrevColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
+                    move |_: &SelectPrevColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, -1, window, cx))
                     }
                 })
                 .capture_action(ring_to_library_first::<SelectDown>(results))
@@ -4054,11 +4071,22 @@ fn render_row_inspector(
         .collect();
 
     let reveal = active.map(|(row, col)| (scope.to_owned(), row, col));
-    if *row_panel.revealed.borrow() != reveal {
-        if let Some(ix) = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col)) {
+    let at = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col));
+    let last = row_panel.revealed.replace(reveal.clone());
+    let last_at = row_panel.revealed_at.replace(at);
+    if last != reveal {
+        // Another row, whichever column, with the last cell's field scrolled
+        // out of view: the user is reading other fields, and going from row
+        // to row to compare them.
+        let reading = match (&last, active) {
+            (Some((tab, from, _)), Some((to, _))) if tab == scope && *from != to => {
+                last_at.is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
+            }
+            _ => false,
+        };
+        if !reading && let Some(ix) = at {
             scroll_to("row-inspector", scope, ix, cx);
         }
-        row_panel.revealed.replace(reveal);
     }
 
     // The inputs in the order they are drawn, each with its place among the
@@ -4253,6 +4281,7 @@ fn render_row_inspector(
                             _ => None,
                         };
                         div()
+                            .debug_selector(move || format!("row-field-{col_ix}"))
                             .group(group)
                             .flex()
                             .flex_col()
@@ -4351,12 +4380,19 @@ fn render_row_inspector(
                                                 pick,
                                             )
                                         });
+                                    let card = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|_| row_panel.typing == Some(col_ix))
+                                        .and_then(|field| field.date_card.as_ref())
+                                        .filter(|card| card.read(cx).is_shown())
+                                        .map(|card| crate::date_card::under_input(card, &t, cx));
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
                                     row.child(
                                         div()
                                             .relative()
                                             .children(list)
+                                            .children(card)
                                             // Ahead of the field's own keys
                                             // while its list shows: Enter
                                             // takes the highlighted value, and

@@ -227,6 +227,45 @@ filesystem polling is needed. A control that disappears on success hands off
 focus as soon as it starts work, so a later background completion never steals
 the keyboard from a different field.
 
+### A calendar and time field under an input
+
+A date, time or datetime column has a card under the same three inputs
+(`date_card.rs`): a `Calendar`, a `TimeField` or both, as `Engine::temporal`
+reads the type. It needs only the type, so a query tab's editable cells have it
+too. The text stays the value here as well. The card follows what is typed, and
+a pick replaces only the part it picks: a day keeps the time, its fraction and
+the offset, a time keeps the day and the offset. Nothing is converted between
+zones. Text it cannot read (`infinity`, a BC date, `838:59:59`) is replaced only
+by a pick, and a time picked with no day waits in its field for one, rather than
+the card guessing at today. A day typed under it is taken with that time as the
+input is committed or left, not as it is typed, since a time can be typed after
+it (`date_card::taken`). Enter in the time field does not close the card on a
+time still waiting, which would lose it.
+
+Now (Today on a date) replaces all of it with the user's local clock, with the
+offset where the type takes one or the value had one. It is a button and not
+what an empty field starts from: a day picked means that day, and the zone a
+column without an offset is kept in is not DBDelve's to guess (ClickHouse's
+`DateTime('UTC')` names it, which the card does not read). MySQL's and
+Databricks' bare `timestamp` keeps an instant and takes the offset
+(`SqlSpec::timestamp_is_instant`). Enter in the time field of an empty time
+column takes the time shown, or midnight could not be picked.
+
+It is not the library's `DatePicker`, which is a button and not a text to type
+in, keeps its open state private and drops fractions and offsets. The card owns
+no input, since the three are of two types: it raises a `DateCardEvent` and the
+input's owner acts on it.
+
+The time field takes the keyboard off the input, so "being edited" is either of
+the two having it (`date_card::holds_keyboard`), and whatever puts the card away
+hands the keyboard back, or the window would be left with none. A click on the
+calendar leaves it with the input: the card prevents the default on the way
+down. `escape` in the time field is caught at the card as Dismiss's own action,
+which is unscoped, and the table's own keys (`end`, `secondary-v`) stop there too.
+Scrolled out of sight with its input the card is not drawn, so it gives the
+keyboard back first (`choices::under_input`'s `clipped`). In the row panel a pick
+is staged at once, as one from a list is.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

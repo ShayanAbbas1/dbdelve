@@ -2606,6 +2606,7 @@ dependencies = [
  "bson",
  "calamine",
  "cbc 0.1.2",
+ "chrono",
  "dbdelve-plugin-protocol",
  "duckdb",
  "encoding_rs",

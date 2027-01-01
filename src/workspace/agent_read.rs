@@ -2831,6 +2831,7 @@ mod tests {
             partition_of: parent.map(str::to_string),
             size: None,
             rows,
+            comment: None,
         }
     }
 

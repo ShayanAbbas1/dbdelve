@@ -81,6 +81,21 @@ pub fn scroll_to(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut
         .scroll_to_item(ix + OVERLAY_CHILDREN);
 }
 
+/// Whether any of the item [`scroll_to`] would bring into view was on screen in
+/// the last frame drawn. `false` for a pane not drawn yet.
+pub fn in_view(id: &'static str, scope: impl Into<String>, ix: usize, cx: &mut App) -> bool {
+    let key: Key = (id, scope.into());
+    let Some(handle) = cx.default_global::<Registry>().handles.get(&key) else {
+        return false;
+    };
+    let (view, scrolled) = (handle.bounds(), handle.offset().y);
+    handle
+        .bounds_for_item(ix + OVERLAY_CHILDREN)
+        .is_some_and(|item| {
+            item.bottom() + scrolled > view.top() && item.top() + scrolled < view.bottom()
+        })
+}
+
 pub fn smooth_for(
     id: &'static str,
     scope: impl Into<String>,

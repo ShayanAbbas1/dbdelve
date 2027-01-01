@@ -33,7 +33,9 @@ use crate::{
 };
 
 mod boolean;
+mod date_card;
 mod nested_projects;
+mod row_panel;
 
 /// What `main` sets up before the window opens, minus the menu bar and the
 /// panic log, which the test platform has no use for.
@@ -5337,6 +5339,50 @@ fn a_tables_enum_column_reads_enum_with_its_values_and_a_querys_does_not(cx: &mu
     });
 }
 
+#[gpui::test]
+fn a_tables_header_says_its_columns_comment_and_a_rerun_keeps_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            &format!(
+                "CREATE TABLE feelings (id INTEGER PRIMARY KEY, mood ENUM('sad', 'ok')); \
+                 INSERT INTO feelings VALUES (1, 'ok'); \
+                 COMMENT ON COLUMN feelings.id IS '{}'; \
+                 COMMENT ON COLUMN feelings.mood IS 'How it felt';",
+                "a long story ".repeat(20)
+            ),
+            "",
+        );
+        let id = open_own_table(&workspace, cx, "feelings");
+        let mood = |cx: &mut VisualTestContext| {
+            relation_grid(&workspace, cx, id)
+                .read_with(cx, |table, _| table.delegate().header_tooltip(1))
+        };
+        let expected = [
+            gpui::SharedString::from("How it felt"),
+            gpui::SharedString::from("sad\nok"),
+        ];
+        assert_eq!(&*mood(cx).unwrap(), &expected);
+        cx.simulate_keystrokes("secondary-r");
+        settle(cx);
+        assert_eq!(&*mood(cx).unwrap(), &expected);
+
+        let header = cx.debug_bounds("column-header-0").unwrap().center();
+        cx.simulate_mouse_move(header, None, gpui::Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        let tooltip = cx.debug_bounds("header-tooltip").expect("it shows");
+        assert!(
+            tooltip.size.height > gpui::px(50.),
+            "a long comment wraps: {tooltip:?}"
+        );
+        quit(workspace, cx);
+    });
+}
+
 /// Both answers mark the tab they were asked for, not one of the connection in
 /// front, and a finished tab does not run again on the way back.
 #[gpui::test]
@@ -5372,6 +5418,58 @@ fn a_table_that_loads_behind_another_connection_has_its_enum_marked(cx: &mut Tes
             assert_eq!(grid.result().rows.len(), 1, "the rows landed");
             assert_eq!(grid.type_label(1), Some("enum"));
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hovering_a_table_in_either_sidebar_says_its_comment(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            "",
+            &format!(
+                "CREATE TABLE plain (id INTEGER); CREATE TABLE blank (id INTEGER); \
+                 COMMENT ON TABLE blank IS '   '; CREATE TABLE said (id INTEGER); \
+                 COMMENT ON TABLE said IS '{}';",
+                "a long story ".repeat(40)
+            ),
+            "",
+        );
+        let hover = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            settle(cx);
+            let tooltip = cx.debug_bounds("leaf-tooltip").expect("it shows");
+            tooltip.size.height
+        };
+        let row = |name: &str| explorer::relation_row("main", name);
+
+        let connections = ["plain", "blank", "said"].map(|name| {
+            let id = scoped_row("e2e", Some("e2e"), &row(name));
+            reveal_connections_row(&workspace, cx, &id);
+            let index = connections_row(&workspace, cx, &id).expect("it is listed");
+            let selector: &'static str = format!("connections-row-{index}").leak();
+            let at = cx.debug_bounds(selector).expect("it is drawn").center();
+            hover(at, cx)
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_view_mode(ViewMode::Simple, cx);
+        });
+        settle(cx);
+        let simple = ["plain", "blank", "said"].map(|name| {
+            let at = explorer_row(&workspace, &row(name), cx).center();
+            hover(at, cx)
+        });
+        for [plain, blank, said] in [connections, simple] {
+            assert_eq!(plain, blank, "whitespace alone adds no gap");
+            assert!(
+                said > plain * 3.,
+                "a long comment wraps: {plain:?}, {said:?}"
+            );
+        }
         quit(workspace, cx);
     });
 }
@@ -20416,7 +20514,6 @@ const UPDATE_ONE: &str = "UPDATE t SET email = 'z@x' WHERE id = 1";
 
 /// The lines of the agent audit file as they were written. A file that does
 /// not exist reads as no lines.
-#[cfg(unix)]
 fn audit_lines() -> Vec<serde_json::Value> {
     let path = store::dbdelve_directory()
         .expect("the test home has a data directory")
@@ -20690,7 +20787,6 @@ fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     })
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn copying_the_registration_puts_the_line_on_the_clipboard_and_says_so(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -20713,7 +20809,7 @@ fn copying_the_registration_puts_the_line_on_the_clipboard_and_says_so(cx: &mut 
         // under; the shape around them does not.
         assert!(line.starts_with("claude mcp add --scope user "), "{line}");
         assert!(line.ends_with("' mcp"), "{line}");
-        assert!(line.contains(" -- '/"), "{line}");
+        assert!(line.contains(" -- '"), "{line}");
         let notice = workspace.read_with(cx, |workspace, _| {
             workspace
                 .profile()
@@ -20902,7 +20998,6 @@ const ALREADY_SERVED: &str = "Another DBDelve window is already serving agents."
 #[cfg(unix)]
 const STILL_SERVED: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
 
-#[cfg(unix)]
 fn listening(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
     workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some())
 }
@@ -23216,7 +23311,6 @@ fn denied() -> crate::agent::Reply {
     }
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_approved_statement_waits_for_the_human_and_runs_only_after_approve(cx: &mut TestAppContext) {
     use crate::{agent::Status, session::ProfileState, sql::Mode};
@@ -24247,6 +24341,49 @@ fn agent_audit_failure_runs_nothing(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn agent_audit_failure_after_dispatch_preserves_the_write_result(cx: &mut TestAppContext) {
+    use super::agent::AUDIT_WARNING;
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        hold_writes(&workspace, cx);
+        let (_, answers) = inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = email || '!' WHERE id = 1",
+        );
+        approve_front(cx);
+        let started = audit_lines();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["phase"], "started");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        // Block only the outcome append, after the approval is on disk.
+        let path = store::dbdelve_directory()
+            .unwrap()
+            .join(store::AGENT_AUDIT_FILE);
+        let backup = path.with_extension("bak");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        land_write(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed);
+        assert!(answer.text.contains("1 row affected"), "{}", answer.text);
+        assert!(answer.text.contains(AUDIT_WARNING));
+        assert!(answer.text.contains("Do not retry"));
+        assert_eq!(email_of(1).as_deref(), Some("a@x!"));
+        assert!(answers.try_recv().is_err());
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].status, Status::Executed);
+        assert_eq!(log[0].error.as_deref(), Some(AUDIT_WARNING));
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn agent_audit_records_every_call_reads_included(cx: &mut TestAppContext) {
@@ -24866,7 +25003,6 @@ fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 fn agent_mark_state(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -24875,7 +25011,6 @@ fn agent_mark_state(
 }
 
 /// Whether the mark drew itself in the last frame, in either state.
-#[cfg(unix)]
 fn agent_mark_drawn(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds("agent-mark-listening").is_some()
         || cx.debug_bounds("agent-mark-connected").is_some()
@@ -24969,7 +25104,6 @@ fn the_agent_mark_is_in_every_titlebar(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn the_agent_mark_lights_when_a_running_shim_finds_access_turned_on(cx: &mut TestAppContext) {
     use std::time::Duration;
@@ -25728,7 +25862,6 @@ fn another_windows_visibility_is_answered_and_kept_and_only_this_windows_own_cho
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut TestAppContext) {
     use crate::session::ProfileState;
@@ -25802,7 +25935,6 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
     use crate::{
@@ -27086,10 +27218,6 @@ fn assert_cancelled_as_changed(
         assert!(workspace.agent.writes.is_empty(), "a write was started");
         assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
     });
-    // The audit is written only where an agent can reach the app.
-    #[cfg(not(unix))]
-    let _ = id;
-    #[cfg(unix)]
     assert!(
         !audit_lines()
             .iter()
@@ -56554,12 +56682,10 @@ fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut
 
 /// How long the stand-in write runner holds an approved write before it opens
 /// anything: the test moves the clock to let it start and land.
-#[cfg(unix)]
 const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A write that stays running for `hold` of the test scheduler's time and then
 /// runs for real, so a test decides when it starts and lands.
-#[cfg(unix)]
 fn held_write(
     hold: std::time::Duration,
     executor: &gpui::BackgroundExecutor,
@@ -56576,7 +56702,6 @@ fn held_write(
 }
 
 /// Approved writes are held for [`WRITE_HOLD`] before they run.
-#[cfg(unix)]
 fn hold_writes(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     workspace.update(cx, |workspace, _| {
         workspace.agent.write_runner = Some(|executor, config, id, sql, engine| {
@@ -56635,7 +56760,6 @@ fn running_write(
 }
 
 /// Let the held write start, run and land.
-#[cfg(unix)]
 fn land_write(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(WRITE_HOLD);
     settle(cx);
@@ -63664,7 +63788,6 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
     });
 }
 
-#[cfg(unix)]
 fn dashboard_mcp_reply(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -64256,13 +64379,11 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn chat_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
     exercise_live_dashboard(cx, true);
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
     exercise_live_dashboard(cx, false);
@@ -64270,7 +64391,6 @@ fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut Test
 
 // Drive the MCP handshake, real SQLite read, dashboard tab and local edit
 // history through both clients. Only the in-app chat's ACP peer is simulated.
-#[cfg(unix)]
 fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::shim::testing::{

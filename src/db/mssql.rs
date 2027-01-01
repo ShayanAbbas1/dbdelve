@@ -54,7 +54,8 @@ SELECT
     o.name AS relation_name,
     CASE o.type WHEN 'U' THEN 'table' WHEN 'V' THEN 'view' END AS relation_kind,
     CASE WHEN o.type = 'U' THEN sizes.size_bytes END AS size_bytes,
-    CASE WHEN o.type = 'U' THEN counts.row_estimate END AS row_estimate
+    CASE WHEN o.type = 'U' THEN counts.row_estimate END AS row_estimate,
+    CAST(description.value AS nvarchar(max)) AS relation_comment
 FROM sys.objects AS o
 JOIN sys.schemas AS s ON s.schema_id = o.schema_id
 -- The catalog views rather than `sys.dm_db_partition_stats`, which needs
@@ -74,6 +75,11 @@ LEFT JOIN (
     WHERE p.index_id IN (0, 1)
     GROUP BY p.object_id
 ) AS counts ON counts.object_id = o.object_id
+LEFT JOIN sys.extended_properties AS description
+    ON description.class = 1
+    AND description.major_id = o.object_id
+    AND description.minor_id = 0
+    AND description.name = N'MS_Description'
 WHERE o.type IN ('U', 'V')
     AND o.is_ms_shipped = 0
 ORDER BY s.name, o.name
@@ -5647,12 +5653,15 @@ mod tests {
                  CREATE TABLE dbo.dbdelve_test_comments (id bigint, note nvarchar(20)); \
                  EXEC sys.sp_addextendedproperty N'MS_Description', N'The row''s key', \
                      N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'id'; \
+                 EXEC sys.sp_addextendedproperty N'MS_Description', N'What was said', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments'; \
                  EXEC sys.sp_addextendedproperty N'Owner', N'not a comment', \
                      N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'note';",
                 Fetch::default(),
             )
             .expect("the fixture table should be created");
         let structure = connection.structure("dbo", "dbdelve_test_comments");
+        let catalog = connection.catalog();
         connection
             .query("DROP TABLE dbo.dbdelve_test_comments", Fetch::default())
             .expect("the fixture table should be cleaned up");
@@ -5668,6 +5677,10 @@ mod tests {
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
             ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "dbo"),
+            [("dbdelve_test_comments", Some("What was said"))]
         );
     }
 

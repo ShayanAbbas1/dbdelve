@@ -103,7 +103,8 @@ SELECT
         'table'
     ) AS relation_kind,
     total_bytes AS size_bytes,
-    total_rows AS row_estimate
+    total_rows AS row_estimate,
+    comment AS relation_comment
 FROM system.tables
 WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema'){only}
     AND NOT is_temporary
@@ -1807,7 +1808,8 @@ SELECT
         'table'
     ) AS relation_kind,
     total_bytes AS size_bytes,
-    total_rows AS row_estimate
+    total_rows AS row_estimate,
+    comment AS relation_comment
 FROM system.tables
 WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')
     AND NOT is_temporary
@@ -5426,9 +5428,11 @@ mod live {
         ran(
             &connection,
             "CREATE OR REPLACE TABLE dbdelve_dev.dbdelve_test_comments \
-             (id UInt64 COMMENT 'The row''s key', note String) ENGINE = Memory",
+             (id UInt64 COMMENT 'The row''s key', note String) ENGINE = Memory \
+             COMMENT 'What was said'",
         );
         let structure = live_any(live_config()).structure("dbdelve_dev", "dbdelve_test_comments");
+        let catalog = live_any(live_config()).catalog(&crate::db::Shown::everything());
         ran(&connection, "DROP TABLE dbdelve_dev.dbdelve_test_comments");
         let comments: Vec<_> = structure
             .expect("structure should load")
@@ -5442,6 +5446,10 @@ mod live {
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
             ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "dbdelve_dev"),
+            [("dbdelve_test_comments", Some("What was said"))]
         );
     }
 

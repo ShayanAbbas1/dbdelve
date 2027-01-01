@@ -25,8 +25,8 @@ use super::{
     SchemaGraph, Sending, Sequences, ServerConfig, Sizes, Stopped, Structure, VerifiedStep,
     assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, create_table,
-    non_utf8_error, optional_cell, plain_error, required_cell, schema_literals, split_foreign_keys,
-    terminated, time_zone_statement,
+    hex_cell, non_utf8_error, optional_cell, plain_error, required_cell, schema_literals,
+    split_foreign_keys, terminated, time_zone_statement,
 };
 
 mod pgpass;
@@ -66,10 +66,22 @@ SELECT
         WHERE inheritance.inhrelid = class.oid
             AND parent.relkind = 'p'
             AND parent.relnamespace = class.relnamespace
-    ) AS partition_of
+    ) AS partition_of,
+    -- As the bytes stored, decoded here: any conversion on the server fails on
+    -- a byte it has no character for (0x9D in a WIN1252 database), and one such
+    -- comment would cost the whole sidebar.
+    pg_catalog.encode(pg_catalog.convert_to(
+        description.description,
+        pg_catalog.getdatabaseencoding()
+    ), 'hex') AS relation_comment_hex,
+    pg_catalog.getdatabaseencoding() AS relation_comment_encoding
 FROM pg_catalog.pg_class AS class
 JOIN pg_catalog.pg_namespace AS namespace
     ON namespace.oid = class.relnamespace
+LEFT JOIN pg_catalog.pg_description AS description
+    ON description.objoid = class.oid
+    AND description.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+    AND description.objsubid = 0
 WHERE class.relkind IN ('r', 'p', 'v', 'm', 'f')
     AND namespace.nspname <> 'information_schema'
     AND namespace.nspname NOT LIKE 'pg\\_%' ESCAPE '\\'
@@ -3310,10 +3322,7 @@ fn comments(columns: &QueryResult) -> Vec<Option<String>> {
     columns
         .rows
         .iter()
-        .map(|row| {
-            let bytes = hex::decode(optional_cell(columns, row, "column_comment_hex")?).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        })
+        .map(|row| hex_cell(columns, row, "column_comment_hex", None))
         .collect()
 }
 
@@ -9544,15 +9553,23 @@ wait $relay
         let connection = Connection::open(&live_config()).expect("connection should open");
         connection
             .query(
-                "DROP TABLE IF EXISTS dbdelve_test_comments; \
+                "DROP VIEW IF EXISTS dbdelve_test_comments_view; \
+                 DROP TABLE IF EXISTS dbdelve_test_comments; \
                  CREATE TABLE dbdelve_test_comments (id bigint, note text); \
-                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'",
+                 COMMENT ON COLUMN dbdelve_test_comments.id IS 'The row''s key'; \
+                 COMMENT ON TABLE dbdelve_test_comments IS 'What was said'; \
+                 CREATE VIEW dbdelve_test_comments_view AS SELECT 1 AS one; \
+                 COMMENT ON VIEW dbdelve_test_comments_view IS 'città'",
                 Fetch::default(),
             )
             .expect("the fixture table should be created");
         let structure = connection.structure("public", "dbdelve_test_comments");
+        let catalog = connection.catalog();
         connection
-            .query("DROP TABLE dbdelve_test_comments", Fetch::default())
+            .query(
+                "DROP VIEW dbdelve_test_comments_view; DROP TABLE dbdelve_test_comments",
+                Fetch::default(),
+            )
             .expect("the fixture table should be cleaned up");
         let comments: Vec<_> = structure
             .expect("structure should load")
@@ -9565,6 +9582,13 @@ wait $relay
             [
                 ("id".to_string(), Some("The row's key".to_string())),
                 ("note".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "public"),
+            [
+                ("dbdelve_test_comments", Some("What was said")),
+                ("dbdelve_test_comments_view", Some("città")),
             ]
         );
     }
@@ -9697,6 +9721,56 @@ wait $relay
                 Some("città ✓".to_string())
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through PG*"]
+    fn live_a_table_comment_in_any_encoding_keeps_the_catalog() {
+        let connection = Connection::open(&live_config()).expect("connection should open");
+        for (encoding, database, shown) in [
+            (
+                "SQL_ASCII",
+                "dbdelve_test_comment_ascii",
+                "caff\u{fffd} \u{fffd}",
+            ),
+            ("WIN1252", "dbdelve_test_comment_win1252", "caffè \u{9d}"),
+        ] {
+            let drop = format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)");
+            for statement in [
+                drop.clone(),
+                format!(
+                    "CREATE DATABASE {database} ENCODING '{encoding}' \
+                     LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                ),
+            ] {
+                connection
+                    .query(&statement, Fetch::default())
+                    .expect("the scratch database should be created");
+            }
+            let catalog = connection.on_database(database).and_then(|scratch| {
+                scratch.query(
+                    "CREATE TABLE dbdelve_test_comments (id int); \
+                     CREATE TABLE dbdelve_test_comments_none (id int); \
+                     COMMENT ON TABLE dbdelve_test_comments IS E'caff\\xe8 \\x9d'",
+                    Fetch::default(),
+                )?;
+                scratch.catalog()
+            });
+            connection
+                .query(&drop, Fetch::default())
+                .expect("the scratch database should be cleaned up");
+            assert_eq!(
+                crate::db::table_comments(
+                    &catalog.expect("no comment should fail the catalog"),
+                    "public"
+                ),
+                [
+                    ("dbdelve_test_comments", Some(shown)),
+                    ("dbdelve_test_comments_none", None),
+                ],
+                "{encoding}"
+            );
+        }
     }
 
     #[test]

@@ -834,6 +834,7 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                revealed_at: Default::default(),
                 maps: None,
             },
             plan_copied: false,
