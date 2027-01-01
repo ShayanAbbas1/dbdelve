@@ -1042,8 +1042,8 @@ pub struct StoredSettings {
     /// value forward, so one window's save never undoes another's choice.
     #[serde(default)]
     pub agent_access: Option<bool>,
-    /// Display language preference: `auto` (absent), `en` or `zh-CN`.
-    /// Unknown slugs fall back to `auto`. A scalar, above the tables.
+    /// Missing or unknown preferences keep English for profiles predating i18n.
+    /// Following the system language requires an explicit `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Keybinding overrides, keyed by the action id in
