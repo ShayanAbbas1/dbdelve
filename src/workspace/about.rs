@@ -95,7 +95,7 @@ impl Workspace {
         let answer = match (&about.answer, &self.update) {
             _ if checking => Some(said(
                 Status::Connecting,
-                "Checking for updates\u{2026}".into(),
+                crate::i18n::t("about.checking_for_updates").into(),
             )),
             (Some((status, message)), _) => Some(said(*status, message.clone())),
             (None, Some(update)) => Some(said(Status::Idle, update_label(update))),
@@ -112,7 +112,7 @@ impl Workspace {
             icon_label_button(
                 "about-release-notes",
                 icon::LINK,
-                "Release notes",
+                crate::i18n::t("about.release_notes"),
                 Tone::Quiet,
                 Control::Standard,
                 t,
@@ -125,7 +125,7 @@ impl Workspace {
             1,
             button(
                 "about-check-for-updates",
-                "Check for updates",
+                crate::i18n::t("settings.row.check_for_updates.title"),
                 Tone::Quiet,
                 Control::Standard,
                 t,
@@ -137,8 +137,14 @@ impl Workspace {
         let close = self.choice(
             "about",
             0,
-            button("about-close", "Close", Tone::Primary, Control::Standard, t)
-                .on_click(answered(0)),
+            button(
+                "about-close",
+                crate::i18n::t("palette.close"),
+                Tone::Primary,
+                Control::Standard,
+                t,
+            )
+            .on_click(answered(0)),
             t,
         );
         let card = dialog(t)
@@ -168,11 +174,10 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(layout::SPACE_XS))
-                            .child(
-                                div()
-                                    .text_color(t.text_muted)
-                                    .child(format!("Version {}", channel::VERSION)),
-                            )
+                            .child(div().text_color(t.text_muted).child(crate::i18n::tf(
+                                "about.version",
+                                &[("channel_version", &(channel::VERSION))],
+                            )))
                             .child(
                                 self.choice(
                                     "about",
@@ -189,9 +194,9 @@ impl Workspace {
                                         t,
                                     )
                                     .tooltip(if about.copied {
-                                        "Copied"
+                                        crate::i18n::t("about.copied")
                                     } else {
-                                        "Copy version"
+                                        crate::i18n::t("about.copy_version")
                                     })
                                     .on_click(answered(3)),
                                     t,

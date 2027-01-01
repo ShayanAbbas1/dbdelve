@@ -127,7 +127,7 @@ counts the listed connections that have not loaded, which it could not search.
 
 Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
 
-Settings > General > Sidebar carries four display settings, stored in
+Settings > General > Sidebar carries four tree display settings. The tree settings are stored in
 `[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
 `sidebar_show_counts`, each absent when never set, which reads as on). Density (Compact, Standard, Comfortable: row height and
 indent step 22/12, 26/14 and 30/16 px) is the connections tree's alone: the
@@ -771,7 +771,26 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
 
 ## Animation
 
+Settings > Appearance > Window > Use animations (`use_animations`, on by
+default) controls transitions across the app. System reduced motion takes
+priority. Use `cx.animations_enabled()` in event handlers and frame callbacks.
+During draws GPUI also applies the preference to `reduce_motion()`. Outside
+draws the system watcher needs that value to reflect the OS alone.
 DBDelve has no shared throttled clock for repeating animations.
+
+- **Show and hide sidebar** in both modes use a 180 ms ease-out. The workspace samples
+  `PanelSlide` by elapsed time and requests frames only while moving.
+  A reversal starts from the visible fraction. A clip reveals the tree at its
+  last measured width outside the resizable split so the split cannot mistake
+  a frame for a drag. Focus leaves on hide, before the tree unmounts.
+
+- **Row inspector** uses the same `workspace::panel_slide` clip from the
+  right. Pass a fixed-width child and animate the fraction outside the split.
+  `PanelSlide::between` accepts a fractional target for a folded strip. The
+  active result owns the selection. Only its row index survives for exit,
+  and changing rows in an open inspector does not restart the transition.
+  Run `cargo test benchmark_row_panel -- --ignored --nocapture` for explicit
+  GPUI draws sampled at 60 Hz, excluding action dispatch and its initial draw.
 
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
@@ -786,7 +805,7 @@ DBDelve has no shared throttled clock for repeating animations.
   repeat, so it is not the redraw hazard in `AGENTS.md`.
 - **Dashboard charts and pinned snapshots** (`workspace/chart_motion.rs`)
   share one clock per dashboard. Chart cards fade and rise on open in
-  up to 340 ms. Reprojected charts move together for 240 ms after a
+  up to 340 ms. Reprojected charts fade in place for 240 ms after a
   filter change. A slider drag waits for release. Virtual rows sample
   the current frame, so scrolling does not restart the clock. Explicit
   `"animate": false` in JSON or `animate = false` in Luau skips board motion.

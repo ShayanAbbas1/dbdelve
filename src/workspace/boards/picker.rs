@@ -74,7 +74,7 @@ pub(super) fn menu(
                 .child(
                     List::new(&state)
                         .size_full()
-                        .search_placeholder("Find a value…"),
+                        .search_placeholder(crate::i18n::t("boards.picker.find_a_value")),
                 )
         })
         .into_any_element()

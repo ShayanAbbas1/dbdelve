@@ -14,7 +14,7 @@ Prompts, attachments and tool results may reach its provider.
 
 ## Connect a database
 
-On macOS or Linux, [enable database tools](mcp.md#enable-database-tools)
+[Enable database tools](mcp.md#enable-database-tools)
 and choose a shared connection from **No database** before sending a
 message. Type `@` to refer to a table or view. For a query result, use
 **Attach columns** to share column names and types. This requires schema

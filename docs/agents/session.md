@@ -424,7 +424,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   session's own: names, a code, a time, the statement cut at `AUDIT_SQL_CAP`
   and never a row, and an approved call is labelled as one. What outlives the
   window is `agent-audit.jsonl`, beside `profiles.toml` and one per storage
-  variant, `0600`: an `outcome` line for every call and a `started` line for
+  variant. Unix uses `0600` and Windows inherits the profile directory ACL.
+  DBDelve appends an `outcome` line for every call and a `started` line for
   each call about to be sent to the server, a catalog listing's included, with
   no statement (`AgentState::record`, `note_started`). An approved read's is
   written at Approve, before it waits its turn on the lane, so one that a hide
@@ -434,7 +435,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   them, never sorted by time. A statement a person approved is kept whole and
   its `started` line is written before anything is opened, and a write that
   cannot be recorded is not run; a plain read's statement is cut as it is in
-  memory and its `started` line is best effort. No line holds a row value: a
+  memory and its `started` line is best effort. If appending the outcome
+  fails, Agent activity shows an audit warning alongside the original status.
+  For a dispatched write the window also shows a notice and warns the caller
+  against retrying, preserving the database status even if the file has only
+  the `started` line. No line holds a row value: a
   failed call keeps only the first line of the server's error, scrubbed and cut
   where it starts to quote or bracket something (`agent::audited_error`), since
   that is where a server puts the value it names, Postgres's `DETAIL` a line
@@ -509,12 +514,20 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   while covering the dialog, and the keyboard stays with the dialog, where every
   key denies.
 - **One window serves agents, and the lock beside the socket says which.** The
-  window that binds holds an exclusive `flock` on `agent/s.lock` for as long as
+  window that binds on Unix holds an exclusive `flock` on `agent/s.lock` for as long as
   it serves, and the kernel lets go of it if the process dies. A window that
   cannot take it is told another one serves; one that takes it owns the path,
   so a socket already there is a crash's leftover and is replaced, and the
   socket it removes on stopping is its own. A connect is never what decides
   this: a socket with a full backlog refuses a connect as a stale one does. A
+  Windows listener holds an exclusive file lock and publishes a fresh local
+  pipe name beside it, so a stale name cannot route a call to another variant
+  or a previous session. While holding the lock it can reclaim a leftover
+  32-digit hex ID or an empty or zero-filled discovery file up to 32 bytes.
+  It leaves the file alone if it is a reparse point or has unrecognized
+  content. The pipe DACL
+  grants only the current user access, and
+  the shim checks the pipe owner before sending SQL. On every platform a
   connection's first frame must arrive whole within its time, not each read
   within it, so a peer sending a byte at a time is closed as a silent one is.
 - **No connection is a state, not a prompt.** With no profile in front
@@ -1984,7 +1997,7 @@ bar restored, put back or waiting on the tab's edits opens nothing.
   As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
   Open SQL File is `secondary-o`.
 
-## Opening a database file from the desktop
+## Opening files from the desktop
 
 A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
 a path on the command line, Finder sending one on macOS, or one dropped on the
@@ -2002,10 +2015,14 @@ window) connects at once (`workspace::launch`). Each path is decided by
   is SQLite's only when named as one, since SQLite makes a database in it and
   DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
   since DuckDB trims what it opens and would open another file.
-- **Anything else is refused** with "`name` is not a database file DBDelve
-  can open." and makes no profile: a missing file, a directory, or a file of
-  any other kind. A file that is a database and then fails to open is a
-  connection failure, shown as any other is.
+- **A regular data file** with no database signature or saved profile goes
+  to `open_data_tabs` just like a drop. This happens after registering the
+  databases but before connecting the restored profile at launch, so the
+  file opens in front and an unrelated connection stays idle.
+- **Anything else is refused** without making a profile. Keep the reason from
+  the metadata check so a missing file, a directory and an inaccessible path
+  are distinguished from an unsupported format without another disk read.
+  A database that fails to open shows the usual connection failure.
 
 A drop is sorted by extension alone (`launch::named_as_database`), since it is
 sorted on the window's thread: a dropped database without one of the

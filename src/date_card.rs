@@ -352,9 +352,9 @@ pub fn under_input(card: &Entity<DateCard>, t: &Theme, cx: &App) -> impl IntoEle
                                 button(
                                     "date-card-now",
                                     if kind == Temporal::Date {
-                                        "Today"
+                                        crate::i18n::t("date_card.today")
                                     } else {
-                                        "Now"
+                                        crate::i18n::t("date_card.now")
                                     },
                                     Tone::Quiet,
                                     Control::Compact,

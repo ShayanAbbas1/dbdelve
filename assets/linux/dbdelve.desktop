@@ -6,7 +6,7 @@ Exec=dbdelve %F
 Icon=dbdelve
 Terminal=false
 Categories=Development;Database;
-MimeType=application/vnd.sqlite3;application/x-sqlite3;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;application/x-duckdb;text/csv;text/tab-separated-values;application/vnd.apache.parquet;application/json;application/x-ndjson;application/geo+json;application/vnd.ms-excel;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel.sheet.macroEnabled.12;application/vnd.ms-excel.sheet.binary.macroEnabled.12;application/vnd.oasis.opendocument.spreadsheet;application/x-parquet;application/jsonl;
 # Equal to the app id the window sets for itself, which is what keeps the
 # running window under this icon in the dock rather than beside it. The two
 # have to move together.

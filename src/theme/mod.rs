@@ -327,8 +327,8 @@ impl Appearance {
 
     pub fn theme_label(self) -> &'static str {
         match self {
-            Self::Dark => "Dark theme",
-            Self::Light => "Light theme",
+            Self::Dark => crate::i18n::t("settings.row.dark_theme.title"),
+            Self::Light => crate::i18n::t("settings.row.light_theme.title"),
         }
     }
 }
@@ -594,13 +594,13 @@ impl ConnectionColor {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Gray => "Gray",
-            Self::Red => "Red",
-            Self::Orange => "Orange",
-            Self::Yellow => "Yellow",
-            Self::Green => "Green",
-            Self::Blue => "Blue",
-            Self::Purple => "Purple",
+            Self::Gray => crate::i18n::t("theme.gray"),
+            Self::Red => crate::i18n::t("theme.red"),
+            Self::Orange => crate::i18n::t("theme.orange"),
+            Self::Yellow => crate::i18n::t("theme.yellow"),
+            Self::Green => crate::i18n::t("theme.green"),
+            Self::Blue => crate::i18n::t("theme.blue"),
+            Self::Purple => crate::i18n::t("theme.purple"),
         }
     }
 

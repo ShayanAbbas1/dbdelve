@@ -3,11 +3,15 @@
 
 use super::*;
 
-const STARTUP: &str =
-    "Claude Code could not start. Update the CLI and check its sign-in, then start a new chat.";
-const ACCOUNT: &str =
-    "Claude Code’s account or billing method changed. Start a new chat to check it again.";
-const MCP: &str = "Claude Code could not connect to DBDelve. Check shared connections or start a chat without database tools.";
+fn startup_message() -> &'static str {
+    crate::i18n::t("acp.claude.claude_code_could_not_start_update_the")
+}
+fn account_message() -> &'static str {
+    crate::i18n::t("acp.claude.claude_code_s_account_or_billing_method")
+}
+fn mcp_message() -> &'static str {
+    crate::i18n::t("acp.claude.claude_code_could_not_connect_to_dbdelve")
+}
 const TOOL: &str = "mcp__dbdelve__";
 
 pub(super) fn configure(mut command: Command, mcp: bool, model: Option<&str>) -> Command {
@@ -56,8 +60,8 @@ fn initialize(cwd: &Path, mcp: Option<&str>) -> Reply<Value> {
         let session = session_params(cwd, mcp)?;
         let server = &session["mcpServers"][0];
         let mut env = json!({});
-        for item in server["env"].as_array().ok_or(INVALID)? {
-            env[item["name"].as_str().ok_or(INVALID)?] = item["value"].clone();
+        for item in server["env"].as_array().ok_or(invalid_message())? {
+            env[item["name"].as_str().ok_or(invalid_message())?] = item["value"].clone();
         }
         request["mcpServers"] = json!({"dbdelve":{
             "command":server["command"], "args":server["args"], "env":env
@@ -108,7 +112,10 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
             self.write(init).await?;
             let mut budget = 2 * 1024 * 1024;
             loop {
-                let msg = self.read_frame(&mut budget).await.map_err(|_| STARTUP)?;
+                let msg = self
+                    .read_frame(&mut budget)
+                    .await
+                    .map_err(|_| startup_message())?;
                 if msg["type"] == "system" {
                     continue;
                 }
@@ -117,20 +124,20 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                     || reply["request_id"] != "init"
                     || reply["subtype"] != "success"
                 {
-                    return Err(STARTUP);
+                    return Err(startup_message());
                 }
                 let info = &reply["response"];
                 if !account_matches(&info["account"], source, email) {
-                    return Err(ACCOUNT);
+                    return Err(account_message());
                 }
                 if mcp.is_some() && info["mcp_servers_applied"] != true {
-                    return Err(MCP);
+                    return Err(mcp_message());
                 }
                 return Ok(());
             }
         })
         .await
-        .map_err(|_| STARTUP)??;
+        .map_err(|_| startup_message())??;
 
         while let Some(prompt) = requests.recv().await {
             self.write(
@@ -142,7 +149,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
             self.events
                 .send(Event::Done(complete))
                 .await
-                .map_err(|_| ENDED)?;
+                .map_err(|_| ended_message())?;
         }
         Ok(())
     }
@@ -153,7 +160,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
         let mut model_seen = false;
         loop {
             let msg = self.read_frame(&mut budget).await?;
-            match msg["type"].as_str().ok_or(INVALID)? {
+            match msg["type"].as_str().ok_or(invalid_message())? {
                 "control_request" => self.claude_permission(&msg, mcp).await?,
                 "assistant" if msg["parent_tool_use_id"].is_null() => {
                     if !msg["error"].is_null() {
@@ -163,14 +170,17 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                         self.report_model(&msg["message"]["model"]).await?;
                         model_seen = true;
                     }
-                    for block in msg["message"]["content"].as_array().ok_or(INVALID)? {
+                    for block in msg["message"]["content"]
+                        .as_array()
+                        .ok_or(invalid_message())?
+                    {
                         let event = match block["type"].as_str() {
                             Some("text") => {
                                 text_seen = true;
-                                Event::Text(block["text"].as_str().ok_or(INVALID)?.into())
+                                Event::Text(block["text"].as_str().ok_or(invalid_message())?.into())
                             }
                             Some("tool_use") => {
-                                let name = block["name"].as_str().ok_or(INVALID)?;
+                                let name = block["name"].as_str().ok_or(invalid_message())?;
                                 Event::Tool(
                                     name.strip_prefix(TOOL)
                                         .unwrap_or(name)
@@ -181,7 +191,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                             }
                             _ => continue,
                         };
-                        self.events.send(event).await.map_err(|_| ENDED)?;
+                        self.events.send(event).await.map_err(|_| ended_message())?;
                     }
                 }
                 "result" => {
@@ -193,7 +203,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
                         self.events
                             .send(Event::Text(text.to_owned()))
                             .await
-                            .map_err(|_| ENDED)?;
+                            .map_err(|_| ended_message())?;
                     }
                     return Ok(msg["stop_reason"].is_null() || msg["stop_reason"] == "end_turn");
                 }
@@ -206,7 +216,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
         let id = msg["request_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 256)
-            .ok_or(INVALID)?;
+            .ok_or(invalid_message())?;
         let request = &msg["request"];
         if request["subtype"] != "can_use_tool" {
             return self
@@ -239,11 +249,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'_, W, R> {
 fn claude_error(msg: &Value) -> &'static str {
     // Provider output and diagnostics can include prompts, rows and secrets.
     match msg["error"].as_str() {
-        Some("authentication_failed" | "oauth_org_not_allowed") => ACCOUNT,
+        Some("authentication_failed" | "oauth_org_not_allowed") => account_message(),
         Some("billing_error" | "rate_limit") => {
-            "Check Claude Code’s billing and usage limits, then start a new chat."
+            crate::i18n::t("acp.claude.check_claude_code_s_billing_and_usage")
         }
-        _ => "Claude Code could not finish the request. Check sign-in and model availability.",
+        _ => crate::i18n::t("acp.claude.claude_code_could_not_finish_the_request"),
     }
 }
 
@@ -280,16 +290,22 @@ mod tests {
             Some("user@example.test")
         ));
         for (account, source, email, mcp, reason) in [
-            (key, Source::Claude, None, None, ACCOUNT),
-            (login.clone(), Source::ClaudeApiKey, None, None, ACCOUNT),
+            (key, Source::Claude, None, None, account_message()),
+            (
+                login.clone(),
+                Source::ClaudeApiKey,
+                None,
+                None,
+                account_message(),
+            ),
             (
                 login.clone(),
                 Source::Claude,
                 Some("other@example.test"),
                 None,
-                ACCOUNT,
+                account_message(),
             ),
-            (login, Source::Claude, None, Some("session"), MCP),
+            (login, Source::Claude, None, Some("session"), mcp_message()),
         ] {
             let mut written = Vec::new();
             let wire = format!("{}\n", ready(account, false));

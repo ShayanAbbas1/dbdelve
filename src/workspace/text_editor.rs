@@ -93,8 +93,14 @@ pub(crate) struct Problem {
 
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (line, column) = (self.line + 1, self.column + 1);
-        write!(f, "Line {line}, column {column}: {}", self.reason)
+        f.write_str(&crate::i18n::tf(
+            "text_editor.line_column",
+            &[
+                ("line", &(self.line + 1)),
+                ("column", &(self.column + 1)),
+                ("reason", &self.reason),
+            ],
+        ))
     }
 }
 
@@ -360,15 +366,14 @@ impl Workspace {
         // A value of several lines is opened whatever its type: the cell's own
         // input cannot hold it.
         if kind.is_none() && !result_grid::spans_lines(&text) {
-            self.note("The text editor takes text and JSON values.".into(), cx);
+            self.note(
+                crate::i18n::t("text_editor.takes_text_and_json_values").into(),
+                cx,
+            );
             return false;
         }
         if text.len() > MAX_BYTES {
-            self.note(
-                "This value is larger than 1 MB, which is too large to edit here. It can still be copied."
-                    .into(),
-                cx,
-            );
+            self.note(crate::i18n::t("text_editor.too_large_to_edit").into(), cx);
             return false;
         }
         // SQLite, MariaDB and SQL Server have text columns to keep JSON in and
@@ -466,7 +471,7 @@ impl Workspace {
                 self.check_text(&editor, cx);
             }
             Some(_) => {}
-            None => self.note("This value is too large to format here.".into(), cx),
+            None => self.note(crate::i18n::t("text_editor.too_large_to_format").into(), cx),
         }
     }
 
@@ -482,11 +487,7 @@ impl Workspace {
         };
         let (text, seed) = (open.editor.read(cx).value(), open.seed.clone());
         if !self.still_has_field(index, &input) && text != seed {
-            self.note(
-                "The form this field was in is gone, so its text was not saved. Copy it before closing the editor."
-                    .into(),
-                cx,
-            );
+            self.note(crate::i18n::t("text_editor.form_is_gone").into(), cx);
             return;
         }
         if text != seed {
@@ -515,11 +516,7 @@ impl Workspace {
         };
         let (text, seed) = (open.editor.read(cx).value(), open.seed.clone());
         if !self.still_holds(&grid, rows_id, cx) {
-            self.note(
-                "This row was read again or moved since the editor opened, so its text was not saved. Copy it before closing the editor."
-                    .into(),
-                cx,
-            );
+            self.note(crate::i18n::t("text_editor.row_was_read_again").into(), cx);
             return;
         }
         if text == seed {
@@ -733,15 +730,24 @@ impl Workspace {
                                         .bordered(false)
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                                         .context_menu(|menu, _, cx| {
-                                            menu.menu("Cut", Box::new(input::Cut))
-                                                .menu("Copy", Box::new(input::Copy))
-                                                .menu_with_disabled(
-                                                    "Paste",
-                                                    cx.read_from_clipboard().is_none(),
-                                                    Box::new(input::Paste),
-                                                )
-                                                .separator()
-                                                .menu("Select All", Box::new(input::SelectAll))
+                                            menu.menu(
+                                                crate::i18n::t("views.cut"),
+                                                Box::new(input::Cut),
+                                            )
+                                            .menu(
+                                                crate::i18n::t("result_grid.copy"),
+                                                Box::new(input::Copy),
+                                            )
+                                            .menu_with_disabled(
+                                                crate::i18n::t("views.paste"),
+                                                cx.read_from_clipboard().is_none(),
+                                                Box::new(input::Paste),
+                                            )
+                                            .separator()
+                                            .menu(
+                                                crate::i18n::t("views.select_all"),
+                                                Box::new(input::SelectAll),
+                                            )
                                         }),
                                 ),
                         )
@@ -769,7 +775,7 @@ impl Workspace {
                                     row.child(
                                         button_inked(
                                             "text-editor-format",
-                                            "Format",
+                                            crate::i18n::t("text_editor.format"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             if formats {
@@ -788,18 +794,27 @@ impl Workspace {
                                     )
                                 })
                                 .child(
-                                    action("text-editor-cancel", "Cancel", Tone::Quiet).on_click(
-                                        cx.listener(|workspace, _, window, cx| {
+                                    action(
+                                        "text-editor-cancel",
+                                        crate::i18n::t("menu.cancel"),
+                                        Tone::Quiet,
+                                    )
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| {
                                             workspace.close_text_editor(window, cx);
-                                        }),
-                                    ),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    action("text-editor-save", "Save", Tone::Primary)
-                                        .when(!hint.is_empty(), |save| save.tooltip(hint))
-                                        .on_click(cx.listener(|workspace, _, window, cx| {
-                                            workspace.save_text(window, cx)
-                                        })),
+                                    action(
+                                        "text-editor-save",
+                                        crate::i18n::t("menu.save"),
+                                        Tone::Primary,
+                                    )
+                                    .when(!hint.is_empty(), |save| save.tooltip(hint))
+                                    .on_click(cx.listener(
+                                        |workspace, _, window, cx| workspace.save_text(window, cx),
+                                    )),
                                 ),
                         ),
                 )

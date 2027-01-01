@@ -248,7 +248,7 @@ fn title_ok(title: &str) -> bool {
 impl Card {
     fn validate(&self, columns: usize) -> Result<(), &'static str> {
         if !title_ok(&self.title) {
-            return Err("Use a single-line title of 1–100 characters.");
+            return Err(crate::i18n::t("visual.use_a_single_line_title_of_1"));
         }
         // One responsive grid row. Bound the minimum height so a card
         // cannot force a huge offscreen surface or swallow the scroll area.
@@ -257,20 +257,20 @@ impl Card {
             .is_some_and(|s| !(1..=12).contains(&s) || self.wide || self.kind == Kind::Section)
             || self.height.is_some_and(|h| !(96..=800).contains(&h))
         {
-            return Err("Use span 1–12 instead of wide, or height 96–800. Sections fill a row.");
+            return Err(crate::i18n::t("visual.use_span_1_12_instead_of_wide"));
         }
         // Limit simultaneous labels and animations to one board's worth.
         if self
             .limit
             .is_some_and(|n| self.kind != Kind::Ranking || !(1..=36).contains(&n))
         {
-            return Err("Only rankings take a limit of 1–36 entries.");
+            return Err(crate::i18n::t("visual.only_rankings_take_a_limit_of_1"));
         }
         if self.stacked && (self.kind != Kind::Bar || self.group.is_none()) {
-            return Err("Stacked bars need a group column.");
+            return Err(crate::i18n::t("visual.stacked_bars_need_a_group_column"));
         }
         if self.group.is_some() && self.kind == Kind::Bar && self.aggregate == Aggregate::None {
-            return Err("Grouped bars need an aggregate.");
+            return Err(crate::i18n::t("visual.grouped_bars_need_an_aggregate"));
         }
         // Bound line breaking and shaping of script-produced prose.
         if self.body.as_ref().is_some_and(|s| {
@@ -280,25 +280,31 @@ impl Card {
                 || s.chars().any(|c| c.is_control() && c != '\n')
         }) || (self.kind == Kind::Text && self.body.is_none())
         {
-            return Err("Supply a body of 1–2,000 characters only on text cards.");
+            return Err(crate::i18n::t("visual.supply_a_body_of_1_2_000"));
         }
         if [self.x, self.y, self.group, self.denominator]
             .into_iter()
             .flatten()
             .any(|i| i >= columns)
         {
-            return Err("Column index outside this result. The first column is 0.");
+            return Err(crate::i18n::t(
+                "visual.column_index_outside_this_result_the_first",
+            ));
         }
         let measure = matches!(self.kind, Kind::Kpi | Kind::Ranking | Kind::Heatmap);
         if self.aggregate == Aggregate::Ratio {
             if !measure {
-                return Err("Use a ratio on a KPI, ranking or heatmap.");
+                return Err(crate::i18n::t("visual.use_a_ratio_on_a_kpi_ranking"));
             }
             if self.y.is_none() || self.denominator.is_none() {
-                return Err("A ratio needs y and denominator columns.");
+                return Err(crate::i18n::t(
+                    "visual.a_ratio_needs_y_and_denominator_columns",
+                ));
             }
         } else if self.denominator.is_some() {
-            return Err("Only a ratio uses a denominator column.");
+            return Err(crate::i18n::t(
+                "visual.only_a_ratio_uses_a_denominator_column",
+            ));
         }
         if self.group.is_some()
             && (!matches!(
@@ -306,15 +312,15 @@ impl Card {
                 Kind::Heatmap | Kind::Line | Kind::Bar | Kind::Scatter
             ) || self.x == self.group)
         {
-            return Err(
-                "A group must differ from x and requires a heatmap, bar, line or scatter plot.",
-            );
+            return Err(crate::i18n::t("visual.a_group_must_differ_from_x_and"));
         }
         if self.kind != Kind::Heatmap && self.relative {
-            return Err("Only a heatmap supports relative shading.");
+            return Err(crate::i18n::t(
+                "visual.only_a_heatmap_supports_relative_shading",
+            ));
         }
         if !measure && self.format != Format::Number {
-            return Err("Use a number format on a KPI, ranking or heatmap.");
+            return Err(crate::i18n::t("visual.use_a_number_format_on_a_kpi"));
         }
         match self.kind {
             Kind::Heatmap
@@ -323,7 +329,9 @@ impl Card {
                     || self.x == self.group
                     || self.aggregate == Aggregate::None =>
             {
-                return Err("A heatmap needs different x and group columns and an aggregate.");
+                return Err(crate::i18n::t(
+                    "visual.a_heatmap_needs_different_x_and_group",
+                ));
             }
             Kind::Map | Kind::Scatter => {
                 return if self.aggregate != Aggregate::None
@@ -331,7 +339,9 @@ impl Card {
                     || self.x == self.y
                     || (self.kind == Kind::Scatter && self.y.is_none())
                 {
-                    Err("Use distinct x and y without aggregation, or x alone for WKT maps.")
+                    Err(crate::i18n::t(
+                        "visual.use_distinct_x_and_y_without_aggregation",
+                    ))
                 } else {
                     Ok(())
                 };
@@ -341,21 +351,23 @@ impl Card {
                 {
                     Ok(())
                 } else {
-                    Err("Omit x, y and aggregation for tables, text and sections.")
+                    Err(crate::i18n::t("visual.omit_x_y_and_aggregation_for_tables"))
                 };
             }
             Kind::Kpi if self.x.is_some() || self.aggregate == Aggregate::None => {
-                return Err("A KPI needs an aggregate and no x column.");
+                return Err(crate::i18n::t("visual.a_kpi_needs_an_aggregate_and_no"));
             }
             Kind::Bar | Kind::Line | Kind::Area | Kind::Ranking if self.x.is_none() => {
-                return Err("Choose an x column.");
+                return Err(crate::i18n::t("visual.choose_an_x_column"));
             }
             _ => {}
         }
         match (self.aggregate, self.y) {
-            (Aggregate::Count, Some(_)) => Err("Count uses rows. Omit the y column."),
+            (Aggregate::Count, Some(_)) => {
+                Err(crate::i18n::t("visual.count_uses_rows_omit_the_y_column"))
+            }
             (Aggregate::Count, None) | (_, Some(_)) => Ok(()),
-            (_, None) => Err("Choose a numeric y column or use count."),
+            (_, None) => Err(crate::i18n::t("visual.choose_a_numeric_y_column_or_use")),
         }
     }
 }
@@ -388,15 +400,15 @@ pub(super) fn resolve_columns(
         let mut matches = columns.iter().enumerate().filter(|(_, c)| c.name == name);
         let label = || name.chars().take(80).collect::<String>();
         let Some((index, _)) = matches.next() else {
-            return Err(format!(
-                "Unknown column {:?} for {key}. Check the exact result name.",
-                label()
+            return Err(crate::i18n::tf(
+                "visual.unknown_column_for_check_the_exact_result",
+                &[("label", &(format_args!("{:?}", label()))), ("key", &key)],
             ));
         };
         if matches.next().is_some() {
-            return Err(format!(
-                "Ambiguous column {:?} for {key}. Use a zero-based index.",
-                label()
+            return Err(crate::i18n::tf(
+                "visual.ambiguous_column_for_use_a_zero_based",
+                &[("label", &(format_args!("{:?}", label()))), ("key", &key)],
             ));
         }
         object[key] = Json::from(index);
@@ -425,7 +437,10 @@ impl<'de, const ROOT: bool> Deserialize<'de> for Fields<ROOT> {
                 let mut object = Map::new();
                 while let Some(key) = fields.next_key::<String>()? {
                     if object.contains_key(&key) {
-                        return Err(serde::de::Error::custom(format!("duplicate field {key:?}")));
+                        return Err(serde::de::Error::custom(crate::i18n::tf(
+                            "visual.duplicate_field",
+                            &[("key", &(format_args!("{:?}", key)))],
+                        )));
                     }
                     let value = if BOARD && matches!(key.as_str(), "cards" | "filters") {
                         let entries = fields.next_value::<Vec<Fields<false>>>()?;
@@ -448,14 +463,17 @@ pub(super) fn chart_fields(source: &str) -> Result<Json, serde_json::Error> {
 
 fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result<Board, String> {
     if !(1..=MAX_DATASETS).contains(&widths.len()) {
-        return Err(format!("A dashboard needs 1–{MAX_DATASETS} datasets."));
+        return Err(crate::i18n::tf(
+            "visual.a_dashboard_needs_1_datasets",
+            &[("MAX_DATASETS", &MAX_DATASETS)],
+        ));
     }
     if source.len() > MAX_SOURCE {
-        return Err("Use a dashboard source of at most 64 KiB.".into());
+        return Err(crate::i18n::t("visual.use_a_dashboard_source_of_at_most").into());
     }
     let source = source.trim();
     if source.is_empty() || source.contains('\0') {
-        return Err("Enter a JSON object or Luau code returning a dashboard.".into());
+        return Err(crate::i18n::t("visual.enter_a_json_object_or_luau_code").into());
     }
     let object: Json = if source.starts_with('{') {
         serde_json::from_str::<Fields<true>>(source)
@@ -480,19 +498,22 @@ fn parse_bound(source: &str, widths: &[usize], datasets: &[&[Column]]) -> Result
             output.layout
         }
         #[cfg(not(test))]
-        return Err("Open this Luau layout in a dashboard tab.".into());
+        return Err(crate::i18n::t("visual.open_this_luau_layout_in_a_dashboard").into());
     };
     let board = bind(object, widths, datasets, widths.len())?;
     if board.cards.iter().any(|c| c.kind == Kind::Draw) {
-        return Err("Custom drawings require a Luau script.".into());
+        return Err(crate::i18n::t("visual.custom_drawings_require_a_luau_script").into());
     }
     Ok(board)
 }
 
 fn invalid_layout(e: serde_json::Error) -> String {
-    format!(
-        "Invalid dashboard · {}",
-        e.to_string().chars().take(240).collect::<String>()
+    crate::i18n::tf(
+        "visual.invalid_dashboard",
+        &[(
+            "value1",
+            &(e.to_string().chars().take(240).collect::<String>()),
+        )],
     )
 }
 
@@ -532,7 +553,7 @@ pub(super) fn evaluate_with_values(
         .get_mut("cards")
         .and_then(Json::as_array_mut)
         .filter(|c| (1..=MAX_CARDS).contains(&c.len()))
-        .ok_or("Include 1–36 cards.")?;
+        .ok_or(crate::i18n::t("visual.include_1_36_cards"))?;
     let mut failures = vec![None; cards.len()];
     let mut drawings = vec![None; cards.len()];
     for (index, message) in errors {
@@ -546,7 +567,7 @@ pub(super) fn evaluate_with_values(
                 let dataset = entry["dataset"].as_u64().unwrap_or_default() as usize;
                 let columns = datasets
                     .get(dataset)
-                    .ok_or("Choose an available dataset.")?;
+                    .ok_or(crate::i18n::t("visual.choose_an_available_dataset"))?;
                 resolve_columns(entry, &["x", "y", "group", "denominator"], columns)?;
                 if entry["kind"] == "draw" {
                     drawings[index] =
@@ -563,7 +584,7 @@ pub(super) fn evaluate_with_values(
                 .as_str()
                 .filter(|s| title_ok(s))
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("Card {}", index + 1));
+                .unwrap_or_else(|| crate::i18n::tf("visual.card", &[("index_1", &(index + 1))]));
             *entry = serde_json::json!({"kind":"table","title":title});
         }
     }
@@ -598,8 +619,12 @@ fn bind(
                 for (i, item) in items.iter_mut().enumerate() {
                     let dataset = item["dataset"].as_u64().unwrap_or(0) as usize;
                     if let Some(columns) = datasets.get(dataset) {
-                        resolve_columns(item, fields, columns)
-                            .map_err(|e| format!("{key}[{i}] · Dataset {dataset} · {e}"))?;
+                        resolve_columns(item, fields, columns).map_err(|e| {
+                            crate::i18n::tf(
+                                "visual.dataset",
+                                &[("key", &key), ("i", &i), ("dataset", &dataset), ("e", &e)],
+                            )
+                        })?;
                     }
                 }
             }
@@ -607,30 +632,35 @@ fn bind(
     }
     let board: Board = serde_json::from_value(object).map_err(invalid_layout)?;
     if !title_ok(&board.title) {
-        return Err("Give the dashboard a single-line title of 1–100 characters.".into());
+        return Err(crate::i18n::t("visual.give_the_dashboard_a_single_line_title").into());
     }
     if !(1..=MAX_CARDS).contains(&board.cards.len()) {
-        return Err(format!("Include 1–{MAX_CARDS} cards."));
+        return Err(crate::i18n::tf(
+            "visual.include_1_cards",
+            &[("MAX_CARDS", &MAX_CARDS)],
+        ));
     }
     let columns = widths[0];
     if board.filter.is_some_and(|i| i >= columns) {
-        return Err("Choose a filter column in this result.".into());
+        return Err(crate::i18n::t("visual.choose_a_filter_column_in_this_result").into());
     }
     if board.range.is_some_and(|i| i >= columns) {
-        return Err("Choose a range column in this result.".into());
+        return Err(crate::i18n::t("visual.choose_a_range_column_in_this_result").into());
     }
     for (i, filter) in board.filters.iter().enumerate() {
         let Some(&width) = widths[..raw].get(filter.dataset) else {
-            return Err(format!("Filter {} · Dataset outside this board.", i + 1));
+            return Err(crate::i18n::tf(
+                "visual.filter_dataset_outside_this_board",
+                &[("i_1", &(i + 1))],
+            ));
         };
         if (filter.filter.is_none() && filter.range.is_none())
             || filter.filter.is_some_and(|c| c >= width)
             || filter.range.is_some_and(|c| c >= width)
         {
-            return Err(format!(
-                "Filter {} · Choose a filter or range column in dataset {}.",
-                i + 1,
-                filter.dataset
+            return Err(crate::i18n::tf(
+                "visual.filter_choose_a_filter_or_range_column",
+                &[("i_1", &(i + 1)), ("filter_dataset", &filter.dataset)],
             ));
         }
         if (filter.dataset == 0 && (board.filter.is_some() || board.range.is_some()))
@@ -638,35 +668,48 @@ fn bind(
                 .iter()
                 .any(|f| f.dataset == filter.dataset)
         {
-            return Err("Use one filter and range definition per dataset.".into());
+            return Err(crate::i18n::t("visual.use_one_filter_and_range_definition_per").into());
         }
     }
     for (index, card) in board.cards.iter().enumerate() {
         let Some(&width) = widths.get(card.dataset) else {
-            return Err(format!(
-                "Card {} · Choose a dataset from 0 to {}.",
-                index + 1,
-                widths.len() - 1
+            return Err(crate::i18n::tf(
+                "visual.card_choose_a_dataset_from_0_to",
+                &[
+                    ("index_1", &(index + 1)),
+                    ("widths_len_1", &(widths.len() - 1)),
+                ],
             ));
         };
-        card.validate(width)
-            .map_err(|e| format!("Card {} · Dataset {} · {e}", index + 1, card.dataset))?;
+        card.validate(width).map_err(|e| {
+            crate::i18n::tf(
+                "visual.card_dataset",
+                &[
+                    ("index_1", &(index + 1)),
+                    ("card_dataset", &card.dataset),
+                    ("e", &e),
+                ],
+            )
+        })?;
     }
     Ok(board)
 }
 
 pub(super) fn check_script(source: &str) -> Result<(), String> {
     if source.trim().is_empty() || source.contains('\0') || source.len() > MAX_SOURCE {
-        return Err("Supply a Luau script of up to 64 KiB without NUL bytes.".into());
+        return Err(crate::i18n::t("visual.supply_a_luau_script_of_up_to").into());
     }
     Compiler::new()
         .set_optimization_level(0)
         .compile(source)
         .map(|_| ())
         .map_err(|e| {
-            format!(
-                "Luau syntax · {}",
-                e.to_string().chars().take(240).collect::<String>()
+            crate::i18n::tf(
+                "visual.luau_syntax",
+                &[(
+                    "value1",
+                    &(e.to_string().chars().take(240).collect::<String>()),
+                )],
             )
         })
 }

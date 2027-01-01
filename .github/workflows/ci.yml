@@ -67,6 +67,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: check UI translations
+        run: python3 dev/i18n.py
       - name: test suite selection
         run: python3 -B -m unittest discover -s .github/ci
       - name: select suites

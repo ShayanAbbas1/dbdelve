@@ -116,7 +116,10 @@ impl Workspace {
                     .child(
                         cleanup_button(
                             "cleanup-pending",
-                            format!("Pending AWS cleanup ({pending})"),
+                            crate::i18n::tf(
+                                "cleanup.pending_aws_cleanup",
+                                &[("pending", &pending)],
+                            ),
                             true,
                             t,
                         )
@@ -130,37 +133,40 @@ impl Workspace {
         let id = record.id;
         let result = &record.result;
         let profile = result.profile.as_deref().map_or_else(
-            || "Profile: AWS CLI configuration".to_string(),
-            |profile| format!("Configured profile: {profile}"),
+            || crate::i18n::t("cleanup.profile_aws_cli_configuration").to_string(),
+            |profile| crate::i18n::tf("cleanup.configured_profile", &[("profile", &profile)]),
         );
         let profile_selector = format!("cleanup-profile: {profile}");
-        let region = result.region.as_deref().unwrap_or("AWS CLI configuration");
+        let region = result
+            .region
+            .as_deref()
+            .unwrap_or(crate::i18n::t("cleanup.aws_cli_configuration"));
         let status = match result.outcome {
-            Outcome::Confirmed => "AWS session termination confirmed.",
+            Outcome::Confirmed => crate::i18n::t("cleanup.aws_session_termination_confirmed"),
             Outcome::AuthenticationRequired => {
-                "AWS sign-in required. Renew your CLI credentials, then retry cleanup."
+                crate::i18n::t("cleanup.aws_sign_in_required_renew_your_cli")
             }
             Outcome::PermissionDenied => {
-                "Permission denied. Check ssm:TerminateSession access, then retry cleanup."
+                crate::i18n::t("cleanup.permission_denied_check_ssm_terminatesession_access_then")
             }
             Outcome::Transient => {
-                "AWS session termination could not be confirmed due to a network or temporary service failure."
+                crate::i18n::t("cleanup.aws_session_termination_could_not_be_confirmed")
             }
             Outcome::MissingId => {
-                "Session ID unavailable. Check your sessions in AWS; automatic cleanup is not possible."
+                crate::i18n::t("cleanup.session_id_unavailable_check_your_sessions_in")
             }
             // Unconfirmed, and any outcome a newer ssm-tunnel adds.
-            _ => {
-                "AWS session termination could not be confirmed. Check your CLI configuration or the session in AWS."
-            }
+            _ => crate::i18n::t("cleanup.aws_session_termination_could_not_be_confirmed_2"),
         };
         let progress = match record.phase {
-            Phase::Scheduled => "Retry scheduled. Local tunnel is closed.",
-            Phase::Running => "Retrying cleanup… Local tunnel is closed.",
-            Phase::Paused => "Automatic retries paused.",
-            Phase::Exhausted => "Automatic retry limit reached. You can retry when ready.",
-            Phase::Stopped => "Retries stopped. The AWS session may still be active.",
-            Phase::Confirmed => "The remote session is closed.",
+            Phase::Scheduled => crate::i18n::t("cleanup.retry_scheduled_local_tunnel_is_closed"),
+            Phase::Running => crate::i18n::t("cleanup.retrying_cleanup_local_tunnel_is_closed"),
+            Phase::Paused => crate::i18n::t("cleanup.automatic_retries_paused"),
+            Phase::Exhausted => {
+                crate::i18n::t("cleanup.automatic_retry_limit_reached_you_can_retry")
+            }
+            Phase::Stopped => crate::i18n::t("cleanup.retries_stopped_the_aws_session_may_still"),
+            Phase::Confirmed => crate::i18n::t("cleanup.the_remote_session_is_closed"),
         };
         let busy = record.busy();
         let remaining = records
@@ -168,28 +174,119 @@ impl Workspace {
             .filter(|r| !r.dismissed)
             .count()
             .saturating_sub(1);
-        Some(div().flex_shrink_0().w_full().px(px(layout::SPACE_MD)).py(px(layout::SPACE_SM))
-            .border_b_1().border_color(t.border).flex().flex_col().gap(px(layout::SPACE_XS))
-            .text_size(px(layout::chrome(layout::TEXT_SM))).text_color(t.text_muted)
-            .child(div().debug_selector(|| "cleanup-status".into()).child(status))
-            .child(div().debug_selector(|| "cleanup-progress".into()).child(progress))
-            .child(div().debug_selector(move || profile_selector.clone()).child(format!("{profile} · Region: {region} (account and effective region unverified)")))
-            .child(result.session.as_ref().map_or_else(|| "Session ID unavailable".to_string(), |id| format!("Session ID: {id}")))
-            .child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
-                .children(result.session.clone().map(|session| cleanup_button(("cleanup-copy", id), "Copy session ID", true, t)
-                    .debug_selector(|| "cleanup-copy-0".into())
-                    .on_click(cx.listener(move |_, _, _, cx| views::copy_to_clipboard(ClipboardItem::new_string(session.clone()), cx)))))
-                .child(cleanup_button(("cleanup-retry", id), "Retry", record.can_retry, t)
-                    .debug_selector(|| "cleanup-retry".into())
-                    .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.retry(id); cx.notify(); })))
-                .child(cleanup_button(("cleanup-stop", id), "Stop retrying", busy, t)
-                    .debug_selector(|| "cleanup-stop".into())
-                    .on_click(cx.listener(move |workspace, _, _, cx| { workspace.cleanup.stop(id); cx.notify(); })))
-                .child(cleanup_button(("cleanup-dismiss", id), "Dismiss", true, t)
-                    .debug_selector(|| "cleanup-dismiss-0".into())
-                    .on_click(cx.listener(move |workspace, _, window, cx| workspace.dismiss_cleanup_notice(id, window, cx))))
-                .when(remaining > 0, |row| row.child(format!("{remaining} more"))))
-            .child("Dismiss hides this notice; pending cleanup stays available while DBDelve is open."))
+        Some(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text_muted)
+                .child(
+                    div()
+                        .debug_selector(|| "cleanup-status".into())
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "cleanup-progress".into())
+                        .child(progress),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || profile_selector.clone())
+                        .child(crate::i18n::tf(
+                            "cleanup.region_account_and_effective_region_unverified",
+                            &[("profile", &profile), ("region", &region)],
+                        )),
+                )
+                .child(result.session.as_ref().map_or_else(
+                    || crate::i18n::t("cleanup.session_id_unavailable").to_string(),
+                    |id| crate::i18n::tf("cleanup.session_id", &[("id", &id)]),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .children(result.session.clone().map(|session| {
+                            cleanup_button(
+                                ("cleanup-copy", id),
+                                crate::i18n::t("cleanup.copy_session_id"),
+                                true,
+                                t,
+                            )
+                            .debug_selector(|| "cleanup-copy-0".into())
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    views::copy_to_clipboard(
+                                        ClipboardItem::new_string(session.clone()),
+                                        cx,
+                                    )
+                                },
+                            ))
+                        }))
+                        .child(
+                            cleanup_button(
+                                ("cleanup-retry", id),
+                                crate::i18n::t("cleanup.retry"),
+                                record.can_retry,
+                                t,
+                            )
+                            .debug_selector(|| "cleanup-retry".into())
+                            .on_click(cx.listener(
+                                move |workspace, _, _, cx| {
+                                    workspace.cleanup.retry(id);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            cleanup_button(
+                                ("cleanup-stop", id),
+                                crate::i18n::t("cleanup.stop_retrying"),
+                                busy,
+                                t,
+                            )
+                            .debug_selector(|| "cleanup-stop".into())
+                            .on_click(cx.listener(
+                                move |workspace, _, _, cx| {
+                                    workspace.cleanup.stop(id);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            cleanup_button(
+                                ("cleanup-dismiss", id),
+                                crate::i18n::t("cleanup.dismiss"),
+                                true,
+                                t,
+                            )
+                            .debug_selector(|| "cleanup-dismiss-0".into())
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    workspace.dismiss_cleanup_notice(id, window, cx)
+                                },
+                            )),
+                        )
+                        .when(remaining > 0, |row| {
+                            row.child(crate::i18n::tf(
+                                "cleanup.more",
+                                &[("remaining", &remaining)],
+                            ))
+                        }),
+                )
+                .child(crate::i18n::t(
+                    "cleanup.dismiss_hides_this_notice_pending_cleanup_stays",
+                )),
+        )
     }
 }
 /// `id` names the record too where the button acts on one: a press held while

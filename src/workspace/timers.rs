@@ -258,9 +258,19 @@ impl Workspace {
         let Some(profile) = self.profiles.get_mut(index) else {
             return;
         };
-        profile.session.notice = Some(format!(
-            "Disconnected after {minutes} {} without use.",
-            if minutes == 1 { "minute" } else { "minutes" }
+        profile.session.notice = Some(crate::i18n::tf(
+            "timers.disconnected_after_without_use",
+            &[
+                ("minutes", &minutes),
+                (
+                    "value1",
+                    &(if minutes == 1 {
+                        crate::i18n::t("timers.minute")
+                    } else {
+                        crate::i18n::t("timers.minutes")
+                    }),
+                ),
+            ],
         ));
         self.rebuild_connections(cx);
         cx.notify();

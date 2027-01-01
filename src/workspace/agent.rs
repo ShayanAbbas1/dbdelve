@@ -44,6 +44,8 @@ use crate::{
 pub(super) struct SavedChoices {
     pub(super) hidden: Vec<String>,
     pub(super) keybindings: HashMap<String, String>,
+    pub(super) removed_board_owners: HashSet<String>,
+    pub(super) ambiguous_board_owner: bool,
 }
 
 /// Status of a local temporary profile during the locked settings read.
@@ -163,7 +165,6 @@ pub(crate) struct AgentState {
     /// id is the counter of its connection, which starts again each run.
     pub(crate) session: u64,
     /// The file approved statements are recorded in.
-    #[cfg(unix)]
     audit: store::AuditLog,
 }
 
@@ -177,6 +178,8 @@ pub(crate) const ARM_DELAY: Duration = Duration::from_millis(1500);
 /// about to run could not be written. Nothing was opened.
 pub(super) const NOT_RECORDED: &str =
     "DBDelve could not record the statement before running it, so it was not run.";
+
+pub(super) const AUDIT_WARNING: &str = "DBDelve could not save the outcome to the audit file.";
 
 /// What an approval that was approved is told when the statement, the
 /// connection or the profile's access level is not what it was when the person
@@ -207,18 +210,37 @@ pub(crate) enum AuditVerdict {
 }
 
 impl AuditVerdict {
+    /// On-disk audit records keep the original wording across display languages.
+    fn audit_line(&self) -> String {
+        match self {
+            Self::Run => "Ran".into(),
+            Self::Approve { mode, expiry } => {
+                let mode = mode.audit_label();
+                match expiry {
+                    Some(expiry) => format!("Needs approval at {mode}. {expiry}"),
+                    None => format!("Needs approval at {mode}"),
+                }
+            }
+            Self::Refuse(reason) => format!("Refused: {reason}"),
+        }
+    }
+
     /// The line the Agent activity dialog shows for it.
     pub(crate) fn line(&self) -> String {
         match self {
-            Self::Run => "Ran".to_string(),
+            Self::Run => crate::i18n::t("agent.ran").to_string(),
             Self::Approve {
                 mode,
                 expiry: Some(expiry),
-            } => format!("Needs approval at {}. {expiry}", mode.label()),
-            Self::Approve { mode, expiry: None } => {
-                format!("Needs approval at {}", mode.label())
-            }
-            Self::Refuse(reason) => format!("Refused: {reason}"),
+            } => crate::i18n::tf(
+                "agent.needs_approval_at",
+                &[("mode_label", &(mode.label())), ("expiry", &expiry)],
+            ),
+            Self::Approve { mode, expiry: None } => crate::i18n::tf(
+                "agent.needs_approval_at_2",
+                &[("mode_label", &(mode.label()))],
+            ),
+            Self::Refuse(reason) => crate::i18n::tf("agent.refused", &[("reason", &reason)]),
         }
     }
 
@@ -344,7 +366,8 @@ pub(crate) struct LogEntry {
     pub(crate) total: Option<Total>,
     pub(crate) elapsed_ms: u64,
     /// The error of a call that failed, as [`CallFacts::error`] has it, cut at
-    /// [`AUDIT_SQL_CAP`] characters.
+    /// [`AUDIT_SQL_CAP`] characters. An audit warning can also appear here
+    /// even when the call succeeded.
     pub(crate) error: Option<String>,
     /// What the person decided, for a call that waited for one.
     pub(crate) decision: Option<Decision>,
@@ -380,7 +403,7 @@ impl AgentState {
     /// Write one ended call at the front of the log. Called once per call, from
     /// the places that answer it. Entries are ordered by insertion and never by
     /// their time, so two calls that end in the same millisecond keep the order
-    /// they ended in.
+    /// they ended in. Returns whether the persistent outcome was saved.
     pub(super) fn record(
         &mut self,
         id: CallId,
@@ -389,7 +412,7 @@ impl AgentState {
         asked: Option<&str>,
         status: Status,
         facts: CallFacts,
-    ) {
+    ) -> bool {
         self.sample_reports.remove(&id.0);
         self.chat_calls.remove(&id.0);
         self.chat_reads.remove(&id.0);
@@ -411,7 +434,7 @@ impl AgentState {
             tool,
             profile: resolved.as_deref(),
             engine: facts.engine.map(Engine::as_str),
-            verdict: facts.verdict.as_ref().map(AuditVerdict::line),
+            verdict: facts.verdict.as_ref().map(AuditVerdict::audit_line),
             decision: facts.decision,
             status: Some(status),
             requester_gone: facts.requester_gone,
@@ -428,12 +451,18 @@ impl AgentState {
                 cut_sql.as_deref()
             },
         };
-        if let Err(error) = self.persist(&line) {
-            // The call has ended and nothing can un-run it, so the only thing
-            // left to do is say that its record is missing. The error names
-            // the file and never the statement.
-            eprintln!("{error}");
-        }
+        let saved = self.persist(&line).is_ok();
+        // Keep the database result intact. A file error can name local paths,
+        // so the activity log and caller get only the audit warning.
+        let error = if saved {
+            cut_error
+        } else {
+            tracing::warn!("could not save agent audit outcome");
+            Some(match cut_error {
+                Some(error) => format!("{error}\n{AUDIT_WARNING}"),
+                None => AUDIT_WARNING.to_string(),
+            })
+        };
         self.log.push_front(LogEntry {
             at: unix_millis(),
             id,
@@ -452,10 +481,11 @@ impl AgentState {
             shown: facts.shown,
             total: facts.total,
             elapsed_ms: facts.elapsed_ms,
-            error: cut_error,
+            error,
             decision: facts.decision,
         });
         self.log.truncate(AUDIT_CAP);
+        saved
     }
 }
 
@@ -484,7 +514,7 @@ impl AgentState {
             tool,
             profile: Some(profile),
             engine: Some(engine.as_str()),
-            verdict: sql.map(|_| AuditVerdict::Run.line()),
+            verdict: sql.map(|_| AuditVerdict::Run.audit_line()),
             decision: None,
             status: None,
             requester_gone: false,
@@ -500,17 +530,10 @@ impl AgentState {
 
     /// Write one line to the audit file. The one door to it, so the writes of
     /// the two phases cannot disagree about the file.
-    #[cfg(unix)]
     pub(super) fn persist(&mut self, line: &AuditLine) -> Result<(), String> {
         let json = serde_json::to_string(line)
             .map_err(|error| format!("Could not encode the audit line: {error}"))?;
         self.audit.append(&json)
-    }
-
-    /// No agent call reaches a window here: the bridge listens only on Unix.
-    #[cfg(not(unix))]
-    pub(super) fn persist(&mut self, _line: &AuditLine) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -703,11 +726,13 @@ impl Matched {
     /// The dialog's line for it.
     pub(crate) fn fact(self) -> String {
         match self {
-            Self::Counting => "Counting the rows it matches…".to_string(),
-            Self::Rows(0) => "Matches no rows now: check its WHERE.".to_string(),
-            Self::Rows(1) => "Matches 1 row now.".to_string(),
-            Self::Rows(rows) => format!("Matches {rows} rows now."),
-            Self::Unknown => "The rows it matches could not be counted.".to_string(),
+            Self::Counting => crate::i18n::t("agent.counting_the_rows_it_matches").to_string(),
+            Self::Rows(0) => {
+                crate::i18n::t("agent.matches_no_rows_now_check_its_where").to_string()
+            }
+            Self::Rows(1) => crate::i18n::t("agent.matches_1_row_now").to_string(),
+            Self::Rows(rows) => crate::i18n::tf("agent.matches_rows_now", &[("rows", &rows)]),
+            Self::Unknown => crate::i18n::t("agent.the_rows_it_matches_could_not_be").to_string(),
         }
     }
 }
@@ -822,15 +847,6 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
 /// What a pending call is told when the kill switch ends it.
 pub(super) const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
 
-/// Said when the kill switch could not save `agent_access = false`: calls are
-/// refused, but the socket stays bound, and so does the lock, until it can.
-const NOT_TURNED_OFF: &str = "Agent access could not be saved as off, so DBDelve keeps the socket and refuses every call; use the kill switch again to retry.";
-
-/// What the kill switch says in a window that is not serving while another
-/// window of the variant is. Its sentence is what stays true: that window's
-/// agents are not disconnected.
-const STILL_SERVED_ELSEWHERE: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
-
 /// What every call waiting on a profile is told when it is hidden or removed.
 /// One sentence for both, so the agent cannot tell which happened.
 pub(super) const NO_LONGER_AVAILABLE: &str = "The connection is no longer available to agents.";
@@ -895,8 +911,9 @@ fn saved_ai_features(plugins: &[&'static crate::db::Plugin]) -> bool {
 
 /// Warning shown when an agent-visible profile logs in as `root` or holds
 /// `SUPER` / `ALL PRIVILEGES`. Advisory only; never blocks agent access.
-pub(crate) const PRIVILEGED_ACCOUNT_WARNING: &str = "This profile logs in as root or with elevated privileges (SUPER / ALL PRIVILEGES). \
-     Consider using a dedicated read-only account for agent access.";
+pub(crate) fn privileged_account_warning() -> &'static str {
+    crate::i18n::t("agent.privileged_account_warning")
+}
 
 /// What the visibility dialog tells the owner about this engine and mode, one
 /// entry per sentence. A pure function of the two, so opening the dialog asks
@@ -914,12 +931,12 @@ pub(crate) fn visibility_facts(
     privileged_account: bool,
 ) -> Vec<String> {
     let mut facts = vec![
-        format!("This connection's access level is {}.", mode.label()),
+        crate::i18n::tf("agent.access_level", &[("mode", &mode.label())]),
         engine.read_only_hold().to_string(),
-        "Rows the agent reads leave this machine.".to_string(),
+        crate::i18n::t("agent.rows_the_agent_reads_leave_this_machine").to_string(),
     ];
     if privileged_account {
-        facts.push(PRIVILEGED_ACCOUNT_WARNING.to_string());
+        facts.push(privileged_account_warning().to_string());
     }
     // MongoDB and Redis have no function call to ask about, and Generic at
     // Read-only refuses one, so neither sentence is true there.
@@ -927,43 +944,49 @@ pub(crate) fn visibility_facts(
     if engine.syntax() == db::Syntax::Sql && (read_write || !engine.reads_only_listed_calls()) {
         facts.push(
             if read_write || !held {
-                "Calls to functions DBDelve does not list wait for your approval."
+                crate::i18n::t("agent.calls_to_functions_dbdelve_does_not_list")
             } else {
-                "Calls to functions DBDelve does not list run without approval."
+                crate::i18n::t("agent.calls_to_functions_dbdelve_does_not_list_2")
             }
             .to_string(),
         );
     }
     match read_can_block_commits {
-        Some(true) => facts.push(COMMIT_WAIT.to_string()),
+        Some(true) => facts.push(commit_wait().to_string()),
         // WAL as read when the dialog opened; a journal switched back later
         // brings the wait with it, so that is said too.
-        Some(false) => facts.push(COMMIT_WAIT_IF_JOURNALED.to_string()),
+        Some(false) => facts.push(commit_wait_if_journaled().to_string()),
         None => {}
     }
     facts
 }
 
 /// What the visibility dialog says of a SQLite file in a rollback journal.
-const COMMIT_WAIT: &str = "An agent's read in progress can make your commit on this file wait, \
-                           and then fail with \"database is locked\".";
+fn commit_wait() -> &'static str {
+    crate::i18n::t("agent.commit_wait")
+}
 
 /// What it says of one in WAL mode when the dialog opened.
-const COMMIT_WAIT_IF_JOURNALED: &str = "This file is in WAL mode now. If it is switched to a \
-                                        rollback journal, an agent's read in progress can make \
-                                        your commit on it wait, and then fail with \"database is \
-                                        locked\".";
+fn commit_wait_if_journaled() -> &'static str {
+    crate::i18n::t("agent.commit_wait_if_journaled")
+}
 
 /// What the approval says of where the statement runs.
 /// What the approval says of a concurrent index build.
-pub(crate) const INVALID_INDEX: &str =
-    "A concurrent index build that stops can leave an invalid index of that name on the server.";
-const LOCKS_THE_FILE: &str =
-    "While it runs it locks the file, and your own reads and writes on it wait.";
+pub(crate) fn invalid_index() -> &'static str {
+    crate::i18n::t("agent.invalid_index")
+}
+fn locks_the_file_warning() -> &'static str {
+    crate::i18n::t("agent.locks_the_file")
+}
 /// What the approval says of a read that runs where the database holds the
 /// agent's connection to reads, and of one where nothing does.
-pub(crate) const HELD_TO_READS: &str = "It runs on a read-only connection.";
-pub(crate) const NOT_HELD_TO_READS: &str = "Nothing on the server holds it to reads.";
+pub(crate) fn held_to_reads() -> &'static str {
+    crate::i18n::t("agent.held_to_reads")
+}
+pub(crate) fn not_held_to_reads() -> &'static str {
+    crate::i18n::t("agent.not_held_to_reads")
+}
 
 /// What DBDelve itself says of a statement it holds for approval, ahead of the
 /// statement: the access level the profile has and the one the statement needs,
@@ -986,11 +1009,11 @@ pub(crate) fn approval_facts(
         // Only what the statement itself does not show: what it reads from,
         // what holds it, and what approving it costs.
         AgentVerdict::Run => vec![
-            "It reads data.".to_string(),
+            crate::i18n::t("agent.it_reads_data").to_string(),
             if reads_held {
-                HELD_TO_READS
+                held_to_reads()
             } else {
-                NOT_HELD_TO_READS
+                not_held_to_reads()
             }
             .to_string(),
             size_fact(sql),
@@ -1001,9 +1024,11 @@ pub(crate) fn approval_facts(
             facts.extend(
                 match kind {
                     ApprovalKind::Write => None,
-                    ApprovalKind::EgressRead => Some("It reads a file, a URL or another server."),
+                    ApprovalKind::EgressRead => {
+                        Some(crate::i18n::t("agent.it_reads_a_file_a_url_or"))
+                    }
                     ApprovalKind::UnlistedCall => {
-                        Some("It calls a function DBDelve does not list.")
+                        Some(crate::i18n::t("agent.it_calls_a_function_dbdelve_does_not"))
                     }
                 }
                 .map(str::to_string),
@@ -1011,19 +1036,19 @@ pub(crate) fn approval_facts(
             if kind != ApprovalKind::Write {
                 facts.push(
                     if reads_held {
-                        HELD_TO_READS
+                        held_to_reads()
                     } else {
-                        NOT_HELD_TO_READS
+                        not_held_to_reads()
                     }
                     .to_string(),
                 );
             }
             facts.extend(expiry.map(|expiry| expiry.to_string()));
             if creates_index_concurrently(engine, sql) {
-                facts.push(INVALID_INDEX.to_string());
+                facts.push(invalid_index().to_string());
             }
             if locks_the_file && kind == ApprovalKind::Write {
-                facts.push(LOCKS_THE_FILE.to_string());
+                facts.push(locks_the_file_warning().to_string());
             }
             facts.push(size_fact(sql));
             facts
@@ -1037,7 +1062,7 @@ impl Workspace {
     /// hold `SUPER` / `ALL PRIVILEGES`.
     pub(crate) fn agent_privileged_warning(&self, profile: &Profile) -> Option<&'static str> {
         (profile.config.logs_in_as_root() || self.agent.privileged_profiles.contains(&profile.id))
-            .then_some(PRIVILEGED_ACCOUNT_WARNING)
+            .then_some(privileged_account_warning())
     }
 
     pub(super) fn file_target_matches(&self, id: &str, new: bool) -> bool {
@@ -1059,7 +1084,7 @@ impl Workspace {
         };
         if !profile.agent_session_available() {
             self.confirm(
-                "Connect to the SSH file before sharing this session with agents.".into(),
+                crate::i18n::t("agent.connect_to_the_ssh_file_before_sharing").into(),
                 cx,
             );
             return;
@@ -1162,7 +1187,7 @@ impl Workspace {
             let result = self.remember_profiles_after(
                 |w, _| {
                     if w.store_unreadable || w.sole_profile(id).is_none() {
-                        return Err("Unable to save file access.".into());
+                        return Err(crate::i18n::t("agent.unable_to_save_file_access").into());
                     }
                     let matches = w.file_target_matches(id, false);
                     let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
@@ -1174,7 +1199,10 @@ impl Workspace {
                                 p.file_grants.clone(),
                             ))
                     {
-                        return Err("File access changed. Review the files and try again.".into());
+                        return Err(crate::i18n::t(
+                            "agent.file_access_changed_review_the_files_and",
+                        )
+                        .into());
                     }
                     backup = Some((
                         p.agent_visible,
@@ -1245,7 +1273,7 @@ impl Workspace {
                     || w.sole_profile(id).is_none()
                     || !w.file_target_matches(id, false)
                 {
-                    return Err("Unable to save file access.".into());
+                    return Err(crate::i18n::t("agent.unable_to_save_file_access").into());
                 }
                 let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
                 p.attached_files.retain(|file| file.path() != path);
@@ -1264,7 +1292,10 @@ impl Workspace {
             // those through a second tab for the same file.
             self.withdraw_agent_visibility(id, cx);
             self.note(
-                format!("File access disabled in this window. {message}"),
+                crate::i18n::tf(
+                    "agent.file_access_disabled_in_this_window",
+                    &[("message", &message)],
+                ),
                 cx,
             );
         }
@@ -1496,9 +1527,13 @@ impl Workspace {
 
     pub(super) fn ask_for_aggregation(&mut self, id: CallId, cx: &mut Context<Self>) {
         if self.front_approval_id() == Some(id) && self.agent.armed == Some(id) {
-            self.end_call(id, Status::Rejected,
-                "The user chose SQL aggregation. The statement was not run. Submit a grouped or summarized read instead, within 2,000 rows. Do not retry the larger preview.".into(),
-                Some(Decision::Rejected), cx);
+            self.end_call(
+                id,
+                Status::Rejected,
+                crate::i18n::t("agent.the_user_chose_sql_aggregation_the_statement").into(),
+                Some(Decision::Rejected),
+                cx,
+            );
         }
     }
 
@@ -1611,8 +1646,8 @@ impl Workspace {
                             engine: Some(engine.as_str()),
                             verdict: held
                                 .as_ref()
-                                .map(AuditVerdict::line)
-                                .or_else(|| Some(AuditVerdict::Run.line())),
+                                .map(AuditVerdict::audit_line)
+                                .or_else(|| Some(AuditVerdict::Run.audit_line())),
                             decision: Some(Decision::Approved),
                             status: None,
                             requester_gone: false,
@@ -1995,7 +2030,10 @@ impl Workspace {
             Ok(listener) => listener,
             Err(crate::agent::Declined::Withdrawn) => return Ok(()),
             Err(crate::agent::Declined::ServedElsewhere) => {
-                return Err("Another DBDelve window is already serving agents.".to_string());
+                return Err(crate::i18n::t(
+                    "agent.another_dbdelve_window_is_already_serving_agents",
+                )
+                .to_string());
             }
             Err(crate::agent::Declined::Failed(text)) => return Err(text),
         };
@@ -2145,7 +2183,30 @@ impl Workspace {
         }
         self.agent.saved_file_profiles.clear();
         let mut hidden = Vec::new();
+        let mut removed_board_owners = HashSet::new();
+        let mut ambiguous_board_owner = false;
         for profile in &mut self.profiles {
+            // Opening Files leaves the old dashboard on its own connection.
+            // A later tab or quit save must not write its deleted owner back.
+            // An intentional connection edit can change the target before it
+            // closes the old boards, so only check the ID here.
+            let sole = by_id.get(profile.id.as_str()).copied().flatten();
+            if profile.board_owner_removed
+                || (sole.is_none()
+                    && profile
+                        .session
+                        .objects
+                        .iter()
+                        .any(|tab| matches!(tab.body, ObjectBody::Board(_))))
+            {
+                if by_id.contains_key(profile.id.as_str()) {
+                    // A connection recreated under this ID is another owner.
+                    ambiguous_board_owner = true;
+                } else {
+                    profile.board_owner_removed = true;
+                    removed_board_owners.insert(profile.id.clone());
+                }
+            }
             if self.agent.visibility_choices.contains(&profile.id) {
                 continue;
             }
@@ -2155,7 +2216,6 @@ impl Workspace {
             // one's list, but nothing granted it any more. A grant is for the
             // target it was given on, so one saved for a target this window's
             // copy does not reach is not taken on either.
-            let sole = by_id.get(profile.id.as_str()).copied().flatten();
             let matching = sole.filter(|stored| {
                 profiles::stored_target(stored, &self.plugins)
                     .is_some_and(|target| !profile.config.retargets(&target))
@@ -2204,6 +2264,8 @@ impl Workspace {
         }
         Ok(SavedChoices {
             hidden,
+            removed_board_owners,
+            ambiguous_board_owner,
             keybindings: saved
                 .settings
                 .and_then(|s| s.custom_keybindings)
@@ -2233,11 +2295,11 @@ impl Workspace {
 
     // Write refusals also apply to profiles configured for writes. Keep the
     // configured mode for the SQL gate's stricter checks on unlisted calls.
-    pub(super) fn agent_access_label(&self, profile: &Profile) -> &'static str {
+    pub(super) fn agent_access_mode(&self, profile: &Profile) -> Mode {
         if profile.config.agent_write_refusal().is_some() {
-            Mode::ReadOnly.label()
+            Mode::ReadOnly
         } else {
-            self.agent_mode(profile).label()
+            self.agent_mode(profile)
         }
     }
 
@@ -2388,7 +2450,7 @@ impl Workspace {
     /// The registration command or config snippet for the selected agent client.
     pub(crate) fn agent_registration_command(&self) -> Option<String> {
         let executable = std::env::current_exe().ok()?;
-        let appimage = std::env::var_os("APPIMAGE");
+        let appimage = crate::agent::shim::appimage_path();
         let variant = std::env::var("DBDELVE_VARIANT").ok();
         crate::agent::shim::registration_snippet(
             self.agent_client,
@@ -2415,13 +2477,15 @@ impl Workspace {
             Some(line) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(line));
                 let label = match self.agent_client {
-                    crate::agent::shim::AgentClient::AntigravityApp => "Copied MCP config.",
-                    _ => "Copied MCP command.",
+                    crate::agent::shim::AgentClient::AntigravityApp => {
+                        crate::i18n::t("agent.copied_mcp_config")
+                    }
+                    _ => crate::i18n::t("agent.copied_mcp_command"),
                 };
                 self.note(label.to_string(), cx);
             }
             None => self.note(
-                "Could not build the registration command for this executable path.".to_string(),
+                crate::i18n::t("agent.could_not_build_the_registration_command_for").to_string(),
                 cx,
             ),
         }
@@ -2483,7 +2547,10 @@ impl Workspace {
             self.agent.access_choice = Some(false);
             if let Err(error) = self.remember_profiles_or_fail(cx) {
                 if was_serving {
-                    self.note(format!("{NOT_TURNED_OFF} {error}"), cx);
+                    self.note(
+                        crate::i18n::tf("agent.not_turned_off", &[("error", &error)]),
+                        cx,
+                    );
                 } else {
                     self.note(error, cx);
                 }
@@ -2493,7 +2560,10 @@ impl Workspace {
         }
         self.drop_bridge();
         if !was_serving && crate::agent::socket_is_live() {
-            self.note(STILL_SERVED_ELSEWHERE.to_string(), cx);
+            self.note(
+                crate::i18n::t("agent.still_served_elsewhere").to_string(),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -2963,7 +3033,7 @@ impl Workspace {
                                     tool: Tool::ExecuteSql,
                                     profile: Some(&resolved.name),
                                     engine: Some(engine.as_str()),
-                                    verdict: held.as_ref().map(AuditVerdict::line),
+                                    verdict: held.as_ref().map(AuditVerdict::audit_line),
                                     decision: None,
                                     status: None,
                                     requester_gone: false,
@@ -3445,7 +3515,6 @@ impl Workspace {
             Inbound::Hangup { id } => {
                 self.finish_call(id, Status::Cancelled, String::new(), cx);
             }
-            #[cfg(unix)]
             Inbound::ChatDelivered { id } => self.finish_chat_delivery(id, true),
             Inbound::Undelivered { id } => {
                 self.finish_chat_delivery(id, false);
@@ -3692,7 +3761,9 @@ impl Workspace {
             .into_iter()
             .map(|p| {
                 let reason = if names[p.name.as_str()] > 1 {
-                    Some("More than one shared connection has this name.")
+                    Some(crate::i18n::t(
+                        "agent.more_than_one_shared_connection_has_this",
+                    ))
                 } else {
                     p.agent_refusal()
                 };
@@ -3796,7 +3867,7 @@ mod tests {
         let plain = facts(Engine::Postgres, "UPDATE t SET a = 1", false);
         assert_eq!(count(&plain, &Expiry::Key.to_string()), 0, "{plain:?}");
         assert_eq!(count(&plain, &Expiry::Field.to_string()), 0, "{plain:?}");
-        assert_eq!(count(&plain, INVALID_INDEX), 0, "{plain:?}");
+        assert_eq!(count(&plain, invalid_index()), 0, "{plain:?}");
         assert_eq!(count(&plain, "1 line, 18 bytes"), 1, "{plain:?}");
 
         let index = facts(
@@ -3804,7 +3875,7 @@ mod tests {
             "CREATE INDEX CONCURRENTLY i ON t (a)",
             false,
         );
-        assert_eq!(count(&index, INVALID_INDEX), 1, "{index:?}");
+        assert_eq!(count(&index, invalid_index()), 1, "{index:?}");
 
         let expiring = facts(Engine::Redis, "SET k v EX 10", false);
         assert_eq!(
@@ -3900,9 +3971,9 @@ mod tests {
             for held in [true, false] {
                 let facts = approval_facts(engine, &verdict, sql, false, held);
                 let says = |fact: &str| facts.iter().any(|each| each == fact);
-                assert_eq!(says(HELD_TO_READS), held, "{engine:?} {held}: {facts:?}");
+                assert_eq!(says(held_to_reads()), held, "{engine:?} {held}: {facts:?}");
                 assert_eq!(
-                    says(NOT_HELD_TO_READS),
+                    says(not_held_to_reads()),
                     !held,
                     "{engine:?} {held}: {facts:?}"
                 );
@@ -3919,7 +3990,7 @@ mod tests {
         assert!(
             !write
                 .iter()
-                .any(|fact| fact == HELD_TO_READS || fact == NOT_HELD_TO_READS),
+                .any(|fact| fact == held_to_reads() || fact == not_held_to_reads()),
             "a write is not said to be held to reads: {write:?}"
         );
     }
@@ -3952,7 +4023,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_outcome_names_the_session_its_call_was_accepted_in() {
         crate::store::tests::with_home(|| {
@@ -4002,7 +4072,11 @@ mod tests {
                         .any(|fact| fact == "Rows the agent reads leave this machine.")
                 );
                 assert!(facts.iter().any(|fact| fact.contains(mode.label())));
-                assert!(!facts.iter().any(|fact| fact == PRIVILEGED_ACCOUNT_WARNING));
+                assert!(
+                    !facts
+                        .iter()
+                        .any(|fact| fact == privileged_account_warning())
+                );
                 for fact in &facts {
                     for word in ["yet", "Phase", "MCP", "try", "should", "upgrade"] {
                         assert!(!fact.contains(word), "{engine:?} {mode:?}: {fact}");
@@ -4010,7 +4084,11 @@ mod tests {
                 }
                 let warned =
                     visibility_facts(engine, engine.agent_reads_are_held(), mode, None, true);
-                assert!(warned.iter().any(|fact| fact == PRIVILEGED_ACCOUNT_WARNING));
+                assert!(
+                    warned
+                        .iter()
+                        .any(|fact| fact == privileged_account_warning())
+                );
             }
         }
     }
@@ -4065,7 +4143,7 @@ mod tests {
                     false,
                 );
                 assert_eq!(
-                    count(&blocked, COMMIT_WAIT),
+                    count(&blocked, commit_wait()),
                     1,
                     "{engine:?} {mode:?}: {blocked:?}"
                 );
@@ -4077,20 +4155,24 @@ mod tests {
                     Some(false),
                     false,
                 );
-                assert_eq!(count(&wal, COMMIT_WAIT), 0, "{engine:?} {mode:?}: {wal:?}");
                 assert_eq!(
-                    count(&wal, COMMIT_WAIT_IF_JOURNALED),
+                    count(&wal, commit_wait()),
+                    0,
+                    "{engine:?} {mode:?}: {wal:?}"
+                );
+                assert_eq!(
+                    count(&wal, commit_wait_if_journaled()),
                     1,
                     "{engine:?} {mode:?}: {wal:?}"
                 );
                 let free =
                     visibility_facts(engine, engine.agent_reads_are_held(), mode, None, false);
                 assert_eq!(
-                    count(&free, COMMIT_WAIT),
+                    count(&free, commit_wait()),
                     0,
                     "{engine:?} {mode:?}: {free:?}"
                 );
-                assert_eq!(count(&free, COMMIT_WAIT_IF_JOURNALED), 0);
+                assert_eq!(count(&free, commit_wait_if_journaled()), 0);
                 for fact in blocked.iter().chain(&wal).chain(&free) {
                     for word in ["yet", "Phase", "MCP", "try", "should", "upgrade"] {
                         assert!(!fact.contains(word), "{engine:?} {mode:?}: {fact}");
@@ -4098,6 +4180,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn switching_languages_only_translates_the_display_verdict() {
+        use crate::i18n::{Language, set_language};
+        let verdict = AuditVerdict::Approve {
+            mode: Mode::ReadWrite,
+            expiry: None,
+        };
+        set_language(Language::ZhCn);
+        let display = verdict.line();
+        let stored = verdict.audit_line();
+        set_language(Language::En);
+        assert!(display.contains("读写"));
+        assert_eq!(stored, "Needs approval at Read-write");
+        assert_eq!(stored, verdict.audit_line());
     }
 
     #[test]

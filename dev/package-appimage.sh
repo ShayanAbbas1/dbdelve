@@ -51,6 +51,7 @@ cp -R "$TARGET_DIR/release/plugins/odbc" "$APPDIR/usr/bin/plugins/odbc"
 # app_id, that app_id is what a Wayland compositor matches against a desktop
 # entry's basename, and a rename here is a window with no icon.
 desktop_entry > "$APPDIR/usr/share/applications/$SLUG.desktop"
+install -Dm 644 assets/linux/dbdelve.xml "$APPDIR/usr/share/mime/packages/$SLUG.xml"
 chmod 644 "$APPDIR/usr/share/applications/$SLUG.desktop"
 for SIZE in "${ICON_SIZES[@]}"; do
   install -Dm 644 "assets/linux/icons/$SLUG-$SIZE.png" \

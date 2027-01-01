@@ -31,8 +31,12 @@ impl Rows {
     fn caption(&self, page: std::ops::Range<usize>) -> String {
         format!(
             "{} · {}",
-            table::caption("Row", page, self.visible.len()),
-            table::caption("Column", self.columns.clone(), self.data.columns.len())
+            table::caption(table::Axis::Row, page, self.visible.len()),
+            table::caption(
+                table::Axis::Column,
+                self.columns.clone(),
+                self.data.columns.len()
+            )
         )
     }
 
@@ -75,7 +79,7 @@ impl Canvas {
         let button = icon_label_button(
             "board-export",
             icon::EXPORT,
-            "Export",
+            crate::i18n::t("diagram_view.export"),
             Tone::Quiet,
             Control::Standard,
             t,
@@ -122,11 +126,22 @@ impl Canvas {
                 };
                 menu = menu
                     .scrollable(true)
-                    .item(item("Dashboard as PNG".into(), Format::Png))
-                    .item(item("Dashboard as HTML".into(), Format::Html))
-                    .item(item("Dashboard as SVG".into(), Format::Svg));
+                    .item(item(
+                        crate::i18n::t("boards.export.dashboard_as_png").into(),
+                        Format::Png,
+                    ))
+                    .item(item(
+                        crate::i18n::t("boards.export.dashboard_as_html").into(),
+                        Format::Html,
+                    ))
+                    .item(item(
+                        crate::i18n::t("boards.export.dashboard_as_svg").into(),
+                        Format::Svg,
+                    ));
                 if !cards.is_empty() {
-                    menu = menu.separator().label("CSV · Filtered rows, all columns");
+                    menu = menu.separator().label(crate::i18n::t(
+                        "boards.export.csv_filtered_rows_all_columns",
+                    ));
                     for (i, label) in &cards {
                         menu = menu.item(item(label.clone(), Format::Csv(*i)));
                     }
@@ -205,7 +220,10 @@ impl File {
             std::io::Write::write_all(out, &bytes).map_err(could_not_write(path))
         })
         .map_err(|e| e.notice(path))?;
-        Ok(format!("Exported to {}", path.display()))
+        Ok(crate::i18n::tf(
+            "boards.export.exported_to",
+            &[("path", &(path.display()))],
+        ))
     }
 }
 
@@ -246,14 +264,22 @@ impl From<&Canvas> for Report {
             summary.push(format!("{name} = {}", values.join(" or ")));
         }
         if c.selections.len() > 12 {
-            summary.push(format!("+{} selections", c.selections.len() - 12));
+            summary.push(crate::i18n::tf(
+                "boards.export.selections",
+                &[("c_selections_len_12", &(c.selections.len() - 12))],
+            ));
         }
         for control in &c.program.controls {
             use visual::controls::Setting;
             let value = match &control.value {
                 Setting::Select(s) => s.clone(),
                 Setting::Slider(n) => n.to_string(),
-                Setting::Toggle(on) => if *on { "On" } else { "Off" }.into(),
+                Setting::Toggle(on) => if *on {
+                    crate::i18n::t("boards.export.on")
+                } else {
+                    crate::i18n::t("settings_panel.off")
+                }
+                .into(),
             };
             summary.push(format!("{} = {value}", control.label));
         }
@@ -327,7 +353,7 @@ fn text(out: &mut String, x: f32, y: f32, width: f32, size: f32, color: &str, va
 
 fn check_size(body: &str) -> Result<(), String> {
     if body.len() > 12 * 1024 * 1024 {
-        return Err("Too many marks for one file. Filter the dashboard first.".into());
+        return Err(crate::i18n::t("boards.export.too_many_marks_for_one_file_filter").into());
     }
     Ok(())
 }
@@ -499,10 +525,10 @@ impl Panel<'_> {
                     }
                     for chunk in chars.chunks(per) {
                         if y > h {
-                            return Err(
-                                "A note does not fit. Increase the card height before exporting."
-                                    .into(),
-                            );
+                            return Err(crate::i18n::t(
+                                "boards.export.a_note_does_not_fit_increase_the",
+                            )
+                            .into());
                         }
                         text(out, 0., y, w, size, INK, &chunk.iter().collect::<String>());
                         y += 20.;
@@ -627,7 +653,15 @@ impl Panel<'_> {
     fn chart(&mut self, card: &Card, data: &Data) {
         let out = &mut *self.out;
         if data.marks.is_empty() {
-            text(out, 0., 20., self.w, 14., MUTED, "No values");
+            text(
+                out,
+                0.,
+                20.,
+                self.w,
+                14.,
+                MUTED,
+                crate::i18n::t("boards.export.no_values"),
+            );
             return;
         }
         let left = 68.;
@@ -893,7 +927,15 @@ impl Panel<'_> {
     fn map(&mut self, layer: &crate::map::Layer) -> Result<(), String> {
         use crate::map::{Shape, Vec2};
         let Some(bounds) = layer.bounds else {
-            text(self.out, 0., 20., self.w, 14., MUTED, "No locations");
+            text(
+                self.out,
+                0.,
+                20.,
+                self.w,
+                14.,
+                MUTED,
+                crate::i18n::t("boards.export.no_locations"),
+            );
             return Ok(());
         };
         let span = Vec2::new(bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y);
@@ -911,7 +953,7 @@ impl Panel<'_> {
             vertices += shape.coords().count();
             if vertices > 50000 {
                 return Err(
-                    "This map is too detailed to export. Filter to fewer locations first.".into(),
+                    crate::i18n::t("boards.export.this_map_is_too_detailed_to_export").into(),
                 );
             }
             let path = |out: &mut String, line: &[Vec2]| {

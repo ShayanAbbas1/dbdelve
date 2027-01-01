@@ -51,6 +51,7 @@ use crate::{
     explorer::{ExplorerTarget, ObjectKind},
     export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
+    i18n::{self, Language},
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
@@ -114,23 +115,23 @@ impl Scope {
 
     pub fn title(self) -> &'static str {
         match self {
-            Scope::All => "All",
-            Scope::Commands => "Commands",
-            Scope::Objects => "Objects",
-            Scope::Queries => "Queries",
-            Scope::History => "History",
-            Scope::Connections => "Connections",
+            Scope::All => i18n::t("palette.scope.all"),
+            Scope::Commands => i18n::t("palette.scope.commands"),
+            Scope::Objects => i18n::t("palette.scope.objects"),
+            Scope::Queries => i18n::t("palette.scope.queries"),
+            Scope::History => i18n::t("palette.scope.history"),
+            Scope::Connections => i18n::t("palette.scope.connections"),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Scope::All => "Search commands, tables, queries and connections…",
-            Scope::Commands => "Run a command…",
-            Scope::Objects => "Go to a table, view or routine…",
-            Scope::Queries => "Open a saved query…",
-            Scope::History => "Recall a statement you have run…",
-            Scope::Connections => "Switch to a connection…",
+            Scope::All => i18n::t("palette.placeholder.all"),
+            Scope::Commands => i18n::t("palette.placeholder.commands"),
+            Scope::Objects => i18n::t("palette.placeholder.objects"),
+            Scope::Queries => i18n::t("palette.placeholder.queries"),
+            Scope::History => i18n::t("palette.placeholder.history"),
+            Scope::Connections => i18n::t("palette.placeholder.connections"),
         }
     }
 
@@ -163,6 +164,8 @@ pub enum Mode {
     /// a side, only that side's themes, for the theme worn while the system
     /// is light or dark.
     Theme(Option<Appearance>),
+    /// The display language preference.
+    Language,
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
@@ -246,34 +249,39 @@ impl Mode {
     fn placeholder(self) -> &'static str {
         match self {
             Mode::Search(scope) => scope.placeholder(),
-            Mode::Font(_) => "Pick a font…",
-            Mode::Theme(None) => "Pick a theme…",
-            Mode::Theme(Some(Appearance::Light)) => "Pick a light theme…",
-            Mode::Theme(Some(Appearance::Dark)) => "Pick a dark theme…",
-            Mode::ImportTheme(..) => "Import a theme…",
-            Mode::NameTheme(_) => "Rename the theme…",
-            Mode::LinkPalette => "Choose how to use the palette…",
-            Mode::Database => "Switch database…",
-            Mode::Schema(SchemaPick::Activate) => "Switch schema…",
-            Mode::Schema(SchemaPick::Export) => "Export a schema…",
-            Mode::Columns => "Go to a column…",
-            Mode::RowLimit => "Set the row limit…",
-            Mode::Engine => "Pick an engine…",
-            Mode::K8s(K8sPicker::Context) => "Pick a kube context…",
-            Mode::K8s(K8sPicker::Namespace) => "Pick a namespace…",
-            Mode::K8s(K8sPicker::Resource) => "Explore resources and ports…",
-            Mode::ImportProject => "Choose the project they join…",
-            Mode::References => "Open a referencing table…",
-            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move to a project…",
-            Mode::NameProject(None) | Mode::NameProjectIn(_) => "Name the new project…",
-            Mode::NameProject(Some(_)) => "Rename the project…",
-            Mode::Projects(ProjectVerb::Rename) => "Rename a project…",
-            Mode::Projects(ProjectVerb::Delete) => "Delete a project…",
-            Mode::DeleteQuery => "Delete a saved query…",
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
-                "Remove this connection?"
+            Mode::Language => i18n::t("palette.placeholder.language"),
+            Mode::Font(_) => i18n::t("palette.placeholder.font"),
+            Mode::Theme(None) => i18n::t("palette.placeholder.theme"),
+            Mode::Theme(Some(Appearance::Light)) => i18n::t("palette.placeholder.theme_light"),
+            Mode::Theme(Some(Appearance::Dark)) => i18n::t("palette.placeholder.theme_dark"),
+            Mode::ImportTheme(..) => i18n::t("palette.placeholder.import_theme"),
+            Mode::NameTheme(_) => crate::i18n::t("palette.rename_the_theme"),
+            Mode::LinkPalette => crate::i18n::t("palette.choose_how_to_use_the_palette"),
+            Mode::Database => i18n::t("palette.placeholder.database"),
+            Mode::Schema(SchemaPick::Activate) => i18n::t("palette.placeholder.schema_activate"),
+            Mode::Schema(SchemaPick::Export) => i18n::t("palette.placeholder.schema_export"),
+            Mode::Columns => i18n::t("palette.placeholder.columns"),
+            Mode::RowLimit => i18n::t("palette.placeholder.row_limit"),
+            Mode::Engine => i18n::t("palette.placeholder.engine"),
+            Mode::K8s(K8sPicker::Context) => crate::i18n::t("palette.pick_a_kube_context"),
+            Mode::K8s(K8sPicker::Namespace) => crate::i18n::t("palette.pick_a_namespace"),
+            Mode::K8s(K8sPicker::Resource) => crate::i18n::t("palette.explore_resources_and_ports"),
+            Mode::ImportProject => i18n::t("palette.placeholder.import_project"),
+            Mode::References => i18n::t("palette.placeholder.references"),
+            Mode::MoveToProject(_) | Mode::NestProject(_) => {
+                i18n::t("palette.placeholder.move_to_project")
             }
-            Mode::Confirm(Target::Project(_)) => "Delete this project?",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => {
+                i18n::t("palette.placeholder.name_project")
+            }
+            Mode::NameProject(Some(_)) => i18n::t("palette.placeholder.rename_project"),
+            Mode::Projects(ProjectVerb::Rename) => i18n::t("palette.placeholder.rename_a_project"),
+            Mode::Projects(ProjectVerb::Delete) => i18n::t("palette.placeholder.delete_a_project"),
+            Mode::DeleteQuery => i18n::t("palette.placeholder.delete_query"),
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                i18n::t("palette.placeholder.confirm_connection")
+            }
+            Mode::Confirm(Target::Project(_)) => i18n::t("palette.placeholder.confirm_project"),
         }
     }
 
@@ -281,47 +289,58 @@ impl Mode {
     fn title(self) -> &'static str {
         match self {
             Mode::Search(scope) => scope.title(),
-            Mode::Font(FontSlot::Chrome) => "Chrome font",
-            Mode::Font(FontSlot::Editor) => "Editor font",
-            Mode::Font(FontSlot::Grid) => "Grid font",
-            Mode::Theme(None) => "Themes",
+            Mode::Font(FontSlot::Chrome) => i18n::t("settings.font.chrome"),
+            Mode::Font(FontSlot::Editor) => i18n::t("settings.font.editor"),
+            Mode::Font(FontSlot::Grid) => i18n::t("settings.font.grid"),
+            Mode::Theme(None) => i18n::t("settings.group.theme"),
             Mode::Theme(Some(side)) => side.theme_label(),
-            Mode::ImportTheme(..) => "Import theme",
-            Mode::NameTheme(_) => "Rename theme",
-            Mode::LinkPalette => "Link palette file",
-            Mode::Database => "Databases",
-            Mode::Schema(_) => "Schemas",
-            Mode::Columns => "Columns",
-            Mode::RowLimit => "Row limit",
-            Mode::Engine => "Engines",
-            Mode::K8s(K8sPicker::Context) => "Kube contexts",
-            Mode::K8s(K8sPicker::Namespace) => "Namespaces",
-            Mode::K8s(K8sPicker::Resource) => "Kubernetes resources",
-            Mode::ImportProject => "Project",
-            Mode::References => "Referenced by",
-            Mode::DeleteQuery => "Delete query",
-            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move to project",
-            Mode::NameProject(None) | Mode::NameProjectIn(_) => "New project",
-            Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
-            Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
-                "Delete project"
+            Mode::Language => i18n::t("settings.group.language"),
+            Mode::ImportTheme(..) => crate::i18n::t("palette.import_theme"),
+            Mode::NameTheme(_) => crate::i18n::t("palette.rename_theme"),
+            Mode::LinkPalette => crate::i18n::t("palette.link_palette_file"),
+            Mode::Database => crate::i18n::t("palette.databases"),
+            Mode::Schema(_) => crate::i18n::t("palette.schemas"),
+            Mode::Columns => crate::i18n::t("palette.columns"),
+            Mode::RowLimit => crate::i18n::t("settings.row.row_limit.title"),
+            Mode::Engine => crate::i18n::t("palette.engines"),
+            Mode::K8s(K8sPicker::Context) => crate::i18n::t("palette.kube_contexts"),
+            Mode::K8s(K8sPicker::Namespace) => crate::i18n::t("palette.namespaces"),
+            Mode::K8s(K8sPicker::Resource) => crate::i18n::t("palette.kubernetes_resources"),
+            Mode::ImportProject => crate::i18n::t("form.project"),
+            Mode::References => crate::i18n::t("palette.referenced_by"),
+            Mode::DeleteQuery => crate::i18n::t("palette.delete_query"),
+            Mode::MoveToProject(_) | Mode::NestProject(_) => {
+                crate::i18n::t("palette.move_to_project")
             }
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove connection",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => {
+                crate::i18n::t("welcome.new_project")
+            }
+            Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => {
+                crate::i18n::t("palette.rename_project")
+            }
+            Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
+                crate::i18n::t("palette.delete_project")
+            }
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                crate::i18n::t("palette.remove_connection")
+            }
         }
     }
 
     /// What `enter` does to the row, for the footer.
     fn verb(self) -> &'static str {
         match self {
-            Mode::Search(Scope::Commands) => "Run",
-            Mode::Search(Scope::Connections) => "Switch",
-            Mode::Search(_) | Mode::Columns | Mode::References => "Open",
-            Mode::MoveToProject(_) | Mode::NestProject(_) => "Move",
-            Mode::NameProject(None) | Mode::NameProjectIn(_) => "Create",
-            Mode::NameProject(Some(_)) | Mode::NameTheme(_) => "Rename",
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove",
-            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => "Delete",
-            _ => "Select",
+            Mode::Search(Scope::Commands) => i18n::t("palette.verb.run"),
+            Mode::Search(Scope::Connections) => i18n::t("palette.verb.switch"),
+            Mode::Search(_) | Mode::Columns | Mode::References => i18n::t("palette.verb.open"),
+            Mode::MoveToProject(_) | Mode::NestProject(_) => i18n::t("palette.verb.move"),
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => i18n::t("palette.verb.create"),
+            Mode::NameProject(Some(_)) | Mode::NameTheme(_) => i18n::t("palette.verb.rename"),
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                i18n::t("palette.verb.remove")
+            }
+            Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => i18n::t("palette.verb.delete"),
+            _ => i18n::t("palette.verb.select"),
         }
     }
 
@@ -509,6 +528,9 @@ pub enum Command {
     /// For the side a light or dark theme list was opened for, if any.
     SetTheme(Option<Appearance>, Box<Theme>),
     MatchSystemColors,
+    /// Put the palette back up over the display language list.
+    SelectLanguage,
+    SetLanguage(Language),
     /// Put the palette back up over the themes an app has, to import one.
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
@@ -647,6 +669,8 @@ pub(crate) struct Item {
     /// Muted, at the far end: what kind of object this is, or which row is the
     /// one in force.
     hint: SharedString,
+    /// Selection is independent of the display hint, which can also be user data.
+    selected: bool,
     /// The chord the action holds, drawn as a keycap per key.
     keys: Option<String>,
     icon: &'static str,
@@ -731,9 +755,9 @@ impl HistoryStatus {
 
     fn title(self) -> &'static str {
         match self {
-            HistoryStatus::All => "All",
-            HistoryStatus::Succeeded => "Succeeded",
-            HistoryStatus::Failed => "Failed",
+            HistoryStatus::All => crate::i18n::t("palette.scope.all"),
+            HistoryStatus::Succeeded => crate::i18n::t("palette.succeeded"),
+            HistoryStatus::Failed => crate::i18n::t("palette.failed"),
         }
     }
 
@@ -765,9 +789,9 @@ impl HistoryOrder {
 
     fn title(self) -> &'static str {
         match self {
-            HistoryOrder::Newest => "Newest",
-            HistoryOrder::Slowest => "Slowest",
-            HistoryOrder::MostRows => "Most rows",
+            HistoryOrder::Newest => crate::i18n::t("palette.newest"),
+            HistoryOrder::Slowest => crate::i18n::t("palette.slowest"),
+            HistoryOrder::MostRows => crate::i18n::t("palette.most_rows"),
         }
     }
 
@@ -813,6 +837,7 @@ impl Item {
             also: Vec::new(),
             detail: None,
             hint: SharedString::default(),
+            selected: false,
             keys: None,
             icon,
             tint: None,
@@ -833,6 +858,20 @@ impl Item {
     fn object_identity(mut self, routine: bool, schema: &str, name: &str) -> Self {
         self.object_identity = Some((routine, schema.to_string(), name.to_string()));
         self
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn current(self, selected: bool) -> Self {
+        let item = self.selected(selected);
+        if selected {
+            item.hint(i18n::t("palette.language.current"))
+        } else {
+            item
+        }
     }
 
     fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -1020,7 +1059,7 @@ fn arrange(
         let header = match group {
             Group::Bare if alone => None,
             Group::Bare => scope.map(|scope| scope.title().into()),
-            Group::Named(name) => Some(name.into()),
+            Group::Named(name) => Some(group_title(name).into()),
             Group::Project(_, name) => Some(name),
         };
         rows.extend(header.map(Row::Header));
@@ -1112,7 +1151,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
     projects.sort_by_key(|(best, _)| *best);
 
     let loose_header = loose.first().and_then(|&index| match items[index].group {
-        Group::Named(name) => Some(SharedString::from(name)),
+        Group::Named(name) => Some(SharedString::from(group_title(name))),
         _ if !projects.is_empty() || !manage.is_empty() => Some(Scope::Connections.title().into()),
         _ => None,
     });
@@ -1121,7 +1160,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
         .into_iter()
         .chain(loose.iter().map(|&index| Row::Item(index)));
     let project_rows = (!projects.is_empty())
-        .then(|| Row::Header(PROJECTS.into()))
+        .then(|| Row::Header(group_title(PROJECTS).into()))
         .into_iter()
         .chain(
             projects
@@ -1139,7 +1178,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
         rows.extend(project_rows.chain(loose_rows));
     }
     if !manage.is_empty() {
-        rows.push(Row::Header(MANAGE.into()));
+        rows.push(Row::Header(group_title(MANAGE).into()));
         rows.extend(manage.into_iter().map(Row::Item));
     }
     // Never on Disconnect while anything else is listed: its label holds the
@@ -1517,21 +1556,22 @@ impl Palette {
                 picked_theme(workspace, side, cx),
                 workspace.matches_system_colors(),
             ),
+            (Mode::Language, _) => language_items(workspace.settings.language),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
             (Mode::NameTheme(_), _) => Vec::new(),
             (Mode::LinkPalette, _) => vec![
                 Item::new(
-                    "Full palette",
+                    crate::i18n::t("palette.full_palette"),
                     icon::THEME,
                     Command::AddTheme(user::Add::Full),
                 )
-                .hint("Use the palette colours"),
+                .hint(crate::i18n::t("palette.use_the_palette_colours")),
                 Item::new(
-                    "Glass accent",
+                    crate::i18n::t("palette.glass_accent"),
                     icon::THEME,
                     Command::AddTheme(user::Add::Glass),
                 )
-                .hint("Keep glass surfaces"),
+                .hint(crate::i18n::t("palette.keep_glass_surfaces")),
             ],
             (Mode::MoveToProject(index), _) => workspace
                 .profiles
@@ -2420,7 +2460,7 @@ impl Palette {
                                         Control::Inline,
                                         t,
                                     )
-                                    .tooltip("Actions")
+                                    .tooltip(crate::i18n::t("palette.actions"))
                                     .on_click(cx.listener(
                                         move |palette, _: &ClickEvent, window, cx| {
                                             cx.stop_propagation();
@@ -2571,7 +2611,7 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
-                    .child(label("Status"))
+                    .child(label(crate::i18n::t("palette.status")))
                     .children(statuses),
             )
             .child(
@@ -2579,7 +2619,7 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
-                    .child(label("Sort"))
+                    .child(label(crate::i18n::t("palette.sort")))
                     .children(orders),
             )
     }
@@ -2588,68 +2628,80 @@ impl Palette {
         let (title, line) = match self.mode {
             Mode::NameProject(_) | Mode::NameProjectIn(_) | Mode::NameTheme(_) => {
                 match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                    Some(refusal) => ("Pick another name".to_string(), refusal),
+                    Some(refusal) => (
+                        crate::i18n::t("palette.pick_another_name").to_string(),
+                        refusal,
+                    ),
                     None => (
                         if matches!(self.mode, Mode::NameTheme(_)) {
-                            "Name the theme"
+                            crate::i18n::t("palette.name_the_theme")
                         } else {
-                            "Name the project"
+                            crate::i18n::t("palette.name_the_project")
                         }
                         .to_string(),
-                        "Type its name, then press Enter.".to_string(),
+                        crate::i18n::t("palette.type_its_name_then_press_enter").to_string(),
                     ),
                 }
             }
             Mode::ImportTheme(source, side) if self.items.is_empty() => (
-                "No themes found".to_string(),
+                crate::i18n::t("palette.no_themes_found").to_string(),
                 match side {
-                    Some(side) => format!(
-                        "{} has no {} themes on this machine.",
-                        source.name(),
-                        side.name()
+                    Some(side) => crate::i18n::tf(
+                        "palette.has_no_themes_on_this_machine",
+                        &[
+                            ("source_name", &(source.name())),
+                            ("side_name", &(side.name())),
+                        ],
                     ),
-                    None => format!("{} has no themes on this machine.", source.name()),
+                    None => crate::i18n::tf(
+                        "palette.has_no_themes_on_this_machine_2",
+                        &[("source_name", &(source.name()))],
+                    ),
                 },
             ),
             Mode::K8s(_) if self.items.is_empty() => self.k8s_status.clone().unwrap_or_else(|| {
                 (
-                    "No results".to_string(),
-                    "Type a value in the form directly.".to_string(),
+                    crate::i18n::t("palette.no_results").to_string(),
+                    crate::i18n::t("palette.type_a_value_in_the_form_directly").to_string(),
                 )
             }),
             Mode::Search(Scope::Objects) if self.catalog_loading => (
-                "Loading database objects…".to_string(),
-                "They are listed here as soon as they arrive.".to_string(),
+                crate::i18n::t("palette.loading_database_objects").to_string(),
+                crate::i18n::t("palette.they_are_listed_here_as_soon_as").to_string(),
             ),
             Mode::Search(Scope::History) if self.history.status != HistoryStatus::All => (
-                "No matching runs".to_string(),
-                "Choose All to search across statuses.".to_string(),
+                crate::i18n::t("palette.no_matching_runs").to_string(),
+                crate::i18n::t("palette.choose_all_to_search_across_statuses").to_string(),
             ),
             Mode::Search(Scope::History) if self.query.is_empty() => (
-                "No query history available".to_string(),
-                "History lists statements run on the current connection.".to_string(),
+                crate::i18n::t("palette.no_query_history_available").to_string(),
+                crate::i18n::t("palette.history_lists_statements_run_on_the_current").to_string(),
             ),
             Mode::Search(Scope::Connections) if self.import_pending => (
-                "Connections are on hold".to_string(),
-                "Choose where the imported connections go first.".to_string(),
+                crate::i18n::t("palette.connections_are_on_hold").to_string(),
+                crate::i18n::t("palette.choose_where_the_imported_connections_go_first")
+                    .to_string(),
             ),
             // `cmd+p` opens on Objects, which is empty on a connection that
             // has none.
             Mode::Search(scope) if self.query.is_empty() && scope != Scope::All => (
-                format!("No {} here", scope.title().to_lowercase()),
-                "Press Tab to search another scope.".to_string(),
+                crate::i18n::tf(
+                    "palette.no_here",
+                    &[("scope_title_to_lowercase", &(scope.title().to_lowercase()))],
+                ),
+                crate::i18n::t("palette.press_tab_to_search_another_scope").to_string(),
             ),
             Mode::Search(Scope::All) => (
-                "No results".to_string(),
-                "Try another word, or fewer letters of it.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_fewer_letters_of").to_string(),
             ),
             Mode::Search(_) => (
-                "No results".to_string(),
-                "Try another word, or press Tab to search another scope.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_press_tab_to").to_string(),
             ),
             _ => (
-                "No results".to_string(),
-                "Try another word, or fewer letters of it.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_fewer_letters_of").to_string(),
             ),
         };
         div()
@@ -2704,30 +2756,52 @@ impl Palette {
                     .items_center()
                     .gap(px(layout::SPACE_LG))
                     .when(!self.rows.is_empty(), |hints| {
-                        hints.child(footer_hint(&[previous, next], "Navigate", t))
+                        hints.child(footer_hint(
+                            &[previous, next],
+                            crate::i18n::t("palette.navigate"),
+                            t,
+                        ))
                     })
                     .when(self.selected.is_some(), |hints| {
                         hints.child(footer_hint(&[Some("enter")], self.verb(), t))
                     })
                     .when(
                         self.selected.and_then(|row| self.action_at(row)).is_some(),
-                        |hints| hints.child(footer_hint(&[actions], "Actions", t)),
+                        |hints| {
+                            hints.child(footer_hint(
+                                &[actions],
+                                crate::i18n::t("palette.actions"),
+                                t,
+                            ))
+                        },
                     )
                     .when(matches!(self.mode, Mode::Search(_)), |hints| {
-                        hints.child(footer_hint(&[left, right], "Scope", t))
+                        hints.child(footer_hint(
+                            &[left, right],
+                            crate::i18n::t("palette.scope"),
+                            t,
+                        ))
                     })
                     .when(in_history, |hints| {
                         hints
-                            .child(footer_hint(&[history_filter], "Status", t))
-                            .child(footer_hint(&[history_sort], "Sort", t))
+                            .child(footer_hint(
+                                &[history_filter],
+                                crate::i18n::t("palette.status"),
+                                t,
+                            ))
+                            .child(footer_hint(
+                                &[history_sort],
+                                crate::i18n::t("palette.sort"),
+                                t,
+                            ))
                     }),
             )
             .child(footer_hint(
                 &[close],
                 if self.parent.is_some() {
-                    "Back"
+                    crate::i18n::t("palette.back")
                 } else {
-                    "Close"
+                    crate::i18n::t("palette.close")
                 },
                 t,
             ))
@@ -2762,9 +2836,9 @@ impl Render for Palette {
                 Control::Compact,
                 t,
             )
-            .accessibility_label("Clear search")
+            .accessibility_label(crate::i18n::t("palette.clear_search"))
             .tab_stop(false)
-            .tooltip("Clear search")
+            .tooltip(crate::i18n::t("palette.clear_search"))
             .on_click(cx.listener(|palette, _: &ClickEvent, window, cx| {
                 palette.input.update(cx, |input, cx| {
                     input.clean(window, cx);
@@ -2916,8 +2990,8 @@ impl Render for Palette {
                                     t,
                                 )
                                 .debug_selector(|| "palette-back".into())
-                                .accessibility_label("Back")
-                                .tooltip("Back")
+                                .accessibility_label(crate::i18n::t("palette.back"))
+                                .tooltip(crate::i18n::t("palette.back"))
                                 .on_click(
                                     cx.listener(|palette, _, window, cx| palette.back(window, cx)),
                                 )
@@ -3019,16 +3093,20 @@ fn search_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item>
 /// saved query.
 fn query_items(profile: &Profile) -> Vec<Item> {
     let saved = saved_query_icon(profile.config.engine().syntax());
-    let scratch = Item::new("Scratch query", icon::SCRATCH_QUERY, Command::OpenScratch)
-        .hint("scratch")
-        .scope(Scope::Queries);
+    let scratch = Item::new(
+        crate::i18n::t("palette.scratch_query"),
+        icon::SCRATCH_QUERY,
+        Command::OpenScratch,
+    )
+    .hint(crate::i18n::t("palette.scratch"))
+    .scope(Scope::Queries);
     let listed = profile.listed_files();
     let labels = crate::explorer::file_labels(&listed);
     let files = listed.into_iter().zip(labels).map(|(path, label)| {
         let detail = path.display().to_string();
         Item::new(label, saved, Command::OpenFile(path))
             .detail(detail)
-            .hint("file")
+            .hint(crate::i18n::t("palette.file"))
             .scope(Scope::Queries)
     });
     std::iter::once(scratch)
@@ -3039,7 +3117,7 @@ fn query_items(profile: &Profile) -> Vec<Item> {
                 saved,
                 Command::OpenQuery(name.clone()),
             )
-            .hint("query")
+            .hint(crate::i18n::t("palette.query"))
             .scope(Scope::Queries)
         }))
         .collect()
@@ -3059,7 +3137,7 @@ fn delete_query_items(profile: &Profile) -> Vec<Item> {
                 Command::DeleteQuery(name.clone()),
             )
             .hint(match profile.session.tab_holding(name) {
-                Some(_) => "open",
+                Some(_) => crate::i18n::t("status.tx_open"),
                 None => "query",
             })
         })
@@ -3125,14 +3203,20 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
     match item {
         Some(item) if matches!(item.command, Command::ToggleProject(_)) => {
             if item.is_folded(collapsed) {
-                "Expand"
+                crate::i18n::t("palette.expand")
             } else {
-                "Collapse"
+                crate::i18n::t("palette.collapse")
             }
         }
-        Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => "Remove",
-        Some(item) if matches!(item.command, Command::Disconnect) => "Disconnect",
-        Some(item) if matches!(item.command, Command::RecallStatement(_)) => "Append",
+        Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => {
+            crate::i18n::t("palette.verb.remove")
+        }
+        Some(item) if matches!(item.command, Command::Disconnect) => {
+            crate::i18n::t("menu.disconnect")
+        }
+        Some(item) if matches!(item.command, Command::RecallStatement(_)) => {
+            crate::i18n::t("palette.append")
+        }
         _ => mode.verb(),
     }
 }
@@ -3147,6 +3231,7 @@ fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'s
 pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Option<Mode> {
     match mode {
         Mode::Theme(_)
+        | Mode::Language
         | Mode::ImportTheme(..)
         | Mode::Engine
         | Mode::NameTheme(_)
@@ -3169,6 +3254,31 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         }
         Mode::Confirm(Target::Unavailable(_)) if unavailable => Some(mode),
         _ => None,
+    }
+}
+
+fn group_title(name: &'static str) -> &'static str {
+    match name {
+        RECENT_GROUP => crate::i18n::t("palette.group.recent_group"),
+        NO_PROJECT => crate::i18n::t("palette.group.no_project"),
+        TOP_LEVEL => crate::i18n::t("palette.group.top_level"),
+        PROJECTS => crate::i18n::t("palette.group.projects"),
+        MANAGE => crate::i18n::t("palette.group.manage"),
+        QUERY => crate::i18n::t("palette.group.query"),
+        ROWS => crate::i18n::t("palette.group.rows"),
+        CELL => crate::i18n::t("palette.group.cell"),
+        EDITS => crate::i18n::t("palette.group.edits"),
+        RESULTS => crate::i18n::t("palette.group.results"),
+        TAB => crate::i18n::t("palette.group.tab"),
+        SIDEBAR => crate::i18n::t("palette.group.sidebar"),
+        CONNECTION => crate::i18n::t("palette.group.connection"),
+        AGENTS => crate::i18n::t("palette.group.agents"),
+        PROJECT => crate::i18n::t("palette.group.project"),
+        APPEARANCE => crate::i18n::t("palette.group.appearance"),
+        WINDOW => crate::i18n::t("palette.group.window"),
+        HELP => crate::i18n::t("palette.group.help"),
+        "Server Reports" => crate::i18n::t("palette.group.reports"),
+        other => other,
     }
 }
 
@@ -3246,18 +3356,26 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
         workspace.active,
     ));
     items.push(
-        Item::new("New connection…", icon::PLUS, Command::NewConnection)
-            .keys(chord_for("new_connection", overrides))
-            .scope(Scope::Connections)
-            .group(Group::Named(MANAGE))
-            .beyond_all(),
+        Item::new(
+            crate::i18n::t("palette.crumb.new_connection"),
+            icon::PLUS,
+            Command::NewConnection,
+        )
+        .keys(chord_for("new_connection", overrides))
+        .scope(Scope::Connections)
+        .group(Group::Named(MANAGE))
+        .beyond_all(),
     );
     items.push(
-        Item::new("New project…", icon::ADD_TO_PROJECT, Command::NewProject)
-            .keys(chord_for("new_project", overrides))
-            .scope(Scope::Connections)
-            .group(Group::Named(MANAGE))
-            .beyond_all(),
+        Item::new(
+            crate::i18n::t("palette.new_project"),
+            icon::ADD_TO_PROJECT,
+            Command::NewProject,
+        )
+        .keys(chord_for("new_project", overrides))
+        .scope(Scope::Connections)
+        .group(Group::Named(MANAGE))
+        .beyond_all(),
     );
     items
 }
@@ -3267,7 +3385,7 @@ fn disconnect_row(front: Option<&str>) -> Option<Item> {
     let name = front?;
     Some(
         Item::new(
-            format!("Disconnect from {name}"),
+            crate::i18n::tf("palette.disconnect_from", &[("name", &name)]),
             icon::DISCONNECT,
             Command::Disconnect,
         )
@@ -3368,7 +3486,7 @@ fn listed_connections(
             .tint(connection.color)
             .agent_visible(connection.agent_visible)
             .status(index)
-            .hint(if Some(index) == active { "current" } else { "" })
+            .current(Some(index) == active)
             .also(vec![connection.host.clone()])
             .scope(Scope::Connections)
             .group(header.clone())
@@ -3386,7 +3504,7 @@ fn listed_connections(
             let name = &projects[at].name;
             items.push(
                 Item::new(
-                    format!("New connection in {name}…"),
+                    crate::i18n::tf("palette.new_connection_in", &[("name", &name)]),
                     icon::PLUS,
                     Command::NewConnectionIn(Some(name.clone())),
                 )
@@ -3429,7 +3547,7 @@ fn action_menu(
         menu = menu.item(
             PopupMenuItem::new(item.label)
                 .icon(glyph)
-                .checked(matches!(item.hint.as_ref(), "current" | "active"))
+                .checked(item.selected)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     run(command.clone(), window, cx);
@@ -3457,7 +3575,7 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     if Some(index) != workspace.active {
         items.push(
             row(
-                format!("Switch to {name}"),
+                crate::i18n::tf("palette.switch_to", &[("name", &name)]),
                 profile.config.target().logo(),
                 Command::SwitchProfile(index),
                 CONNECTION,
@@ -3466,27 +3584,27 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
         );
     }
     items.push(row(
-        format!("Edit {name}…"),
+        crate::i18n::tf("palette.edit", &[("name", &name)]),
         icon::RENAME,
         Command::EditConnection(index),
         CONNECTION,
     ));
     items.push(row(
-        format!("Duplicate {name}…"),
+        crate::i18n::tf("palette.duplicate", &[("name", &name)]),
         icon::COPY,
         Command::DuplicateConnection(index),
         CONNECTION,
     ));
     items.push(if profile.agent_visible {
         row(
-            format!("Hide {name} from agents"),
+            crate::i18n::tf("palette.hide_from_agents", &[("name", &name)]),
             icon::AGENT_VISIBLE,
             Command::HideFromAgents(index),
             CONNECTION,
         )
     } else {
         row(
-            format!("Make {name} visible to agents…"),
+            crate::i18n::tf("palette.make_visible_to_agents", &[("name", &name)]),
             icon::AGENT_VISIBLE,
             Command::ShowToAgents(index),
             CONNECTION,
@@ -3494,7 +3612,7 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     });
     if !workspace.projects.is_empty() {
         items.push(row(
-            format!("Move {name} to a project…"),
+            crate::i18n::tf("palette.move_to_a_project", &[("name", &name)]),
             icon::ADD_TO_PROJECT,
             Command::ChooseProject(index),
             CONNECTION,
@@ -3502,14 +3620,20 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     }
     if let Some(at) = project {
         items.push(row(
-            format!("Remove {name} from {}", workspace.projects[at].name),
+            crate::i18n::tf(
+                "palette.remove_from",
+                &[
+                    ("name", &name),
+                    ("workspace_projects_at_name", &(workspace.projects[at].name)),
+                ],
+            ),
             icon::LEAVE_PROJECT,
             Command::MoveToProject(index, None),
             CONNECTION,
         ));
     }
     items.push(row(
-        format!("Remove {name}…"),
+        crate::i18n::tf("palette.remove", &[("name", &name)]),
         icon::DELETE,
         Command::Confirm(Target::Connection(index)),
         CONNECTION,
@@ -3532,69 +3656,77 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
     let name = project.name.as_str();
     let view = ViewMode::parse(project.view_mode.as_deref());
     let scope = ListingScope::parse(project.listing_scope.as_deref());
-    let hint = |here: bool| if here { "current" } else { "" };
     [
         Item::new(
-            format!("New connection in {name}…"),
+            crate::i18n::tf("palette.new_connection_in", &[("name", &name)]),
             icon::PLUS,
             Command::NewConnectionIn(Some(name.to_string())),
         ),
         Item::new(
-            format!("New project in {name}…"),
+            crate::i18n::tf("palette.new_project_in", &[("name", &name)]),
             icon::ADD_TO_PROJECT,
             Command::NameProjectIn(at),
         ),
         Item::new(
-            format!("Move {name} to a project…"),
+            crate::i18n::tf("palette.move_to_a_project", &[("name", &name)]),
             icon::PROJECT,
             Command::ChooseParentProject(at),
         ),
         Item::new(
-            format!("Rename {name}…"),
+            crate::i18n::tf("palette.rename", &[("name", &name)]),
             icon::RENAME,
             Command::NameProject(Some(at)),
         ),
         Item::new(
-            format!("Delete {name}…"),
+            crate::i18n::tf("palette.delete", &[("name", &name)]),
             icon::DELETE,
             Command::Confirm(Target::Project(at)),
         ),
         Item::new(
-            format!("Sidebar in {name}: follow the setting"),
+            crate::i18n::tf("palette.sidebar_in_follow_the_setting", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, None),
         )
-        .hint(hint(view.is_none())),
+        .current(view.is_none()),
         Item::new(
-            format!("Sidebar in {name}: the connection in front"),
+            crate::i18n::tf(
+                "palette.sidebar_in_the_connection_in_front",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Simple)),
         )
-        .hint(hint(view == Some(ViewMode::Simple))),
+        .current(view == Some(ViewMode::Simple)),
         Item::new(
-            format!("Sidebar in {name}: every connection"),
+            crate::i18n::tf("palette.sidebar_in_every_connection", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Complex)),
         )
-        .hint(hint(view == Some(ViewMode::Complex))),
+        .current(view == Some(ViewMode::Complex)),
         Item::new(
-            format!("Connections in {name}: follow the setting"),
+            crate::i18n::tf(
+                "palette.connections_in_follow_the_setting",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectListing(at, None),
         )
-        .hint(hint(scope.is_none())),
+        .current(scope.is_none()),
         Item::new(
-            format!("Connections in {name}: only this project"),
+            crate::i18n::tf(
+                "palette.connections_in_only_this_project",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::Current)),
         )
-        .hint(hint(scope == Some(ListingScope::Current))),
+        .current(scope == Some(ListingScope::Current)),
         Item::new(
-            format!("Connections in {name}: every project"),
+            crate::i18n::tf("palette.connections_in_every_project", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::All)),
         )
-        .hint(hint(scope == Some(ListingScope::All))),
+        .current(scope == Some(ListingScope::All)),
     ]
     .into_iter()
     // With no other project there is nowhere to move it.
@@ -3609,14 +3741,13 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
     let current = projects
         .iter()
         .position(|project| project.connections.iter().any(|member| member == id));
-    let hint = |here: bool| if here { "current" } else { "" };
     std::iter::once(
         Item::new(
-            NO_PROJECT,
+            group_title(NO_PROJECT),
             icon::LEAVE_PROJECT,
             Command::MoveToProject(index, None),
         )
-        .hint(hint(current.is_none())),
+        .current(current.is_none()),
     )
     .chain(projects.iter().enumerate().map(|(at, project)| {
         Item::new(
@@ -3624,7 +3755,7 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
             icon::PROJECT,
             Command::MoveToProject(index, Some(project.name.clone())),
         )
-        .hint(hint(current == Some(at)))
+        .current(current == Some(at))
     }))
     .collect()
 }
@@ -3644,24 +3775,29 @@ fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
             icon,
             Command::RenameProject(name.to_string(), project_placed(own, above, projects)),
         )
-        .hint(if here { "current" } else { "" })
+        .current(here)
     };
-    std::iter::once(row(TOP_LEVEL, icon::LEAVE_PROJECT, None, current.is_none()))
-        .chain(
-            projects
-                .iter()
-                .enumerate()
-                .filter(|(other, project)| *other != at && !project_within(&project.name, name))
-                .map(|(other, project)| {
-                    row(
-                        &project.name,
-                        icon::PROJECT,
-                        Some(&project.name),
-                        current == Some(other),
-                    )
-                }),
-        )
-        .collect()
+    std::iter::once(row(
+        group_title(TOP_LEVEL),
+        icon::LEAVE_PROJECT,
+        None,
+        current.is_none(),
+    ))
+    .chain(
+        projects
+            .iter()
+            .enumerate()
+            .filter(|(other, project)| *other != at && !project_within(&project.name, name))
+            .map(|(other, project)| {
+                row(
+                    &project.name,
+                    icon::PROJECT,
+                    Some(&project.name),
+                    current == Some(other),
+                )
+            }),
+    )
+    .collect()
 }
 
 /// Where [`nest_items`] lists the project's own place, for the palette to open
@@ -3669,7 +3805,7 @@ fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
 pub(crate) fn current_parent_row(at: usize, projects: &[StoredProject]) -> Option<usize> {
     nest_items(at, projects)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// Where an import's connections can go, as its dialog's list offers them.
@@ -3684,19 +3820,16 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
         .into_iter()
         .flatten()
         .map(|project| {
-            let hint = if picked.as_ref() == Some(&project) {
-                "current"
-            } else {
-                ""
-            };
+            let selected = picked.as_ref() == Some(&project);
             let (label, icon) = match &project {
-                None => (NO_PROJECT.to_string(), icon::LEAVE_PROJECT),
-                Some(name) if workspace.import_makes(&project) => {
-                    (format!("{name} (new project)"), icon::PLUS)
-                }
+                None => (group_title(NO_PROJECT).to_string(), icon::LEAVE_PROJECT),
+                Some(name) if workspace.import_makes(&project) => (
+                    crate::i18n::tf("palette.new_project_2", &[("name", &name)]),
+                    icon::PLUS,
+                ),
                 Some(name) => (name.clone(), icon::PROJECT),
             };
-            Item::new(label, icon, Command::SetImportProject(project)).hint(hint)
+            Item::new(label, icon, Command::SetImportProject(project)).current(selected)
         })
         .collect()
 }
@@ -3706,7 +3839,7 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
 pub(crate) fn picked_import_row(workspace: &Workspace) -> Option<usize> {
     import_project_items(workspace)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// The relations the last reference check found rows in. One whose check
@@ -3726,7 +3859,12 @@ fn reference_items(workspace: &Workspace) -> Vec<Item> {
             let item = Item::new(label.to_string(), icon::TABLE, command);
             match answer {
                 Ok(()) => item,
-                Err(message) => item.hint(format!("Could not check: {message}")).muted(),
+                Err(message) => item
+                    .hint(crate::i18n::tf(
+                        "palette.could_not_check",
+                        &[("message", &message)],
+                    ))
+                    .muted(),
             }
         })
         .collect()
@@ -3741,7 +3879,7 @@ pub(crate) fn current_project_row(
 ) -> Option<usize> {
     move_items(index, id, projects)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// Every project, with how many connections it holds.
@@ -3762,9 +3900,9 @@ fn project_items(verb: ProjectVerb, projects: &[StoredProject]) -> Vec<Item> {
 
 pub(crate) fn connection_count(count: usize) -> String {
     match count {
-        0 => "empty".to_string(),
-        1 => "1 connection".to_string(),
-        count => format!("{count} connections"),
+        0 => crate::i18n::t("palette.empty").to_string(),
+        1 => crate::i18n::t("palette.1_connection").to_string(),
+        count => crate::i18n::tf("palette.connections", &[("count", &count)]),
     }
 }
 
@@ -3776,9 +3914,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Remove {}", profile.name),
+                crate::i18n::tf("palette.remove_2", &[("profile_name", &profile.name)]),
                 Command::RemoveConnection(index),
-                "also deletes saved queries and dashboard snapshots",
+                crate::i18n::t("palette.also_deletes_saved_queries_and_dashboard_snapshots"),
             )
         }
         Target::Project(at) => {
@@ -3786,9 +3924,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Delete {}", project.name),
+                crate::i18n::tf("palette.delete_2", &[("project_name", &project.name)]),
                 Command::DeleteProject(project.name.clone()),
-                "its connections are kept",
+                crate::i18n::t("palette.its_connections_are_kept"),
             )
         }
         Target::Unavailable(at) => {
@@ -3796,9 +3934,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Remove {}", gone.name),
+                crate::i18n::tf("palette.remove_3", &[("gone_name", &gone.name)]),
                 Command::RemoveUnavailable(at),
-                "also deletes saved queries and dashboard snapshots",
+                crate::i18n::t("palette.also_deletes_saved_queries_and_dashboard_snapshots"),
             )
         }
     };
@@ -3826,16 +3964,22 @@ fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
         return (Vec::new(), Some(refusal));
     }
     if naming.renaming.as_deref() == Some(name) {
-        return (Vec::new(), Some(format!("Type a new name for {name}.")));
+        return (
+            Vec::new(),
+            Some(crate::i18n::tf(
+                "palette.type_a_new_name_for",
+                &[("name", &name)],
+            )),
+        );
     }
     let item = match &naming.renaming {
         Some(old) => Item::new(
-            format!("Rename {old} to {name}"),
+            crate::i18n::tf("palette.rename_to", &[("old", &old), ("name", &name)]),
             icon::RENAME,
             Command::RenameProject(old.clone(), name.to_string()),
         ),
         None => Item::new(
-            format!("Create project {name}"),
+            crate::i18n::tf("palette.create_project", &[("name", &name)]),
             icon::ADD_TO_PROJECT,
             Command::CreateProject(name.to_string()),
         ),
@@ -3945,20 +4089,27 @@ fn history_label(sql: &SharedString) -> SharedString {
 /// a statement from before runs were timed, which has none of the three.
 fn history_hint(entry: &HistoryEntry, now: u64) -> String {
     let outcome = if entry.error.is_some() {
-        Some("failed".to_string())
+        Some(crate::i18n::t("status.tx_failed").to_string())
     } else if entry.cancelled {
-        Some("cancelled".to_string())
+        Some(crate::i18n::t("palette.cancelled").to_string())
     } else if let Some(rows) = entry.rows {
         Some(match rows {
-            1 => "1 row".to_string(),
-            rows => format!("{} rows", group_thousands(rows)),
+            1 => crate::i18n::t("palette.1_row").to_string(),
+            rows => crate::i18n::tf(
+                "palette.rows",
+                &[("group_thousands_rows", &(group_thousands(rows)))],
+            ),
         })
     } else {
-        entry
-            .affected
-            .map(|affected| format!("{} affected", group_thousands(affected)))
+        entry.affected.map(|affected| {
+            crate::i18n::tf(
+                "palette.affected",
+                &[("group_thousands_affected", &(group_thousands(affected)))],
+            )
+        })
     };
-    let capped = (entry.capped && entry.error.is_none()).then(|| "capped".to_string());
+    let capped = (entry.capped && entry.error.is_none())
+        .then(|| crate::i18n::t("palette.capped").to_string());
     [
         entry.at.map(|at| ago(at, now)),
         outcome,
@@ -3982,11 +4133,13 @@ fn ago(at: u64, now: u64) -> String {
     const DAY: u64 = 24 * HOUR;
     let since = now.saturating_sub(at);
     match since {
-        _ if since < MINUTE => "just now".to_string(),
-        _ if since < HOUR => format!("{}m ago", since / MINUTE),
-        _ if since < DAY => format!("{}h ago", since / HOUR),
-        _ if since < 2 * DAY => "yesterday".to_string(),
-        _ if since < 7 * DAY => format!("{}d ago", since / DAY),
+        _ if since < MINUTE => crate::i18n::t("palette.just_now").to_string(),
+        _ if since < HOUR => {
+            crate::i18n::tf("palette.m_ago", &[("since_minute", &(since / MINUTE))])
+        }
+        _ if since < DAY => crate::i18n::tf("palette.h_ago", &[("since_hour", &(since / HOUR))]),
+        _ if since < 2 * DAY => crate::i18n::t("palette.yesterday").to_string(),
+        _ if since < 7 * DAY => crate::i18n::tf("palette.d_ago", &[("since_day", &(since / DAY))]),
         _ => {
             let date = |ms: u64| {
                 time::OffsetDateTime::from_unix_timestamp((ms / 1_000) as i64)
@@ -4047,11 +4200,11 @@ fn font_items_from(slot: FontSlot, current: &str, mut names: Vec<String>) -> Vec
         .into_iter()
         .filter(|name| !name.starts_with('.'))
         .map(|name| {
-            let hint = if name == current { "current" } else { "" };
-            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).hint(hint)
+            let selected = name == current;
+            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).current(selected)
         });
     std::iter::once(Item::new(
-        format!("Default ({default})"),
+        crate::i18n::tf("palette.default", &[("default", &default)]),
         icon::RESET,
         Command::SetFont(slot, default),
     ))
@@ -4088,16 +4241,13 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// header, so the list opens on a theme and reads as themes first.
 fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> Vec<Item> {
     let automatic = Item::new(
-        crate::theme::system::LABEL,
+        crate::i18n::t("palette.match_system_colors"),
         icon::THEME,
         Command::MatchSystemColors,
     )
-    .hint(if system_colors {
-        "current"
-    } else {
-        "Use the desktop accent"
-    })
-    .group(Group::Named("Themes"));
+    .hint(crate::i18n::t("palette.use_the_desktop_accent"))
+    .current(system_colors)
+    .group(Group::Named(crate::i18n::t("palette.themes")));
     let files = user::files();
     let themes = listed_themes(side).map(|candidate| {
         let current = !system_colors && candidate.name == picked;
@@ -4105,11 +4255,11 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
             .iter()
             .find(|file| file.name == candidate.name && user::is_imported(candidate.name));
         let hint = match (file.map(user::ThemeFile::linked), current) {
-            (Some(true), true) => "Linked · current",
-            (Some(true), false) => "Linked",
-            (Some(false), true) => "Local · current",
-            (Some(false), false) => "Local",
-            (None, true) => "current",
+            (Some(true), true) => crate::i18n::t("palette.linked_current"),
+            (Some(true), false) => crate::i18n::t("palette.linked"),
+            (Some(false), true) => crate::i18n::t("palette.local_current"),
+            (Some(false), false) => crate::i18n::t("connection_form.local"),
+            (None, true) => crate::i18n::t("palette.language.current"),
             (None, false) => "",
         };
         Item::new(
@@ -4118,27 +4268,32 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
             Command::SetTheme(side, Box::new(candidate)),
         )
         .hint(hint)
-        .group(Group::Named("Themes"))
+        .selected(current)
+        .group(Group::Named(crate::i18n::t("palette.themes")))
     });
     let imports = user::Source::ALL.into_iter().map(|source| {
         Item::new(
-            format!("Import from {}…", source.name()),
+            crate::i18n::tf("palette.import_from", &[("source_name", &(source.name()))]),
             icon::PLUS,
             Command::BrowseThemes(source, side),
         )
-        .group(Group::Named("Import"))
+        .group(Group::Named(crate::i18n::t("settings.button.import")))
     });
     let actions = [
         Item::new(
-            "Import theme file…",
+            crate::i18n::t("palette.import_theme_file"),
             icon::PLUS,
             Command::AddTheme(user::Add::Import),
         )
-        .hint("Copy JSON or TOML"),
-        Item::new("Link palette file…", icon::LINK, Command::LinkPalette)
-            .hint("Follow a TOML file"),
+        .hint(crate::i18n::t("palette.copy_json_or_toml")),
         Item::new(
-            "Open themes folder",
+            crate::i18n::t("palette.link_palette_file_2"),
+            icon::LINK,
+            Command::LinkPalette,
+        )
+        .hint(crate::i18n::t("palette.follow_a_toml_file")),
+        Item::new(
+            crate::i18n::t("palette.open_themes_folder"),
             icon::FOLDER,
             Command::OpenThemesFolder,
         ),
@@ -4149,7 +4304,7 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
         .chain(
             actions
                 .into_iter()
-                .map(|item| item.group(Group::Named("Import"))),
+                .map(|item| item.group(Group::Named(crate::i18n::t("settings.button.import")))),
         )
         .collect()
 }
@@ -4157,7 +4312,7 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
 fn theme_action_items(name: &'static str) -> Vec<Item> {
     let Some(file) = user::files().into_iter().find(|file| file.name == name) else {
         return vec![Item::new(
-            "Open themes folder",
+            crate::i18n::t("palette.open_themes_folder"),
             icon::FOLDER,
             Command::OpenThemesFolder,
         )];
@@ -4165,15 +4320,15 @@ fn theme_action_items(name: &'static str) -> Vec<Item> {
     let mut items = Vec::new();
     if file.can_rename() {
         items.push(Item::new(
-            "Rename…",
+            crate::i18n::t("palette.rename_2"),
             icon::RENAME,
             Command::NameTheme(file.clone()),
         ));
     }
     let (label, icon) = if file.linked() {
-        ("Unlink…", icon::LINK)
+        (crate::i18n::t("palette.unlink"), icon::LINK)
     } else {
-        ("Remove…", icon::DELETE)
+        (crate::i18n::t("palette.remove_4"), icon::DELETE)
     };
     items.push(Item::new(label, icon, Command::RemoveTheme(file)).tint(Some(ConnectionColor::Red)));
     items
@@ -4192,7 +4347,13 @@ fn theme_name_items(
     }
     let old = file.name;
     if name == old {
-        return (Vec::new(), Some(format!("Type a new name for {old}.")));
+        return (
+            Vec::new(),
+            Some(crate::i18n::tf(
+                "palette.type_a_new_name_for_2",
+                &[("old", &old)],
+            )),
+        );
     }
     if naming
         .taken
@@ -4201,17 +4362,41 @@ fn theme_name_items(
     {
         return (
             Vec::new(),
-            Some(format!("A theme named {name} already exists.")),
+            Some(crate::i18n::tf(
+                "palette.a_theme_named_already_exists",
+                &[("name", &name)],
+            )),
         );
     }
     (
         vec![Item::new(
-            format!("Rename {old} to {name}"),
+            crate::i18n::tf("palette.rename_to", &[("old", &old), ("name", &name)]),
             icon::RENAME,
             Command::RenameTheme(file.clone(), name.to_string()),
         )],
         None,
     )
+}
+
+fn language_items(current: Language) -> Vec<Item> {
+    Language::ALL
+        .into_iter()
+        .map(|language| {
+            let hint = if language == current {
+                i18n::t("palette.language.current")
+            } else {
+                language.hint()
+            };
+            Item::new(
+                language.label(),
+                icon::SETTINGS,
+                Command::SetLanguage(language),
+            )
+            .hint(hint)
+            .selected(language == current)
+            .group(Group::Named(i18n::t("settings.group.language")))
+        })
+        .collect()
 }
 
 pub(crate) fn listed_imports(
@@ -4236,7 +4421,7 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
                 .split_once(": ")
                 .map_or(candidate.name, |(_, name)| name);
             let hint = if user::is_imported(candidate.name) {
-                "imported"
+                crate::i18n::t("palette.imported")
             } else {
                 ""
             };
@@ -4263,10 +4448,8 @@ fn database_items(profile: &Profile) -> Vec<Item> {
         .names
         .iter()
         .map(|name| {
-            let hint = if databases.current.as_ref() == Some(name) {
-                "current"
-            } else if engine.is_system_database(name) {
-                "system"
+            let hint = if engine.is_system_database(name) {
+                crate::i18n::t("palette.system")
             } else {
                 ""
             };
@@ -4276,6 +4459,7 @@ fn database_items(profile: &Profile) -> Vec<Item> {
                 Command::SetDatabase(name.clone()),
             )
             .hint(hint)
+            .current(databases.current.as_ref() == Some(name))
         })
         .collect()
 }
@@ -4287,8 +4471,7 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
     crate::db::Target::tiles(&workspace.plugins)
         .map(|target| {
             let picked = current.is_some_and(|current| target.is_tile_of(current));
-            let hint = if picked { "current" } else { "" };
-            Item::new(target.label(), target.logo(), Command::SetTarget(target)).hint(hint)
+            Item::new(target.label(), target.logo(), Command::SetTarget(target)).current(picked)
         })
         .collect()
 }
@@ -4323,34 +4506,34 @@ fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String
     let form = workspace.form.as_ref()?;
     if picker != K8sPicker::Context && form.k8s_namespace_key(cx).is_none() {
         return Some((
-            "Cluster Required".into(),
-            "Select or type a kube context in Cluster.".into(),
+            crate::i18n::t("palette.cluster_required").into(),
+            crate::i18n::t("palette.select_or_type_a_kube_context_in").into(),
         ));
     }
     match picker {
         K8sPicker::Context => k8s_empty_status(
             form.k8s_contexts_state(cx),
             (
-                "Loading kube contexts…".into(),
-                "Reading your kubeconfig.".into(),
+                crate::i18n::t("palette.loading_kube_contexts").into(),
+                crate::i18n::t("palette.reading_your_kubeconfig").into(),
             ),
-            "Could not load kube contexts".into(),
+            crate::i18n::t("palette.could_not_load_kube_contexts").into(),
             (
-                "No kube contexts found".into(),
-                "Check your kubeconfig or type a context directly.".into(),
+                crate::i18n::t("palette.no_kube_contexts_found").into(),
+                crate::i18n::t("palette.check_your_kubeconfig_or_type_a_context").into(),
             ),
             |summary| summary.contexts.is_empty(),
         ),
         K8sPicker::Namespace => k8s_empty_status(
             form.k8s_namespaces_state(cx),
             (
-                "Loading namespaces…".into(),
-                "Asking the cluster for namespaces.".into(),
+                crate::i18n::t("palette.loading_namespaces").into(),
+                crate::i18n::t("palette.asking_the_cluster_for_namespaces").into(),
             ),
-            "Could not list namespaces".into(),
+            crate::i18n::t("palette.could_not_list_namespaces").into(),
             (
-                "No namespaces found".into(),
-                "Type a namespace in the form directly.".into(),
+                crate::i18n::t("palette.no_namespaces_found").into(),
+                crate::i18n::t("palette.type_a_namespace_in_the_form_directly").into(),
             ),
             Vec::is_empty,
         ),
@@ -4359,13 +4542,13 @@ fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String
             k8s_empty_status(
                 form.k8s_resources_state(cx),
                 (
-                    format!("Loading {noun}…"),
-                    "Fetching resources and exposed ports.".into(),
+                    crate::i18n::tf("palette.loading", &[("noun", &noun)]),
+                    crate::i18n::t("palette.fetching_resources_and_exposed_ports").into(),
                 ),
-                format!("Could not list {noun}"),
+                crate::i18n::tf("palette.could_not_list", &[("noun", &noun)]),
                 (
-                    format!("No {noun} found"),
-                    "Type a resource name in the form directly.".into(),
+                    crate::i18n::tf("palette.no_found", &[("noun", &noun)]),
+                    crate::i18n::t("palette.type_a_resource_name_in_the_form").into(),
                 ),
                 Vec::is_empty,
             )
@@ -4390,7 +4573,7 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
                     let current = summary.current_context.as_deref() == Some(ctx.name.as_str());
                     let mut hint_parts = Vec::new();
                     if current {
-                        hint_parts.push("current");
+                        hint_parts.push(i18n::t("palette.language.current"));
                     }
                     if let Some(ns) = &ctx.namespace {
                         hint_parts.push(ns.as_str());
@@ -4421,7 +4604,7 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
                 .iter()
                 .map(|ns| {
                     let hint = if context_ns == Some(ns.as_str()) {
-                        "context default"
+                        crate::i18n::t("palette.context_default")
                     } else {
                         ""
                     };
@@ -4450,7 +4633,7 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
                                 port: None,
                             }),
                         )
-                        .hint("no declared ports"),
+                        .hint(crate::i18n::t("palette.no_declared_ports")),
                     );
                     continue;
                 }
@@ -4525,7 +4708,7 @@ fn configured_k8s_item(
 pub(crate) fn active_schema_row(profile: &Profile, pick: SchemaPick) -> Option<usize> {
     schema_items(profile, pick)
         .iter()
-        .position(|item| item.hint.as_ref() == "active")
+        .position(|item| item.selected)
 }
 
 /// The catalog's schemas by name, the active one marked as the current
@@ -4555,8 +4738,9 @@ fn schema_items_from<'a>(
 ) -> Vec<Item> {
     names
         .map(|name| {
-            let hint = if active == Some(name.as_str()) {
-                "active"
+            let selected = active == Some(name.as_str());
+            let hint = if selected {
+                i18n::t("palette.active")
             } else {
                 ""
             };
@@ -4566,7 +4750,9 @@ fn schema_items_from<'a>(
                     Command::ExportSchema(database.map(str::to_string), name.clone())
                 }
             };
-            Item::new(name.clone(), icon::SCHEMA, command).hint(hint)
+            Item::new(name.clone(), icon::SCHEMA, command)
+                .hint(hint)
+                .selected(selected)
         })
         .collect()
 }
@@ -4593,14 +4779,21 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
     let Some((_, limit)) = row_limit_target(session) else {
         return Vec::new();
     };
-    let current = |rows: Option<usize>| if limit == rows { "current" } else { "" };
     let custom = limit.filter(|rows| !ROW_LIMITS.contains(rows));
     let custom_label = match custom {
-        Some(rows) => format!("Custom ({})…", group_thousands(rows as u64)),
-        None => "Custom…".to_string(),
+        Some(rows) => crate::i18n::tf(
+            "palette.custom",
+            &[("value1", &(group_thousands(rows as u64)))],
+        ),
+        None => crate::i18n::t("row_limit.custom").to_string(),
     };
     std::iter::once(
-        Item::new("No limit", icon::TABLE, Command::SetRowLimit(None)).hint(current(None)),
+        Item::new(
+            crate::i18n::t("row_limit.no_limit"),
+            icon::TABLE,
+            Command::SetRowLimit(None),
+        )
+        .current(limit.is_none()),
     )
     .chain(ROW_LIMITS.into_iter().map(|rows| {
         Item::new(
@@ -4608,14 +4801,10 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
             icon::TABLE,
             Command::SetRowLimit(Some(rows)),
         )
-        .hint(current(Some(rows)))
+        .current(limit == Some(rows))
     }))
     .chain(std::iter::once(
-        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).hint(if custom.is_some() {
-            "current"
-        } else {
-            ""
-        }),
+        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).current(custom.is_some()),
     ))
     .collect()
 }
@@ -4625,7 +4814,7 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
 pub(crate) fn active_row_limit_row(profile: &Profile) -> Option<usize> {
     row_limit_items(&profile.session)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 fn mode_icon(mode: sql::Mode) -> &'static str {
@@ -4656,7 +4845,7 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
 fn move_queries_item(workspace: &Workspace) -> Option<Item> {
     workspace.has_saved_queries().then(|| {
         command(
-            "Move saved queries to a folder…",
+            crate::i18n::t("palette.move_saved_queries_to_a_folder"),
             icon::FOLDER,
             Command::MoveSavedQueries,
             QUERY,
@@ -4666,17 +4855,12 @@ fn move_queries_item(workspace: &Workspace) -> Option<Item> {
 
 /// The agent rows: the one that governs access, turning it on while this window
 /// is not listening and the kill switch while it is, and the one that copies the
-/// line registering DBDelve with Claude Code. Nothing on an OS the socket
-/// does not run on, where there is nothing to turn on. `cfg!`, not `#[cfg]`,
-/// so the row's code builds and is checked everywhere.
+/// line registering DBDelve with Claude Code.
 pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
-    if !cfg!(unix) {
-        return Vec::new();
-    }
     let overrides = &workspace.settings.custom_keybindings;
     let access = if workspace.agent.bridge.is_none() {
         command(
-            "Turn agent access on",
+            crate::i18n::t("palette.turn_agent_access_on"),
             icon::AGENT_VISIBLE,
             Command::TurnOnAgentAccess,
             AGENTS,
@@ -4684,7 +4868,7 @@ pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
     } else {
         with_chord(
             command(
-                "Disconnect agents and turn access off",
+                crate::i18n::t("palette.disconnect_agents_and_turn_access_off"),
                 icon::AGENT_VISIBLE,
                 Command::DisconnectAgents,
                 AGENTS,
@@ -4696,7 +4880,7 @@ pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
     vec![
         access,
         command(
-            "Copy Claude Code registration",
+            crate::i18n::t("palette.copy_claude_code_registration"),
             icon::COPY,
             Command::CopyAgentRegistration,
             AGENTS,
@@ -4713,11 +4897,11 @@ fn update_items(update: &update::Update) -> Vec<Item> {
     // date stamp.
     let release = match channel {
         Channel::Stable => format!("{name} {version}"),
-        Channel::Nightly => "the new nightly".to_string(),
+        Channel::Nightly => crate::i18n::t("palette.the_new_nightly").to_string(),
     };
     let download = || {
         command(
-            &format!("Download {release}"),
+            &crate::i18n::tf("palette.download", &[("release", &release)]),
             icon::LINK,
             Command::DownloadUpdate(update.release.url.clone()),
             WINDOW,
@@ -4725,14 +4909,14 @@ fn update_items(update: &update::Update) -> Vec<Item> {
     };
     match &update.state {
         update::State::Ready(_) => vec![command(
-            &format!("Update to {release} and restart"),
+            &crate::i18n::tf("palette.update_to_and_restart", &[("release", &release)]),
             icon::REFRESH,
             Command::InstallUpdate,
             WINDOW,
         )],
         update::State::Failed(..) => vec![
             command(
-                &format!("Try updating to {release} again"),
+                &crate::i18n::tf("palette.try_updating_to_again", &[("release", &release)]),
                 icon::REFRESH,
                 Command::InstallUpdate,
                 WINDOW,
@@ -4740,7 +4924,10 @@ fn update_items(update: &update::Update) -> Vec<Item> {
             download(),
         ],
         update::State::Superseded(installed) => vec![command(
-            &format!("Restart {name} to finish updating to {version}"),
+            &crate::i18n::tf(
+                "palette.restart_to_finish_updating_to",
+                &[("name", &name), ("version", &version)],
+            ),
             icon::REFRESH,
             Command::RestartIntoUpdate(installed.clone()),
             WINDOW,
@@ -4764,7 +4951,7 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
     let mut items = vec![
         with_chord(
             command(
-                "New connection…",
+                crate::i18n::t("palette.crumb.new_connection"),
                 icon::PLUS,
                 Command::NewConnection,
                 CONNECTION,
@@ -4773,14 +4960,14 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             overrides,
         ),
         command(
-            "Open data file (CSV, Excel, Parquet, JSON)…",
+            crate::i18n::t("palette.open_data_file_csv_excel_parquet_json"),
             icon::TABLE,
             Command::OpenDataFiles,
             CONNECTION,
         ),
         with_chord(
             command(
-                "New project…",
+                crate::i18n::t("palette.new_project"),
                 icon::ADD_TO_PROJECT,
                 Command::NewProject,
                 CONNECTION,
@@ -4791,7 +4978,7 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
     ];
     if workspace.stable_connections > 0 {
         items.push(command(
-            "Import from DBDelve…",
+            crate::i18n::t("palette.import_from_dbdelve"),
             icon::PLUS,
             Command::ImportFromStable,
             CONNECTION,
@@ -4799,7 +4986,7 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
     }
     if workspace.pending_cleanup_count() > 0 {
         items.push(command(
-            "Show pending AWS session cleanup",
+            crate::i18n::t("palette.show_pending_aws_session_cleanup"),
             icon::REFRESH,
             Command::ShowSsmCleanup,
             CONNECTION,
@@ -4813,12 +5000,12 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     [
         (
             Source::DBeaver,
-            "Import connections from DBeaver…",
+            crate::i18n::t("palette.import_connections_from_dbeaver"),
             "import_dbeaver",
         ),
         (
             Source::TablePlus,
-            "Import connections from TablePlus…",
+            crate::i18n::t("palette.import_connections_from_tableplus"),
             "import_tableplus",
         ),
     ]
@@ -4842,20 +5029,28 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
 /// The theme and font lists, Settings, the CSV options and the Help menu's
 /// commands: the app-wide rows, listed with a connection in front or none.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
-    let mut items = vec![with_chord(
+    let mut items = vec![
+        with_chord(
+            command(
+                i18n::t("palette.command.select_theme"),
+                icon::THEME,
+                Command::SelectTheme,
+                APPEARANCE,
+            ),
+            "cycle_theme",
+            overrides,
+        ),
         command(
-            "Select theme…",
-            icon::THEME,
-            Command::SelectTheme,
+            i18n::t("palette.command.select_language"),
+            icon::SETTINGS,
+            Command::SelectLanguage,
             APPEARANCE,
         ),
-        "cycle_theme",
-        overrides,
-    )];
+    ];
     for (label, slot) in [
-        ("Chrome font…", FontSlot::Chrome),
-        ("Editor font…", FontSlot::Editor),
-        ("Grid font…", FontSlot::Grid),
+        (i18n::t("palette.command.chrome_font"), FontSlot::Chrome),
+        (i18n::t("palette.command.editor_font"), FontSlot::Editor),
+        (i18n::t("palette.command.grid_font"), FontSlot::Grid),
     ] {
         items.push(command(
             label,
@@ -4865,13 +5060,18 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ));
     }
     items.push(with_chord(
-        command("Settings", icon::SETTINGS, Command::OpenSettings, WINDOW),
+        command(
+            i18n::t("settings.title"),
+            icon::SETTINGS,
+            Command::OpenSettings,
+            WINDOW,
+        ),
         "open_settings",
         overrides,
     ));
     // Set before there is anything to export, so never only over a result.
     items.push(command(
-        "Export: CSV Options…",
+        crate::i18n::t("palette.export_csv_options"),
         icon::SAVE,
         Command::CsvExportOptions,
         RESULTS,
@@ -4906,7 +5106,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     vec![
         with_chord(
             command(
-                "Copy diagnostics",
+                crate::i18n::t("palette.copy_diagnostics"),
                 icon::COPY,
                 Command::CopyDiagnostics,
                 HELP,
@@ -4917,7 +5117,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ),
         with_chord(
             command(
-                "Open logs folder",
+                crate::i18n::t("palette.open_logs_folder"),
                 icon::FOLDER,
                 Command::OpenLogsFolder,
                 HELP,
@@ -4928,7 +5128,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ),
         with_chord(
             command(
-                "Check for updates",
+                crate::i18n::t("settings.row.check_for_updates.title"),
                 icon::REFRESH,
                 Command::CheckForUpdates,
                 HELP,
@@ -4943,7 +5143,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ),
         with_chord(
             command(
-                &format!("About {}", Channel::current().display_name()),
+                &crate::i18n::tf("menu.about", &[("app", &Channel::current().display_name())]),
                 icon::INFO,
                 Command::About,
                 HELP,
@@ -4963,13 +5163,18 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     let bound = |item: Item, id: &str| with_chord(item, id, overrides);
     let runnable = session.editor(session.active).is_some();
     let mut items = vec![bound(
-        command("New query", icon::SCRATCH_QUERY, Command::NewQuery, QUERY),
+        command(
+            crate::i18n::t("toolbar.new_query"),
+            icon::SCRATCH_QUERY,
+            Command::NewQuery,
+            QUERY,
+        ),
         "new_query",
     )];
     if profile.config.engine().syntax() == Syntax::Sql {
         items.push(bound(
             command(
-                "Open SQL file…",
+                crate::i18n::t("palette.open_sql_file"),
                 icon::SCRATCH_QUERY,
                 Command::OpenSqlFiles,
                 QUERY,
@@ -4980,7 +5185,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
 
     if runnable {
         items.push(bound(
-            command("Run query", icon::RUN, Command::RunQuery, QUERY),
+            command(
+                crate::i18n::t("palette.run_query"),
+                icon::RUN,
+                Command::RunQuery,
+                QUERY,
+            ),
             "run_query",
         ));
         // Offered only in the modes this engine has: SQLite cannot report what
@@ -5001,15 +5211,30 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
         items.push(bound(
-            command("Format query", icon::STRUCTURE, Command::FormatQuery, QUERY),
+            command(
+                crate::i18n::t("palette.format_query"),
+                icon::STRUCTURE,
+                Command::FormatQuery,
+                QUERY,
+            ),
             "format_query",
         ));
         if let Some(tab) = session.active_query_tab()
             && tab.flips_to_plan()
         {
             items.push(match tab.plan_shown().is_some() {
-                true => command("Show data", icon::TABLE, Command::ShowPlan(false), QUERY),
-                false => command("Show plan", icon::PLAN, Command::ShowPlan(true), QUERY),
+                true => command(
+                    crate::i18n::t("palette.show_data"),
+                    icon::TABLE,
+                    Command::ShowPlan(false),
+                    QUERY,
+                ),
+                false => command(
+                    crate::i18n::t("palette.show_plan"),
+                    icon::PLAN,
+                    Command::ShowPlan(true),
+                    QUERY,
+                ),
             });
         }
         if session
@@ -5017,16 +5242,31 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             .is_some_and(|tab| tab.plan_shown().is_some())
         {
             items.push(bound(
-                command("Copy plan", icon::COPY, Command::CopyPlan, QUERY),
+                command(
+                    crate::i18n::t("palette.copy_plan"),
+                    icon::COPY,
+                    Command::CopyPlan,
+                    QUERY,
+                ),
                 "copy_plan",
             ));
         }
         items.push(bound(
-            command("Save", icon::SAVE, Command::SaveQuery, QUERY),
+            command(
+                crate::i18n::t("toolbar.save"),
+                icon::SAVE,
+                Command::SaveQuery,
+                QUERY,
+            ),
             "save_query",
         ));
         items.push(bound(
-            command("Save as…", icon::SAVE, Command::SaveQueryAs, QUERY),
+            command(
+                crate::i18n::t("palette.save_as"),
+                icon::SAVE,
+                Command::SaveQueryAs,
+                QUERY,
+            ),
             "save_query_as",
         ));
     }
@@ -5036,14 +5276,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         .is_some_and(|results| !results.read(cx).delegate().columns().is_empty())
     {
         items.push(command(
-            "New dashboard from these rows",
+            crate::i18n::t("palette.new_dashboard_from_these_rows"),
             icon::CHART,
             Command::NewDashboard,
             RESULTS,
         ));
     }
     items.push(command(
-        "Saved dashboards…",
+        crate::i18n::t("palette.saved_dashboards"),
         icon::CHART,
         Command::SavedDashboards,
         CONNECTION,
@@ -5061,7 +5301,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     });
     if session.running(session.active) || counting {
         items.push(bound(
-            command("Cancel query", icon::CLOSE, Command::CancelQuery, QUERY),
+            command(
+                crate::i18n::t("palette.cancel_query"),
+                icon::CLOSE,
+                Command::CancelQuery,
+                QUERY,
+            ),
             "cancel_query",
         ));
     }
@@ -5071,7 +5316,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Not gated on a query tab: a saved query need not be open to be deleted.
     if !session.saved_queries.is_empty() {
         items.push(command(
-            "Delete saved query…",
+            crate::i18n::t("palette.delete_saved_query"),
             icon::DELETE,
             Command::PickQueryToDelete,
             QUERY,
@@ -5082,7 +5327,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // it forward, which is where the statement is going anyway.
     if !session.history.is_empty() {
         items.push(command(
-            "Query history…",
+            crate::i18n::t("palette.query_history"),
             icon::HISTORY,
             Command::QueryHistory,
             QUERY,
@@ -5095,7 +5340,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if session.active_query_tab().is_some() {
         if let Some((_, table, _)) = session.query_insert_target(profile.config.target(), cx) {
             items.push(command(
-                &format!("Insert in {table}…"),
+                &crate::i18n::tf("palette.insert_in", &[("table", &table)]),
                 icon::PLUS,
                 Command::NewRow,
                 ROWS,
@@ -5103,7 +5348,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         if profile.config.target().edits_query_rows() && workspace.nameable_rows(cx) == 1 {
             items.push(command(
-                "Delete row…",
+                crate::i18n::t("palette.delete_row"),
                 icon::DELETE,
                 Command::DeleteRow,
                 ROWS,
@@ -5117,14 +5362,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             && view.read(cx).keys_only().is_some()
         {
             items.push(command(
-                "Copy diagram as Mermaid",
+                crate::i18n::t("palette.copy_diagram_as_mermaid"),
                 icon::COPY,
                 Command::CopyDiagramMermaid,
                 TAB,
             ));
             items.extend(DiagramFile::ALL.into_iter().map(|file| {
                 command(
-                    &format!("Export diagram as {}…", file.label()),
+                    &crate::i18n::tf(
+                        "palette.export_diagram_as",
+                        &[("file_label", &(file.label()))],
+                    ),
                     icon::EXPORT,
                     Command::ExportDiagram(file),
                     TAB,
@@ -5136,7 +5384,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         } = &tab.body
         {
             items.push(bound(
-                command("Show data", icon::TABLE, Command::ShowStructure(false), TAB),
+                command(
+                    crate::i18n::t("palette.show_data"),
+                    icon::TABLE,
+                    Command::ShowStructure(false),
+                    TAB,
+                ),
                 "toggle_structure",
             ));
             // The chips above the structure, less the one already showing.
@@ -5148,7 +5401,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         .filter(|section| *section != shown && section.offered(structure))
                         .map(|section| {
                             command(
-                                &format!("Structure: {}", section.label()),
+                                &crate::i18n::tf(
+                                    "palette.structure",
+                                    &[("section_label", &(section.label()))],
+                                ),
                                 icon::STRUCTURE,
                                 Command::ShowStructureSection(section),
                                 TAB,
@@ -5158,7 +5414,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             items.push(bound(
                 command(
-                    "Refresh structure",
+                    crate::i18n::t("palette.refresh_structure"),
                     icon::RUN,
                     Command::RefreshRelation(tab.id),
                     TAB,
@@ -5179,7 +5435,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         {
             items.push(bound(
                 command(
-                    "Show structure",
+                    crate::i18n::t("palette.show_structure"),
                     icon::STRUCTURE,
                     Command::ShowStructure(true),
                     TAB,
@@ -5188,7 +5444,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
             items.push(bound(
                 command(
-                    "Refresh rows",
+                    crate::i18n::t("palette.refresh_rows"),
                     icon::RUN,
                     Command::RefreshRelation(tab.id),
                     ROWS,
@@ -5202,7 +5458,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 QueryState::Complete { rows, .. } if limit.is_some_and(|limit| *rows >= limit)
             ) {
                 items.push(command(
-                    "Next page",
+                    crate::i18n::t("palette.next_page"),
                     icon::CHEVRON_RIGHT,
                     Command::NextPage,
                     ROWS,
@@ -5210,7 +5466,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             if *offset > 0 {
                 items.push(command(
-                    "Previous page",
+                    crate::i18n::t("palette.previous_page"),
                     icon::CHEVRON_LEFT,
                     Command::PreviousPage,
                     ROWS,
@@ -5218,14 +5474,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             if !count.answers(filter) {
                 items.push(command(
-                    "Count rows",
+                    crate::i18n::t("palette.count_rows"),
                     icon::TABLE,
                     Command::CountRows(tab.id),
                     ROWS,
                 ));
             }
             items.push(command(
-                "Filter rows…",
+                crate::i18n::t("palette.filter_rows"),
                 icon::SEARCH,
                 Command::FilterRows,
                 ROWS,
@@ -5233,12 +5489,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // With no bar yet, Filter rows… adds the first.
             if !filters.is_empty() {
                 items.push(bound(
-                    command("Add filter", icon::PLUS, Command::AddFilter, ROWS),
+                    command(
+                        crate::i18n::t("palette.add_filter"),
+                        icon::PLUS,
+                        Command::AddFilter,
+                        ROWS,
+                    ),
                     "add_filter",
                 ));
                 items.push(bound(
                     command(
-                        &format!("Join the next filter with {}", next_join.toggled().as_str()),
+                        &crate::i18n::tf(
+                            "palette.join_the_next_filter_with",
+                            &[("next_join_toggled", &(next_join.toggled().as_str()))],
+                        ),
                         icon::CHOOSE,
                         Command::ToggleNextJoin,
                         ROWS,
@@ -5249,25 +5513,33 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // A row that would do nothing is worse than no row at all.
             if !filter.is_empty() {
                 items.push(command(
-                    "Clear filter",
+                    crate::i18n::t("palette.clear_filter"),
                     icon::CLOSE,
                     Command::ClearFilter,
                     ROWS,
                 ));
             }
             if tab.takes_inserts(profile.config.target()) && session.shows_table(cx) {
-                items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
+                items.push(command(
+                    crate::i18n::t("palette.insert"),
+                    icon::PLUS,
+                    Command::NewRow,
+                    ROWS,
+                ));
             }
             if workspace.importable_object(cx).is_some() {
                 items.push(command(
-                    &format!("Import Rows into {}…", tab.name),
+                    &crate::i18n::tf("palette.import_rows_into", &[("tab_name", &tab.name)]),
                     icon::PLUS,
                     Command::ImportRows,
                     ROWS,
                 ));
                 items.push(bound(
                     command(
-                        &format!("Import Rows into {} from Clipboard…", tab.name),
+                        &crate::i18n::tf(
+                            "palette.import_rows_into_from_clipboard",
+                            &[("tab_name", &tab.name)],
+                        ),
                         icon::PLUS,
                         Command::ImportRowsFromClipboard,
                         ROWS,
@@ -5281,7 +5553,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // one; it deletes nothing until the draft is applied.
             if workspace.has_markable_row(cx) {
                 items.push(command(
-                    "Mark row for deletion",
+                    crate::i18n::t("palette.mark_row_for_deletion"),
                     icon::DELETE,
                     Command::DeleteRow,
                     ROWS,
@@ -5289,8 +5561,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             } else {
                 let label = match workspace.nameable_rows(cx) {
                     0 => None,
-                    1 => Some("Delete row…".to_string()),
-                    n => Some(format!("Delete {n} rows…")),
+                    1 => Some(crate::i18n::t("palette.delete_row").to_string()),
+                    n => Some(crate::i18n::tf("palette.delete_rows", &[("n", &n)])),
                 };
                 if let Some(label) = label {
                     items.push(command(&label, icon::DELETE, Command::DeleteRow, ROWS));
@@ -5308,7 +5580,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             && profile.connection().is_some()
         {
             items.push(command(
-                &format!("Show {} in diagram", tab.name),
+                &crate::i18n::tf("palette.show_in_diagram", &[("tab_name", &tab.name)]),
                 icon::DIAGRAM,
                 Command::ShowDiagram {
                     database: tab.database.clone(),
@@ -5339,7 +5611,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             );
         }
         items.push(bound(
-            command("Close tab", icon::CLOSE, Command::CloseObject(tab.id), TAB),
+            command(
+                crate::i18n::t("palette.close_tab"),
+                icon::CLOSE,
+                Command::CloseObject(tab.id),
+                TAB,
+            ),
             "close_tab",
         ));
     }
@@ -5413,7 +5690,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         NodeAction::ServerReport(_) => icon::SCRATCH_QUERY,
                     };
                     let detail = if matches!(action, NodeAction::Maintenance { .. }) {
-                        format!("Table Maintenance · {}", node.name)
+                        crate::i18n::tf("palette.table_maintenance", &[("node_name", &node.name)])
                     } else {
                         node.name.clone()
                     };
@@ -5430,8 +5707,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
 
     if let Some((_, limit)) = row_limit_target(session) {
         items.push(
-            command("Set row limit…", icon::TABLE, Command::PickRowLimit, ROWS)
-                .hint(limit.map_or_else(|| "No limit".to_string(), rows_label)),
+            command(
+                crate::i18n::t("palette.set_row_limit"),
+                icon::TABLE,
+                Command::PickRowLimit,
+                ROWS,
+            )
+            .hint(limit.map_or_else(
+                || crate::i18n::t("row_limit.no_limit").to_string(),
+                rows_label,
+            )),
         );
     }
 
@@ -5452,7 +5737,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if at > 0 {
             items.push(bound(
                 command(
-                    "Move tab left",
+                    crate::i18n::t("palette.move_tab_left"),
                     icon::CHEVRON_LEFT,
                     Command::MoveTabLeft,
                     TAB,
@@ -5463,7 +5748,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if at + 1 < len {
             items.push(bound(
                 command(
-                    "Move tab right",
+                    crate::i18n::t("palette.move_tab_right"),
                     icon::CHEVRON_RIGHT,
                     Command::MoveTabRight,
                     TAB,
@@ -5476,7 +5761,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Wherever the user is standing: the export runs apart from every tab.
     if session.exporting.is_some() {
         items.push(command(
-            "Cancel export",
+            crate::i18n::t("palette.cancel_export"),
             icon::CLOSE,
             Command::CancelExport,
             RESULTS,
@@ -5488,7 +5773,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.has_results(cx) {
         items.push(bound(
             command(
-                "Go to column…",
+                crate::i18n::t("palette.go_to_column"),
                 icon::STRUCTURE,
                 Command::GoToColumn,
                 RESULTS,
@@ -5496,20 +5781,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "go_to_column",
         ));
         items.push(command(
-            "Export results to file…",
+            crate::i18n::t("palette.export_results_to_file"),
             icon::SAVE,
             Command::ExportResults,
             RESULTS,
         ));
         items.push(command(
-            "Copy results to clipboard",
+            crate::i18n::t("palette.copy_results_to_clipboard"),
             icon::COPY,
             Command::CopyResults(None),
             RESULTS,
         ));
         items.push(bound(
             command(
-                "Copy results as TSV",
+                crate::i18n::t("palette.copy_results_as_tsv"),
                 icon::COPY,
                 Command::CopyResults(Some(ExportFormat::Tsv)),
                 RESULTS,
@@ -5524,7 +5809,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             .filter(|format| format.offered_on(engine, &target) && *format != selected)
         {
             items.push(command(
-                &format!("Export as: {}", format.label()),
+                &crate::i18n::tf("palette.export_as", &[("format_label", &(format.label()))]),
                 icon::SAVE,
                 Command::SetExportFormat(format),
                 RESULTS,
@@ -5538,7 +5823,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if !chips.is_empty() {
             items.push(bound(
                 command(
-                    "Next result",
+                    crate::i18n::t("palette.next_result"),
                     icon::CHEVRON_RIGHT,
                     Command::NextResult,
                     RESULTS,
@@ -5547,7 +5832,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
             items.push(bound(
                 command(
-                    "Previous result",
+                    crate::i18n::t("palette.previous_result"),
                     icon::CHEVRON_LEFT,
                     Command::PreviousResult,
                     RESULTS,
@@ -5557,8 +5842,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         if chips.contains(&None) {
             let label = match tab.switcher_selected() {
-                Some(_) => "Show messages",
-                None => "Show result",
+                Some(_) => crate::i18n::t("palette.show_messages"),
+                None => crate::i18n::t("palette.show_result"),
             };
             items.push(bound(
                 command(label, icon::HISTORY, Command::ToggleMessages, RESULTS),
@@ -5569,7 +5854,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
 
     if workspace.has_active_cell(cx) {
         items.push(bound(
-            command("Copy row", icon::COPY, Command::CopyRow, RESULTS),
+            command(
+                crate::i18n::t("palette.copy_row"),
+                icon::COPY,
+                Command::CopyRow,
+                RESULTS,
+            ),
             "copy_row",
         ));
     }
@@ -5588,8 +5878,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         && let Some(name) = grid.columns().get(col).map(|column| column.name.clone())
     {
         let rows = match grid.copied_row_count() {
-            0 | 1 => "row",
-            _ => "rows",
+            0 | 1 => crate::i18n::t("palette.row"),
+            _ => crate::i18n::t("palette.rows_2"),
         };
         let engine = profile.config.engine();
         for kind in FixedCopy::ALL
@@ -5599,13 +5889,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             let (shape, id) = match kind {
                 FixedCopy::Text => ("text", "copy_rows_text"),
                 FixedCopy::Csv => ("CSV", "copy_rows_csv"),
-                FixedCopy::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
+                FixedCopy::CsvWithHeader => (
+                    crate::i18n::t("palette.csv_with_header"),
+                    "copy_rows_csv_header",
+                ),
                 FixedCopy::Json => ("JSON", "copy_rows_json"),
-                FixedCopy::InsertSql => ("INSERT SQL", "copy_rows_insert"),
+                FixedCopy::InsertSql => (
+                    crate::i18n::t("export.format.insert_sql"),
+                    "copy_rows_insert",
+                ),
             };
             items.push(bound(
                 command(
-                    &format!("Copy {rows} as {shape}"),
+                    &crate::i18n::tf("palette.copy_as", &[("rows", &rows), ("shape", &shape)]),
                     icon::COPY,
                     Command::CopyRows(kind),
                     RESULTS,
@@ -5616,7 +5912,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.follows_a_key(col) && grid.cell(row, col).is_some() {
             items.push(bound(
                 command(
-                    "Follow foreign key",
+                    crate::i18n::t("palette.follow_foreign_key"),
                     icon::FOLLOW_KEY,
                     Command::FollowForeignKey,
                     CELL,
@@ -5626,7 +5922,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         } else if let Some(opens) = grid.opens(row) {
             items.push(bound(
                 command(
-                    &format!("Open \u{201c}{opens}\u{201d}"),
+                    &crate::i18n::tf("palette.open", &[("opens", &(opens))]),
                     icon::FOLLOW_KEY,
                     Command::FollowForeignKey,
                     CELL,
@@ -5637,7 +5933,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.is_referenced(row, col) {
             items.push(bound(
                 command(
-                    "Show references…",
+                    crate::i18n::t("palette.show_references"),
                     icon::REFERENCED_BY,
                     Command::ShowReferences,
                     CELL,
@@ -5647,7 +5943,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         items.push(bound(
             command(
-                &format!("Sort by \u{201c}{name}\u{201d}"),
+                &crate::i18n::tf("palette.sort_by", &[("name", &(name))]),
                 icon::SORTABLE,
                 Command::SortActiveColumn,
                 RESULTS,
@@ -5657,7 +5953,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.columns().len() - grid.hidden_columns() > 1 {
             items.push(bound(
                 command(
-                    &format!("Hide column \u{201c}{name}\u{201d}"),
+                    &crate::i18n::tf("palette.hide_column", &[("name", &(name))]),
                     icon::CLOSE,
                     Command::HideColumn,
                     RESULTS,
@@ -5666,8 +5962,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
         }
         let pin = match grid.is_pinned(col) {
-            true => format!("Unpin column \u{201c}{name}\u{201d}"),
-            false => format!("Pin column \u{201c}{name}\u{201d} to the left"),
+            true => crate::i18n::tf("palette.unpin_column", &[("name", &(name))]),
+            false => crate::i18n::tf("palette.pin_column_to_the_left", &[("name", &(name))]),
         };
         items.push(bound(
             command(&pin, icon::CHEVRON_LEFT, Command::TogglePinColumn, RESULTS),
@@ -5677,8 +5973,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // The status bar's Server and Client, as the one that is not in force.
     if let Some(client) = crate::views::view_sorts_on_client(profile, cx) {
         let label = match client {
-            true => "Sort on the server",
-            false => "Sort on the client",
+            true => crate::i18n::t("palette.sort_on_the_server"),
+            false => crate::i18n::t("palette.sort_on_the_client"),
         };
         items.push(command(
             label,
@@ -5694,7 +5990,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             .filter(|other| *other != mode)
         {
             items.push(command(
-                &format!("Edit in {} mode", other.label()),
+                &crate::i18n::tf("palette.edit_in_mode", &[("other_label", &(other.label()))]),
                 icon::RENAME,
                 Command::SetEditMode(other),
                 RESULTS,
@@ -5708,7 +6004,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     {
         items.push(bound(
             command(
-                &format!("Show all columns ({hidden} hidden)"),
+                &crate::i18n::tf("palette.show_all_columns_hidden", &[("hidden", &hidden)]),
                 icon::VIEW,
                 Command::ShowAllColumns,
                 RESULTS,
@@ -5720,11 +6016,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Only where the ring is on a cell that can actually take one.
     if workspace.has_editable_cell(cx) {
         items.push(bound(
-            command("Set cell to NULL", icon::RENAME, Command::SetNull, CELL),
+            command(
+                crate::i18n::t("palette.set_cell_to_null"),
+                icon::RENAME,
+                Command::SetNull,
+                CELL,
+            ),
             "set_null",
         ));
         items.push(command(
-            "Set cell to empty",
+            crate::i18n::t("palette.set_cell_to_empty"),
             icon::RENAME,
             Command::SetEmpty,
             CELL,
@@ -5733,7 +6034,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         // known. The palette is reached from anywhere and knows no column; the
         // cell menu is the surface that hides what would be refused.
         items.push(command(
-            "Set cell to default",
+            crate::i18n::t("palette.set_cell_to_default"),
             icon::RENAME,
             Command::SetDefault,
             CELL,
@@ -5743,7 +6044,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Only where the active cell holds an edit to drop.
     if workspace.has_revertible_cell(cx) {
         items.push(command(
-            "Revert cell",
+            crate::i18n::t("palette.revert_cell"),
             icon::RENAME,
             Command::RevertCell,
             CELL,
@@ -5760,19 +6061,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             EDITS,
         ));
         items.push(command(
-            "Discard edits",
+            crate::i18n::t("palette.discard_edits"),
             icon::DELETE,
             Command::DiscardEdits,
             EDITS,
         ));
         items.push(command(
-            "Next edit",
+            crate::i18n::t("palette.next_edit"),
             icon::CHEVRON_RIGHT,
             Command::NextEdit,
             EDITS,
         ));
         items.push(command(
-            "Previous edit",
+            crate::i18n::t("palette.previous_edit"),
             icon::CHEVRON_LEFT,
             Command::PreviousEdit,
             EDITS,
@@ -5782,7 +6083,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.current_group_members().len() > 1 {
         items.push(bound(
             command(
-                "Next connection",
+                crate::i18n::t("palette.next_connection"),
                 icon::DATABASE,
                 Command::NextProfile,
                 CONNECTION,
@@ -5791,7 +6092,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
         items.push(bound(
             command(
-                "Previous connection",
+                crate::i18n::t("palette.previous_connection"),
                 icon::DATABASE,
                 Command::PreviousProfile,
                 CONNECTION,
@@ -5806,7 +6107,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     let active = workspace.active.unwrap_or_default();
     items.push(bound(
         command(
-            "Switch connection…",
+            crate::i18n::t("palette.switch_connection"),
             icon::DATABASE,
             Command::SwitchConnection,
             CONNECTION,
@@ -5815,7 +6116,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ));
     items.push(bound(
         command(
-            "Disconnect",
+            crate::i18n::t("menu.disconnect"),
             icon::DISCONNECT,
             Command::Disconnect,
             CONNECTION,
@@ -5823,27 +6124,27 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         "disconnect",
     ));
     items.push(command(
-        "Edit connection…",
+        crate::i18n::t("palette.crumb.edit_connection"),
         icon::RENAME,
         Command::EditConnection(active),
         CONNECTION,
     ));
     items.push(command(
-        "Duplicate connection…",
+        crate::i18n::t("palette.duplicate_connection"),
         icon::COPY,
         Command::DuplicateConnection(active),
         CONNECTION,
     ));
     items.push(if profile.agent_visible {
         command(
-            "Hide connection from agents",
+            crate::i18n::t("palette.hide_connection_from_agents"),
             icon::AGENT_VISIBLE,
             Command::HideFromAgents(active),
             CONNECTION,
         )
     } else {
         command(
-            "Make connection visible to agents…",
+            crate::i18n::t("palette.make_connection_visible_to_agents"),
             icon::AGENT_VISIBLE,
             Command::ShowToAgents(active),
             CONNECTION,
@@ -5851,21 +6152,21 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     });
     if !workspace.projects.is_empty() {
         items.push(command(
-            "Move connection to a project…",
+            crate::i18n::t("palette.move_connection_to_a_project"),
             icon::ADD_TO_PROJECT,
             Command::ChooseProject(active),
             CONNECTION,
         ));
     }
     items.push(command(
-        "Remove connection…",
+        crate::i18n::t("palette.remove_connection_2"),
         icon::DELETE,
         Command::Confirm(Target::Connection(active)),
         CONNECTION,
     ));
     items.push(bound(
         command(
-            "Cycle access level",
+            crate::i18n::t("palette.cycle_access_level"),
             mode_icon(profile.mode.next()),
             Command::CycleMode,
             CONNECTION,
@@ -5879,12 +6180,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ]) {
         items.push(bound(
             command(
-                &format!("Access level: {}", mode.label()),
+                &crate::i18n::tf("palette.access_level", &[("mode_label", &(mode.label()))]),
                 mode_icon(mode),
                 Command::SetMode(mode),
                 CONNECTION,
             )
-            .hint(if mode == profile.mode { "current" } else { "" }),
+            .current(mode == profile.mode),
             id,
         ));
     }
@@ -5893,12 +6194,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         .confirmed
         .iter()
         .map(|kind| kind.label())
-        .chain(profile.confirmed_stale.then_some("stale rows"))
+        .chain(
+            profile
+                .confirmed_stale
+                .then_some(crate::i18n::t("palette.stale_rows")),
+        )
         .collect::<Vec<_>>();
     if !silenced.is_empty() {
         items.push(bound(
             command(
-                &format!("Reset silenced confirmations ({})", silenced.join(", ")),
+                &crate::i18n::tf(
+                    "palette.reset_silenced_confirmations",
+                    &[("silenced_join", &(silenced.join(", ")))],
+                ),
                 icon::RESET,
                 Command::ResetConfirmations,
                 CONNECTION,
@@ -5908,13 +6216,13 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     if !workspace.projects.is_empty() {
         items.push(command(
-            "Rename project…",
+            crate::i18n::t("palette.crumb.rename_project"),
             icon::RENAME,
             Command::PickProject(ProjectVerb::Rename),
             PROJECT,
         ));
         items.push(command(
-            "Delete project…",
+            crate::i18n::t("palette.crumb.delete_project"),
             icon::DELETE,
             Command::PickProject(ProjectVerb::Delete),
             PROJECT,
@@ -5922,7 +6230,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.push(bound(
         command(
-            "Refresh schema",
+            crate::i18n::t("palette.refresh_schema"),
             icon::REFRESH,
             Command::RefreshConnection,
             CONNECTION,
@@ -5932,7 +6240,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // For a socket that hangs rather than fails, which nothing else can tell
     // from a slow server. A refresh keeps the session; this is the way out of it.
     items.push(command(
-        "Reconnect",
+        crate::i18n::t("palette.reconnect"),
         icon::DATABASE,
         Command::Reconnect,
         CONNECTION,
@@ -5952,14 +6260,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     REPORTS,
                 )
                 .also(vec![REPORTS.into(), report.aliases.into()])
-                .hint("Open SQL"),
+                .hint(crate::i18n::t("palette.open_sql")),
             );
         }
     }
     if profile.config.target().switches_database() {
         items.push(bound(
             command(
-                "Select database…",
+                crate::i18n::t("palette.select_database"),
                 icon::DATABASE,
                 Command::SelectDatabase,
                 CONNECTION,
@@ -5973,8 +6281,11 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 .into_iter()
                 .map(|(database, schema)| {
                     let label = match &database {
-                        Some(database) => format!("Show diagram of {schema} in {database}"),
-                        None => format!("Show diagram of {schema}"),
+                        Some(database) => crate::i18n::tf(
+                            "palette.show_diagram_of_in",
+                            &[("schema", &schema), ("database", &database)],
+                        ),
+                        None => crate::i18n::tf("palette.show_diagram_of", &[("schema", &schema)]),
                     };
                     command(
                         &label,
@@ -6004,7 +6315,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             })
             .flatten();
         let item = command(
-            "Filter databases…",
+            crate::i18n::t("palette.filter_databases"),
             icon::DATABASE,
             Command::FilterDatabases,
             CONNECTION,
@@ -6035,7 +6346,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             })
             .flatten();
         let item = command(
-            "Filter tables…",
+            crate::i18n::t("palette.filter_tables"),
             icon::TABLE,
             Command::FilterTables,
             CONNECTION,
@@ -6047,7 +6358,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     if profile.config.target().picks_schema() {
         items.push(command(
-            "Select schema…",
+            crate::i18n::t("palette.select_schema"),
             icon::PROJECT,
             Command::SelectSchema,
             CONNECTION,
@@ -6059,14 +6370,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 tool.label(),
                 icon::DATABASE,
                 Command::DatabaseTool(tool),
-                "Database Tools",
+                crate::i18n::t("palette.database_tools"),
             )
-            .also(vec!["Database Tools".into()]),
+            .also(vec![crate::i18n::t("palette.database_tools").into()]),
         );
     }
     if profile.config.target().exports_schema().is_some() {
         items.push(command(
-            "Export Schema as SQL…",
+            crate::i18n::t("palette.export_schema_as_sql"),
             icon::SAVE,
             Command::PickSchemaToExport,
             CONNECTION,
@@ -6077,7 +6388,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     items.extend(workspace.update.iter().flat_map(update_items));
     if !profile.session.strip_tabs().is_empty() {
         items.push(bound(
-            command("Close all tabs", icon::CLOSE, Command::CloseAllTabs, TAB),
+            command(
+                crate::i18n::t("palette.close_all_tabs"),
+                icon::CLOSE,
+                Command::CloseAllTabs,
+                TAB,
+            ),
             "close_all_tabs",
         ));
     }
@@ -6085,7 +6401,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // session, which does not know whether the column is folded.
     items.push(bound(
         command(
-            "Toggle sidebar",
+            crate::i18n::t("palette.toggle_sidebar"),
             icon::SIDEBAR,
             Command::ToggleSidebar,
             WINDOW,
@@ -6095,7 +6411,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.settings.ai_features {
         items.push(bound(
             command(
-                "Toggle agent panel",
+                crate::i18n::t("palette.toggle_agent_panel"),
                 icon::AGENT_VISIBLE,
                 Command::ToggleAgentPanel,
                 AGENTS,
@@ -6105,7 +6421,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.push(bound(
         command(
-            "Focus sidebar",
+            crate::i18n::t("palette.focus_sidebar"),
             icon::SIDEBAR,
             Command::FocusSidebar,
             WINDOW,
@@ -6115,7 +6431,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if matches!(&profile.catalog, CatalogState::Loaded(catalog, _) if !catalog.schemas.is_empty()) {
         items.push(bound(
             command(
-                "Expand all schemas",
+                crate::i18n::t("palette.expand_all_schemas"),
                 icon::EXPAND_ALL,
                 Command::ExpandAllSchemas,
                 WINDOW,
@@ -6124,7 +6440,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
         items.push(bound(
             command(
-                "Collapse all schemas",
+                crate::i18n::t("palette.collapse_all_schemas"),
                 icon::COLLAPSE_ALL,
                 Command::CollapseAllSchemas,
                 WINDOW,
@@ -6135,10 +6451,26 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.split.is_some() {
         use crate::tab_drag::Side;
         for (label, id, side) in [
-            ("Focus pane left", "focus_pane_left", Side::Left),
-            ("Focus pane right", "focus_pane_right", Side::Right),
-            ("Focus pane up", "focus_pane_up", Side::Up),
-            ("Focus pane down", "focus_pane_down", Side::Down),
+            (
+                crate::i18n::t("palette.focus_pane_left"),
+                "focus_pane_left",
+                Side::Left,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_right"),
+                "focus_pane_right",
+                Side::Right,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_up"),
+                "focus_pane_up",
+                Side::Up,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_down"),
+                "focus_pane_down",
+                Side::Down,
+            ),
         ] {
             items.push(bound(
                 command(label, icon::SPLIT, Command::FocusPane(side), WINDOW),
@@ -6148,30 +6480,55 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     if session.is_open(session.active) {
         items.push(bound(
-            command("Split right", icon::SPLIT, Command::SplitRight, WINDOW),
+            command(
+                crate::i18n::t("palette.split_right"),
+                icon::SPLIT,
+                Command::SplitRight,
+                WINDOW,
+            ),
             "split_right",
         ));
         items.push(bound(
-            command("Split left", icon::SPLIT, Command::SplitLeft, WINDOW),
+            command(
+                crate::i18n::t("palette.split_left"),
+                icon::SPLIT,
+                Command::SplitLeft,
+                WINDOW,
+            ),
             "split_left",
         ));
         items.push(bound(
-            command("Split up", icon::SPLIT_DOWN, Command::SplitUp, WINDOW),
+            command(
+                crate::i18n::t("palette.split_up"),
+                icon::SPLIT_DOWN,
+                Command::SplitUp,
+                WINDOW,
+            ),
             "split_up",
         ));
         items.push(bound(
-            command("Split down", icon::SPLIT_DOWN, Command::SplitDown, WINDOW),
+            command(
+                crate::i18n::t("palette.split_down"),
+                icon::SPLIT_DOWN,
+                Command::SplitDown,
+                WINDOW,
+            ),
             "split_down",
         ));
         if workspace.split.is_some() {
             items.push(bound(
-                command("Hide pane", icon::CLOSE, Command::HidePane, WINDOW),
+                command(
+                    crate::i18n::t("palette.hide_pane"),
+                    icon::CLOSE,
+                    Command::HidePane,
+                    WINDOW,
+                ),
                 "hide_pane",
             ));
         }
         items.push(bound(
             command(
-                "Toggle split screen",
+                crate::i18n::t("palette.toggle_split_screen"),
                 icon::SPLIT,
                 Command::ToggleSplit,
                 WINDOW,
@@ -6182,7 +6539,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if session.active_results().is_some() || session.active_object().is_some() {
         items.push(bound(
             command(
-                "Focus results",
+                crate::i18n::t("palette.focus_results"),
                 icon::ROW_PANEL,
                 Command::ToggleResultsFocus,
                 WINDOW,
@@ -6193,7 +6550,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(
-                "Toggle results",
+                crate::i18n::t("palette.toggle_results"),
                 icon::RESULTS,
                 Command::ToggleResults,
                 WINDOW,
@@ -6203,7 +6560,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.push(bound(
         command(
-            "Toggle row panel",
+            crate::i18n::t("palette.toggle_row_panel"),
             icon::ROW_PANEL,
             Command::ToggleRowPanel,
             WINDOW,
@@ -6212,7 +6569,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ));
     items.push(bound(
         command(
-            "Toggle row panel edit mode",
+            crate::i18n::t("palette.toggle_row_panel_edit_mode"),
             icon::EDIT,
             Command::ToggleRowEdit,
             WINDOW,
@@ -6230,7 +6587,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 false => view,
             };
             let item = command(
-                &format!("Show results {}", to.phrase()),
+                &crate::i18n::tf("palette.show_results", &[("to_phrase", &(to.phrase()))]),
                 to.icon(),
                 Command::ShowResults(to),
                 WINDOW,
@@ -6244,7 +6601,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(
-                "Reset editor zoom",
+                crate::i18n::t("palette.reset_editor_zoom"),
                 icon::SEARCH,
                 Command::ResetEditorZoom,
                 WINDOW,
@@ -6280,6 +6637,8 @@ fn beside_import(command: &Command) -> bool {
             | Command::RefreshConnection
             | Command::Reconnect
             | Command::SelectTheme
+            | Command::SelectLanguage
+            | Command::SetLanguage(_)
             | Command::PickFont(_)
             | Command::OpenSettings
             | Command::ShowSsmCleanup
@@ -6303,15 +6662,19 @@ fn beside_import(command: &Command) -> bool {
 
 pub(crate) fn kind_label(kind: ObjectKind) -> &'static str {
     match kind {
-        ObjectKind::Relation(RelationKind::Table) => "table",
-        ObjectKind::Relation(RelationKind::PartitionedTable) => "partitioned table",
-        ObjectKind::Relation(RelationKind::View) => "view",
-        ObjectKind::Relation(RelationKind::MaterializedView) => "materialized view",
-        ObjectKind::Relation(RelationKind::ForeignTable) => "foreign table",
-        ObjectKind::Relation(RelationKind::Dictionary) => "dictionary",
-        ObjectKind::Routine(RoutineKind::Function) => "function",
-        ObjectKind::Routine(RoutineKind::Procedure) => "procedure",
-        ObjectKind::Sequence => "sequence",
+        ObjectKind::Relation(RelationKind::Table) => crate::i18n::t("palette.table"),
+        ObjectKind::Relation(RelationKind::PartitionedTable) => {
+            crate::i18n::t("palette.partitioned_table")
+        }
+        ObjectKind::Relation(RelationKind::View) => crate::i18n::t("palette.view"),
+        ObjectKind::Relation(RelationKind::MaterializedView) => {
+            crate::i18n::t("palette.materialized_view")
+        }
+        ObjectKind::Relation(RelationKind::ForeignTable) => crate::i18n::t("palette.foreign_table"),
+        ObjectKind::Relation(RelationKind::Dictionary) => crate::i18n::t("palette.dictionary"),
+        ObjectKind::Routine(RoutineKind::Function) => crate::i18n::t("palette.function"),
+        ObjectKind::Routine(RoutineKind::Procedure) => crate::i18n::t("palette.procedure"),
+        ObjectKind::Sequence => crate::i18n::t("palette.sequence"),
     }
 }
 
@@ -7141,6 +7504,19 @@ mod tests {
         );
         assert!(open(Mode::Confirm(Target::Connection(0)), true).is_none());
         assert!(open(Mode::Schema(SchemaPick::Activate), true).is_none());
+    }
+
+    #[test]
+    fn a_translated_selection_mark_is_independent_of_hint_text() {
+        i18n::set_language(Language::ZhCn);
+        let items = language_items(Language::ZhCn);
+        let active = items.iter().find(|item| item.selected).unwrap();
+        let same_hint = Item::new("Test", icon::SETTINGS, Command::SetLanguage(Language::En))
+            .hint(active.hint.clone());
+        i18n::set_language(Language::En);
+        assert_eq!(active.label.as_str(), "简体中文");
+        assert_ne!(active.hint.as_ref(), "current");
+        assert!(!same_hint.selected);
     }
 
     #[test]

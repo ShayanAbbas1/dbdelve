@@ -31,10 +31,10 @@ impl Crumb {
         cx: &mut Context<Workspace>,
     ) -> Popover {
         let placeholder = match self {
-            Self::Project => "Search projects…",
-            Self::Connection => "Search connections…",
-            Self::Database => "Search databases…",
-            Self::Schema => "Search schemas…",
+            Self::Project => crate::i18n::t("palette.crumb.search_projects"),
+            Self::Connection => crate::i18n::t("palette.crumb.search_connections"),
+            Self::Database => crate::i18n::t("palette.crumb.search_databases"),
+            Self::Schema => crate::i18n::t("palette.crumb.search_schemas"),
         };
         let active = w
             .crumb_picker
@@ -132,7 +132,7 @@ impl CrumbPicker {
                     );
                     items.push(
                         Item::new(project.name.clone(), icon::PROJECT, command).hint(if active {
-                            "current"
+                            crate::i18n::t("palette.language.current")
                         } else {
                             ""
                         }),
@@ -140,14 +140,18 @@ impl CrumbPicker {
                 }
                 if let Some(at) = current {
                     items.extend([
-                        Item::new("New connection…", icon::PLUS, Command::NewConnection),
                         Item::new(
-                            "Rename project…",
+                            crate::i18n::t("palette.crumb.new_connection"),
+                            icon::PLUS,
+                            Command::NewConnection,
+                        ),
+                        Item::new(
+                            crate::i18n::t("palette.crumb.rename_project"),
                             icon::RENAME,
                             Command::NameProject(Some(at)),
                         ),
                         Item::new(
-                            "Delete project…",
+                            crate::i18n::t("palette.crumb.delete_project"),
                             icon::DELETE,
                             Command::Confirm(Target::Project(at)),
                         ),
@@ -170,12 +174,12 @@ impl CrumbPicker {
                     })
                     .collect::<Vec<_>>();
                 items.push(Item::new(
-                    "Edit connection…",
+                    crate::i18n::t("palette.crumb.edit_connection"),
                     icon::RENAME,
                     Command::EditConnection(index),
                 ));
                 items.push(Item::new(
-                    "New connection…",
+                    crate::i18n::t("palette.crumb.new_connection"),
                     icon::PLUS,
                     Command::NewConnection,
                 ));
@@ -254,9 +258,9 @@ impl CrumbPicker {
             )
             .when(matches!(kind, Crumb::Database | Crumb::Schema), |bar| {
                 let label = if kind == Crumb::Database {
-                    "Refresh databases"
+                    crate::i18n::t("palette.crumb.refresh_databases")
                 } else {
-                    "Refresh"
+                    crate::i18n::t("sidebar.refresh")
                 };
                 bar.child(
                     icon_button(
@@ -292,16 +296,22 @@ impl CrumbPicker {
             .child(div().my(px(layout::SPACE_XS)).h(px(1.)).bg(t.border))
             .when(count == 0, |list| {
                 let message = match (kind, w.profile()) {
-                    (Crumb::Connection | Crumb::Project, _) => "No matches",
-                    (_, Some(profile)) if profile.connection().is_none() => "Connection not open",
+                    (Crumb::Connection | Crumb::Project, _) => {
+                        crate::i18n::t("palette.crumb.no_matches")
+                    }
+                    (_, Some(profile)) if profile.connection().is_none() => {
+                        crate::i18n::t("palette.crumb.connection_not_open")
+                    }
                     (Crumb::Schema, Some(profile))
                         if matches!(profile.catalog, CatalogState::Loading) =>
                     {
-                        "Loading schemas…"
+                        crate::i18n::t("palette.crumb.loading_schemas")
                     }
-                    _ if !self.input.read(cx).value().trim().is_empty() => "No matches",
-                    (Crumb::Database, _) => "No databases listed",
-                    (Crumb::Schema, _) => "No schemas listed",
+                    _ if !self.input.read(cx).value().trim().is_empty() => {
+                        crate::i18n::t("palette.crumb.no_matches")
+                    }
+                    (Crumb::Database, _) => crate::i18n::t("palette.crumb.no_databases_listed"),
+                    (Crumb::Schema, _) => crate::i18n::t("palette.crumb.no_schemas_listed"),
                 };
                 list.child(div().text_color(t.text_muted).child(message))
             })

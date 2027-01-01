@@ -27,8 +27,9 @@ use crate::users_view::{Loaded, RoleAction, UsersEvent, UsersView, reports_csv};
 use super::exports::{choose_path, could_not_write, write_replacing};
 
 /// Refuses a second role change while one is running on the tab.
-pub(super) const ROLE_CHANGE_RUNNING: &str =
-    "A role change is still running. Wait for it, or cancel it, first.";
+pub(super) fn role_change_running() -> &'static str {
+    crate::i18n::t("users.role_change_running")
+}
 
 /// The side session a Users and roles tab reads on: opened by its first read
 /// and kept, so a click on a role is a query and not a connect -- TCP, TLS,
@@ -129,10 +130,9 @@ pub(crate) enum RoleFormKind {
 /// role, never the password.
 fn own_password_note(kind: &RoleFormKind, connected: Option<&str>) -> Option<String> {
     match kind {
-        RoleFormKind::Password(name) if connected == Some(name.as_str()) => Some(format!(
-            "{name} is the role this connection signs in as: once this runs, the connection's \
-             saved password no longer matches. Update it in the connection's settings, or the \
-             next connect fails."
+        RoleFormKind::Password(name) if connected == Some(name.as_str()) => Some(crate::i18n::tf(
+            "users.is_the_role_this_connection_signs_in",
+            &[("name", &name)],
         )),
         _ => None,
     }
@@ -161,32 +161,50 @@ impl RoleForm {
         };
         let mut fields = Vec::new();
         if new {
-            fields.push(("Name", &self.name, None));
+            fields.push((crate::i18n::t("form.name"), &self.name, None));
         }
         if password {
             fields.push((
-                "Password",
+                crate::i18n::t("form.password"),
                 &self.password,
-                Some("Sent as its SCRAM-SHA-256 hash, never as typed."),
+                Some(crate::i18n::t("users.sent_as_its_scram_sha_256_hash")),
             ));
-            fields.push(("Confirm password", &self.confirm, None));
+            fields.push((
+                crate::i18n::t("users.confirm_password"),
+                &self.confirm,
+                None,
+            ));
         }
         if limits {
-            fields.push(("Connection limit", &self.limit, None));
-            fields.push(("Password expires", &self.expires, None));
+            fields.push((
+                crate::i18n::t("users_view.connection_limit"),
+                &self.limit,
+                None,
+            ));
+            fields.push((
+                crate::i18n::t("users_view.password_expires"),
+                &self.expires,
+                None,
+            ));
         }
         if new {
-            fields.push(("Member of", &self.member_of, None));
+            fields.push((
+                crate::i18n::t("users_view.member_of"),
+                &self.member_of,
+                None,
+            ));
         }
         fields
     }
 
     pub(crate) fn title(&self) -> String {
         match &self.kind {
-            RoleFormKind::New { login: true } => "New User".into(),
-            RoleFormKind::New { login: false } => "New Role".into(),
-            RoleFormKind::Edit(role) => format!("Edit {}", role.name),
-            RoleFormKind::Password(name) => format!("Change the password of {name}"),
+            RoleFormKind::New { login: true } => crate::i18n::t("users.new_user").into(),
+            RoleFormKind::New { login: false } => crate::i18n::t("users.new_role").into(),
+            RoleFormKind::Edit(role) => crate::i18n::tf("users.edit", &[("role_name", &role.name)]),
+            RoleFormKind::Password(name) => {
+                crate::i18n::tf("users.change_the_password_of", &[("name", &name)])
+            }
         }
     }
 }
@@ -406,7 +424,7 @@ fn date_in(text: &str) -> Result<Option<String>, String> {
         [year, month, day] if digits(year, 4) && digits(month, 2) && digits(day, 2) => {
             Ok(Some(text.to_string()))
         }
-        _ => Err("Password expires takes a date as YYYY-MM-DD.".into()),
+        _ => Err(crate::i18n::t("users.password_expires_takes_a_date_as_yyyy").into()),
     }
 }
 
@@ -419,7 +437,7 @@ fn limit_in(text: &str) -> Result<Option<i64>, String> {
     // An int4 on the server: a larger number would pass here and fail there.
     match text.parse::<i32>() {
         Ok(limit) if limit >= 0 => Ok(Some(limit.into())),
-        _ => Err("Connection limit takes a whole number, or nothing for no limit.".into()),
+        _ => Err(crate::i18n::t("users.connection_limit_takes_a_whole_number_or").into()),
     }
 }
 
@@ -594,7 +612,7 @@ impl Workspace {
                     id: tab,
                     database: None,
                     schema: String::new(),
-                    name: crate::sidebar::USERS_AND_ROLES.to_string(),
+                    name: crate::sidebar::users_and_roles().to_string(),
                     kind: None,
                     export_format: Default::default(),
                     body: ObjectBody::Users {
@@ -677,7 +695,11 @@ impl Workspace {
             UsersEvent::CopyDropRole(name) => self.copy_drop_role(id, name, cx),
             UsersEvent::ShowGrants(name) => self.show_role_grants(id, name.clone(), window, cx),
             UsersEvent::SetLogin(name, login) => {
-                let title = if *login { "Allow login" } else { "Block login" };
+                let title = if *login {
+                    crate::i18n::t("users.allow_login")
+                } else {
+                    crate::i18n::t("users.block_login")
+                };
                 self.review_from_tab(id, title, roles::set_login(name, *login), window, cx);
             }
             UsersEvent::Export => self.export_reports(id, cx),
@@ -823,7 +845,7 @@ impl Workspace {
             _ = view.update(cx, |view, cx| {
                 view.set_reports(
                     request,
-                    Loaded::Failed("the roles have not been read".into()),
+                    Loaded::Failed(crate::i18n::t("users.the_roles_have_not_been_read").into()),
                     cx,
                 )
             });
@@ -874,7 +896,12 @@ impl Workspace {
                     file.write_all(csv.as_bytes())
                         .map_err(could_not_write(&path))
                 })
-                .map(|()| format!("Exported the reports to {}.", path.display()))
+                .map(|()| {
+                    crate::i18n::tf(
+                        "users.exported_the_reports_to",
+                        &[("path", &(path.display()))],
+                    )
+                })
                 .map_err(|ended| ended.notice(&path))
             })
             .await;
@@ -930,16 +957,46 @@ impl Workspace {
             profile: id.to_string(),
             name: input(
                 String::new(),
-                "Name, as the server will spell it",
+                crate::i18n::t("users.name_as_the_server_will_spell_it"),
                 false,
                 window,
                 cx,
             ),
-            password: input(String::new(), "Optional", true, window, cx),
-            confirm: input(String::new(), "Type it again", true, window, cx),
-            limit: input(limit, "No limit", false, window, cx),
-            expires: input(expires, "Never, or YYYY-MM-DD", false, window, cx),
-            member_of: input(String::new(), "Roles, comma-separated", false, window, cx),
+            password: input(
+                String::new(),
+                crate::i18n::t("connection_form.optional"),
+                true,
+                window,
+                cx,
+            ),
+            confirm: input(
+                String::new(),
+                crate::i18n::t("users.type_it_again"),
+                true,
+                window,
+                cx,
+            ),
+            limit: input(
+                limit,
+                crate::i18n::t("row_limit.no_limit"),
+                false,
+                window,
+                cx,
+            ),
+            expires: input(
+                expires,
+                crate::i18n::t("users.never_or_yyyy_mm_dd"),
+                false,
+                window,
+                cx,
+            ),
+            member_of: input(
+                String::new(),
+                crate::i18n::t("users.roles_comma_separated"),
+                false,
+                window,
+                cx,
+            ),
             kind,
             error: None,
         };
@@ -1046,14 +1103,14 @@ impl Workspace {
         let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
         let password = value(&form.password);
         if password != value(&form.confirm) {
-            return Err("The two passwords differ.".into());
+            return Err(crate::i18n::t("users.the_two_passwords_differ").into());
         }
         let password = (!password.is_empty()).then_some(password);
         match &form.kind {
             RoleFormKind::New { login } => {
                 let name = value(&form.name).trim().to_string();
                 if name.is_empty() {
-                    return Err("A role needs a name.".into());
+                    return Err(crate::i18n::t("users.a_role_needs_a_name").into());
                 }
                 let member_of = names_in(&value(&form.member_of));
                 self.refused_membership(&form.profile, &member_of)?;
@@ -1065,7 +1122,11 @@ impl Workspace {
                     password_expires: date_in(&value(&form.expires))?,
                     member_of,
                 };
-                let title = if *login { "Create user" } else { "Create role" };
+                let title = if *login {
+                    crate::i18n::t("users.create_user")
+                } else {
+                    crate::i18n::t("users.create_role")
+                };
                 Ok((roles::create_role(&role), title))
             }
             RoleFormKind::Edit(before) => {
@@ -1075,15 +1136,20 @@ impl Workspace {
                     password_expires: date_in(&value(&form.expires))?,
                 };
                 if roles::clears_limit(before, &edit) {
-                    return Err("A connection limit can be changed here, not removed.".into());
+                    return Err(
+                        crate::i18n::t("users.a_connection_limit_can_be_changed_here").into(),
+                    );
                 }
                 roles::edit_role(before, &edit)
-                    .map(|sql| (sql, "Edit role"))
-                    .ok_or_else(|| "Nothing was changed.".into())
+                    .map(|sql| (sql, crate::i18n::t("users.edit_role")))
+                    .ok_or_else(|| crate::i18n::t("users.nothing_was_changed").into())
             }
             RoleFormKind::Password(name) => match password {
-                Some(password) => Ok((roles::reset_password(name, &password), "Change password")),
-                None => Err("Type the new password.".into()),
+                Some(password) => Ok((
+                    roles::reset_password(name, &password),
+                    crate::i18n::t("users.change_password"),
+                )),
+                None => Err(crate::i18n::t("users.type_the_new_password").into()),
             },
         }
     }
@@ -1097,7 +1163,7 @@ impl Workspace {
         }
         let profile = self.profiles.iter().find(|profile| profile.id == id);
         let Some(RolesState::Loaded(roles)) = profile.map(|profile| &profile.roles) else {
-            return Err("Member of waits on the roles being read.".into());
+            return Err(crate::i18n::t("users.member_of_waits_on_the_roles_being").into());
         };
         match member_of
             .iter()
@@ -1154,7 +1220,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Some(tab) = self.users_tab_of(id) else {
-            return Err("The Users and roles tab is closed.".into());
+            return Err(crate::i18n::t("users.the_users_and_roles_tab_is_closed").into());
         };
         // One change at a time: the slot holds the running one's Cancel and
         // its landing, which a second would overwrite.
@@ -1162,22 +1228,19 @@ impl Workspace {
             .find(|profile| profile.id == id)
             .is_some_and(|profile| profile.session.running(Tab::Object(tab)));
         if running {
-            return Err(ROLE_CHANGE_RUNNING.into());
+            return Err(role_change_running().into());
         }
         if !self.make_front(id, cx) {
-            return Err("The connection is not open.".into());
+            return Err(crate::i18n::t("session.the_connection_is_not_open").into());
         }
         // The gate every statement this tab writes passes (`AGENTS.md` rule
         // 2): failing it is a bug in dbdelve, not something the user typed.
         if !sql::is_generated_role_change(self.engine(), &sql) {
-            return Err(
-                "dbdelve refused to run a statement it wrote itself: it is not a role change."
-                    .into(),
-            );
+            return Err(crate::i18n::t("users.dbdelve_refused_to_run_a_statement_it").into());
         }
         self.activate_tab(Tab::Object(tab), window, cx);
         if !self.review_slot_free(Tab::Object(tab), true, window, cx) {
-            return Err("Run or close the statement up for review first.".into());
+            return Err(crate::i18n::t("grant_edits.run_or_close_the_statement_up_for").into());
         }
         if let Some(profile) = self.profile_mut() {
             // What an earlier change left in the slot is not this one's.
@@ -1187,11 +1250,7 @@ impl Workspace {
             profile.session.apply_review = Some(ApplyReview {
                 tab: Tab::Object(tab),
                 title,
-                notes: vec![
-                    "A role change needs the Full connection mode. A password is sent as its \
-                     SCRAM-SHA-256 hash, never as typed."
-                        .into(),
-                ],
+                notes: vec![crate::i18n::t("users.a_role_change_needs_the_full_connection").into()],
                 sql,
                 error: None,
                 edits: false,
@@ -1266,7 +1325,7 @@ impl Workspace {
         };
         let request = self.open_grants_view(
             &profile_id,
-            format!("Grants on {name}"),
+            crate::i18n::tf("users.grants_on", &[("name", &name)]),
             subtitle,
             Some(object.clone()),
             window,
@@ -1330,13 +1389,13 @@ impl Workspace {
             return;
         }
         let kind = match self.role_of(id, &name) {
-            Some(role) if crate::users_view::is_login(&role) => "login",
-            _ => "role",
+            Some(role) if crate::users_view::is_login(&role) => crate::i18n::t("noun.login"),
+            _ => crate::i18n::t("noun.role"),
         };
         let request = self.open_grants_view(
             id,
-            format!("Grants of {name}"),
-            format!("{kind} · every database it reaches"),
+            crate::i18n::tf("users.grants_of", &[("name", &name)]),
+            crate::i18n::tf("users.every_database_it_reaches", &[("kind", &kind)]),
             None,
             window,
             cx,
@@ -1527,9 +1586,9 @@ impl Workspace {
         self.last_grants_request += 1;
         let request = self.last_grants_request;
         let placeholder = if of_object {
-            "Filter roles…"
+            crate::i18n::t("users.filter_roles")
         } else {
-            "Filter objects…"
+            crate::i18n::t("sidebar.filter_objects")
         };
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.observe(&filter, |workspace, _, cx| {
@@ -1582,20 +1641,12 @@ impl Workspace {
         else {
             return;
         };
-        if let Ok(GrantsOf::Object(grants)) = &result {
-            // Read again after a run: the owner said once.
-            let base = match &view.data {
-                Loaded::Ready(GrantsOf::Object(read)) => (view.subtitle)
-                    .strip_suffix(&format!(" · owner {}", read.owner))
-                    .map(str::to_string),
-                _ => None,
-            };
-            let base = base.unwrap_or_else(|| view.subtitle.clone());
-            view.subtitle = format!("{base} · owner {}", grants.owner);
-        }
         view.data = match result {
             Ok(grants) => Loaded::Ready(grants),
-            Err(error) => Loaded::Failed(format!("Could not read the grants: {}", error.message)),
+            Err(error) => Loaded::Failed(crate::i18n::tf(
+                "users.could_not_read_the_grants",
+                &[("error_message", &error.message)],
+            )),
         };
         view.rebuild(true, cx);
         view.prune_staged();

@@ -17,14 +17,15 @@ use crate::result_grid::{ColumnView, ColumnWidth, RowDeletes, StepRow};
 
 use super::*;
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, Binding, Bound, Finished, JOINING_ENDED_REFUSAL, Lane,
-    PendingDelete, PendingDiscard, PendingRun, QueryRename, Queue, Resume, Routed, Step, TabKey,
-    Verification, next_step, query_name_refusal, reveals_results,
+    AfterEdits, Binding, Bound, Finished, Lane, PendingDelete, PendingDiscard, PendingRun,
+    QueryRename, Queue, Resume, Routed, Step, TabKey, Verification, apply_in_transaction,
+    joining_ended_refusal, next_step, query_name_refusal, reveals_results,
 };
 
 /// What a `COMMIT` over a failed transaction says it did instead.
-pub(crate) const COMMIT_ROLLED_BACK: &str =
-    "The transaction had failed, so the server rolled it back: nothing in it was committed.";
+pub(crate) fn commit_rolled_back_notice() -> &'static str {
+    crate::i18n::t("queries.commit_rolled_back")
+}
 
 impl Workspace {
     pub(crate) fn query_menu(
@@ -380,7 +381,9 @@ impl Workspace {
         {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Rows"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t("exports.schema_dialog.rows"))
+        });
         cx.subscribe_in(
             &input,
             window,
@@ -401,13 +404,19 @@ impl Workspace {
                             workspace.apply_row_limit(target, rows, window, cx);
                         }
                         Ok(1..) | Err(std::num::IntErrorKind::PosOverflow) => workspace.note(
-                            format!(
-                                "A row limit is at most {}.",
-                                ui::group_thousands(explorer::MAX_ROW_LIMIT as u64)
+                            crate::i18n::tf(
+                                "queries.a_row_limit_is_at_most",
+                                &[(
+                                    "value1",
+                                    &(ui::group_thousands(explorer::MAX_ROW_LIMIT as u64)),
+                                )],
                             ),
                             cx,
                         ),
-                        _ => workspace.note("A row limit is a whole number above zero.".into(), cx),
+                        _ => workspace.note(
+                            crate::i18n::t("queries.a_row_limit_is_a_whole_number").into(),
+                            cx,
+                        ),
                     }
                 }
                 InputEvent::Blur => {
@@ -553,9 +562,9 @@ impl Workspace {
         let (start, sql) = match self.sql_to_run(&editor, cx) {
             Some(Ok(statement)) => statement,
             refused => {
-                let message = refused
-                    .and_then(Result::err)
-                    .unwrap_or_else(|| "There is no statement to run.".into());
+                let message = refused.and_then(Result::err).unwrap_or_else(|| {
+                    crate::i18n::t("queries.there_is_no_statement_to_run").into()
+                });
                 self.refuse_run(tab, message, cx);
                 return;
             }
@@ -1025,11 +1034,8 @@ impl Workspace {
                 && !queue.remaining.is_empty()
             {
                 queue.remaining.clear();
-                profile.session.notice = Some(
-                    "The rest of the selection was not run: the connection it ran on was opened \
-                     again since."
-                        .into(),
-                );
+                profile.session.notice =
+                    Some(crate::i18n::t("queries.the_rest_of_the_selection_was_not").into());
             }
         }
         cx.notify();
@@ -1354,10 +1360,12 @@ impl Workspace {
             workspace.refuse_run(tab, message.into(), cx);
         };
 
-        let cannot = format!(
-            "{} cannot {}.",
-            engine.label(),
-            action.mode.label().to_lowercase()
+        let cannot = crate::i18n::tf(
+            "queries.cannot",
+            &[
+                ("engine_label", &(engine.label())),
+                ("value2", &(action.mode.label().to_lowercase())),
+            ],
         );
         if engine.explain_prefix(action.mode).is_none() {
             // Reachable only if a menu offers a mode the engine does not have,
@@ -1368,7 +1376,13 @@ impl Workspace {
         let (start, sql) = match self.sql_to_run(&editor, cx) {
             Some(Ok(statement)) => statement,
             Some(Err(message)) => return failure(self, &message, cx),
-            None => return failure(self, "There is no statement to explain.", cx),
+            None => {
+                return failure(
+                    self,
+                    crate::i18n::t("queries.there_is_no_statement_to_explain"),
+                    cx,
+                );
+            }
         };
         if let Err(message) = sql::explainable(engine, &sql) {
             return failure(self, &message, cx);
@@ -1486,7 +1500,7 @@ impl Workspace {
             })
         {
             self.note(
-                "This report is unavailable on the current connection.".into(),
+                crate::i18n::t("queries.this_report_is_unavailable_on_the_current").into(),
                 cx,
             );
             return;
@@ -1613,7 +1627,10 @@ impl Workspace {
                 self.open_file_tab(path, read, window, cx);
             }
             Ok(None) => {
-                self.note(format!("{name} no longer exists."), cx);
+                self.note(
+                    crate::i18n::tf("queries.no_longer_exists", &[("name", &name)]),
+                    cx,
+                );
                 self.reload_saved_queries(cx);
             }
             Err(message) => self.note(message, cx),
@@ -1737,7 +1754,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = if folder { "Folder name" } else { "Query name" };
+        let placeholder = if folder {
+            crate::i18n::t("queries.folder_name")
+        } else {
+            crate::i18n::t("queries.query_name")
+        };
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(placeholder);
             input.set_value(name.clone(), window, cx);
@@ -1815,8 +1836,9 @@ impl Workspace {
         let held = self.tab_on_file(&profile.session.saved_query_path(&typed));
         let refused = query_name_refusal(&typed, Some(&previous), &profile.session.saved_queries)
             .or_else(|| {
-                (held.is_some() && held != self.tab_on_file(&from))
-                    .then(|| format!("{typed} is open in another tab."))
+                (held.is_some() && held != self.tab_on_file(&from)).then(|| {
+                    crate::i18n::tf("queries.is_open_in_another_tab", &[("typed", &typed)])
+                })
             });
         let renamed = match refused {
             Some(message) => Err(message),
@@ -1861,7 +1883,10 @@ impl Workspace {
             }
         }
         if let Some(profile) = self.profile_mut() {
-            profile.session.notice = Some(format!("Renamed {previous} to {typed}."));
+            profile.session.notice = Some(crate::i18n::tf(
+                "queries.renamed_to",
+                &[("previous", &previous), ("typed", &typed)],
+            ));
             profile.shortcuts.rename_query(&previous, &typed);
         }
         self.end_query_rename(cx);
@@ -1979,7 +2004,10 @@ impl Workspace {
             self.remove_query_tab(holder, window, cx);
         }
         self.note(
-            format!("Deleted {}.", crate::explorer::query_file_name(&name)),
+            crate::i18n::tf(
+                "queries.deleted",
+                &[("value1", &(crate::explorer::query_file_name(&name)))],
+            ),
             cx,
         );
         if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == owner) {
@@ -2077,7 +2105,7 @@ impl Workspace {
             if let Some(profile) = self.profile_mut() {
                 profile.session.tab_notice = Some((
                     tab,
-                    "The statement was not run: this tab has unapplied edits.".into(),
+                    crate::i18n::t("editing.the_statement_was_not_run_this_tab_2").into(),
                 ));
             }
             cx.notify();
@@ -2308,14 +2336,15 @@ impl Workspace {
         // A bound tab's apply runs on its database's session, not the
         // profile's, and a transaction open there is `bound_refusal`'s.
         let refusal = outcome_unknown
-            .then(|| super::editing::OUTCOME_UNKNOWN_REFUSAL.to_string())
+            .then(|| super::editing::outcome_unknown_refusal().to_string())
             .or(bound_refusal)
             .or_else(|| {
                 (verification.is_some() && binding.is_none() && profile.in_transaction)
-                    .then(|| APPLY_IN_TRANSACTION.to_string())
+                    .then(|| apply_in_transaction().to_string())
             })
             .or_else(|| {
-                unverified.then(|| "dbdelve refused to send an edit it could not verify.".into())
+                unverified
+                    .then(|| crate::i18n::t("queries.dbdelve_refused_to_send_an_edit_it").into())
             })
             // An unverified edit on the connection's own session: not sent
             // when its own brackets would end the user's open transaction.
@@ -2334,7 +2363,7 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|review| review.covers(tab) && review.joining)
                     && !profile.transaction_open_for(tab))
-                .then(|| JOINING_ENDED_REFUSAL.to_string())
+                .then(|| joining_ended_refusal().to_string())
             });
         // An edit sent to a transactional SQL engine leaves the grid and the
         // draft where they are until the server answers, so a refusal or a
@@ -2416,9 +2445,7 @@ impl Workspace {
         {
             profile.session.tab_notice = Some((
                 tab,
-                "The statement was not run: a statement opening or ending the transaction is \
-                 still running in another tab."
-                    .into(),
+                crate::i18n::t("queries.the_statement_was_not_run_a_statement").into(),
             ));
             self.drop_parked(tab, refresh);
             // A queue's statement: the rest of the selection is not sent past
@@ -2430,14 +2457,18 @@ impl Workspace {
 
         if !routed.is_available() {
             if refreshing_snapshot {
-                profile.session.tab_notice = Some((tab, "The connection is not open.".into()));
+                profile.session.tab_notice = Some((
+                    tab,
+                    crate::i18n::t("session.the_connection_is_not_open").into(),
+                ));
             } else if kept {
-                profile
-                    .session
-                    .edit_failed(tab, "The connection is not open.".into());
+                profile.session.edit_failed(
+                    tab,
+                    crate::i18n::t("session.the_connection_is_not_open").into(),
+                );
             } else {
                 *state = QueryState::Failed(DbError {
-                    message: "The connection is not open.".into(),
+                    message: crate::i18n::t("session.the_connection_is_not_open").into(),
                     position: None,
                 });
                 profile.session.reveal_results(tab);
@@ -2936,9 +2967,9 @@ impl Workspace {
             .as_ref()
             .filter(|_| !generated && sql::leaves(engine, &sql).settings)
             .map(|binding| {
-                format!(
-                    "The next run in this tab starts again on {}.",
-                    binding.label()
+                crate::i18n::tf(
+                    "queries.the_next_run_in_this_tab_starts",
+                    &[("binding_label", &(binding.label()))],
                 )
             });
         // The verdict the mode is asked again of once a session this run opens
@@ -3118,7 +3149,7 @@ impl Workspace {
                                     .keep_session(&id, generation, database, read_only, session, cx)
                                 else {
                                     return Err(DbError {
-                                        message: Self::SESSION_OUTLIVED.into(),
+                                        message: Self::session_outlived().into(),
                                         position: None,
                                     });
                                 };
@@ -3142,10 +3173,7 @@ impl Workspace {
                                     });
                                 match moved {
                                     Some(mode) => Err(DbError {
-                                        message: format!(
-                                            "Not sent: the connection moved to {} while the session opened.",
-                                            mode.label()
-                                        ),
+                                        message: crate::i18n::tf("queries.not_sent_the_connection_moved_to_while", &[("mode_label", &(mode.label()))]),
                                         position: None,
                                     }),
                                     None => Ok((session.connection.clone(), Some(session))),
@@ -3194,7 +3222,7 @@ impl Workspace {
                     // the same cleanup as a failed statement, but send no SQL.
                     let lost = spawn_blocking(cx.background_executor(), move || connection.is_lost()).await;
                     let error = DbError {
-                        message: format!("{} the connection mode could not be confirmed. Choose the mode again or reconnect.", db::UNPLACED),
+                        message: crate::i18n::tf("queries.the_connection_mode_could_not_be_confirmed", &[("db_unplaced", &(db::UNPLACED))]),
                         position: None,
                     };
                     (Err(error), lost, None, false, (Vec::new(), 0), Vec::new(), bound)
@@ -3333,7 +3361,7 @@ impl Workspace {
                                     profile.session.drop_apply_review_of(tab);
                                     if row_sent.is_none() {
                                         profile.session.tab_notice =
-                                            Some((tab, Self::LANDING_DROPPED.into()));
+                                            Some((tab, Self::landing_dropped().into()));
                                     }
                                 }
                                 // A Row send a reconnect dropped still ends:
@@ -3355,7 +3383,7 @@ impl Workspace {
                                             {
                                                 grid.set_send_failure(
                                                     *row,
-                                                    Self::LANDING_DROPPED.into(),
+                                                    Self::landing_dropped().into(),
                                                 );
                                             }
                                         }
@@ -3432,10 +3460,7 @@ impl Workspace {
                                         // pending transaction went with it.
                                         profile.ended_by_server(profile.transaction_sends());
                                     }
-                                    profile.state = ProfileState::Failed(format!(
-                                        "Connection to {} was lost.",
-                                        profile.config.endpoint()
-                                    ))
+                                    profile.state = ProfileState::Failed(crate::i18n::tf("queries.connection_to_was_lost", &[("profile_config_endpoint", &(profile.config.endpoint()))]))
                                 }
                             }
                             // Nothing left in the queue can run on a dead
@@ -3530,10 +3555,9 @@ impl Workspace {
                             profile.session.notice = Some(
                                 match ended_by_server {
                                     true => {
-                                        "The server rolled the transaction back, so \
-                                         auto-commit is on again."
+                                        crate::i18n::t("queries.the_server_rolled_the_transaction_back_so")
                                     }
-                                    false => "The transaction ended, so auto-commit is on again.",
+                                    false => crate::i18n::t("queries.the_transaction_ended_so_auto_commit_is"),
                                 }
                                 .into(),
                             );
@@ -3635,8 +3659,8 @@ impl Workspace {
                         let result = match result {
                             Ok(mut ran) if commit_rolled_back => {
                                 ran.notice = Some(match ran.notice.take() {
-                                    Some(notice) => format!("{notice}\n\n{COMMIT_ROLLED_BACK}"),
-                                    None => COMMIT_ROLLED_BACK.into(),
+                                    Some(notice) => format!("{notice}\n\n{}", commit_rolled_back_notice()),
+                                    None => commit_rolled_back_notice().into(),
                                 });
                                 Ok(ran)
                             }
@@ -3685,9 +3709,9 @@ impl Workspace {
                                 if let Some((row, rows_id, cells, _)) = &row_sent {
                                     let sent = row_statement.as_deref().unwrap_or_default();
                                     let status = match result.rows_affected {
-                                        Some(1) => format!("1 row updated: {sent}"),
-                                        Some(count) => format!("{count} rows updated: {sent}"),
-                                        None => format!("Sent: {sent}"),
+                                        Some(1) => crate::i18n::tf("queries.1_row_updated", &[("sent", &sent)]),
+                                        Some(count) => crate::i18n::tf("queries.rows_updated", &[("count", &count), ("sent", &sent)]),
+                                        None => crate::i18n::tf("queries.sent", &[("sent", &sent)]),
                                     };
                                     row_said = Some(results.update(cx, |table, cx| {
                                         let said = land_row(
@@ -3766,7 +3790,7 @@ impl Workspace {
                                     *state = previous;
                                 }
                                 let notice =
-                                    "The refreshed rows were not shown: this tab has unapplied edits or unsaved text.";
+                                    crate::i18n::t("queries.the_refreshed_rows_were_not_shown_this");
                                 let landed =
                                     recorded.as_ref().map(|entry| entry.succeeded(&result));
                                 (true, false, None, Vec::new(), Some(notice.into()), landed)
@@ -3836,7 +3860,7 @@ impl Workspace {
                                             table.refresh(cx);
                                         });
                                         Finished {
-                                            sql: format!("Result {}", index + 2),
+                                            sql: crate::i18n::tf("queries.result", &[("index_2", &(index + 2))]),
                                             start,
                                             state,
                                             grid,
@@ -3953,7 +3977,7 @@ impl Workspace {
                                             true => "",
                                             false => ".",
                                         },
-                                        Self::ROW_KEPT
+                                        Self::row_kept()
                                     ),
                                     false => error.message,
                                 };
@@ -4053,7 +4077,7 @@ impl Workspace {
                     }
                     if keep_rows
                         && let Some(profile) = workspace.issued_to(&id, generation)
-                        && profile.session.notice.as_deref() == Some(Self::REFRESHING)
+                        && profile.session.notice.as_deref() == Some(Self::refreshing())
                     {
                         profile.session.notice = None;
                     }
@@ -4119,7 +4143,7 @@ impl Workspace {
                                 workspace.refresh_relation(object, cx);
                             } else {
                                 if in_front_now {
-                                    said = format!("{said} {}", Self::NOT_READ_AGAIN);
+                                    said = format!("{said} {}", Self::not_read_again());
                                 }
                                 if let Some(profile) = workspace.issued_to(&id, generation) {
                                     profile.session.mark_stale(object);
@@ -4262,7 +4286,7 @@ impl Workspace {
                             workspace.give_back(&id, generation, tab);
                         }
                         if let Some(profile) = workspace.issued_to(&id, generation) {
-                            profile.session.tab_notice = Some((tab, Self::EDITS_KEPT.into()));
+                            profile.session.tab_notice = Some((tab, Self::edits_kept().into()));
                         }
                     } else if succeeded
                         && !in_front
@@ -4275,7 +4299,7 @@ impl Workspace {
                         workspace.give_back(&id, generation, tab);
                         if let Some(profile) = workspace.issued_to(&id, generation) {
                             profile.session.notice = Some(
-                                "The change was applied. Run the statement again to see it.".into(),
+                                crate::i18n::t("queries.the_change_was_applied_run_the_statement").into(),
                             );
                         }
                     } else if !succeeded
@@ -4362,23 +4386,28 @@ impl Workspace {
     }
 
     /// Said after the server refused a Row send, after what it said.
-    const ROW_KEPT: &str = "The row keeps its edits; Esc puts it back as it was read.";
+    fn row_kept() -> &'static str {
+        crate::i18n::t("queries.row_kept")
+    }
 
     /// Said where an edit's landing a reconnect dropped would have been: what
     /// it wrote is not on screen, so nothing more is sent from the grid until
     /// its rows are read again.
-    const LANDING_DROPPED: &str = "The connection was refreshed before this edit's answer came \
-                                   back. Read the rows again to see what the server holds.";
+    fn landing_dropped() -> &'static str {
+        crate::i18n::t("queries.landing_dropped")
+    }
 
     /// Said after a Row send that left the relation owed a read, over a tab
     /// that still holds another row's edits, or a text editor's text.
-    const NOT_READ_AGAIN: &str =
-        "The rows were not read again: this tab has unapplied edits or unsaved text.";
+    fn not_read_again() -> &'static str {
+        crate::i18n::t("queries.not_read_again")
+    }
 
     /// Said after an edit send succeeded over a grid that still holds edits,
     /// which the re-read would have dropped unseen.
-    pub(super) const EDITS_KEPT: &str =
-        "The change was applied. The rows were not read again: this tab has unapplied edits.";
+    pub(super) fn edits_kept() -> &'static str {
+        crate::i18n::t("queries.edits_kept")
+    }
 
     /// A run's outcome into the history of the profile that sent it, by id
     /// alone: a reconnect retires the session's generation, not its history.
@@ -5179,19 +5208,31 @@ fn told_part_way(
     let total = verify.steps.len();
     let applied = match (applied, stopped, verify.leaves_draft) {
         (0, None, _) => None,
-        (0, _, _) => Some("Nothing was applied.".to_string()),
-        (1, _, true) => Some("Statement 1 was applied and has left the draft.".to_string()),
-        (1, _, false) => Some("Statement 1 was applied.".to_string()),
-        (written, _, true) => Some(format!(
-            "Statements 1 to {written} were applied and have left the draft."
+        (0, _, _) => Some(crate::i18n::t("grants.nothing_was_applied").to_string()),
+        (1, _, true) => {
+            Some(crate::i18n::t("queries.statement_1_was_applied_and_has_left").to_string())
+        }
+        (1, _, false) => Some(crate::i18n::t("queries.statement_1_was_applied").to_string()),
+        (written, _, true) => Some(crate::i18n::tf(
+            "queries.statements_1_to_were_applied_and_have",
+            &[("written", &written)],
         )),
-        (written, _, false) => Some(format!("Statements 1 to {written} were applied.")),
+        (written, _, false) => Some(crate::i18n::tf(
+            "queries.statements_1_to_were_applied",
+            &[("written", &written)],
+        )),
     };
     let last = stopped.unwrap_or(0);
     let unsent = match total.saturating_sub(last + 1) {
         0 => None,
-        1 => Some(format!("Statement {total} was not sent.")),
-        _ => Some(format!("Statements {} to {total} were not sent.", last + 2)),
+        1 => Some(crate::i18n::tf(
+            "queries.statement_was_not_sent",
+            &[("total", &total)],
+        )),
+        _ => Some(crate::i18n::tf(
+            "queries.statements_to_were_not_sent",
+            &[("last_2", &(last + 2)), ("total", &total)],
+        )),
     };
     [applied, Some(sentence), unsent, after.map(str::to_string)]
         .into_iter()
@@ -5229,37 +5270,45 @@ fn verified_message(
     // An added row is named as it is, an existing one by its key.
     let named = |step: usize| match verify.steps.get(step).map(|step| step.kind) {
         Some(StepKind::Insert) => row(step).to_string(),
-        Some(StepKind::Update | StepKind::Delete) | None => format!("row {}", row(step)),
+        Some(StepKind::Update | StepKind::Delete) | None => {
+            crate::i18n::tf("queries.row", &[("row_step", &(row(step)))])
+        }
     };
     let sentences: Vec<String> = match outcome {
         ApplyOutcome::Drifted(drifted) => drifted
             .iter()
             .map(|(step, drift)| match drift {
-                Drift::Changed => {
-                    format!("Row {} does not match the row as it was read.", row(*step))
-                }
-                Drift::Gone => format!("Row {} is no longer on the server.", row(*step)),
+                Drift::Changed => crate::i18n::tf(
+                    "queries.row_does_not_match_the_row_as",
+                    &[("row_step", &(row(*step)))],
+                ),
+                Drift::Gone => crate::i18n::tf(
+                    "queries.row_is_no_longer_on_the_server",
+                    &[("row_step", &(row(*step)))],
+                ),
                 Drift::Ambiguous(rows) => {
                     // The re-read stops at two, which is all it takes.
                     let _ = rows;
-                    format!(
-                        "Row {} matches more than one row on the server.",
-                        row(*step)
+                    crate::i18n::tf(
+                        "queries.row_matches_more_than_one_row_on",
+                        &[("row_step", &(row(*step)))],
                     )
                 }
             })
             .collect(),
         ApplyOutcome::Miscounted { step, count } => {
             let what = match count {
-                Some(count) => format!("affected {count} rows"),
-                None => "did not say how many rows it affected".to_string(),
+                Some(count) => crate::i18n::tf("queries.affected_rows", &[("count", &count)]),
+                None => crate::i18n::t("queries.did_not_say_how_many_rows_it").to_string(),
             };
             let sentence = format!(
                 "{} {} ({}) {what}.",
                 verify
                     .steps
                     .get(*step)
-                    .map_or("Statement", |step| step.kind.keyword()),
+                    .map_or(crate::i18n::t("queries.statement"), |step| step
+                        .kind
+                        .keyword()),
                 step + 1,
                 named(*step)
             );
@@ -5276,10 +5325,14 @@ fn verified_message(
             return Some(stopped_part_way(
                 verify,
                 *step,
-                format!(
-                    "Statement {} ({}) failed: {said}{stop}",
-                    step + 1,
-                    named(*step)
+                crate::i18n::tf(
+                    "queries.statement_failed",
+                    &[
+                        ("step_1", &(step + 1)),
+                        ("named_step", &(named(*step))),
+                        ("said", &said),
+                        ("stop", &stop),
+                    ],
                 ),
             ));
         }
@@ -5293,12 +5346,16 @@ fn verified_message(
             return Some(told_part_way(
                 verify,
                 (*step, (*step > 0).then_some(*step)),
-                format!(
-                    "Statement {} ({}) got no answer, so it may have been applied: {said}{stop}",
-                    step + 1,
-                    named(*step)
+                crate::i18n::tf(
+                    "queries.statement_got_no_answer_so_it_may",
+                    &[
+                        ("step_1", &(step + 1)),
+                        ("named_step", &(named(*step))),
+                        ("said", &said),
+                        ("stop", &stop),
+                    ],
                 ),
-                Some("Read the rows again to see what the server holds."),
+                Some(crate::i18n::t("queries.read_the_rows_again_to_see_what")),
             ));
         }
         // It applied, and has left the draft with the ones before it.
@@ -5310,20 +5367,29 @@ fn verified_message(
             return Some(told_part_way(
                 verify,
                 (step + 1, Some(*step)),
-                format!("Statement {} ({}): {said}{stop}", step + 1, named(*step)),
+                crate::i18n::tf(
+                    "queries.statement_2",
+                    &[
+                        ("step_1", &(step + 1)),
+                        ("named_step", &(named(*step))),
+                        ("said", &said),
+                        ("stop", &stop),
+                    ],
+                ),
                 None,
             ));
         }
         ApplyOutcome::Unknown(_) => {
             return Some(
-                "The connection was lost during COMMIT; whether the changes were applied is not \
-                 known."
-                    .into(),
+                crate::i18n::t("queries.the_connection_was_lost_during_commit_whether").into(),
             );
         }
         ApplyOutcome::Applied { .. } | ApplyOutcome::Failed { .. } => return None,
     };
-    Some(format!("Nothing was applied. {}", sentences.join(" ")))
+    Some(crate::i18n::tf(
+        "queries.nothing_was_applied",
+        &[("sentences_join", &(sentences.join(" ")))],
+    ))
 }
 
 /// What a Row send's landing does to the grid, and what it says. The row the
@@ -5351,9 +5417,7 @@ fn land_row(
     grid.end_send(true);
     if grid.rows_id() != rows_id {
         return (
-            "The row was updated. The rows were reordered while it was saved, so it was not \
-             read back."
-                .into(),
+            crate::i18n::t("queries.the_row_was_updated_the_rows_were").into(),
             false,
         );
     }
@@ -5365,7 +5429,10 @@ fn land_row(
         }
         Some(Ok(read)) if read.rows.is_empty() => {
             grid.clear_sent(row, sent);
-            ("The row was not found after the update.".into(), true)
+            (
+                crate::i18n::t("queries.the_row_was_not_found_after_the").into(),
+                true,
+            )
         }
         Some(Ok(_)) | None => {
             grid.clear_sent(row, sent);
@@ -5374,9 +5441,9 @@ fn land_row(
         Some(Err(error)) => {
             grid.clear_sent(row, sent);
             (
-                format!(
-                    "The row was updated. Reading it back failed: {}",
-                    error.message
+                crate::i18n::tf(
+                    "queries.the_row_was_updated_reading_it_back",
+                    &[("error_message", &error.message)],
                 ),
                 true,
             )

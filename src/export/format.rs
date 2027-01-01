@@ -76,11 +76,11 @@ impl ExportFormat {
             Self::Csv => "CSV",
             Self::Json => "JSON",
             Self::Inserts => "INSERTs",
-            Self::Markdown => "Markdown",
-            Self::UnicodeTable => "Unicode Table",
-            Self::AsciiTable => "ASCII Table",
+            Self::Markdown => crate::i18n::t("export.format.markdown"),
+            Self::UnicodeTable => crate::i18n::t("export.format.unicode_table"),
+            Self::AsciiTable => crate::i18n::t("export.format.ascii_table"),
             Self::Html => "HTML",
-            Self::OneRow => "One-Row",
+            Self::OneRow => crate::i18n::t("export.format.one_row"),
         }
     }
 
@@ -257,11 +257,11 @@ impl FixedCopy {
 
     pub fn label(self) -> &'static str {
         match self {
-            FixedCopy::Text => "Text",
+            FixedCopy::Text => crate::i18n::t("export.format.text"),
             FixedCopy::Csv => "CSV",
-            FixedCopy::CsvWithHeader => "CSV with Header",
+            FixedCopy::CsvWithHeader => crate::i18n::t("export.format.csv_with_header"),
             FixedCopy::Json => "JSON",
-            FixedCopy::InsertSql => "INSERT SQL",
+            FixedCopy::InsertSql => crate::i18n::t("export.format.insert_sql"),
         }
     }
 

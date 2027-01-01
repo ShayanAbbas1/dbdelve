@@ -52,23 +52,10 @@ impl Workspace {
     pub(crate) fn toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_hidden = !self.sidebar_hidden;
-        // Put away with the keyboard inside it, the sidebar would take the
-        // window's only dispatch path with it.
-        let held = self.explorer_focus.contains_focused(window, cx)
-            || self.profile().is_some_and(|profile| {
-                profile
-                    .session
-                    .explorer_filter
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            });
-        if self.sidebar_hidden && held {
-            self.refocus_front();
-        }
+        self.set_sidebar_hidden(!self.sidebar_hidden, cx);
         cx.notify();
     }
 
@@ -86,7 +73,7 @@ impl Workspace {
         if self.palette.is_some() || self.dialog_in_front.get().is_some() || self.form.is_some() {
             return;
         }
-        self.sidebar_hidden = false;
+        self.set_sidebar_hidden(false, cx);
         cx.notify();
         let Some(profile) = self.profile() else {
             return;
@@ -319,8 +306,13 @@ impl Workspace {
             // JSON: the switch is there the moment Flat shows again.
             self.note(
                 match session.shows_key_tree(session.active) {
-                    true => format!("Switch to Flat to show the result {phrase}."),
-                    false => format!("There is no result to show {phrase}."),
+                    true => crate::i18n::tf(
+                        "tabs.switch_to_flat_to_show_the_result",
+                        &[("phrase", &phrase)],
+                    ),
+                    false => {
+                        crate::i18n::tf("tabs.there_is_no_result_to_show", &[("phrase", &phrase)])
+                    }
                 },
                 cx,
             );
@@ -329,9 +321,9 @@ impl Workspace {
         if !session.offers(view, cx) {
             self.note(
                 if view == ResultView::Compare {
-                    "Comparison is available on query tabs."
+                    crate::i18n::t("tabs.comparison_is_available_on_query_tabs")
                 } else {
-                    "The result has no geometry or geography column to map."
+                    crate::i18n::t("tabs.the_result_has_no_geometry_or_geography")
                 }
                 .into(),
                 cx,
@@ -445,7 +437,10 @@ impl Workspace {
             .profile()
             .is_some_and(|profile| !profile.session.shows_table(cx))
         {
-            self.note("Switch to Table to edit a row.".into(), cx);
+            self.note(
+                crate::i18n::t("tabs.switch_to_table_to_edit_a_row").into(),
+                cx,
+            );
             return;
         }
         let editing = self
@@ -1015,7 +1010,7 @@ impl Workspace {
                 && self.has_unapplied_edits(p.session.active, cx)
         }) {
             self.note(
-                "Finish editing the row before switching connections.".into(),
+                crate::i18n::t("tabs.finish_editing_the_row_before_switching_connections").into(),
                 cx,
             );
             return true;
@@ -1437,7 +1432,10 @@ impl Workspace {
                     .profile()
                     .is_some_and(|p| self.has_unapplied_edits(p.session.active, cx)))
         {
-            self.note("Finish editing the row before moving tabs.".into(), cx);
+            self.note(
+                crate::i18n::t("tabs.finish_editing_the_row_before_moving_tabs").into(),
+                cx,
+            );
             return;
         }
         let dest = if let Some(side) = side {
@@ -1745,7 +1743,10 @@ impl Workspace {
         // chrome should not narrate a setting -- so the switch itself says
         // where it landed.
         if self.profile().is_some() {
-            let label = side.map_or("Theme", theme::Appearance::theme_label);
+            let label = side.map_or(
+                crate::i18n::t("welcome.theme"),
+                theme::Appearance::theme_label,
+            );
             self.note(format!("{label}: {}", theme.name), cx);
         }
         self.remember_theme_choice(cx);
@@ -1951,7 +1952,7 @@ impl Workspace {
     fn can_change_theme_files(&mut self, cx: &mut Context<Self>) -> bool {
         if self.store_unreadable {
             self.note(
-                "Cannot change theme files while settings are protected.".into(),
+                crate::i18n::t("tabs.cannot_change_theme_files_while_settings_are").into(),
                 cx,
             );
             return false;
@@ -1962,13 +1963,16 @@ impl Workspace {
     fn remember_theme_file_change(&mut self, cx: &mut Context<Self>) {
         if self.store_unreadable {
             self.note(
-                "The theme file changed, but settings are protected and could not be saved.".into(),
+                crate::i18n::t("tabs.the_theme_file_changed_but_settings_are").into(),
                 cx,
             );
         } else if let Err(error) = self.remember_profiles_or_fail(cx) {
             self.remember_profiles_soon(cx);
             self.note(
-                format!("The theme file changed, but settings could not be saved. {error}"),
+                crate::i18n::tf(
+                    "tabs.the_theme_file_changed_but_settings_could",
+                    &[("error", &error)],
+                ),
                 cx,
             );
         }
@@ -1984,9 +1988,9 @@ impl Workspace {
             return;
         }
         let action = if matches!(how, theme::user::Add::Import) {
-            "Import"
+            crate::i18n::t("settings.button.import")
         } else {
-            "Link"
+            crate::i18n::t("tabs.link")
         };
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -2093,18 +2097,27 @@ impl Workspace {
         let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
         let (action, message) = if file.linked() {
             (
-                "Unlink",
-                format!("Unlink {filename}? The original file will stay in place."),
+                crate::i18n::t("tabs.unlink"),
+                crate::i18n::tf(
+                    "tabs.unlink_the_original_file_will_stay_in",
+                    &[("filename", &filename)],
+                ),
             )
         } else {
             (
-                "Remove",
-                format!("Permanently delete {filename} from the themes folder?"),
+                crate::i18n::t("palette.verb.remove"),
+                crate::i18n::tf(
+                    "tabs.permanently_delete_from_the_themes_folder",
+                    &[("filename", &filename)],
+                ),
             )
         };
         self.ask(
             &message,
-            &[PromptButton::ok(action), PromptButton::cancel("Cancel")],
+            &[
+                PromptButton::ok(action),
+                PromptButton::cancel(crate::i18n::t("menu.cancel")),
+            ],
             window,
             cx,
             move |workspace, answer, window, cx| {
@@ -2736,7 +2749,7 @@ impl Workspace {
                             .any(|(_, generation)| *generation == profile.generation)
                     {
                         workspace.note(
-                            "Switch to that connection before closing tabs. It has a paused batch."
+                            crate::i18n::t("tabs.switch_to_that_connection_before_closing_tabs")
                                 .into(),
                             cx,
                         );
@@ -2758,25 +2771,29 @@ impl Workspace {
         let relative =
             |label, id, action: CloseRelative| item(label, id, Some(action.targets(&tabs, at)));
         menu.min_w(px(layout::chrome(210.)))
-            .item(item("Close", "close_tab", None))
+            .item(item(crate::i18n::t("palette.close"), "close_tab", None))
             .item(relative(
-                "Close Others",
+                crate::i18n::t("tabs.close_others"),
                 "close_other_tabs",
                 CloseRelative::Others,
             ))
             .separator()
             .item(relative(
-                "Close Left",
+                crate::i18n::t("tabs.close_left"),
                 "close_tabs_left",
                 CloseRelative::Left,
             ))
             .item(relative(
-                "Close Right",
+                crate::i18n::t("tabs.close_right"),
                 "close_tabs_right",
                 CloseRelative::Right,
             ))
             .separator()
-            .item(item("Close All", "close_all_tabs", Some(tabs.to_vec())))
+            .item(item(
+                crate::i18n::t("tabs.close_all"),
+                "close_all_tabs",
+                Some(tabs.to_vec()),
+            ))
     }
 
     /// Close every tab in the strip. The ones holding unapplied cell edits are
@@ -2863,7 +2880,7 @@ impl Workspace {
         });
         if tabs.len() != before {
             self.note(
-                "Tabs with running queries or pending writes were left open.".into(),
+                crate::i18n::t("tabs.tabs_with_running_queries_or_pending_writes").into(),
                 cx,
             );
         }
@@ -3048,7 +3065,10 @@ impl Workspace {
                     .is_some_and(|(marked, _)| marked == row)
             });
             if profile.session.running(tab) {
-                self.note("The previous row is still being saved.".into(), cx);
+                self.note(
+                    crate::i18n::t("editing.the_previous_row_is_still_being_saved").into(),
+                    cx,
+                );
                 self.put_back(tab, then);
             } else if refused {
                 // The server has already refused this row as it stands (an
@@ -3078,7 +3098,10 @@ impl Workspace {
                 .profile()
                 .is_some_and(|profile| profile.session.running(tab))
         {
-            self.note("This tab's edits are still being sent.".into(), cx);
+            self.note(
+                crate::i18n::t("tabs.this_tab_s_edits_are_still_being").into(),
+                cx,
+            );
             // What the action changed before it asked, a filter bar, goes back:
             // the action is not going ahead.
             self.put_back(tab, then);
