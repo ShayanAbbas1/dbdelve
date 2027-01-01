@@ -1,9 +1,10 @@
 # MCP server
 
-On macOS and Linux, DBDelve provides a Model Context Protocol (MCP) server
+On macOS, Linux and Windows, DBDelve provides a Model Context Protocol (MCP) server
 for [in-app chat](ai.md) and external clients such as Claude Code, Codex
 and Cursor. The client starts `dbdelve mcp` over stdio. It talks to the
-running app through a local socket restricted to your user account.
+running app through a Windows named pipe or Unix socket restricted
+to your user account.
 
 ## Enable database tools
 
@@ -21,9 +22,12 @@ registration steps below apply only to external clients.
 ## Connect an external client
 
 - For **Codex**, **Claude Code** or **Antigravity CLI**, select the client
-  under **Connect an agent**, copy its command and run it in a terminal.
-- For **Antigravity App**, copy the JSON from **Connect an agent** into
-  `~/.gemini/config/mcp_config.json` or use **Skills & Customizations → MCP Servers**.
+  under **Connect an agent**, copy its command and run it in PowerShell on
+  Windows or a terminal on macOS and Linux.
+- For **Antigravity App**, use **Skills & Customizations → MCP Servers** or copy
+  the JSON from **Connect an agent** into `~/.gemini/config/mcp_config.json`.
+  If the file already contains an `mcpServers` object, add only the DBDelve
+  entry inside it to keep your other servers.
 - For **Cursor** or another stdio client, set the server command to the
   absolute path of the DBDelve executable and pass `mcp` as its argument.
 
@@ -44,7 +48,8 @@ claude mcp add --scope user dbdelve -- '/Applications/DBDelve.app/Contents/MacOS
 ```
 
 On Linux, replace the macOS path with the absolute path to the installed
-`dbdelve` executable or AppImage. For a dev build, use a separate server
+`dbdelve` executable or AppImage. On Windows, use the absolute path to
+`dbdelve.exe` in PowerShell. For a dev build, use a separate server
 name and pass `DBDELVE_VARIANT=dev` to match the running app.
 
 ```sh

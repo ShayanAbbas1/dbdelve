@@ -16,7 +16,9 @@ use std::{
     time::Instant,
 };
 
-use super::agent::{AuditVerdict, CallFacts, Decision, INVALID_INDEX, audited_error, elapsed_ms};
+use super::agent::{
+    AUDIT_WARNING, AuditVerdict, CallFacts, Decision, INVALID_INDEX, audited_error, elapsed_ms,
+};
 use super::agent_read::{AGENT_ROWS, audited_open_error, open_failed_text, scrubbed, table_of};
 use super::*;
 use crate::{
@@ -376,23 +378,7 @@ impl Workspace {
         // and known before the outcome line is written: `Undelivered` arrives
         // after it and could only change the in-memory entry.
         let requester_gone = write.requester_gone || write.gone.load(Ordering::Acquire);
-        // The caller may have hung up, and then nobody reads this; the reply is
-        // still sent, because a dropped sender would close the socket with no
-        // answer for a caller that is still there.
-        let _ = write.reply.send(Reply { status, text });
-        // A write the user did not type is one they may not know changed the
-        // catalog, so its tables are read again, as Refresh would. Only on a
-        // connection that is open: a write never makes the window connect.
-        if status == Status::Executed
-            && let Some(index) = self
-                .profiles
-                .iter()
-                .position(|profile| profile.id == write.profile_id)
-            && self.profiles[index].connection().is_some()
-        {
-            self.refresh_schema_of(index, cx);
-        }
-        self.agent.record(
+        let saved = self.agent.record(
             id,
             Tool::ExecuteSql,
             Some(write.profile_name),
@@ -410,8 +396,52 @@ impl Workspace {
                 ..CallFacts::default()
             },
         );
+        let text = if saved {
+            text
+        } else {
+            self.note(
+                format!(
+                    "Agent write {}. {AUDIT_WARNING} See Agent activity.",
+                    status.label()
+                ),
+                cx,
+            );
+            write_audit_warning(status, &text)
+        };
+        // The caller may have hung up, and then nobody reads this; the reply is
+        // still sent, because a dropped sender would close the socket with no
+        // answer for a caller that is still there.
+        let _ = write.reply.send(Reply { status, text });
+        // A write the user did not type is one they may not know changed the
+        // catalog, so its tables are read again, as Refresh would. Only on a
+        // connection that is open: a write never makes the window connect.
+        if status == Status::Executed
+            && let Some(index) = self
+                .profiles
+                .iter()
+                .position(|profile| profile.id == write.profile_id)
+            && self.profiles[index].connection().is_some()
+        {
+            self.refresh_schema_of(index, cx);
+        }
         cx.notify();
     }
+}
+
+/// An audit failure is never a reason to replay a write. Keep returned rows
+/// whole and preserve the end of an error, where an uncertain outcome is noted.
+fn write_audit_warning(status: Status, text: &str) -> String {
+    const NOTE: &str = "Do not retry the write.";
+    let budget = result::RESULT_BUDGET - AUDIT_WARNING.len() - NOTE.len() - 2;
+    let detail = if text.len() <= budget {
+        text
+    } else if status == Status::Executed {
+        "The statement ran. Returned rows omitted."
+    } else {
+        let start = text.ceil_char_boundary(text.len() - budget + "…".len());
+        return format!("{AUDIT_WARNING} {NOTE}\n…{}", &text[start..]);
+    };
+    format!("{AUDIT_WARNING} {NOTE}\n{detail}")
 }
 
 #[cfg(test)]
@@ -421,6 +451,18 @@ mod tests {
         db::{Column, every_shape},
         workspace::agent_read::agent_config,
     };
+
+    #[test]
+    fn audit_warning_keeps_the_unknown_outcome_and_never_splits_returned_rows() {
+        let long = "é".repeat(result::RESULT_BUDGET / 2);
+        let failed = write_audit_warning(Status::Failed, &format!("{long} {LOST_OUTCOME}"));
+        assert!(failed.len() <= result::RESULT_BUDGET);
+        assert!(failed.contains(AUDIT_WARNING));
+        assert!(failed.ends_with(LOST_OUTCOME));
+        let executed = write_audit_warning(Status::Executed, &long);
+        assert!(executed.contains(AUDIT_WARNING));
+        assert!(executed.ends_with("The statement ran. Returned rows omitted."));
+    }
 
     #[test]
     fn the_write_config_carries_the_write_bound() {

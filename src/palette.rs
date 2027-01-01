@@ -4666,13 +4666,8 @@ fn move_queries_item(workspace: &Workspace) -> Option<Item> {
 
 /// The agent rows: the one that governs access, turning it on while this window
 /// is not listening and the kill switch while it is, and the one that copies the
-/// line registering DBDelve with Claude Code. Nothing on an OS the socket
-/// does not run on, where there is nothing to turn on. `cfg!`, not `#[cfg]`,
-/// so the row's code builds and is checked everywhere.
+/// line registering DBDelve with Claude Code.
 pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
-    if !cfg!(unix) {
-        return Vec::new();
-    }
     let overrides = &workspace.settings.custom_keybindings;
     let access = if workspace.agent.bridge.is_none() {
         command(

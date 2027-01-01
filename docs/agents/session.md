@@ -424,7 +424,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   session's own: names, a code, a time, the statement cut at `AUDIT_SQL_CAP`
   and never a row, and an approved call is labelled as one. What outlives the
   window is `agent-audit.jsonl`, beside `profiles.toml` and one per storage
-  variant, `0600`: an `outcome` line for every call and a `started` line for
+  variant. Unix uses `0600` and Windows inherits the profile directory ACL.
+  DBDelve appends an `outcome` line for every call and a `started` line for
   each call about to be sent to the server, a catalog listing's included, with
   no statement (`AgentState::record`, `note_started`). An approved read's is
   written at Approve, before it waits its turn on the lane, so one that a hide
@@ -434,7 +435,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   them, never sorted by time. A statement a person approved is kept whole and
   its `started` line is written before anything is opened, and a write that
   cannot be recorded is not run; a plain read's statement is cut as it is in
-  memory and its `started` line is best effort. No line holds a row value: a
+  memory and its `started` line is best effort. If appending the outcome
+  fails, Agent activity shows an audit warning alongside the original status.
+  For a dispatched write the window also shows a notice and warns the caller
+  against retrying, preserving the database status even if the file has only
+  the `started` line. No line holds a row value: a
   failed call keeps only the first line of the server's error, scrubbed and cut
   where it starts to quote or bracket something (`agent::audited_error`), since
   that is where a server puts the value it names, Postgres's `DETAIL` a line
@@ -509,12 +514,20 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   while covering the dialog, and the keyboard stays with the dialog, where every
   key denies.
 - **One window serves agents, and the lock beside the socket says which.** The
-  window that binds holds an exclusive `flock` on `agent/s.lock` for as long as
+  window that binds on Unix holds an exclusive `flock` on `agent/s.lock` for as long as
   it serves, and the kernel lets go of it if the process dies. A window that
   cannot take it is told another one serves; one that takes it owns the path,
   so a socket already there is a crash's leftover and is replaced, and the
   socket it removes on stopping is its own. A connect is never what decides
   this: a socket with a full backlog refuses a connect as a stale one does. A
+  Windows listener holds an exclusive file lock and publishes a fresh local
+  pipe name beside it, so a stale name cannot route a call to another variant
+  or a previous session. While holding the lock it can reclaim a leftover
+  32-digit hex ID or an empty or zero-filled discovery file up to 32 bytes.
+  It leaves the file alone if it is a reparse point or has unrecognized
+  content. The pipe DACL
+  grants only the current user access, and
+  the shim checks the pipe owner before sending SQL. On every platform a
   connection's first frame must arrive whole within its time, not each read
   within it, so a peer sending a byte at a time is closed as a silent one is.
 - **No connection is a state, not a prompt.** With no profile in front

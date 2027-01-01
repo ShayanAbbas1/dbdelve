@@ -163,7 +163,6 @@ pub(crate) struct AgentState {
     /// id is the counter of its connection, which starts again each run.
     pub(crate) session: u64,
     /// The file approved statements are recorded in.
-    #[cfg(unix)]
     audit: store::AuditLog,
 }
 
@@ -177,6 +176,8 @@ pub(crate) const ARM_DELAY: Duration = Duration::from_millis(1500);
 /// about to run could not be written. Nothing was opened.
 pub(super) const NOT_RECORDED: &str =
     "DBDelve could not record the statement before running it, so it was not run.";
+
+pub(super) const AUDIT_WARNING: &str = "DBDelve could not save the outcome to the audit file.";
 
 /// What an approval that was approved is told when the statement, the
 /// connection or the profile's access level is not what it was when the person
@@ -344,7 +345,8 @@ pub(crate) struct LogEntry {
     pub(crate) total: Option<Total>,
     pub(crate) elapsed_ms: u64,
     /// The error of a call that failed, as [`CallFacts::error`] has it, cut at
-    /// [`AUDIT_SQL_CAP`] characters.
+    /// [`AUDIT_SQL_CAP`] characters. An audit warning can also appear here
+    /// even when the call succeeded.
     pub(crate) error: Option<String>,
     /// What the person decided, for a call that waited for one.
     pub(crate) decision: Option<Decision>,
@@ -380,7 +382,7 @@ impl AgentState {
     /// Write one ended call at the front of the log. Called once per call, from
     /// the places that answer it. Entries are ordered by insertion and never by
     /// their time, so two calls that end in the same millisecond keep the order
-    /// they ended in.
+    /// they ended in. Returns whether the persistent outcome was saved.
     pub(super) fn record(
         &mut self,
         id: CallId,
@@ -389,7 +391,7 @@ impl AgentState {
         asked: Option<&str>,
         status: Status,
         facts: CallFacts,
-    ) {
+    ) -> bool {
         self.sample_reports.remove(&id.0);
         self.chat_calls.remove(&id.0);
         self.chat_reads.remove(&id.0);
@@ -428,12 +430,18 @@ impl AgentState {
                 cut_sql.as_deref()
             },
         };
-        if let Err(error) = self.persist(&line) {
-            // The call has ended and nothing can un-run it, so the only thing
-            // left to do is say that its record is missing. The error names
-            // the file and never the statement.
-            eprintln!("{error}");
-        }
+        let saved = self.persist(&line).is_ok();
+        // Keep the database result intact. A file error can name local paths,
+        // so the activity log and caller get only the audit warning.
+        let error = if saved {
+            cut_error
+        } else {
+            tracing::warn!("could not save agent audit outcome");
+            Some(match cut_error {
+                Some(error) => format!("{error}\n{AUDIT_WARNING}"),
+                None => AUDIT_WARNING.to_string(),
+            })
+        };
         self.log.push_front(LogEntry {
             at: unix_millis(),
             id,
@@ -452,10 +460,11 @@ impl AgentState {
             shown: facts.shown,
             total: facts.total,
             elapsed_ms: facts.elapsed_ms,
-            error: cut_error,
+            error,
             decision: facts.decision,
         });
         self.log.truncate(AUDIT_CAP);
+        saved
     }
 }
 
@@ -500,17 +509,10 @@ impl AgentState {
 
     /// Write one line to the audit file. The one door to it, so the writes of
     /// the two phases cannot disagree about the file.
-    #[cfg(unix)]
     pub(super) fn persist(&mut self, line: &AuditLine) -> Result<(), String> {
         let json = serde_json::to_string(line)
             .map_err(|error| format!("Could not encode the audit line: {error}"))?;
         self.audit.append(&json)
-    }
-
-    /// No agent call reaches a window here: the bridge listens only on Unix.
-    #[cfg(not(unix))]
-    pub(super) fn persist(&mut self, _line: &AuditLine) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -2388,7 +2390,7 @@ impl Workspace {
     /// The registration command or config snippet for the selected agent client.
     pub(crate) fn agent_registration_command(&self) -> Option<String> {
         let executable = std::env::current_exe().ok()?;
-        let appimage = std::env::var_os("APPIMAGE");
+        let appimage = crate::agent::shim::appimage_path();
         let variant = std::env::var("DBDELVE_VARIANT").ok();
         crate::agent::shim::registration_snippet(
             self.agent_client,
@@ -3445,7 +3447,6 @@ impl Workspace {
             Inbound::Hangup { id } => {
                 self.finish_call(id, Status::Cancelled, String::new(), cx);
             }
-            #[cfg(unix)]
             Inbound::ChatDelivered { id } => self.finish_chat_delivery(id, true),
             Inbound::Undelivered { id } => {
                 self.finish_chat_delivery(id, false);
@@ -3952,7 +3953,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_outcome_names_the_session_its_call_was_accepted_in() {
         crate::store::tests::with_home(|| {

@@ -470,7 +470,7 @@ async fn run_agent(
 fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
     let mut servers = vec![];
     if let Some(session) = mcp {
-        let exe = std::env::var_os("APPIMAGE")
+        let exe = crate::agent::shim::appimage_path()
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_exe().ok())

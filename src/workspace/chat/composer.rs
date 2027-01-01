@@ -278,9 +278,7 @@ impl Chat {
                     }
                 }
                 let owner = owner.clone();
-                let hint = if !cfg!(unix) {
-                    "Database tools require macOS or Linux"
-                } else if !server {
+                let hint = if !server {
                     "Turn on the MCP server in AI Features"
                 } else if !locked && rows.is_empty() {
                     "Share a connection in AI Features first"

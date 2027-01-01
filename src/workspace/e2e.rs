@@ -20304,7 +20304,6 @@ const UPDATE_ONE: &str = "UPDATE t SET email = 'z@x' WHERE id = 1";
 
 /// The lines of the agent audit file as they were written. A file that does
 /// not exist reads as no lines.
-#[cfg(unix)]
 fn audit_lines() -> Vec<serde_json::Value> {
     let path = store::dbdelve_directory()
         .expect("the test home has a data directory")
@@ -20578,7 +20577,6 @@ fn agent_access_rows(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) 
     })
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn copying_the_registration_puts_the_line_on_the_clipboard_and_says_so(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
@@ -20601,7 +20599,7 @@ fn copying_the_registration_puts_the_line_on_the_clipboard_and_says_so(cx: &mut 
         // under; the shape around them does not.
         assert!(line.starts_with("claude mcp add --scope user "), "{line}");
         assert!(line.ends_with("' mcp"), "{line}");
-        assert!(line.contains(" -- '/"), "{line}");
+        assert!(line.contains(" -- '"), "{line}");
         let notice = workspace.read_with(cx, |workspace, _| {
             workspace
                 .profile()
@@ -20790,7 +20788,6 @@ const ALREADY_SERVED: &str = "Another DBDelve window is already serving agents."
 #[cfg(unix)]
 const STILL_SERVED: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
 
-#[cfg(unix)]
 fn listening(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
     workspace.read_with(cx, |workspace, _| workspace.agent.bridge.is_some())
 }
@@ -23104,7 +23101,6 @@ fn denied() -> crate::agent::Reply {
     }
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_approved_statement_waits_for_the_human_and_runs_only_after_approve(cx: &mut TestAppContext) {
     use crate::{agent::Status, session::ProfileState, sql::Mode};
@@ -24135,6 +24131,49 @@ fn agent_audit_failure_runs_nothing(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn agent_audit_failure_after_dispatch_preserves_the_write_result(cx: &mut TestAppContext) {
+    use super::agent::AUDIT_WARNING;
+    use crate::agent::Status;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-write\"");
+        hold_writes(&workspace, cx);
+        let (_, answers) = inject_approval(
+            &workspace,
+            cx,
+            "Orders",
+            "UPDATE t SET email = email || '!' WHERE id = 1",
+        );
+        approve_front(cx);
+        let started = audit_lines();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["phase"], "started");
+        assert_eq!(email_of(1).as_deref(), Some("a@x"));
+
+        // Block only the outcome append, after the approval is on disk.
+        let path = store::dbdelve_directory()
+            .unwrap()
+            .join(store::AGENT_AUDIT_FILE);
+        let backup = path.with_extension("bak");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        land_write(cx);
+        let answer = answer_of(cx, &answers);
+        assert_eq!(answer.status, Status::Executed);
+        assert!(answer.text.contains("1 row affected"), "{}", answer.text);
+        assert!(answer.text.contains(AUDIT_WARNING));
+        assert!(answer.text.contains("Do not retry"));
+        assert_eq!(email_of(1).as_deref(), Some("a@x!"));
+        assert!(answers.try_recv().is_err());
+        let log = agent_log(&workspace, cx);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].status, Status::Executed);
+        assert_eq!(log[0].error.as_deref(), Some(AUDIT_WARNING));
+        quit(workspace, cx);
+    });
+}
+
 #[cfg(unix)]
 #[gpui::test]
 fn agent_audit_records_every_call_reads_included(cx: &mut TestAppContext) {
@@ -24754,7 +24793,6 @@ fn removing_a_profile_rejects_its_pending_calls(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 fn agent_mark_state(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -24763,7 +24801,6 @@ fn agent_mark_state(
 }
 
 /// Whether the mark drew itself in the last frame, in either state.
-#[cfg(unix)]
 fn agent_mark_drawn(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds("agent-mark-listening").is_some()
         || cx.debug_bounds("agent-mark-connected").is_some()
@@ -24857,7 +24894,6 @@ fn the_agent_mark_is_in_every_titlebar(cx: &mut TestAppContext) {
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn the_agent_mark_lights_when_a_running_shim_finds_access_turned_on(cx: &mut TestAppContext) {
     use std::time::Duration;
@@ -25616,7 +25652,6 @@ fn another_windows_visibility_is_answered_and_kept_and_only_this_windows_own_cho
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut TestAppContext) {
     use crate::session::ProfileState;
@@ -25690,7 +25725,6 @@ fn an_agent_reads_rows_through_the_shim_on_a_connection_of_its_own(cx: &mut Test
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn an_agent_walks_a_catalog_through_the_shim(cx: &mut TestAppContext) {
     use crate::{
@@ -26974,10 +27008,6 @@ fn assert_cancelled_as_changed(
         assert!(workspace.agent.writes.is_empty(), "a write was started");
         assert!(workspace.agent.lanes.is_empty(), "a lane was opened");
     });
-    // The audit is written only where an agent can reach the app.
-    #[cfg(not(unix))]
-    let _ = id;
-    #[cfg(unix)]
     assert!(
         !audit_lines()
             .iter()
@@ -56442,12 +56472,10 @@ fn a_held_update_is_not_counted_where_the_count_would_hold_up_the_write(cx: &mut
 
 /// How long the stand-in write runner holds an approved write before it opens
 /// anything: the test moves the clock to let it start and land.
-#[cfg(unix)]
 const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A write that stays running for `hold` of the test scheduler's time and then
 /// runs for real, so a test decides when it starts and lands.
-#[cfg(unix)]
 fn held_write(
     hold: std::time::Duration,
     executor: &gpui::BackgroundExecutor,
@@ -56464,7 +56492,6 @@ fn held_write(
 }
 
 /// Approved writes are held for [`WRITE_HOLD`] before they run.
-#[cfg(unix)]
 fn hold_writes(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     workspace.update(cx, |workspace, _| {
         workspace.agent.write_runner = Some(|executor, config, id, sql, engine| {
@@ -56523,7 +56550,6 @@ fn running_write(
 }
 
 /// Let the held write start, run and land.
-#[cfg(unix)]
 fn land_write(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(WRITE_HOLD);
     settle(cx);
@@ -63552,7 +63578,6 @@ fn exercise_dashboard_tool(cx: &mut TestAppContext, auto_scripts: bool) {
     });
 }
 
-#[cfg(unix)]
 fn dashboard_mcp_reply(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
@@ -64144,13 +64169,11 @@ fn standalone_mcp_auto_opens_json_but_waits_for_approval_to_run_luau(cx: &mut Te
     });
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn chat_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
     exercise_live_dashboard(cx, true);
 }
 
-#[cfg(unix)]
 #[gpui::test]
 fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut TestAppContext) {
     exercise_live_dashboard(cx, false);
@@ -64158,7 +64181,6 @@ fn standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard(cx: &mut Test
 
 // Drive the MCP handshake, real SQLite read, dashboard tab and local edit
 // history through both clients. Only the in-app chat's ACP peer is simulated.
-#[cfg(unix)]
 fn exercise_live_dashboard(cx: &mut TestAppContext, chat: bool) {
     use super::acp::{Connection, Event};
     use crate::agent::shim::testing::{
