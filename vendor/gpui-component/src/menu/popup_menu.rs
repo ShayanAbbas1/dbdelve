@@ -49,6 +49,8 @@ pub enum PopupMenuItem {
     },
     /// A menu item with custom element render.
     ElementItem {
+        // dbdelve patch: name the menu item itself when its content is custom.
+        label: Option<SharedString>,
         icon: Option<Icon>,
         disabled: bool,
         checked: bool,
@@ -89,6 +91,7 @@ impl PopupMenuItem {
         E: IntoElement,
     {
         PopupMenuItem::ElementItem {
+            label: None,
             icon: None,
             disabled: false,
             checked: false,
@@ -96,6 +99,14 @@ impl PopupMenuItem {
             render: Box::new(move |window, cx| builder(window, cx).into_any_element()),
             handler: None,
         }
+    }
+
+    /// dbdelve patch: give a custom row an accessible name on the menu item.
+    pub fn element_label(mut self, name: impl Into<SharedString>) -> Self {
+        if let Self::ElementItem { label, .. } = &mut self {
+            *label = Some(name.into());
+        }
+        self
     }
 
     /// Create a new submenu item that opens another popup menu.
@@ -275,7 +286,9 @@ impl PopupMenuItem {
             PopupMenuItem::Item { label, .. }
             | PopupMenuItem::Label(label)
             | PopupMenuItem::Submenu { label, .. } => Some(label.clone()),
-            PopupMenuItem::Separator | PopupMenuItem::ElementItem { .. } => None,
+            // dbdelve patch: preserve names for custom rows with shortcut hints.
+            PopupMenuItem::ElementItem { label, .. } => label.clone(),
+            PopupMenuItem::Separator => None,
         }
     }
 }
@@ -1614,5 +1627,12 @@ mod tests {
         );
         assert_eq!(PopupMenuItem::separator().a11y_label(), None);
         assert_eq!(PopupMenuItem::element(|_, _| div()).a11y_label(), None);
+        // dbdelve patch: keep custom menu rows named for screen readers.
+        assert_eq!(
+            PopupMenuItem::element(|_, _| div())
+                .element_label("Close")
+                .a11y_label(),
+            Some("Close".into())
+        );
     }
 }

@@ -62,8 +62,8 @@ pub(crate) fn recognise(text: &str) -> Recognised {
         .map(|(scheme, _)| scheme)
         .filter(|scheme| !scheme.is_empty());
     match scheme {
-        Some(scheme) => Engine::parse(scheme)
-            .ok()
+        Some(scheme) => Engine::remote_scheme(scheme)
+            .or_else(|| Engine::parse(scheme).ok())
             .filter(|engine| engine.has_built_in_driver())
             .map_or(Recognised::Unknown, Recognised::Url),
         None => {
@@ -94,7 +94,7 @@ impl Row {
             Row::NewProject => crate::i18n::t("welcome.new_project").into(),
             Row::FromStable => crate::i18n::t("settings.row.import_from_stable.title").into(),
             Row::Import(source) => {
-                crate::i18n::tf("welcome.import_from_source", &[("source", source.label())])
+                crate::i18n::tf("welcome.import_from_source", &[("source", &source.label())])
             }
             Row::Theme => crate::i18n::t("welcome.theme").into(),
             Row::Settings => crate::i18n::t("welcome.settings").into(),
@@ -318,7 +318,8 @@ impl Workspace {
             layout::WELCOME_TOP
         } else {
             layout::WELCOME_TOP_WITH_PROJECTS
-        };
+        }
+        .min(viewport.height.as_f32() * 0.1);
         let (intro, elapsed) = match self.welcome_entrance {
             Some(entrance) if !cx.reduce_motion() => (
                 entrance.intro,
@@ -370,8 +371,11 @@ impl Workspace {
                     .flex()
                     .justify_center()
                     .child(
-                        posed(heading().relative(), at(Part::Title))
-                            .child(crate::i18n::t("welcome.title")),
+                        posed(heading().relative(), at(Part::Title)).child(if picks_first {
+                            crate::i18n::t("welcome.open_connection")
+                        } else {
+                            crate::i18n::t("welcome.title")
+                        }),
                     )
                     .when(intro, |place| {
                         place.child(
@@ -401,11 +405,23 @@ impl Workspace {
                     .rounded(px(layout::RADIUS_CARD))
                     .map(|card| raised_card(card, card_theme))
                     .overflow_hidden()
-                    .child(self.render_welcome_field(card_theme, cx))
+                    .child(self.render_welcome_field(width, card_theme, cx))
+                    .children(self.driver_setup(card_theme, cx))
                     .map(|card| {
                         let engines = self.render_engine_grid(width, card_theme, &at, cx);
                         if picks_first {
-                            card.children(connections).child(engines)
+                            card.children(connections)
+                                .child(
+                                    div()
+                                        .border_t_1()
+                                        .border_color(card_theme.border)
+                                        .px(px(layout::WELCOME_SECTION_PADDING))
+                                        .child(welcome_section_label(
+                                            crate::i18n::t("welcome.new_connection_label"),
+                                            card_theme,
+                                        )),
+                                )
+                                .child(engines)
                         } else {
                             card.child(engines).children(connections)
                         }
@@ -429,7 +445,12 @@ impl Workspace {
             .child(surface)
     }
 
-    fn render_welcome_field(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_welcome_field(
+        &self,
+        width: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let recognised = recognise(&self.welcome_url.read(cx).value());
         let size = px(layout::chrome(layout::WELCOME_FIELD_ICON));
         let leading = match recognised.engine() {
@@ -467,12 +488,31 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_SM))
-                    .child(hint(engine.label()))
-                    .child(keycaps("enter", t))
+                    .when(width >= layout::chrome(layout::WELCOME_NARROW), |row| {
+                        row.child(hint(engine.label()))
+                    })
+                    .child(
+                        ui::accent_button(
+                            "review-connection",
+                            crate::i18n::t("forms.review"),
+                            true,
+                            Control::Standard,
+                            t,
+                            cx,
+                        )
+                        .accessibility_label(crate::i18n::t("welcome.review_connection_details"))
+                        .tooltip(crate::i18n::t("welcome.review_details_before_connecting"))
+                        .child(ui::keycaps_on_accent("enter", t))
+                        .on_click(cx.listener(
+                            |workspace, _, window, cx| {
+                                workspace.submit_welcome_url(window, cx);
+                            },
+                        )),
+                    )
                     .into_any_element(),
             ),
             None if recognised == Recognised::Unknown => {
-                Some(hint(crate::i18n::t("welcome.not_a_url")).into_any_element())
+                Some(hint(crate::i18n::t("welcome.check_url")).into_any_element())
             }
             None => None,
         };
@@ -486,11 +526,9 @@ impl Workspace {
         at: &dyn Fn(Part) -> Pose,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let columns = if width < layout::WELCOME_NARROW {
-            layout::WELCOME_GRID_COLUMNS - 1
-        } else {
-            layout::WELCOME_GRID_COLUMNS
-        };
+        let tile_width =
+            layout::chrome(layout::WELCOME_NARROW / f32::from(layout::WELCOME_GRID_COLUMNS));
+        let columns = ((width / tile_width) as u16).clamp(1, layout::WELCOME_GRID_COLUMNS);
         let planes = t.logo_planes();
         div()
             .grid()
@@ -502,8 +540,10 @@ impl Workspace {
                     .enumerate()
                     .map(|(index, target)| {
                         let brand = theme::engine_brand(target.engine, t, &planes);
+                        let label = gpui::SharedString::from(target.label());
                         let tile = item(("welcome-engine", index))
-                            .w_full()
+                            .flex_1()
+                            .accessibility_label(label.clone())
                             .child(
                                 item_content(t)
                                     .child(
@@ -513,12 +553,16 @@ impl Workspace {
                                                 .text_color(brand),
                                         ),
                                     )
-                                    .child(item_label(target.label())),
+                                    .child(item_label(label)),
                             )
                             .on_click(cx.listener(move |workspace, _, window, cx| {
                                 workspace.new_connection_on(target, window, cx);
                             }));
-                        posed(div().relative().min_w_0(), at(Part::Tile(index))).child(tile)
+                        posed(div().relative().min_w_0(), at(Part::Tile(index)))
+                            .flex()
+                            .items_center()
+                            .child(tile)
+                            .children(self.welcome_driver_button(target, t, cx))
                     }),
             )
     }
@@ -535,38 +579,50 @@ impl Workspace {
     }
 
     /// The connections, grouped as the palette groups them: those in no
-    /// project, then each project with its own beneath it. A project with
-    /// none is a way into the form with itself already picked.
+    /// project, then each project with its own beneath it, and the projects
+    /// nested in it below those. A project with none is a way into the form
+    /// with itself already picked.
     fn render_welcome_connections(
         &self,
         t: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::Div> {
+        if self.projects.is_empty() && self.profiles.is_empty() {
+            return Vec::new();
+        }
         let section = |label: &str| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(layout::WELCOME_ITEM_GAP))
-                .border_t_1()
-                .border_color(t.border)
-                .p(px(layout::WELCOME_SECTION_PADDING))
-                .child(
-                    div()
-                        .px(px(layout::SPACE_SM))
-                        .py(px(layout::SPACE_XS))
-                        .child(section_label(t, label)),
-                )
+                .px(px(layout::WELCOME_SECTION_PADDING))
+                .pb(px(layout::WELCOME_SECTION_PADDING))
+                .child(welcome_section_label(label, t))
         };
-        let in_group = |group: Option<&str>| -> Vec<usize> {
-            (0..self.profiles.len())
-                .filter(|&index| self.group_of(&self.profiles[index].id) == group)
-                .collect()
+        let (loose, grouped) = grouped_connections(
+            &self.projects,
+            self.profiles.iter().map(|profile| profile.id.as_str()),
+        );
+        let planes = t.logo_planes();
+        let mut brands = HashMap::new();
+        let mut connection = |index: usize, cx: &mut Context<Self>| {
+            let profile = &self.profiles[index];
+            let tint = profile.color.map_or_else(
+                || {
+                    let engine = profile.config.engine();
+                    *brands
+                        .entry(engine.as_str())
+                        .or_insert_with(|| theme::engine_brand(engine, t, &planes))
+                },
+                ConnectionColor::swatch,
+            );
+            self.welcome_connection(index, tint, t, cx)
         };
         let mut sections = Vec::new();
-        let loose: Vec<AnyElement> = in_group(None)
+        let loose: Vec<AnyElement> = loose
             .into_iter()
-            .map(|index| self.welcome_connection(index, t, cx))
+            .map(|index| connection(index, cx))
             .collect();
         if !loose.is_empty() {
             sections.push(section(crate::i18n::t("welcome.recent_connections")).children(loose));
@@ -574,19 +630,19 @@ impl Workspace {
         if self.projects.is_empty() {
             return sections;
         }
-        let mut rows = Vec::new();
-        for (index, project) in self.projects.iter().enumerate() {
-            let members: Vec<AnyElement> = in_group(Some(&project.name))
+        // What each project is given by the ones nested in it, last first, and
+        // the first for the top level: from the last project to the first, each
+        // is whole when it is reached, as in `sidebar::build`.
+        let mut nested: Vec<Vec<AnyElement>> = Vec::new();
+        nested.resize_with(self.projects.len() + 1, Vec::new);
+        for (index, (project, members)) in self.projects.iter().zip(grouped).enumerate().rev() {
+            let mut members: Vec<AnyElement> = members
                 .into_iter()
-                .map(|index| self.welcome_connection(index, t, cx))
+                .map(|index| connection(index, cx))
                 .collect();
-            if self.renaming_project.as_deref() == Some(project.name.as_str())
-                && let Some(input) = &self.project_name
-            {
-                rows.push(name_field(input));
-            } else {
-                rows.push(self.welcome_project_row(index, &project.name, window, t, cx));
-            }
+            members.extend(nested[index + 1].drain(..).rev());
+            let rows = &mut nested
+                [projects::parent_of(&project.name, &self.projects).map_or(0, |at| at + 1)];
             if !members.is_empty() {
                 // Hung from the middle of the project's icon, as the palette
                 // hangs a project's connections from its tile.
@@ -603,8 +659,16 @@ impl Workspace {
                         .into_any_element(),
                 );
             }
+            if self.renaming_project.as_deref() == Some(project.name.as_str())
+                && let Some(input) = &self.project_name
+            {
+                rows.push(name_field(input));
+            } else {
+                rows.push(self.welcome_project_row(index, &project.name, window, t, cx));
+            }
         }
-        sections.push(section(crate::i18n::t("welcome.projects")).children(rows));
+        let rows = nested.swap_remove(0);
+        sections.push(section(crate::i18n::t("welcome.projects")).children(rows.into_iter().rev()));
         sections
     }
 
@@ -618,8 +682,10 @@ impl Workspace {
     ) -> AnyElement {
         let held = self
             .projects
-            .get(index)
-            .map_or(0, |project| project.connections.len());
+            .iter()
+            .filter(|project| project.name == name || projects::within(&project.name, name))
+            .map(|project| project.connections.len())
+            .sum::<usize>();
         let add = {
             let workspace = cx.entity().downgrade();
             let name = name.to_string();
@@ -639,7 +705,7 @@ impl Workspace {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child(name.to_string()),
+                    .child(projects::short_name(name, &self.projects).to_string()),
             )
             .child(
                 div()
@@ -651,7 +717,7 @@ impl Workspace {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_faint)
                     .child(match held {
-                        0 => "No connections yet".to_string(),
+                        0 => crate::i18n::t("welcome.no_connections_yet").to_string(),
                         held => crate::palette::connection_count(held),
                     }),
             )
@@ -659,7 +725,7 @@ impl Workspace {
             .child(
                 button(
                     ("welcome-add-connection", index),
-                    "Add connection",
+                    crate::i18n::t("settings_panel.add_connection"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -681,16 +747,24 @@ impl Workspace {
     /// One connection on the welcome surface, drawn as the palette draws its
     /// row: the engine's logo in its colour, the name, where it points, and a
     /// dot while it is open in the background. Picking it brings it in front.
-    fn welcome_connection(&self, index: usize, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn welcome_connection(
+        &self,
+        index: usize,
+        tint: theme::color::Srgb,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let profile = &self.profiles[index];
         let target = profile.config.target();
-        let tint = profile.color.map_or_else(
-            || theme::engine_brand(target.engine, t, &t.logo_planes()),
-            ConnectionColor::swatch,
-        );
-        let open = !matches!(profile.state, ProfileState::Idle);
+        let state = match profile.state {
+            ProfileState::Idle => None,
+            ProfileState::Connecting { .. } => Some(crate::i18n::t("welcome.connecting")),
+            ProfileState::Connected(_) => Some(crate::i18n::t("welcome.connected")),
+            ProfileState::Failed(_) => Some(crate::i18n::t("palette.failed")),
+        };
         item(("welcome-connection", index))
             .debug_selector(move || format!("welcome-connection-{index}"))
+            .accessibility_label(profile.name.clone())
             .w_full()
             .child(
                 item_content(t)
@@ -714,7 +788,17 @@ impl Workspace {
                             .text_color(t.text_faint)
                             .child(profile.config.listed_endpoint()),
                     )
-                    .children(open.then(|| status_dot(t, &profile.state))),
+                    .children(state.map(|label| {
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(layout::SPACE_XS))
+                            .text_size(px(layout::chrome(layout::TEXT_SM)))
+                            .text_color(t.text_muted)
+                            .child(status_dot(t, &profile.state))
+                            .child(label)
+                    })),
             )
             .on_click(cx.listener(move |workspace, _, _, cx| workspace.activate(index, cx)))
             .into_any_element()
@@ -743,7 +827,7 @@ impl Workspace {
                         let detail = match row {
                             Row::Theme => Some(theme(cx).name.to_string()),
                             Row::FromStable => Some(match self.stable_connections {
-                                1 => "1 connection".to_string(),
+                                1 => crate::i18n::t("palette.1_connection").to_string(),
                                 count => format!("{count} connections"),
                             }),
                             _ => None,
@@ -835,7 +919,7 @@ impl Workspace {
                             Control::Standard,
                             t,
                         )
-                        .tooltip("Cancel")
+                        .tooltip(crate::i18n::t("menu.cancel"))
                         .on_click(cx.listener(|workspace, _, _, cx| {
                             workspace.drop_project_name();
                             cx.notify();
@@ -875,12 +959,22 @@ impl Workspace {
             return;
         };
         self.new_connection_on(Target::built_in(engine), window, cx);
-        let Some(form) = &self.form else {
+        let Some(form) = &mut self.form else {
             return;
         };
-        if engine.fields() != Fields::Account {
-            let url = form.url.clone();
-            url.update(cx, |input, cx| input.set_value(text, window, cx));
+        if matches!(engine.fields(), Fields::Account | Fields::Warehouse)
+            || (text
+                .split_once(':')
+                .and_then(|(scheme, _)| Engine::remote_scheme(scheme))
+                .is_some()
+                && ConnectionConfig::from_url(&text).is_err())
+        {
+            // A later switch to a server engine would reveal the rejected
+            // credentials in the shared URL field. Keep only the guidance.
+            form.error = ConnectionConfig::from_url(&text).err();
+        } else {
+            form.url
+                .update(cx, |input, cx| input.set_value(text, window, cx));
             self.fill_from_url(window, cx);
         }
         self.welcome_url
@@ -945,6 +1039,37 @@ pub(super) fn backdrop(
     )
 }
 
+fn welcome_section_label(label: &str, t: Theme) -> gpui::Div {
+    div()
+        .px(px(layout::SPACE_SM))
+        .pt(px(layout::SPACE_MD))
+        .pb(px(layout::SPACE_XS))
+        .child(section_label(t, label))
+}
+
+/// Keep profile order within each project without scanning every project's
+/// membership again for each row on every frame of the entrance.
+fn grouped_connections<'a>(
+    projects: &[store::StoredProject],
+    profiles: impl Iterator<Item = &'a str>,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut owner = HashMap::new();
+    for (index, project) in projects.iter().enumerate() {
+        for id in &project.connections {
+            owner.entry(id.as_str()).or_insert(index);
+        }
+    }
+    let mut loose = Vec::new();
+    let mut grouped = vec![Vec::new(); projects.len()];
+    for (index, id) in profiles.enumerate() {
+        match owner.get(id) {
+            Some(&project) => grouped[project].push(index),
+            None => loose.push(index),
+        }
+    }
+    (loose, grouped)
+}
+
 /// An engine tile or a row: a quiet control laid out the way a palette row is.
 fn item(id: impl Into<gpui::ElementId>) -> gpui_component::button::Button {
     ui::control(id, Tone::Quiet, Control::Standard)
@@ -992,6 +1117,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn welcome_groups_keep_profile_order_and_empty_projects() {
+        let projects = [
+            store::StoredProject {
+                connections: vec!["c".into(), "a".into()],
+                ..Default::default()
+            },
+            store::StoredProject::default(),
+            store::StoredProject {
+                connections: vec!["b".into()],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            grouped_connections(&projects, ["a", "loose", "b", "c"].into_iter()),
+            (vec![1], vec![vec![0, 3], vec![], vec![2]])
+        );
+    }
+
+    #[test]
     fn every_file_extension_names_its_engine() {
         let cases = [
             ("db", Engine::Sqlite),
@@ -1018,6 +1162,8 @@ mod tests {
             ("  MySQL://root@localhost/shop  ", Engine::MySql),
             ("mariadb://db/app", Engine::MariaDb),
             ("sqlite:///tmp/app.db", Engine::Sqlite),
+            ("sqlite+ssh://host/tmp/app.db", Engine::Sqlite),
+            ("turso+ssh://host/tmp/app.db", Engine::Turso),
             ("sqlite:app.db", Engine::Sqlite),
             ("file:app.db", Engine::Sqlite),
             ("turso://db.example", Engine::Turso),

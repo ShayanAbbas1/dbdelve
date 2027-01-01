@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::{
     Disableable, InteractiveElementExt, POPOVER_BLUR, Selectable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
-    highlighter::{HighlightTheme, SyntaxHighlighter},
+    highlighter::{GrammarConfig, HighlightTheme, LanguageRegistry, SyntaxHighlighter},
     input::{Input, InputState, Rope},
     kbd::Kbd,
 };
@@ -99,8 +99,17 @@ pub(crate) fn code_highlights(
         (Syntax::Sql, Code::Expression) => ("SELECT ", ""),
         _ => ("", ""),
     };
+    grammar_highlights(text, syntax.highlighter(), prefix, suffix, theme)
+}
+
+fn grammar_highlights(
+    text: &str,
+    grammar: &'static str,
+    prefix: &str,
+    suffix: &str,
+    theme: &HighlightTheme,
+) -> Highlights {
     let wrapped = format!("{prefix}{text}{suffix}");
-    let grammar = syntax.highlighter();
     HIGHLIGHTERS
         .with_borrow_mut(|highlighters| {
             let highlighter = highlighters
@@ -155,6 +164,311 @@ fn split_highlights<'a>(
         .collect()
 }
 
+/// A statement's text as it is drawn for a human who must read what the
+/// server will read: every character that is invisible, blank, drawn as
+/// something it is not, or that reorders what is around it is shown as an
+/// ASCII `[U+XXXX]` marker (see [`hides_in_text`]). For display only; what
+/// runs, and what is compared against it, is always the source text (D-29).
+pub(crate) struct Visible {
+    pub(crate) display: String,
+    /// One entry per replaced character: its bytes in the source and its
+    /// marker's bytes in the display, in source order.
+    map: Vec<(Range<usize>, Range<usize>)>,
+    /// For each entry of `map`, how many bytes longer the display is than the
+    /// source once that entry and every one before it are replaced, so a
+    /// lookup is a binary search rather than a walk of the whole map.
+    grown: Vec<usize>,
+}
+
+impl Visible {
+    /// `highlights` over the source text, moved onto the display. An end inside
+    /// a replaced character lands on its marker's end, so a colour never stops
+    /// halfway through a marker.
+    pub(crate) fn remap(&self, highlights: &[(Range<usize>, HighlightStyle)]) -> Highlights {
+        highlights
+            .iter()
+            .map(|(range, style)| (self.at(range.start)..self.at(range.end), *style))
+            .filter(|(range, _)| !range.is_empty())
+            .collect()
+    }
+
+    fn at(&self, offset: usize) -> usize {
+        // The entries that start before `offset`; only the last of them can
+        // hold it, as they are disjoint and in order.
+        let before = self
+            .map
+            .partition_point(|(source, _)| source.start < offset);
+        let Some(last) = before.checked_sub(1) else {
+            return offset;
+        };
+        let (source, shown) = &self.map[last];
+        if offset < source.end {
+            return shown.end;
+        }
+        offset + self.grown[last]
+    }
+}
+
+/// The code points beyond the control characters that draw as nothing, as a
+/// blank or as something they are not: Unicode 16.0's
+/// Default_Ignorable_Code_Point (the tag characters, the variation selectors,
+/// the Hangul fillers among them) and general category Cf (format), merged,
+/// with U+2800 BRAILLE PATTERN BLANK and the private-use areas (Co), which
+/// draw as whatever a font puts there; planes 15 and 16 are taken whole, their
+/// last two code points being noncharacters. Sorted and disjoint, for a binary
+/// search.
+///
+/// Unassigned code points (Cn) outside Default_Ignorable are not here: which
+/// are unassigned changes with each Unicode version, and the standard library
+/// has no table of them. A font draws one it has no glyph for as a box.
+const HIDDEN_RANGES: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{600}', '\u{605}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{6dd}', '\u{6dd}'),
+    ('\u{70f}', '\u{70f}'),
+    ('\u{890}', '\u{891}'),
+    ('\u{8e2}', '\u{8e2}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{2800}', '\u{2800}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{e000}', '\u{f8ff}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+    ('\u{f0000}', '\u{10ffff}'),
+];
+
+/// Characters that read as nothing, read as something they are not, or move
+/// what is around them, in a statement the server reads byte for byte. `\n`
+/// and `\t` are drawn as themselves; every other control character is not,
+/// nor any space but the ASCII one, which the server does not read as a
+/// space, nor anything in [`HIDDEN_RANGES`]. An emoji's variation selector is
+/// marked with the rest: what is drawn is what the server reads, not what the
+/// emoji would look like.
+fn hides_in_text(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_control() && c != '\n' && c != '\t';
+    }
+    c.is_control()
+        || c.is_whitespace()
+        || HIDDEN_RANGES
+            .binary_search_by(|&(low, high)| {
+                if high < c {
+                    std::cmp::Ordering::Less
+                } else if low > c {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+}
+
+pub(crate) fn display_path(path: &std::path::Path) -> String {
+    visible(&path.display().to_string())
+        .display
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+}
+
+pub(crate) fn visible(text: &str) -> Visible {
+    let mut display = String::with_capacity(text.len());
+    let mut map = Vec::new();
+    for (start, c) in text.char_indices() {
+        if hides_in_text(c) {
+            let from = display.len();
+            display.push_str(&format!("[U+{:04X}]", c as u32));
+            map.push((start..start + c.len_utf8(), from..display.len()));
+        } else {
+            display.push(c);
+        }
+    }
+    let grown = map
+        .iter()
+        .scan(
+            0,
+            |grown, (source, shown): &(Range<usize>, Range<usize>)| {
+                *grown += shown.len() - source.len();
+                Some(*grown)
+            },
+        )
+        .collect();
+    Visible {
+        display,
+        map,
+        grown,
+    }
+}
+
+/// A statement as the editor colours it, one run per line, with every
+/// character [`visible`] marks drawn as its marker in `marker`'s style. The
+/// colours come from the source text and are moved onto the display, so a
+/// marker cannot change what the grammar made of the statement. Lines break at
+/// `\n` only: `str::lines` would drop a carriage return and the empty line
+/// after a final newline, which are the things a reader needs to see.
+pub(crate) fn code_lines_visible(
+    text: &str,
+    syntax: Syntax,
+    theme: &HighlightTheme,
+    marker: HighlightStyle,
+) -> Vec<StyledText> {
+    visible_lines(text, syntax, theme, marker)
+        .into_iter()
+        .map(|(line, runs)| StyledText::new(line).with_highlights(runs))
+        .collect()
+}
+
+fn visible_lines(
+    text: &str,
+    syntax: Syntax,
+    theme: &HighlightTheme,
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
+    marked_lines(
+        text,
+        &code_highlights(text, syntax, Code::Statement, theme),
+        marker,
+    )
+}
+
+pub(crate) fn luau_grammar() -> &'static str {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // The upstream query uses Lua-specific predicates and gives generic
+        // identifiers priority over calls in GPUI. Use the editor's token roles.
+        let grammar = GrammarConfig::new(
+            "luau",
+            tree_sitter_luau::LANGUAGE.into(),
+            vec![],
+            include_str!("ui/luau.scm"),
+            "",
+            "",
+        );
+        LanguageRegistry::singleton().register("luau", &grammar);
+    });
+    "luau"
+}
+
+pub(crate) fn dashboard_grammar(mut source: impl Iterator<Item = char>) -> &'static str {
+    if source.find(|c| !c.is_whitespace()) == Some('{') {
+        "json"
+    } else {
+        luau_grammar()
+    }
+}
+
+/// A fenced example can use any bundled grammar, independently of the
+/// connected database. Never cache a grammar name supplied by a message.
+pub(crate) fn example_lines(
+    text: &str,
+    grammar: &'static str,
+    theme: &HighlightTheme,
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
+    let styles = if grammar == "text" {
+        Vec::new()
+    } else {
+        grammar_highlights(text, grammar, "", "", theme)
+    };
+    marked_lines(text, &styles, marker)
+}
+
+fn marked_lines(
+    text: &str,
+    styles: &[(Range<usize>, HighlightStyle)],
+    marker: HighlightStyle,
+) -> Vec<(String, Highlights)> {
+    let seen = visible(text);
+    let markers: Vec<Range<usize>> = seen.map.iter().map(|(_, shown)| shown.clone()).collect();
+    let runs = with_markers(seen.remap(styles), &markers, marker);
+    // The runs are in order and disjoint, so each line starts from the first
+    // run not yet behind it: a run that spans a newline stays for the next.
+    let mut start = 0;
+    let mut first = 0;
+    seen.display
+        .split('\n')
+        .map(|line| {
+            let end = start + line.len();
+            while runs.get(first).is_some_and(|(range, _)| range.end <= start) {
+                first += 1;
+            }
+            let own = runs[first..]
+                .iter()
+                .take_while(|(range, _)| range.start < end)
+                .filter_map(|(range, style)| {
+                    let clipped = range.start.max(start)..range.end.min(end);
+                    (!clipped.is_empty())
+                        .then(|| (clipped.start - start..clipped.end - start, *style))
+                })
+                .collect();
+            start = end + 1;
+            (line.to_string(), own)
+        })
+        .collect()
+}
+
+/// `runs` with every marker cut out of them and drawn in `marker` instead,
+/// in order and never overlapping, as a text's highlights must be: a run that
+/// spans a marker (a string holding one) is split around it. `markers` are in
+/// order and disjoint, as [`visible`] makes them.
+fn with_markers(runs: Highlights, markers: &[Range<usize>], marker: HighlightStyle) -> Highlights {
+    let mut out = Vec::with_capacity(runs.len() + markers.len() * 2);
+    for (range, style) in runs {
+        let mut at = range.start;
+        let first = markers.partition_point(|shown| shown.end <= range.start);
+        for shown in markers[first..]
+            .iter()
+            .take_while(|shown| shown.start < range.end)
+        {
+            if at < shown.start {
+                out.push((at..shown.start, style));
+            }
+            at = at.max(shown.end);
+        }
+        if at < range.end {
+            out.push((at..range.end, style));
+        }
+    }
+    out.extend(markers.iter().map(|shown| (shown.clone(), marker)));
+    out.sort_by_key(|(range, _)| range.start);
+    out
+}
+
+/// How big a statement is as the reader sees it: the lines drawn, and its bytes
+/// as UTF-8, which is what the server is sent.
+pub(crate) fn size_fact(text: &str) -> String {
+    let lines = text.split('\n').count();
+    let bytes = text.len();
+    let key = match (lines, bytes) {
+        (1, 1) => "ui.line_byte",
+        (1, _) => "ui.line_bytes",
+        (_, 1) => "ui.lines_byte",
+        _ => "ui.lines_bytes",
+    };
+    crate::i18n::tf(
+        key,
+        &[
+            ("lines", &group_digits(&lines.to_string())),
+            ("bytes", &group_digits(&bytes.to_string())),
+        ],
+    )
+}
+
 /// One column of icons down the sidebar, so every label starts at the same x
 /// whether its row is a folder or an object.
 pub(crate) fn row_icon(t: Theme, path: &'static str) -> impl IntoElement {
@@ -165,7 +479,9 @@ pub(crate) fn row_icon(t: Theme, path: &'static str) -> impl IntoElement {
 /// tables and views blue, queries red, functions and structure yellow,
 /// procedures orange.
 /// Keyed by the icon rather than passed by each caller, so the sidebar, the
-/// tabs, the palette and the toggles cannot disagree.
+/// tabs, the palette and the toggles cannot disagree. The tab strip is the one
+/// place it gives way: a tab behind the front one, and every tab of a coloured
+/// connection, draws its icon in another ink (`render_tab_strip`).
 pub(crate) fn kind_color(path: &str) -> Option<ConnectionColor> {
     match path {
         icon::TABLE | icon::PARTITIONED_TABLE | icon::VIEW | icon::MATERIALIZED_VIEW => {
@@ -259,7 +575,14 @@ pub(crate) fn dot(fill: Srgb) -> Div {
 /// The way back from a failed or dropped connection, wherever that failure is
 /// on screen: beside the status bar's message and under a query's error.
 pub(crate) fn reconnect_button(id: &'static str, t: Theme) -> Button {
-    button(id, "Reconnect", Tone::Quiet, Control::Compact, t).on_click(|_, window, cx| {
+    button(
+        id,
+        crate::i18n::t("palette.reconnect"),
+        Tone::Quiet,
+        Control::Compact,
+        t,
+    )
+    .on_click(|_, window, cx| {
         window.dispatch_action(Box::new(RefreshConnection), cx);
     })
 }
@@ -275,11 +598,12 @@ pub(crate) fn reconnect_button(id: &'static str, t: Theme) -> Button {
 /// A `Button` rather than the plain `Div` this drew as before Task 7: the
 /// titlebar hangs a `dropdown_menu` off it, and that trait is bounded on
 /// `Selectable`, which `Div` does not implement.
-pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
+pub(crate) fn mode_pill(t: Theme, mode: Option<Mode>) -> Button {
     let (color, path) = match mode {
-        Mode::ReadOnly => (ConnectionColor::Green, icon::READ_ONLY),
-        Mode::ReadWrite => (ConnectionColor::Yellow, icon::READ_WRITE),
-        Mode::Full => (ConnectionColor::Red, icon::FULL_ACCESS),
+        Some(Mode::ReadOnly) => (ConnectionColor::Green, icon::READ_ONLY),
+        Some(Mode::ReadWrite) => (ConnectionColor::Yellow, icon::READ_WRITE),
+        Some(Mode::Full) => (ConnectionColor::Red, icon::FULL_ACCESS),
+        None => (ConnectionColor::Yellow, icon::REFRESH),
     };
     // The look is set on a plain `Div` inside rather than on the `Button`, so
     // the button's own label sizing cannot drift it from the switcher's.
@@ -296,7 +620,7 @@ pub(crate) fn mode_pill(t: Theme, mode: Mode) -> Button {
                 .text_color(t.text)
                 .font_weight(FontWeight::MEDIUM)
                 .child(row_icon_tinted(t, path, Some(color)))
-                .child(mode.label())
+                .child(mode.map_or(crate::i18n::t("ui.retry_mode"), Mode::label))
                 .child(row_icon(t, icon::CHEVRON_DOWN)),
         )
 }
@@ -316,6 +640,47 @@ pub(crate) fn update_pill(t: Theme, label: String) -> Button {
                 .text_color(t.text_muted)
                 .child(label)
                 .child(row_icon(t, icon::CHEVRON_DOWN)),
+        )
+}
+
+/// What the titlebar's agent mark says. There is no third state here: with
+/// agent access off nothing is drawn at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentMark {
+    /// DBDelve is listening and no agent is attached.
+    Listening,
+    /// An agent is attached or a call is waiting; `waiting` is how many calls
+    /// wait on the person at the window.
+    Connected { waiting: usize },
+}
+
+/// The agent mark: the MCP logo, dim while DBDelve only listens and lit once an agent
+/// is there, with the number of calls waiting beside it when there are any.
+///
+/// A `Button` like [`mode_pill`], so the titlebar can hang its popover off it.
+/// Drawn still: nothing here moves.
+pub(crate) fn agent_mark(t: Theme, mark: AgentMark) -> Button {
+    let (color, selector, waiting) = match mark {
+        AgentMark::Listening => (t.text_muted, "agent-mark-listening", 0),
+        AgentMark::Connected { waiting } => (t.accent, "agent-mark-connected", waiting),
+    };
+    control("agent-mark", Tone::Quiet, Control::Compact)
+        .px(px(layout::SPACE_SM))
+        .rounded(px(layout::RADIUS_CONTROL))
+        .child(
+            div()
+                .debug_selector(|| selector.into())
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                .text_color(color)
+                .child(
+                    icon(icon::AGENT_MARK)
+                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                        .text_color(color),
+                )
+                .when(waiting > 0, |mark| mark.child(waiting.to_string())),
         )
 }
 
@@ -378,6 +743,9 @@ impl RenderOnce for Titlebar {
         } = self;
         let client_drawn = cfg!(target_os = "linux")
             && matches!(window.window_decorations(), Decorations::Client { .. });
+        // A coloured titlebar paints the window's top edge; a transparent one
+        // lets the rounded window surface show through.
+        let window_radii = gpui_component::window_corner_radii(window);
         let (start_buttons, end_buttons) = if client_drawn {
             let layout = cx.button_layout().unwrap_or(WindowButtonLayout {
                 left: [None; MAX_BUTTONS_PER_SIDE],
@@ -418,6 +786,8 @@ impl RenderOnce for Titlebar {
             .gap(px(layout::SPACE_SM))
             .border_b_1()
             .border_color(t.border)
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
             .when_some(tint, |row, color| row.bg(color.band(t)))
             .pl(px(if cfg!(target_os = "macos") {
                 layout::TITLEBAR_LEADING_INSET
@@ -632,6 +1002,53 @@ pub(crate) fn raised_card<E: Styled>(card: E, t: Theme) -> E {
 
 fn frosts(fill: theme::color::Rgba) -> bool {
     fill.a < 1.0
+}
+
+/// The same filter in both trees, with room for the simple tree's fold buttons.
+pub(crate) fn sidebar_filter(
+    input: &gpui::Entity<InputState>,
+    label: &'static str,
+    t: Theme,
+) -> Div {
+    div()
+        .w_full()
+        .h(px(layout::chrome(layout::TAB_HEIGHT)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_XS))
+        .px(px(layout::SPACE_SM))
+        .border_b_1()
+        .border_color(t.border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .px(px(layout::SPACE_SM))
+                .h(px(layout::chrome(28.)))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .bg(t.element_hover)
+                .border_1()
+                .border_color(t.border)
+                .hover(|style| style.border_color(t.border_strong))
+                .child(row_icon(t, icon::SEARCH))
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().child(
+                        Input::new(input)
+                            .aria_label(label)
+                            .w_full()
+                            .min_w_0()
+                            .appearance(false)
+                            .cleanable(true)
+                            .p_0()
+                            .text_size(px(layout::chrome(layout::TEXT_SM))),
+                    ),
+                ),
+        )
 }
 
 /// The big field a floating card leads with: the palette's search, and the
@@ -853,15 +1270,33 @@ pub(crate) fn control(id: impl Into<gpui::ElementId>, tone: Tone, size: Control)
 /// hairline between each two: a settings group, a section of the connection
 /// form.
 pub(crate) fn well(t: Theme, rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    well_part(t, rows, true, true)
+}
+
+/// In a virtual list a well can span several items. Only its outer edges
+/// have a border and rounded corners, even when the rest is off screen.
+pub(crate) fn well_part(
+    t: Theme,
+    rows: impl IntoIterator<Item = AnyElement>,
+    first: bool,
+    last: bool,
+) -> Div {
+    let radius = px(layout::RADIUS_WELL);
     let mut card = div()
         .flex()
         .flex_col()
-        .rounded(px(layout::RADIUS_WELL))
-        .border_1()
+        .border_l_1()
+        .border_r_1()
+        .when(first, |card| {
+            card.border_t_1().rounded_tl(radius).rounded_tr(radius)
+        })
+        .when(last, |card| {
+            card.border_b_1().rounded_bl(radius).rounded_br(radius)
+        })
         .border_color(t.border)
         .bg(t.element_hover);
     for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
+        if !first || index > 0 {
             card = card.child(div().mx(px(layout::SPACE_LG)).h(px(1.)).bg(t.border));
         }
         card = card.child(row);
@@ -1047,6 +1482,56 @@ pub(crate) fn segmented_choice(
         )
 }
 
+/// Like [`segmented_choice`], with a leading icon inside the segment.
+pub(crate) fn segmented_icon_choice(
+    id: impl Into<gpui::ElementId>,
+    icon_path: &'static str,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    t: Theme,
+) -> Button {
+    let ink = if !enabled {
+        t.text_faint
+    } else if selected {
+        t.text
+    } else {
+        t.text_muted
+    };
+    control(id, Tone::Quiet, Control::Compact)
+        .p_0()
+        .rounded(px(layout::RADIUS_CONTROL))
+        .disabled(!enabled)
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .px(px(layout::SPACE_SM))
+                .rounded(px(layout::RADIUS_CONTROL))
+                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                .whitespace_nowrap()
+                .map(|segment| {
+                    if selected {
+                        segment
+                            .bg(t.element_active)
+                            .text_color(ink)
+                            .font_weight(FontWeight::MEDIUM)
+                    } else {
+                        segment.text_color(ink)
+                    }
+                })
+                .when(!enabled, |segment| segment.opacity(DISABLED_OPACITY))
+                .child(
+                    icon(icon_path)
+                        .size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(ink),
+                )
+                .child(label),
+        )
+}
+
 /// A connection colour as a dot to pick, or None as a struck-out ring; the
 /// one picked is ringed in the text colour. A button underneath, so Tab
 /// reaches it and Space or Enter picks it; the caller adds the click.
@@ -1062,7 +1547,10 @@ pub(crate) fn swatch(
         .size(px(ring))
         .p_0()
         .rounded_full()
-        .tooltip(color.map_or("None", ConnectionColor::label))
+        .tooltip(color.map_or(
+            crate::i18n::t("connection_form.none"),
+            ConnectionColor::label,
+        ))
         .child(
             div()
                 .size_full()
@@ -1093,9 +1581,13 @@ pub(crate) fn swatch(
 /// The one action a surface exists to take, in the accent: the connection
 /// form's Connect, and the saved queries' Move to Folder…. Everywhere else the
 /// primary button is the neutral control tone (see [`Tone`]).
+///
+/// One that is not `enabled` is disabled here rather than by the caller: the
+/// fill below covers the library's disabled style, so the whole button dims.
 pub(crate) fn accent_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
+    enabled: bool,
     size: Control,
     t: Theme,
     cx: &gpui::App,
@@ -1113,6 +1605,8 @@ pub(crate) fn accent_button(
         // unreadable. The caller's style is applied after the variant's, so this
         // fills it; hover and press still layer over it.
         .bg(t.accent)
+        .disabled(!enabled)
+        .when(!enabled, |button| button.opacity(DISABLED_OPACITY))
         .h(px(size.height()))
         .px(px(size.padding()))
         .when(size == Control::Standard, |standard| {
@@ -1184,13 +1678,7 @@ pub(crate) fn section_label(t: Theme, label: &str) -> impl IntoElement {
         .child(label.to_uppercase())
 }
 
-/// A keycap, drawn the way the platform draws one in a menu. Reads a stroke in
-/// GPUI's binding syntax so the hint and the binding cannot drift apart.
-pub(crate) fn keycap(stroke: &'static str) -> Kbd {
-    Kbd::new(Keystroke::parse(stroke).expect("keycap strokes are compile-time constants"))
-}
-
-/// The same cap as plain text, for the readouts that run as a sentence rather
+/// A keycap as plain text, for the readouts that run as a sentence rather
 /// than carrying a chip of their own. `Kbd`'s own formatter, so a cap written
 /// into a string reads the way the drawn ones do -- `⌘0` on macOS, `Ctrl+0`
 /// where there is no Command key.
@@ -1295,23 +1783,6 @@ pub(crate) fn keycaps(chord: &str, t: Theme) -> Div {
         .children(keycap_parts(chord).into_iter().map(|key| key_chip(key, t)))
 }
 
-/// A shortcut hint and what it does, in the app face rather than the editor's
-/// monospace -- these are sentences about the UI, not query output.
-pub(crate) fn key_hint(
-    t: Theme,
-    stroke: &'static str,
-    explanation: &'static str,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(layout::SPACE_SM))
-        .text_size(px(layout::chrome(layout::TEXT_SM)))
-        .text_color(t.text_faint)
-        .child(keycap(stroke))
-        .child(explanation)
-}
-
 /// A row count as a chip label: `1K` rather than `1,000`, because four of these
 /// sit side by side and the grouped form is twice as wide for no more meaning.
 pub(crate) fn compact_count(rows: usize) -> String {
@@ -1326,7 +1797,75 @@ pub(crate) fn compact_count(rows: usize) -> String {
 /// is then laid out over several lines and centred, so the row shows whichever
 /// of them falls in the middle instead of its start.
 pub(crate) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut line = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
+}
+
+/// Collapse whitespace like `one_line`, stopping as soon as the label is
+/// full. A result chip can name a multi-megabyte SQL statement.
+pub(crate) fn clipped_line(text: &str, limit: usize) -> String {
+    let mut line = String::with_capacity(text.len().min(limit));
+    let mut remaining = limit;
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !line.is_empty();
+            continue;
+        }
+        if space && remaining > 0 {
+            line.push(' ');
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            line.push('…');
+            break;
+        }
+        line.push(ch);
+        remaining -= 1;
+        space = false;
+    }
+    line
+}
+
+/// How many of an enum's values a tooltip lists, and how much of each: it is
+/// drawn whole, with no scrolling, and MySQL allows 65,535 of them.
+const TOOLTIP_CHOICES: usize = 20;
+const TOOLTIP_CHOICE_CHARS: usize = 60;
+
+/// An enum column's values for a tooltip, one to a line because a value can
+/// hold a comma, and the empty one as `''`, which would be a blank line.
+pub(crate) fn choices_text(choices: &[String]) -> SharedString {
+    let line = |choice: &String| {
+        if choice.is_empty() {
+            return "''".to_string();
+        }
+        let shown = match choice.char_indices().nth(TOOLTIP_CHOICE_CHARS) {
+            Some((end, _)) => format!("{}…", &choice[..end]),
+            None => choice.clone(),
+        };
+        shown.replace(['\n', '\r'], " ")
+    };
+    let mut lines: Vec<String> = choices.iter().take(TOOLTIP_CHOICES).map(line).collect();
+    let more = choices.len().saturating_sub(TOOLTIP_CHOICES);
+    if more > 0 {
+        lines.push(crate::i18n::tf(
+            "ui.and_more",
+            &[("value1", &(group_thousands(more as u64)))],
+        ));
+    }
+    lines.join("\n").into()
+}
+
+/// One child per line: a single child carrying newlines is one run of text to
+/// the layout.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = Div> + '_ {
+    text.lines().map(|line| div().child(line.to_string()))
 }
 
 /// `1234567` → `1,234,567`. Row counts are read at a glance, and groups are
@@ -1347,6 +1886,10 @@ pub(crate) fn group_digits(digits: &str) -> String {
     grouped
 }
 
+pub(crate) fn rows_label(rows: usize) -> String {
+    row_readout(rows, rows)
+}
+
 /// The row count for the status bar.
 ///
 /// A restored snapshot keeps at most [`store::GRID_ROW_CAP`] rows of what the
@@ -1354,12 +1897,19 @@ pub(crate) fn group_digits(digits: &str) -> String {
 /// and "20,000 rows" over 5,000 of them is a number nobody can act on. Every
 /// other result reads as the plain count it always did.
 pub(crate) fn row_readout(showing: usize, total: usize) -> String {
-    let unit = if total == 1 { "row" } else { "rows" };
+    let unit = if total == 1 {
+        crate::i18n::t("palette.row")
+    } else {
+        crate::i18n::t("palette.rows_2")
+    };
     if showing < total {
-        return format!(
-            "{} of {} {unit}",
-            group_thousands(showing as u64),
-            group_thousands(total as u64)
+        return crate::i18n::tf(
+            "ui.of",
+            &[
+                ("value1", &(group_thousands(showing as u64))),
+                ("value2", &(group_thousands(total as u64))),
+                ("unit", &unit),
+            ],
         );
     }
     format!("{} {unit}", group_thousands(total as u64))
@@ -1370,10 +1920,10 @@ pub(crate) fn row_readout(showing: usize, total: usize) -> String {
 /// difference between 121 and 122 minutes.
 pub(crate) fn relative_age(seconds: u64) -> String {
     match seconds {
-        ..60 => "moments".to_string(),
-        60..3_600 => format!("{}m", seconds / 60),
-        3_600..86_400 => format!("{}h", seconds / 3_600),
-        _ => format!("{}d", seconds / 86_400),
+        ..60 => crate::i18n::t("ui.moments").to_string(),
+        60..3_600 => crate::i18n::tf("ui.minutes_short", &[("count", &(seconds / 60))]),
+        3_600..86_400 => crate::i18n::tf("ui.hours_short", &[("count", &(seconds / 3_600))]),
+        _ => crate::i18n::tf("ui.days_short", &[("count", &(seconds / 86_400))]),
     }
 }
 
@@ -1395,6 +1945,23 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_enums_tooltip_keeps_a_line_to_each_value_and_stops() {
+        let text = |choices: &[&str]| {
+            let choices: Vec<_> = choices.iter().map(ToString::to_string).collect();
+            choices_text(&choices)
+        };
+        assert_eq!(text(&["a, b", "", "two\nlines"]), "a, b\n''\ntwo lines");
+
+        let long = "x".repeat(TOOLTIP_CHOICE_CHARS + 1);
+        assert_eq!(text(&[&long]), format!("{}…", &long[1..]));
+
+        let listed = text(&["v"; TOOLTIP_CHOICES]);
+        assert_eq!(listed.lines().count(), TOOLTIP_CHOICES);
+        let cut = text(&["v"; TOOLTIP_CHOICES + 2]);
+        assert_eq!(cut, format!("{listed}\n… and 2 more"));
+    }
 
     #[test]
     fn code_is_highlighted_within_itself_whatever_it_holds() {
@@ -1457,6 +2024,300 @@ mod tests {
             ),
             color("boolean")
         );
+    }
+
+    #[test]
+    fn visible_characters_mark_every_control_bidi_and_zero_width_character() {
+        for c in [
+            '\u{0}', '\u{1b}', '\r', '\u{7f}', '\u{85}', '\u{9f}', '\u{61c}', '\u{200b}',
+            '\u{200e}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}', '\u{2029}', '\u{ad}',
+            '\u{feff}',
+        ] {
+            assert_eq!(
+                visible(&format!("a{c}b")).display,
+                format!("a[U+{:04X}]b", c as u32),
+                "{c:?}"
+            );
+        }
+        assert_eq!(visible("a\tb\nc").display, "a\tb\nc");
+    }
+
+    /// Unicode 16.0's Default_Ignorable_Code_Point and general category Cf, as
+    /// `DerivedCoreProperties.txt` and `DerivedGeneralCategory.txt` list them,
+    /// kept apart from the merged table they are checked against.
+    const DEFAULT_IGNORABLE: &[(char, char)] = &[
+        ('\u{ad}', '\u{ad}'),
+        ('\u{34f}', '\u{34f}'),
+        ('\u{61c}', '\u{61c}'),
+        ('\u{115f}', '\u{1160}'),
+        ('\u{17b4}', '\u{17b5}'),
+        ('\u{180b}', '\u{180f}'),
+        ('\u{200b}', '\u{200f}'),
+        ('\u{202a}', '\u{202e}'),
+        ('\u{2060}', '\u{206f}'),
+        ('\u{3164}', '\u{3164}'),
+        ('\u{fe00}', '\u{fe0f}'),
+        ('\u{feff}', '\u{feff}'),
+        ('\u{ffa0}', '\u{ffa0}'),
+        ('\u{fff0}', '\u{fff8}'),
+        ('\u{1bca0}', '\u{1bca3}'),
+        ('\u{1d173}', '\u{1d17a}'),
+        ('\u{e0000}', '\u{e0fff}'),
+    ];
+    const FORMAT: &[(char, char)] = &[
+        ('\u{ad}', '\u{ad}'),
+        ('\u{600}', '\u{605}'),
+        ('\u{61c}', '\u{61c}'),
+        ('\u{6dd}', '\u{6dd}'),
+        ('\u{70f}', '\u{70f}'),
+        ('\u{890}', '\u{891}'),
+        ('\u{8e2}', '\u{8e2}'),
+        ('\u{180e}', '\u{180e}'),
+        ('\u{200b}', '\u{200f}'),
+        ('\u{202a}', '\u{202e}'),
+        ('\u{2060}', '\u{2064}'),
+        ('\u{2066}', '\u{206f}'),
+        ('\u{feff}', '\u{feff}'),
+        ('\u{fff9}', '\u{fffb}'),
+        ('\u{110bd}', '\u{110bd}'),
+        ('\u{110cd}', '\u{110cd}'),
+        ('\u{13430}', '\u{1343f}'),
+        ('\u{1bca0}', '\u{1bca3}'),
+        ('\u{1d173}', '\u{1d17a}'),
+        ('\u{e0001}', '\u{e0001}'),
+        ('\u{e0020}', '\u{e007f}'),
+    ];
+
+    #[test]
+    fn visible_characters_mark_every_default_ignorable_and_format_character() {
+        for (low, high) in DEFAULT_IGNORABLE.iter().chain(FORMAT) {
+            for c in *low..=*high {
+                assert_eq!(
+                    visible(&format!("a{c}b")).display,
+                    format!("a[U+{:04X}]b", c as u32),
+                    "U+{:04X}",
+                    c as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visible_characters_mark_blank_letters_odd_spaces_and_private_use() {
+        for c in [
+            // Tag characters, the "ASCII smuggling" channel.
+            '\u{e0041}',
+            '\u{e007f}',
+            // Variation selectors, an emoji's VS16 among them.
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{180e}',
+            '\u{34f}',
+            '\u{206a}',
+            '\u{206f}',
+            // Hangul fillers: letters a server reads inside an identifier.
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            // Spaces a server does not read as one.
+            '\u{a0}',
+            '\u{1680}',
+            '\u{2000}',
+            '\u{200a}',
+            '\u{202f}',
+            '\u{205f}',
+            '\u{3000}',
+            // Private use, which draws as whatever a font puts there.
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{f0000}',
+            '\u{10fffd}',
+        ] {
+            assert_eq!(
+                visible(&format!("a{c}b")).display,
+                format!("a[U+{:04X}]b", c as u32),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn the_hidden_ranges_are_sorted_and_disjoint() {
+        for pair in HIDDEN_RANGES.windows(2) {
+            assert!(pair[0].0 <= pair[0].1, "{pair:?}");
+            assert!(pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn visible_characters_keep_crlf_and_a_trailing_carriage_return() {
+        let theme = HighlightTheme::default_dark();
+        let lines = |text| {
+            visible_lines(text, Syntax::Sql, &theme, HighlightStyle::default())
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("a\r\nb"), ["a[U+000D]", "b"]);
+        assert_eq!(lines("a\r"), ["a[U+000D]"]);
+        assert_eq!(lines("a\n"), ["a", ""]);
+        assert_eq!(lines(""), [""]);
+        assert_eq!(
+            code_lines_visible("a\r\nb", Syntax::Sql, &theme, HighlightStyle::default()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn visible_characters_keep_highlights_on_the_text_they_coloured() {
+        let theme = HighlightTheme::default_dark();
+        let marker = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        // A marker is drawn inside a literal; the keywords either side of it keep
+        // their colours on exactly their own characters.
+        let text = "SELECT 'a\u{202e}b' FROM t";
+        let seen = visible(text);
+        assert_eq!(seen.display, "SELECT 'a[U+202E]b' FROM t");
+        let original = code_highlights(text, Syntax::Sql, Code::Statement, &theme);
+        let spans = |highlights: &Highlights, shown: &str| {
+            highlights
+                .iter()
+                .map(|(range, _)| shown[range.clone()].to_string())
+                .collect::<Vec<_>>()
+        };
+        let before = spans(&original, text);
+        assert!(before.contains(&"FROM".to_string()), "{before:?}");
+        let after = spans(&seen.remap(&original), &seen.display);
+        assert!(after.contains(&"SELECT".to_string()), "{after:?}");
+        assert!(after.contains(&"FROM".to_string()), "{after:?}");
+        assert!(after.contains(&"'a[U+202E]b'".to_string()), "{after:?}");
+
+        let lines = visible_lines(text, Syntax::Sql, &theme, marker);
+        assert_eq!(lines.len(), 1);
+        let (line, runs) = &lines[0];
+        assert_eq!(line, "SELECT 'a[U+202E]b' FROM t");
+        assert!(
+            runs.iter()
+                .any(|(range, style)| &line[range.clone()] == "[U+202E]" && *style == marker)
+        );
+        assert!(runs.iter().any(|(range, _)| &line[range.clone()] == "FROM"));
+
+        // A range ending inside the replaced character ends at the marker's end,
+        // and one starting inside it starts after the marker.
+        let style = HighlightStyle::default();
+        let seen = visible("SELECT\u{202e} 1");
+        assert_eq!(seen.remap(&[(0..7, style)])[0].0, 0..14);
+        assert_eq!(seen.remap(&[(7..11, style)])[0].0, 14..16);
+        assert_eq!(seen.remap(&[(9..11, style)])[0].0, 14..16);
+    }
+
+    #[test]
+    fn a_run_across_lines_colours_each_line_it_reaches() {
+        let theme = HighlightTheme::default_dark();
+        let text = "SELECT 'a\r\nb\nc' FROM t\r\nWHERE 1";
+        let lines = visible_lines(text, Syntax::Sql, &theme, HighlightStyle::default());
+        let coloured = |line: usize, part: &str| {
+            let (shown, runs) = &lines[line];
+            runs.iter()
+                .any(|(range, _)| shown[range.clone()].contains(part))
+        };
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(coloured(0, "'a"), "{lines:?}");
+        assert!(coloured(1, "b"), "{lines:?}");
+        assert!(coloured(2, "c'"), "{lines:?}");
+        assert!(coloured(2, "FROM"), "{lines:?}");
+        assert!(coloured(3, "WHERE"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_marker_inside_a_coloured_run_splits_it_and_nothing_overlaps() {
+        let theme = HighlightTheme::default_dark();
+        let marker = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let text = "SELECT 'a\u{200b}b', 'c\u{202e}' FROM t";
+        for (line, runs) in visible_lines(text, Syntax::Sql, &theme, marker) {
+            for pair in runs.windows(2) {
+                assert!(
+                    pair[0].0.end <= pair[1].0.start,
+                    "{line}: {:?} overlaps or precedes {:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+            for (range, style) in &runs {
+                let drawn = &line[range.clone()];
+                if drawn.starts_with("[U+") {
+                    assert_eq!(*style, marker, "{drawn}");
+                } else {
+                    assert!(
+                        !drawn.contains("[U+"),
+                        "a marker kept the run's colour: {drawn}"
+                    );
+                }
+            }
+            assert!(
+                runs.iter()
+                    .any(|(range, _)| &line[range.clone()] == "[U+200B]")
+            );
+            assert!(runs.iter().any(|(range, _)| &line[range.clone()] == "'a"));
+        }
+    }
+
+    #[test]
+    fn every_source_offset_lands_where_a_walk_of_the_markers_puts_it() {
+        let text = "a\u{200b}b\u{202e}\u{202e}c\u{feff}\u{e0041}d\u{2800}";
+        let seen = visible(text);
+        // The walk the lookup replaced, kept here as the reference.
+        let walked = |offset: usize| {
+            let mut growth = 0;
+            for (source, shown) in &seen.map {
+                if offset <= source.start {
+                    break;
+                }
+                if offset < source.end {
+                    return shown.end;
+                }
+                growth += shown.len() - source.len();
+            }
+            offset + growth
+        };
+        for offset in 0..=text.len() {
+            assert_eq!(seen.at(offset), walked(offset), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn visible_characters_leave_plain_text_as_it_is() {
+        let theme = HighlightTheme::default_dark();
+        for text in [
+            "UPDATE t SET a = 'é' WHERE id = 1",
+            "SELECT '\u{1F600}' FROM t",
+            // A combining accent is drawn on the letter before it.
+            "UPDATE t SET a = 'e\u{301}' WHERE id = 1",
+            "SELECT '日本語', 'Ελληνικά', 'עברית', 'العربية', '한국어' FROM t",
+        ] {
+            let seen = visible(text);
+            assert_eq!(seen.display, text);
+            let original = code_highlights(text, Syntax::Sql, Code::Statement, &theme);
+            assert!(!original.is_empty());
+            assert_eq!(seen.remap(&original), original);
+        }
+    }
+
+    #[test]
+    fn the_size_fact_counts_drawn_lines_and_bytes() {
+        assert_eq!(size_fact("a"), "1 line, 1 byte");
+        assert_eq!(size_fact("é"), "1 line, 2 bytes");
+        assert_eq!(size_fact("a\nb\n"), "3 lines, 4 bytes");
+        assert_eq!(size_fact(&"a".repeat(1204)), "1 line, 1,204 bytes");
     }
 
     #[test]
@@ -1528,6 +2389,27 @@ mod tests {
     }
 
     #[test]
+    fn short_labels_match_a_clipped_whole_line() {
+        for text in [
+            "",
+            "   ",
+            "α  β  ",
+            "a   b",
+            "SELECT\r\n  '🍎',\t2",
+            "x\u{2003}y",
+        ] {
+            let line = one_line(text);
+            for limit in 0..=line.chars().count() + 1 {
+                let mut expected = line.chars().take(limit).collect::<String>();
+                if expected.len() < line.len() {
+                    expected.push('…');
+                }
+                assert_eq!(clipped_line(text, limit), expected);
+            }
+        }
+    }
+
+    #[test]
     fn a_multi_line_error_reads_from_its_start() {
         // The shape `postgres::describe` builds: message, DETAIL, HINT.
         let error = "role \"dbdelve\" is not permitted to log in\n\
@@ -1562,6 +2444,8 @@ mod tests {
         // Nothing was trimmed: the count it always was.
         assert_eq!(row_readout(842, 842), "842 rows");
         assert_eq!(row_readout(1, 1), "1 row");
+        assert_eq!(rows_label(1), "1 row");
+        assert_eq!(rows_label(123_457), "123,457 rows");
         assert_eq!(row_readout(0, 0), "0 rows");
         // A snapshot written before `total_rows` was kept reports zero over
         // rows it can still show, and must not read as "5,000 of 0".

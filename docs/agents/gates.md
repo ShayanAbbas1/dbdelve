@@ -99,8 +99,8 @@ mode, always where the user can read it before it runs:
   deletes alone (`sql::draft_batch`), verified as a draft's marks are, one
   step per selected row.
 - A relation tab's Draft apply on a target that verifies it
-  (`Target::verifies_applies`: SQLite, DuckDB, Postgres, MySQL, MariaDB and SQL Server so
-  far, widened an engine at a time as each one's arm of `Connection::apply_verified` lands) is not sent as the text
+  (`Target::verifies_applies` for SQLite files, Turso, DuckDB, Postgres,
+  MySQL, MariaDB and SQL Server) is not sent as the text
   the user read. The text is still what the user reads, and it is gated as it
   always was (`sql::is_generated_write_on`, `sql::draft_deletes_match`); the
   apply then cuts its statements out of that text (`sql::generated_writes`,
@@ -141,7 +141,7 @@ mode, always where the user can read it before it runs:
   (`session::APPLY_IN_TRANSACTION`), because its own `BEGIN` and `COMMIT`
   would end that transaction; the draft is kept. The arm asks the server too,
   under the lock it holds, before its `BEGIN` (`Sending::Open`): SQLite and
-  DuckDB `is_autocommit`, MySQL and MariaDB `@@autocommit` and a `SET
+  DuckDB `is_autocommit`, Turso files `get_auto_commit`, MySQL and MariaDB `@@autocommit` and a `SET
   TRANSACTION` refused with 1568 inside one, SQL Server `@@TRANCOUNT` and
   `@@OPTIONS & 2`, Postgres the 25001 warning its `BEGIN` raises inside one.
   There is no `FOR UPDATE`: the pinned grammar cannot read it.
@@ -167,9 +167,10 @@ mode, always where the user can read it before it runs:
   from there (`Workspace::run_in_buffer`, `src/workspace/transactions.rs`).
   Turning auto-commit off opens the transaction at once, because a switch
   reading "off" over a session that is still autocommitting is wrong for as
-  long as it takes to lose a row; Commit and Roll Back send `COMMIT;` and the
-  next `BEGIN;` as one submission, because a gap between them is a statement
-  that commits itself under a switch saying "off". `Engine::begins_transaction`
+  long as it takes to lose a row; Commit sends `COMMIT;` and Roll Back sends
+  `ROLLBACK;`, each followed, while auto-commit is off, by the next `BEGIN;`
+  as one submission, because a gap between them is a statement that commits
+  itself under a switch saying "off". `Engine::begins_transaction`
   spells the `BEGIN`, and is not `Engine::transaction_start`: that one answers
   whether a *generated* batch needs brackets, and says `None` for Postgres,
   where one submission is already one implicit transaction. Turning
@@ -241,7 +242,7 @@ passes first. It admits exactly five shapes:
   `X'00' 'aa'` as one literal, with no comment anywhere in the batch (the
   grammar reads MySQL's `#` as an operator, so a `#` counts). No number, column, function call,
   concatenation or subquery is a value DBDelve sets. The predicate is not
-  read on this arm (ClickHouse's, which names rows by every value, is);
+  read on this arm except on ClickHouse and Databricks, which match every value;
   the bytes literal is admitted only as a set value, never in a key, a
   `DELETE` or an `INSERT`. Postgres's is an escape string so that
   `standard_conforming_strings` cannot change what it means, MySQL's is
@@ -264,7 +265,11 @@ passes first. It admits exactly five shapes:
   (never `IS NOT NULL`) on Postgres, MySQL, MariaDB, SQLite, DuckDB and SQL
   Server (`SqlSpec::null_terms`); ClickHouse, whose drafts are not verified,
   also admits `toString(col) = '…'` (the only function call admitted, over a
-  bare column) under `SqlSpec::row_terms`. The `IS NULL` term is read through
+  bare column) under `SqlSpec::row_terms`. Databricks requires every
+  `UPDATE` and `DELETE` to end in `AND (SELECT COUNT(*) FROM <t> WHERE <p>) = 1`
+  (`SqlSpec::counted_match`). The outer predicate permits only equalities and
+  `IS NULL`. The right branch of the outermost AND must count the exact table
+  and predicate from the tree (`sql::write_columns`). The `IS NULL` term is read through
   the spoken engine's spec, so a plugin that speaks one of those dialects is
   admitted it too (`generated_writes`); its driver holds each statement to
   exactly one row or saves nothing;
@@ -275,8 +280,8 @@ passes first. It admits exactly five shapes:
   (`sql::draft_sequence`). The count of `delete` nodes in the whole tree must
   equal the count of top-level statements that are such a `DELETE`, so one
   hidden in a CTE beside an `UPDATE` is refused. Admitted only on a spec whose
-  grid writes a draft (`SqlSpec::drafts`: the six verified engines), so refused
-  on Snowflake, Turso and Generic, and on ClickHouse, whose one-row guard a
+  grid writes a draft (`SqlSpec::drafts`), so refused
+  on Snowflake and Generic, and on ClickHouse, whose one-row guard a
   sequence cannot carry. A sequence's `UPDATE`s are read as a batch's are:
   every set value one the first shape admits (the bytes literal included), and
   the predicate not read on an engine that names a row by its key, so
@@ -333,7 +338,7 @@ written again from its parts and compared with the text.
 `SCAN 0 [MATCH p] [TYPE t] COUNT 1000`, with `TYPE` before `MATCH` too,
 and `DBSIZE`. A key opened as a grid
 runs through `classify` and `gate` like any typed read. A user's own
-command is never one of these: `redis_cmd::classify` reads it by name and
+command is never one of these: `redis_cmd::classify_lines` reads it by name and
 subcommand from the `READS`, `WRITES` and `DROPS` tables, and a name in none
 is `Unreadable`. The server has no read-only hold (`holds_read_only` is
 false), so the tables are the Read-only boundary and must stay closed to
@@ -372,13 +377,15 @@ A cell is editable only when DBDelve can name its row by primary key; when
 it cannot, the grid stays read-only and says why, and never guesses at a
 predicate.
 
-The one exception is a table with no primary key: a row is named by all of its
+The one exception is a table with no enforced primary key: a row is named by all of its
 values as read, a NULL as `IS NULL`, and a write runs only when exactly one row
 matches. Only a plain read of that one table (`sql::table_read`) is edited so:
 a self-join's columns each name the table, but not which row of it. On the six verified engines the re-read must return one row and the
 write must count one, inside the apply's transaction
 (`sql::draft_deletes_match` holds a `DELETE` to every column of the grid's
-key, as a set). On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
+key, as a set). Databricks counts matches within the write to keep the
+count and change in one Delta snapshot. It stops the batch unless the
+warehouse confirms one affected row. On ClickHouse, before each `UPDATE`, `DELETE` or `ALTER` write,
 an exactly-one-row `COUNT(*)` with the identical predicate (`sql::row_guard`)
 must return one. An update on a table lacking the block columns is spelled
 `ALTER TABLE <t> UPDATE <assignments> WHERE <predicate> SETTINGS
@@ -478,6 +485,207 @@ PRIVILEGES`, which the matrix has no cell for.
 
 Show Grants and everything else the tab reads are catalog reads on a side
 connection (`Connection::apart`), never a statement of the user's.
+## Agent statements
+
+**`sql::agent_gate(engine, sql, mode)` is the one answer for a statement an
+agent originates, and nothing else answers for one.** It returns `Run`,
+`Approve(verdict, expiry)` or `Refuse(reason)`, reads no profile, no silenced
+confirmation and no earlier approval, and decides about the text as written. The
+`mode` is the profile's, and it is the ceiling: a `Run` or an `Approve` always
+passes `gate` with that mode and nothing silenced. The ladder, in the order it
+is asked (the header of `src/sql/agent.rs` is its source):
+
+1. An unreadable statement is `Refuse(Unreadable)`, `Refuse(Delete)` where it is
+   seen to remove data, or `Refuse(Disclosure)` where it is seen to disclose, in
+   that order.
+2. No statement is `Refuse(NoStatement)`, two or more `Refuse(MoreThanOne)`.
+3. A Redis command the editor never sends is `Refuse(NotSent)`.
+4. `DROP`, `TRUNCATE`, any `DELETE` and an `ALTER TABLE` that is not `ADD
+   COLUMN` are refused by name. On MongoDB and Redis a command seen to remove
+   data is `Refuse(Delete)`, a Redis expiry whose timeout is not a plain
+   positive number among them.
+5. A server-side script is `Refuse(Script)`, a Redis or MongoDB command
+   returning credentials, password hashes, privileges or other clients' details
+   `Refuse(Disclosure)`.
+6. A statement that changes the session is `Refuse(Session)`.
+7. A verdict needing Full is `Refuse(NeedsFull)`: a Full profile grants an agent
+   nothing a Read-write one does not.
+8. A statement the mode stops is `Refuse(NeedsMode)`.
+9. A write the mode allows is `Approve`. A Redis command that schedules a
+   removal is approved as an expiry: the `Approve` carries an `Expiry` whose
+   text is what the approval surface states beside the statement. It says the
+   key, or for the hash commands the named fields, is removed when the time
+   passes, and at once for a time already past. A write that schedules nothing
+   carries none.
+10. A read that calls an egress function, or on DuckDB holds a path, is
+    `Approve` with a Read-only verdict, in every mode.
+11. A read that calls a function its engine's built-in list does not name is
+    `Approve` with a Read-only verdict at Read-write and Full; at Read-only it
+    `Run`s.
+12. Anything else is a read and `Run`s.
+
+Steps 1 to 6 do not depend on the mode, so a refusal's reason is the same on
+every profile. A `Run` is therefore a lone `sql::rerunnable` read that changes no
+session state, calls nothing on the engine's `denied_functions` or
+`egress_functions` and, at Read-write and Full, calls only functions on its
+engine's built-in list.
+
+**Policy sits around `agent_gate`, never inside it, and an `Approve` follows
+the policy for its class.** `agent::policy::resolve_sql` classifies each
+`execute_sql` call from the gate's verdict: `Run` is Reads (default `Auto`),
+`Approve` with a Read-only verdict is Sensitive reads (default `Deny`, offering
+`Deny` and `Ask` only), and `Approve` with a Read-write verdict is Writes
+(default `Ask`, offering `Deny`, `Ask`, and `Auto` after confirmation). A gate
+`Refuse` is never changed by policy, and a class set to `Deny` is answered
+`refused_by_policy` before anything is sent.
+
+Under `Ask`, the call is held until the person approves, denies or lets it
+expire, and nothing stands in for that act. At Approve the gate runs again, on
+the exact string the dialog was drawn from, against the profile's current mode:
+a different verdict, a profile whose connection has changed since, a dialog
+never drawn for this call, or a byte of difference between the statement and
+the source the dialog was last drawn from cancels the call as `refused_by_gate`
+and sends nothing; a class changed to `Deny` meanwhile cancels as
+`refused_by_policy`. The check compares source strings: what the dialog draws is
+the marked text `ui::visible` makes of that source, which is display only. Under
+`Auto` for Writes, a gate-approved write runs without waiting for a click: it
+still runs the exact statement the gate read, under the profile's current mode,
+with the same re-check, fail-closed `started` audit line, named refusals
+(`DROP`, `TRUNCATE`, any `DELETE`, `ALTER` beyond `ADD COLUMN`, scripts, session
+changes, disclosure, multiple statements), and DuckDB write refusal. An approved
+statement whose verdict is Read-only (including a plain read held by `Ask`) runs
+on the profile's agent read lane, which the database holds to reads only where
+the engine has a hold (`ConnectionConfig::agent_reads_are_held`: a file opened
+read-only, or a session setting); on SQL Server, Snowflake, MongoDB and Redis
+nothing on the server does, and the approval says so. A Read-write one runs on a
+connection opened for that call and closed with it, so a session change the
+statement makes dies with the connection. A write aimed at a DuckDB database is
+refused (`DUCKDB_WRITE_REFUSED`), because a write from a second connection to
+the file is lost. `explain_query` still refuses a statement that needs approval
+and never waits for one.
+
+**The disclosure line is drawn per engine.** On Redis it is `CONFIG GET`,
+`CLIENT LIST`, `ACL LIST` and `ACL GETUSER`: plaintext secrets, every client's
+address and name, and every user's password hashes. On MongoDB it is `currentOp`
+as the first key of a `runCommand` or `adminCommand`, written as a document or
+as a string and under `explain` too, the `$currentOp` stage at any depth of a
+statement DBDelve parses, and the `db.currentOp()` helper, together with
+`connectionStatus` whose `showPrivileges` is anything but `false`. A
+database-level `aggregate` carrying the stage is not a method DBDelve reads, so
+it is `Refuse(Unreadable)` and never runs. Only the agent path reads this line.
+The human path keeps its verdicts: `CONFIG GET` and `CLIENT LIST` are writes,
+and the rest are reads. Redis `ACL LOG` and `SLOWLOG GET` (the client fields of
+logged entries), MongoDB `getParameter` and the `$listSessions` and
+`$listLocalSessions` stages stay reads on both paths on purpose.
+
+**On Redis a removal and an expiry are told apart by the statement alone.**
+`Refuse(Delete)` is a command that removes now: a name in `REMOVES`, `MIGRATE`,
+`XGROUP DESTROY`, an `XADD` that trims, `EXPIRE` or `HEXPIRE` with a timeout
+that is not a plain positive number, and `HSETEX` or `HGETEX` with such an `EX`
+or `PX`. An expiry (`redis_cmd::expiry_in`) is a command that schedules a removal:
+`EXPIRE`, `PEXPIRE`, `SETEX` and `PSETEX` with a positive timeout, `EXPIREAT`
+and `PEXPIREAT` at any time, `SET` and `GETEX` with a positive `EX` or `PX` or
+any `EXAT` or `PXAT`, and the `H` forms of the same for the fields of a hash.
+The gate has no clock, so a time already past, which removes at once, is
+approved with the same text as a time to come. An expiry is refused at Read-only
+like any write. `RESTORE` with a `ttl` also schedules a removal; it is approved
+as a plain write that names none, and that stays a residual. The option words
+are matched anywhere after the name, so a key or value spelled like one is named
+an expiry too, which is the safe direction. Only the agent path reads either:
+the human path rates all of these as writes.
+
+**Databricks SQL has no persistent session.** The agent gate refuses
+credential lookups (`SqlSpec::disclosure_functions`) and asks before
+external reads such as `read_files` and paths quoted with backticks.
+The human and agent gates both require more than Read-only for
+`http_request` and reflective Java calls.
+
+**Egress is its own list.** `SqlSpec::egress_functions` names the functions that
+read a file, a URL, a program or another server, or run text that may
+(`pg_read_file`, MySQL's `load_file`, DuckDB's `read_csv` and `read_xlsx`,
+ClickHouse's `url`, `s3`, `file`, `remote`, `executable` and `eval`). An agent
+that reads one chooses where rows come from and carries them off the machine, so
+it waits for the human. It is not on `denied_functions` because that list raises
+the human path's verdict: a user's own read of a file, and DBDelve's own CSV,
+Excel, Parquet and JSON opens, which are these calls, would stop being reads.
+Only the agent path reads the egress list, which is why it narrows what a mode
+lets run and never widens it. Each list is pinned against its engine's own
+catalog (`pg_catalog`, `duckdb_functions()`, `system.table_functions`) so a
+function a later version adds fails a test by name; SQLite, Turso and Snowflake
+list none, and SQL Server's list is from the documentation.
+
+**Built-in lists.** `SqlSpec::builtin_functions` is a data file in
+`src/db/functions/`, matched against a bare, unquoted, single-part call name.
+Matching folds case, except on ClickHouse (`case_sensitive_functions`), where a
+user's `todate` can sit beside the built-in `toDate`. A call to a name the list
+does not hold asks at Read-write and Full, in any clause, in `FROM` and under
+`EXPLAIN`, because it may be a user-defined function that writes and no engine
+holds one back there. How each list was built:
+
+- Postgres from `pg_proc` volatility, with the volatile names that change
+  nothing added by hand. The list is read off 18, so `postgres-since.txt`
+  dates every name a 9.2 server lacks by the release it first appears in:
+  in `pg_proc.h` or `pg_proc.dat`, in a SQL-defined `pg_catalog` function, or
+  as a column-name or reserved keyword, which no user function can take
+  unqualified. The agent gate reads the server's `server_version_num` from the
+  sign-in of an agent connection, or of the user's own connection to the same
+  config, and counts a dated name as listed only from its release on
+  (`agent_gate_on`); before any connection has said, it takes the oldest
+  release, so a newer name asks. A server older than 9.2 is read as 9.2.
+  `try_cast` is not on it: Postgres has no such grammar, so a user function
+  can take the name on every release.
+- MySQL from its help tables, and MariaDB from `information_schema.sql_functions`,
+  each minus the lock, sleep, benchmark, file and replication-wait functions.
+- ClickHouse from `system.functions` minus its excluded categories, plus the
+  local table functions.
+- DuckDB from `duckdb_functions()` and SQLite from `pragma_function_list`, both
+  generated from the bundled builds by an ignored writer test. Turso reads
+  SQLite's list.
+- SQL Server and Snowflake from the vendor's documentation, because no catalog
+  lists their built-ins.
+
+Every list leaves out its engine's deny and egress names. DuckDB's and SQLite's
+are pinned by ordinary tests that compare the file to a fresh generation, and
+Postgres's and ClickHouse's by `live_` tests that need the compose databases;
+MySQL, MariaDB, SQL Server and Snowflake have no pin. A stale list costs one
+approval, and a wrongly listed name is the breach.
+
+At Read-only an unlisted call runs. Where the engine has a hold the server stops
+what the call writes. SQLite, Turso and DuckDB have no server hold, but an
+agent's read is held all the same by how its connection is opened: SQLite and
+DuckDB open the file read-only and Turso sets `PRAGMA query_only`, so a write
+the call attempts fails on the file. Snowflake and SQL Server have no hold of
+either kind: there the classification alone stands between a call and a write,
+on the premise that a function there cannot write.
+
+What the text cannot show is accepted:
+
+- Postgres field notation (`SELECT t.f FROM t` calls `f(t)` with no
+  parenthesis). Telling it from a column needs the catalog.
+- A view, row-level policy, rule, user-defined cast or operator that calls a
+  writing function.
+- A user overload of a listed name with other argument types.
+- A `search_path` the owner set ahead of `pg_catalog`.
+- A ClickHouse executable UDF. It reaches outside the database, so the Read-only
+  hold does not stop it, and at Read-only it runs.
+
+**DuckDB reads a quoted string in a table position as a file or a URL**
+(`FROM 'data.csv'`), so no function name marks the read. On an engine that sets
+`SqlSpec::bare_path_reads`, a string literal or `"`-quoted word holding a `.`,
+`/` or `\` asks first wherever it sits in the statement. That is a superset of
+the table positions, which is the safe direction, and its accepted cost is that
+any dotted literal asks (`WHERE v = '1.2'`).
+
+On the **isolated Files instance only**, DuckDB itself also locks out
+external access. For a single parsed query the gate walks every table
+source, including CTEs, joins and nested queries. If all sources are plain
+names or nested selects, punctuation in column names and values alone
+does not indicate file access. File functions, quoted paths in table
+positions and uncertain parses retain the conservative check. Ordinary
+reads still follow the Reads policy at admission, approval and dequeue.
+A table the administrator set up that reads outside the database (a Postgres
+foreign table, a ClickHouse dictionary) carries no signal in the statement and
+is not covered here.
 
 ## Connection modes, per engine
 
@@ -506,6 +714,19 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   On MySQL and MariaDB, sqlparser reads the inside of a `/*! … */` but keeps a
   `/*M! … */` a comment, so that is unreadable on both (`runs_mariadb_comment`):
   the dialect cannot tell the server that runs it from the one that ignores it.
+  A versioned one (`/*!99999 … */`, `/*M!100100 … */`) runs only on a server
+  at or past that version, which the classifier does not know. It reads them
+  by a conservative model, not by any one server's rules: the submission is
+  read once per version range its comments split it into, each comment run
+  from its floor on and ignored below it, and needs what the most demanding
+  reading needs (`versioned_comments`): `/*!99999 EXPLAIN */ DELETE FROM t` is
+  the delete it is to an older server, not the read it is to a newer one. Real
+  servers are not that regular: MariaDB ignores a MySQL-style comment whose
+  floor is 50700 through 99999 even on a newer server, while its own
+  `/*M! … */` has no such exception, and the model has no reading of its own
+  for that. Past 16 distinct floors (`MAX_VERSION_FLOORS`) it stops reading
+  ranges and adds an unreadable verdict to the whole submission's reading,
+  rather than parse once per range.
 - **What lifts or ignores the hold is never a read.** A `SET` of
   `default_transaction_read_only`, `transaction_read_only` or `tx_read_only`
   to anything but on, a `READ WRITE` transaction characteristic (`BEGIN`,
@@ -522,11 +743,13 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   rest of `HOLD_IGNORING_CALLS`) needs Full.
 - **On Generic, a function call is a read only if it is a known built-in.**
   A function writes whatever its body does, and with no hold behind
-  Generic's Read-only, a call to anything outside `SIDE_EFFECT_FREE_FUNCTIONS`
-  (a bare, unquoted name of an aggregate, window, string, number, date or cast
-  built-in), in any clause or in `FROM`, needs Read-write
-  (`calls_unknown_function`). Built-in engines keep reading such a call as a
-  read: their hold stops what it writes. The list matches names, not
+  Generic's Read-only, a call to anything outside Generic's built-in list
+  (`src/db/functions/generic.txt`: a bare, unquoted name of an aggregate,
+  window, string, number, date or cast built-in), in any clause or in `FROM`,
+  needs Read-write (`calls_unlisted_function`). Built-in engines keep reading
+  such a call as a read on the human path: their hold stops what it writes. An
+  agent's such call asks at Read-write and Full (see Agent statements). The
+  list matches names, not
   overloads, so a user's own overload of a listed name (Postgres's
   `public.abs(text)` whose body inserts) reads as a read; this is accepted,
   since SQL alone cannot resolve an overload and Read-only guards against the
@@ -575,6 +798,32 @@ The core of the mode check is in `AGENTS.md`, "Connection modes". The detail:
   served. `Profile::held` is cleared as it goes and set only when the latest
   lands, or when a connect lands, which fails rather than open unheld; until
   then an unreadable statement in Read-only asks even with the opt-in on.
+- **Postgres changes Read-only between transactions.** An aborted transaction
+  rejects `SET default_transaction_read_only`, and rolling back a healthy one
+  would undo it. Refuse a switch into or out of Read-only while any session
+  has a transaction open or a query is in flight. In Manual, choose Auto to
+  finish the transaction without opening the next one. For a transaction
+  on another database, name it from the session registry. A query tab on
+  that database can run `COMMIT` or `ROLLBACK` even after the original tab
+  closes. The toolbar controls the primary session. A refused upgrade
+  stops its queue and leaves any pending edit alone. The next statement
+  waits for the session's hold before taking the connection, so an immediate
+  `BEGIN` cannot race ahead of it. If the primary or target session's
+  hold failed, the statement stays unsent. A lost reply does not establish
+  what the server applied. The titlebar reports an unconfirmed mode for a
+  failure on any open session. A live session needs a mode retry or reconnect.
+  A confirmed loss follows normal query cleanup, so a lost bound session
+  reopens on the next run without disconnecting the profile.
+- **A requested write mode is not yet permission to write.** During a
+  Postgres release, queued SQL waits for the primary and every registered
+  session. Before dispatch, recheck the generation and the running tab's
+  token and cancellation state. A server-side Cancel sent during that wait
+  cannot stop a statement the server has yet to see.
+  The agent opens its own session and another window can read the
+  saved profile, so both use `Profile::effective_mode`, which stays Read-only
+  until all the latest holds succeed. Imports and grant edits use the same
+  ceiling. A downgrade restricts access immediately. A successful retry,
+  reconnect or removal of a lost session can complete an upgrade.
 
 ## Startup script
 

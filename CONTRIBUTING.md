@@ -2,6 +2,8 @@
 
 Thanks for looking at this. Here's how to get set up and what to check before sending a PR.
 
+To translate the app, see [Translating DBDelve](TRANSLATING.md). You can edit a language file without installing Rust.
+
 ## Before a big change
 
 Small fixes, obvious bugs, docs — just open a PR. For anything bigger (a new
@@ -23,8 +25,15 @@ sudo apt install build-essential pkg-config cmake libfontconfig-dev \
 
 On Windows you need the MSVC toolchain and the Windows SDK (they compile the
 bundled SQLite and GPUI's shaders). On macOS, Apple Silicon and macOS 12 or
-later is what's built and tested; nothing extra is required beyond Xcode's
-command line tools.
+later is what's built and tested. You need the full Xcode app, not just the
+command line tools: GPUI compiles its Metal shaders at build time with the
+`metal` compiler, which the command line tools don't ship. Xcode 26 and later
+download that compiler separately, so after installing Xcode run:
+
+```sh
+sudo xcode-select -s /Applications/Xcode.app
+xcodebuild -downloadComponent MetalToolchain
+```
 
 Build and run:
 
@@ -38,7 +47,7 @@ To see the ODBC tile, stage the bridge first with `dev/plugins.sh` (`--release` 
 release profile, `--echo` to add the test plugin). On Linux the bridge links the
 system unixODBC, so building it needs `sudo apt install unixodbc-dev`.
 
-`docker compose up -d` starts the Postgres, MySQL, MariaDB, SQL Server, MongoDB, Redis and ClickHouse dev databases (see
+`docker compose up -d` starts the Postgres, MySQL, MariaDB, SQL Server, Oracle, MongoDB, Redis and ClickHouse dev databases (see
 `compose.yaml`). It also starts two SSH bastions for testing tunnels;
 `dev/ssh/setup.sh` generates a key and an `ssh_config` for them into
 `dev/ssh/.generated/` (gitignored). `compose.yaml` pins the project name to
@@ -55,6 +64,7 @@ mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
 mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
 redis://dbdelve:dbdelve@127.0.0.1:56379/0
 clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
+oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1?sslmode=disable
 ```
 
 The MongoDB service is `mongo` in `compose.yaml`, on port 57017; its seed is
@@ -114,6 +124,7 @@ export dbdelve_MARIADB_URL=mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
 export dbdelve_MONGO_URL=mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
 export dbdelve_REDIS_URL=redis://dbdelve:dbdelve@127.0.0.1:56379/0
 export dbdelve_CLICKHOUSE_URL='clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable'
+export dbdelve_ORACLE_URL='oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1?sslmode=disable'
 export dbdelve_SQLITE_PATH=$(pwd)/dev/dbdelve_dev.db
 
 cargo test -- --include-ignored
@@ -170,7 +181,7 @@ docker compose down -v && docker compose up -d --wait
 
 ## Before opening a PR
 
-CI runs these; run them locally first:
+Run these locally before opening a pull request:
 
 ```sh
 cargo fmt --check
@@ -178,9 +189,18 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --include-ignored   # needs the databases up, see above
 ```
 
-CI also lints and runs the unit tests on macOS and Windows, so keep the crate
-building on all three platforms — `cargo build` on the platform you have is
-usually enough to catch anything platform-specific.
+The **ci** workflow lists selected suites in the run summary. Each PR runs
+the checks for its changed files (`.github/ci/plan.py`). Full CI includes
+Linux, macOS, Windows, Db2, plugins and the vendored renderer tests.
+
+For drafts, CI can defer macOS, Windows and Db2 until the PR is marked
+**Ready for review**. A platform-only change still runs on its own runner.
+To request full coverage, add the `ci:full` label before pushing a commit,
+reopening the PR or marking it ready. The label alone does not start a run.
+To check a branch in this repository
+directly, choose **Actions → ci → Run workflow** and select the branch.
+Manual runs always use the full suite and test the branch tip. The PR
+workflow tests the merge with the base branch.
 
 ## Code conventions
 
@@ -246,7 +266,7 @@ chore(release): bump version to 0.3.8
 
 | Scope         | Covers                                                                  |
 | ------------- | ----------------------------------------------------------------------- |
-| `postgres`, `mysql`, `sqlite`, `mssql`, `mongo`, `redis`, `snowflake`, `turso`, `duckdb`, `clickhouse` | One engine's module in `src/db/` (MySQL covers MariaDB) |
+| `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `mongo`, `redis`, `snowflake`, `turso`, `duckdb`, `clickhouse` | One engine's module in `src/db/` (MySQL covers MariaDB) |
 | `db`          | Engine dispatch and what every engine shares (`src/db/mod.rs`)          |
 | `ssh`         | SSH tunnels                                                             |
 | `plugins`     | The plugin host, the protocol and the bridges under `plugins/`          |
@@ -257,6 +277,7 @@ chore(release): bump version to 0.3.8
 | `editing`     | Row edits and the write gate                                            |
 | `explain`     | The plan pane                                                           |
 | `diagram`     | The ER diagram: its layout, canvas and export                           |
+| `agent`       | The agent gate, the MCP shim and socket, agent visibility and approvals |
 | `tabs`        | Tabs, sessions, restore at startup                                      |
 | `palette`     | Command palette, actions, keybindings                                   |
 | `theme`       | Themes and theme import                                                 |
@@ -286,6 +307,18 @@ discussed in, if there was one.
 For any UI change, include screenshots. For a big feature or support for a
 new engine, add a screen recording of it working in the app too. It's a
 desktop UI; reviewers need to see the change, not just read the diff.
+
+
+## For AI Agents
+
+- All code changes must be reviewed by another AI agent.
+- All changes must be tested and verified using scenario-based testing,
+  including relevant edge cases.
+- Every PR must include proof that the changes work as intended.
+  Acceptable evidence includes test results, screenshots, recordings,
+  or reproducible verification steps with actual results.
+
+**PRs without proof of verification may be closed without review.**
 
 If a review finds that a PR needs some changes, instead of sending the PR back the maintainer will sometimes just add the commits themselves on top of your commits to save time. If you want to handle everything yourself, say so in the PR and no commits will be made on top of yours and changes will be requested.
 

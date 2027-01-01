@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::channel::{self, Channel};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod download;
+pub(crate) mod download;
 #[cfg(any(target_os = "linux", windows, all(test, target_os = "macos")))]
 mod identity;
 // Also built into the macOS tests, which are the ones a Mac can run.
@@ -40,7 +40,8 @@ pub(crate) use macos::{Installer, install};
 #[cfg(windows)]
 pub(crate) use windows::{Installer, install};
 
-const RELEASES: &str = "https://api.github.com/repos/ShayanAbbas1/dbdelve/releases";
+/// Where the releases are, as `owner/name` on GitHub.
+pub(crate) const REPOSITORY: &str = "ShayanAbbas1/dbdelve";
 
 const CURRENT: &str = channel::VERSION;
 
@@ -58,6 +59,7 @@ pub(crate) struct Release {
 pub(crate) struct Update {
     pub(crate) release: Release,
     pub(crate) state: State,
+    pub(crate) driver_list: Option<Asset>,
 }
 
 pub(crate) enum State {
@@ -92,6 +94,7 @@ pub(crate) struct Progress {
     received: AtomicU64,
     total: AtomicU64,
     installing: AtomicBool,
+    preparing_drivers: AtomicBool,
 }
 
 impl Progress {
@@ -106,14 +109,20 @@ impl Progress {
 
     /// What the titlebar pill reads while the update runs.
     pub(crate) fn label(&self) -> String {
+        if self.preparing_drivers.load(Ordering::Relaxed) {
+            return crate::i18n::t("update.preparing_drivers").into();
+        }
         if self.installing.load(Ordering::Relaxed) {
-            return "Installing\u{2026}".into();
+            return crate::i18n::t("driver_manager.installing").into();
         }
         let total = self.total.load(Ordering::Relaxed);
         let received = self.received.load(Ordering::Relaxed);
         match (received * 100).checked_div(total) {
-            Some(percent) => format!("Updating\u{2026} {}%", percent.min(100)),
-            None => "Updating\u{2026}".into(),
+            Some(percent) => crate::i18n::tf(
+                "update.updating",
+                &[("percent_min_100", &(percent.min(100)))],
+            ),
+            None => crate::i18n::t("driver_manager.updating").into(),
         }
     }
 }
@@ -142,11 +151,21 @@ pub(crate) struct Asset {
     pub(crate) signature_url: String,
 }
 
+/// What asking for the latest release found.
+pub(crate) enum Check {
+    Newer(Update),
+    UpToDate,
+    /// Offline, an unreadable feed, or a feed with no release of this
+    /// channel. The detail is in the log.
+    Failed,
+}
+
 /// The latest release of this build's channel, if it is newer than this
 /// build, and whether this install can put it in place itself. Blocking, so
-/// it belongs on the background executor. Any failure is `None`: being
-/// offline is not something to tell anyone about.
-pub(crate) fn newer_release() -> Option<Update> {
+/// it belongs on the background executor. The checks at launch and after it
+/// say nothing of a failure, since being offline is not something to tell
+/// anyone about; only one the user asked for reports it.
+pub(crate) fn newer_release() -> Check {
     let channel = Channel::current();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -166,30 +185,182 @@ pub(crate) fn newer_release() -> Option<Update> {
             .and_then(|mut response| response.body_mut().read_json::<Vec<Latest>>())
             .map(|releases| newest(channel, releases)),
     };
+    checked(channel, &feed, latest, CURRENT)
+}
+
+/// What the feed's answer means for a build at `current`.
+fn checked(
+    channel: Channel,
+    feed: &str,
+    latest: Result<Option<Latest>, impl std::fmt::Display>,
+    current: &str,
+) -> Check {
     let latest = match latest {
         Ok(Some(latest)) => latest,
         Ok(None) => {
             tracing::info!(feed, "the feed lists no release of this channel");
-            return None;
+            return Check::Failed;
         }
         Err(error) => {
             tracing::info!(feed, "update check failed: {error}");
-            return None;
+            return Check::Failed;
         }
     };
     let version = tag_version(&latest.tag_name).to_string();
-    if !is_newer_in(channel, &version, CURRENT) {
-        return None;
+    // A tag or a build this cannot read, or a release of the other channel,
+    // says nothing about whether this build is the newest.
+    let readable = Version::parse(current).is_some()
+        && Version::parse(&version).is_some_and(|latest| latest.channel() == channel);
+    if !readable {
+        tracing::info!(version, current, "the versions cannot be compared");
+        return Check::Failed;
     }
-    tracing::info!(version, current = CURRENT, "a newer release is out");
-    Some(Update {
+    if !is_newer_in(channel, &version, current) {
+        return Check::UpToDate;
+    }
+    tracing::info!(version, current, "a newer release is out");
+    Check::Newer(Update {
         state: installer(channel, &version, &latest.assets)
             .map_or(State::Link, |installer| State::Ready(Arc::new(installer))),
+        driver_list: asset(
+            &format!("{}-{version}-drivers-v1.txt", channel.slug()),
+            &latest.assets,
+        ),
         release: Release {
             version,
             url: latest.html_url,
         },
     })
+}
+
+/// Only built-in native drivers that can become separate downloads are
+/// candidates. The updater never needs a profile, URL or credentials.
+pub(crate) fn linked_drivers(
+    targets: impl Iterator<Item = crate::db::Target>,
+) -> Vec<&'static str> {
+    let mut ids = targets
+        .filter(|target| target.driver_id().is_none())
+        .filter_map(crate::db::Target::native_driver_id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn no_driver_list_message() -> &'static str {
+    crate::i18n::t("update.could_not_verify_the_update_s_driver")
+}
+fn driver_failed_message() -> &'static str {
+    crate::i18n::t("update.driver_setup_failed_check_your_connection_and")
+}
+
+// Include optional drivers installed without a saved profile. Keep disk
+// access on the updater thread, outside the UI's profile snapshot.
+fn required_drivers(
+    linked: &[&'static str],
+    installed: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    let mut ids = linked.to_vec();
+    ids.extend(
+        crate::db::Engine::ALL
+            .into_iter()
+            .filter_map(crate::db::Engine::native_driver_id)
+            .filter(|id| installed(id)),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(crate) fn prepare_drivers(
+    linked: &[&'static str],
+    release: &str,
+    list: Option<&Asset>,
+    progress: &Progress,
+) -> Result<(), &'static str> {
+    let required = required_drivers(linked, crate::drivers::installed);
+    if required.is_empty() {
+        return Ok(());
+    }
+    progress.preparing_drivers.store(true, Ordering::Relaxed);
+    let result = prepare_saved_drivers(&required, release, list);
+    progress.preparing_drivers.store(false, Ordering::Relaxed);
+    result
+}
+
+fn prepare_saved_drivers(
+    required: &[&str],
+    release: &str,
+    list: Option<&Asset>,
+) -> Result<(), &'static str> {
+    const MAX_LIST: u64 = 4096;
+    let asset = list
+        .filter(|file| (1..=MAX_LIST).contains(&file.size))
+        .ok_or(no_driver_list_message())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_idle_connections(0)
+        .user_agent(channel::user_agent())
+        .build()
+        .into();
+    let key = download::release_key().ok_or(no_driver_list_message())?;
+    let signature = download::fetch_signature(&agent, &asset.signature_url)
+        .map_err(|_| no_driver_list_message())?;
+    let bytes = agent
+        .get(&asset.url)
+        .call()
+        .and_then(|mut response| {
+            response
+                .body_mut()
+                .with_config()
+                .limit(MAX_LIST)
+                .read_to_vec()
+        })
+        .map_err(|_| no_driver_list_message())?;
+    if bytes.len() as u64 != asset.size {
+        return Err(no_driver_list_message());
+    }
+    download::verify_contents(&bytes[..], &signature, &key, &asset.name)
+        .map_err(|_| no_driver_list_message())?;
+    let list = std::str::from_utf8(&bytes).map_err(|_| no_driver_list_message())?;
+    ensure_extracted(required, list, |id| {
+        // A nightly can temporarily link a previously extracted engine.
+        // Re-extraction must still respect a deliberate removal.
+        if crate::store::driver_migrations::removed(id)? {
+            return Ok(());
+        }
+        crate::drivers::stage(id, release)
+    })
+}
+
+fn ensure_extracted(
+    linked: &[&str],
+    list: &str,
+    mut ensure: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), &'static str> {
+    if list == "none\n" {
+        return Ok(());
+    }
+    if list.is_empty()
+        || !list.ends_with('\n')
+        || list.lines().any(|id| {
+            id.is_empty()
+                || id == "none"
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    {
+        return Err(no_driver_list_message());
+    }
+    // Only pass IDs from this application's allowlist to the installer. A
+    // future app can add new IDs without blocking this client's upgrade.
+    for &id in linked {
+        if list.lines().any(|name| name == id) && ensure(id).is_err() {
+            return Err(driver_failed_message());
+        }
+    }
+    Ok(())
 }
 
 /// The highest release of `channel` among `releases`, whatever order the feed
@@ -247,8 +418,10 @@ fn feed(channel: Channel) -> String {
         return feed;
     }
     match channel {
-        Channel::Stable => format!("{RELEASES}/latest"),
-        Channel::Nightly => format!("{RELEASES}?per_page=30"),
+        Channel::Stable => format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"),
+        Channel::Nightly => {
+            format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30")
+        }
     }
 }
 
@@ -389,7 +562,7 @@ fn is_newer_in(channel: Channel, candidate: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asset, Latest, Progress, Version, asset, is_newer_in, newest};
+    use super::{Asset, Check, Latest, Progress, Version, asset, checked, is_newer_in, newest};
     use crate::channel::Channel;
 
     #[test]
@@ -535,6 +708,55 @@ mod tests {
     }"#;
 
     #[test]
+    fn a_check_tells_a_newer_release_from_up_to_date_and_from_failing() {
+        let found = |current| {
+            let latest = serde_json::from_str::<Latest>(LATEST).unwrap();
+            checked(
+                Channel::Stable,
+                "feed",
+                Ok::<_, &str>(Some(latest)),
+                current,
+            )
+        };
+        assert!(
+            matches!(found("0.7.9"), Check::Newer(update) if update.release.version == "0.8.0")
+        );
+        assert!(matches!(found("0.8.0"), Check::UpToDate));
+        // A local build ahead of the feed is not offered one backwards.
+        assert!(matches!(found("0.8.1"), Check::UpToDate));
+        assert!(matches!(found("a local build"), Check::Failed));
+        let tagged = |tag: &str| {
+            let latest = Latest {
+                tag_name: tag.into(),
+                html_url: String::new(),
+                assets: Vec::new(),
+            };
+            checked(
+                Channel::Stable,
+                "feed",
+                Ok::<_, &str>(Some(latest)),
+                "0.8.0",
+            )
+        };
+        assert!(matches!(tagged("v0.9.0-rc1"), Check::Failed));
+        assert!(matches!(tagged("v0.9.0-nightly.20261118.1"), Check::Failed));
+        // Nothing of this channel listed says nothing about this build.
+        assert!(matches!(
+            checked(Channel::Nightly, "feed", Ok::<_, &str>(None), "0.8.0"),
+            Check::Failed
+        ));
+        assert!(matches!(
+            checked(
+                Channel::Stable,
+                "feed",
+                Err::<Option<Latest>, _>("offline"),
+                "0.8.0"
+            ),
+            Check::Failed
+        ));
+    }
+
+    #[test]
     fn picks_the_named_asset_and_its_signature() {
         let latest: Latest = serde_json::from_str(LATEST).unwrap();
         let listed = |name: &str, size: u64| Asset {
@@ -584,6 +806,94 @@ mod tests {
             serde_json::from_str(r#"{"tag_name": "v0.8.0", "html_url": "https://example.test"}"#)
                 .unwrap();
         assert_eq!(asset("DBDelve-0.8.0.dmg", &without_assets.assets), None);
+    }
+
+    #[test]
+    fn driver_list_requires_the_target_version_channel_and_signature() {
+        let name = "dbdelve-nightly-1.0.0-nightly.20270101.1-drivers-v1.txt";
+        let found = |names: &[&str]| {
+            let release = Latest {
+                tag_name: "v1.0.0-nightly.20270101.1".into(),
+                html_url: String::new(),
+                assets: names
+                    .iter()
+                    .map(|name| super::LatestAsset {
+                        name: (*name).to_owned(),
+                        browser_download_url: format!("https://example.test/{name}"),
+                        size: 64,
+                    })
+                    .collect(),
+            };
+            let Check::Newer(update) = checked(
+                Channel::Nightly,
+                "feed",
+                Ok::<_, &str>(Some(release)),
+                "0.9.0",
+            ) else {
+                panic!("expected a newer nightly");
+            };
+            update.driver_list
+        };
+        assert!(found(&[name]).is_none());
+        for other in [
+            name.replace("dbdelve-nightly", "dbdelve"),
+            name.replace("20270101", "20261231"),
+        ] {
+            assert!(found(&[&other, &format!("{other}.minisig")]).is_none());
+        }
+        assert_eq!(
+            found(&[name, &format!("{name}.minisig")]).unwrap().name,
+            name
+        );
+    }
+
+    #[test]
+    fn driver_setup_prepares_linked_profiles_and_all_installed_drivers_once() {
+        use crate::db::{Engine, Target};
+
+        let targets = Engine::ALL.into_iter().map(Target::built_in);
+        let linked = super::linked_drivers(targets.clone().chain(targets.clone()));
+        for target in targets {
+            if let Some(id) = target.native_driver_id() {
+                let count = linked.iter().filter(|&&entry| entry == id).count();
+                assert_eq!(count, usize::from(target.driver_id().is_none()));
+            }
+        }
+        let progress = Progress::default();
+        assert!(super::required_drivers(&[], |_| false).is_empty());
+        assert_eq!(
+            super::required_drivers(&["redis"], |id| matches!(id, "redis" | "mongodb")),
+            ["mongodb", "redis"]
+        );
+        assert_eq!(
+            super::prepare_drivers(&["redis"], "1.0.0", None, &progress),
+            Err(super::no_driver_list_message())
+        );
+        assert_eq!(progress.label(), "Updating…");
+    }
+
+    #[test]
+    fn preparation_only_installs_saved_drivers_the_release_extracts() {
+        let linked = ["mongodb", "redis", "turso"];
+        let mut tried = Vec::new();
+        super::ensure_extracted(&linked, "none\n", |_| panic!("nothing extracted")).unwrap();
+        super::ensure_extracted(&linked, "clickhouse\nredis\nturso\n", |id| {
+            tried.push(id.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(tried, ["redis", "turso"]);
+        for invalid in ["", "redis", "redis\n../turso\n", "none\nredis\n"] {
+            assert_eq!(
+                super::ensure_extracted(&linked, invalid, |_| panic!("invalid list")),
+                Err(super::no_driver_list_message())
+            );
+        }
+        let failed = super::ensure_extracted(&linked, "redis\nturso\n", |id| {
+            assert_eq!(id, "redis", "stop on the first failure");
+            Err("offline".into())
+        });
+        assert_eq!(failed, Err(super::driver_failed_message()));
     }
 
     #[test]

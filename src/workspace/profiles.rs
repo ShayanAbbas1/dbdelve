@@ -8,7 +8,8 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
-    ConnectionTest, Reported, duplicate_profile_name, keep_schema, name_is_automatic,
+    ConnectionTest, Reported, SecretField, duplicate_profile_name, keep_schema, name_is_automatic,
+    wants_saved_proxy_password,
 };
 use crate::db::{
     ExternalConfig, Include, PasswordCommand, Plugin, Properties, TableFilter, Target,
@@ -25,7 +26,7 @@ use crate::sidebar::OPEN_ROWS_CAP;
 use crate::sql::{Destructive, Mode};
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How long [`Workspace::remember_profiles_soon`] waits after the last change.
 const PROFILES_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -94,11 +95,11 @@ pub(super) fn unapplied_edits_of(profile: &Profile, cx: &App) -> Option<String> 
         .iter()
         .find(|tab| session.results(Tab::Object(tab.id)).is_some_and(unapplied));
     Some(match edited {
-        Some(tab) => format!(
-            "{}.{} has cell edits that have not been applied",
-            tab.schema, tab.name
+        Some(tab) => crate::i18n::tf(
+            "profiles.has_cell_edits_that_have_not_been",
+            &[("tab_schema", &tab.schema), ("tab_name", &tab.name)],
         ),
-        None => "A query tab has cell edits that have not been applied".into(),
+        None => crate::i18n::t("profiles.a_query_tab_has_cell_edits_that").into(),
     })
 }
 
@@ -198,20 +199,77 @@ fn catalog_survives_switch(
         && catalog.schemas.iter().any(|schema| schema.name == moved_to)
 }
 
+/// The mode a stored profile is loaded in. No mode at all is a profile written
+/// before modes existed, and Read-write is what it has always been connecting
+/// as. A slug this build cannot read was written by a build that has a mode
+/// this one does not, and it fails closed to Read-only: whatever it named, it
+/// was not a licence this build can vouch for, and the badge says Read-only
+/// where the user can see it and raise it in one click. Either way the profile
+/// loads -- the alternative was every connection in the file becoming
+/// unreadable at once.
+pub(super) fn stored_mode(stored: &store::StoredProfile) -> Mode {
+    stored.mode.as_deref().map_or(Mode::default(), |slug| {
+        Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
+    })
+}
+
 /// Why a connection save that reconnects is refused.
-const TRANSACTION_BLOCKS_SAVE: &str = "A transaction is open on this connection, and saving \
-     reconnects it, which would roll it back. Commit or roll it back first.";
+fn transaction_blocks_save() -> &'static str {
+    crate::i18n::t("profiles.transaction_blocks_save")
+}
 
 /// Why Select Database is refused.
-const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transaction is open on \
-     this connection. Commit or roll it back first.";
+fn transaction_blocks_switch() -> &'static str {
+    crate::i18n::t("profiles.transaction_blocks_switch")
+}
+
+enum Removal {
+    Profile(usize),
+    Unavailable(usize),
+}
 
 impl Workspace {
-    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) {
-        match self.save_profiles(cx) {
-            Ok(()) => self.profiles_unsaved = false,
-            Err(message) => self.note(message, cx),
+    /// Whether nothing failed, which includes a save [`Self::save_profiles`]
+    /// skipped on purpose; a failure is noted.
+    pub(crate) fn remember_profiles(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.remember_profiles_or_fail(cx) {
+            Ok(()) => true,
+            Err(message) => {
+                self.note(message, cx);
+                false
+            }
         }
+    }
+
+    /// [`Self::remember_profiles`] for a caller that must know the file holds
+    /// what it saved before it goes on, and says the failure itself.
+    pub(crate) fn remember_profiles_or_fail(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.remember_profiles_after(|_, _| Ok(()), cx)
+    }
+
+    /// [`Self::remember_profiles_or_fail`] for a change that is made against
+    /// what the file holds now: `change` runs under the lock, once the file's
+    /// choices are taken on and before the write, and its refusal leaves the
+    /// file as it is. Only an explicit shortcut edit changes the saved map.
+    pub(crate) fn remember_profiles_after<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self, &mut HashMap<String, String>) -> Result<T, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<T, String> {
+        // One read of the file under the lock: the flags it holds are the ones
+        // written, and the calls of every profile it hid are rejected, so no
+        // hide is written without its sweep.
+        let _held = store::lock_profiles()?;
+        let mut choices = self.read_saved_choices()?;
+        self.apply_visibility_changes(choices.hidden, cx);
+        let result = change(self, &mut choices.keybindings)?;
+        self.refresh_driver_setup();
+        self.write_profiles(choices.keybindings, cx)?;
+        self.profiles_unsaved = false;
+        Ok(result)
     }
 
     /// [`Self::remember_profiles`] once things have been still for a moment,
@@ -234,7 +292,24 @@ impl Workspace {
     /// Writes `profiles.toml` from what this session holds, as
     /// [`Self::remember_profiles`] does, for a caller with nowhere to say
     /// that it failed.
-    pub(crate) fn save_profiles(&self, cx: &App) -> Result<(), String> {
+    pub(crate) fn save_profiles(&mut self, cx: &App) -> Result<(), String> {
+        // A quit has no call left to reject, since the bridge goes with the
+        // window, but it must still not write a stale flag over another
+        // window's choice.
+        let _held = store::lock_profiles()?;
+        let choices = self.read_saved_choices()?;
+        self.write_profiles(choices.keybindings, cx)
+    }
+
+    /// The write both saves end in, with the visibility flags as the caller
+    /// last read them. This window's own pending choices, of visibility and of
+    /// access, are let go only once the file holds them: a failed write
+    /// leaves them for the next save to retry, so a hide is never lost to it.
+    fn write_profiles(
+        &mut self,
+        keybindings: HashMap<String, String>,
+        cx: &App,
+    ) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
@@ -244,9 +319,20 @@ impl Workspace {
         let profiles = self
             .profiles
             .iter()
-            .map(|profile| profile.stored(cx))
+            .map(|profile| {
+                let mut stored = profile.stored(cx);
+                // A mode set in another window stands until this one sets its
+                // own: see `AgentState::saved_modes`.
+                if !self.agent.mode_choices.contains(&profile.id)
+                    && let Some(saved) = self.agent.saved_modes.get(&profile.id)
+                {
+                    stored.mode = Some(saved.slug().to_string());
+                }
+                stored
+            })
             .collect::<Vec<_>>();
         let active = self.profile().map(|profile| profile.id.clone());
+        let agent_access = self.agent_access_to_save();
         let picked = fonts(cx);
         let fonts = store::StoredFonts {
             chrome: Some(picked.chrome.to_string()),
@@ -261,6 +347,7 @@ impl Workspace {
                     .name
                     .to_string(),
             ),
+            match_system_colors: self.matches_system_colors().then_some(true),
             match_system_appearance: Some(self.settings.match_system_appearance),
             light_theme: Some(self.settings.light_theme.clone()),
             dark_theme: Some(self.settings.dark_theme.clone()),
@@ -270,6 +357,7 @@ impl Workspace {
             preview_rows: Some(self.settings.row_limit.unwrap_or(0)),
             opacity: Some(self.settings.opacity),
             check_for_updates: Some(self.settings.check_for_updates),
+            driver_setup_dismissed: self.settings.driver_setup_dismissed.then_some(true),
             color_titlebar: Some(self.settings.color_titlebar),
             client_sort: Some(self.settings.client_sort),
             qualify_completions: Some(self.settings.qualify_completions),
@@ -282,34 +370,89 @@ impl Workspace {
             sidebar_density: Some(self.settings.density.slug().into()),
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
+            sidebar_show_counts: Some(self.settings.show_counts),
+            use_animations: Some(self.settings.use_animations),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
             edit_mode: (self.settings.edit_mode != EditMode::default())
                 .then(|| self.settings.edit_mode.slug().into()),
+            map_tiles: Some(self.tiles.read(cx).consent())
+                .filter(|consent| *consent != crate::map::tiles::MapTiles::default())
+                .map(|consent| consent.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
             language: (self.settings.language != crate::i18n::Language::default())
                 .then(|| self.settings.language.slug().into()),
-            custom_keybindings: Some(self.settings.custom_keybindings.clone()),
+            ai_features: Some(self.settings.ai_features).filter(|on| *on),
+            agent_access,
+            custom_keybindings: Some(keybindings),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
+            csv_export: stored_csv_export(&self.settings.csv_export),
+            agent_policy: self.settings.agent_policy.to_stored(),
         };
-        store::save_profiles(&store::ProfileList {
+        let list = store::ProfileList {
             profiles,
             active,
             fonts: Some(fonts),
             settings: Some(settings),
             projects: self.projects.clone(),
             unavailable: self.unavailable.clone(),
-        })
+        };
+        store::save_profiles(&list)?;
+        self.profile_choices_saved();
+        Ok(())
     }
 
-    pub(crate) fn restore_profile(
+    fn profile_choices_saved(&mut self) {
+        self.agent.visibility_choices.clear();
+        self.agent.access_choice = None;
+        self.agent.ai_features_choice = None;
+        self.agent.policy_choices.clear();
+        // The read under the lock preceded this write. A confirmed upgrade
+        // must also reach callers that need no further file read.
+        for profile in &self.profiles {
+            if self.agent.mode_choices.contains(&profile.id) {
+                self.agent
+                    .saved_modes
+                    .insert(profile.id.clone(), profile.effective_mode());
+            }
+        }
+        self.agent.mode_choices.clear();
+        self.csv_export_choice = None;
+    }
+
+    pub(super) fn restore_profiles(
         &mut self,
-        stored: store::StoredProfile,
+        profiles: Vec<store::StoredProfile>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The first tab on a file keeps it. Carry those paths across the
+        // restore so later profiles need not revisit every earlier tab.
+        let mut held = self
+            .profiles
+            .iter()
+            .flat_map(|profile| &profile.session.queries)
+            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
+            .collect();
+        let first = self.profiles.len();
+        for stored in profiles {
+            self.restore_profile(stored, &mut held, window, cx);
+        }
+        for index in first..self.profiles.len() {
+            self.restore_data_files(index, cx);
+        }
+    }
+
+    fn restore_profile(
+        &mut self,
+        stored: store::StoredProfile,
+        held: &mut HashSet<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = stored_mode(&stored);
         // No mode at all is a profile written before dbdelve had TLS, and
         // `prefer` is exactly what it was connecting as. A mode this build
         // cannot read is the other case, and it fails closed: whatever was
@@ -332,7 +475,10 @@ impl Workspace {
                     Err(message) => {
                         self.store_unreadable = true;
                         self.note(
-                            format!("Could not hold back {}: {message}", stored.name),
+                            crate::i18n::tf(
+                                "profiles.could_not_hold_back",
+                                &[("stored_name", &stored.name), ("message", &message)],
+                            ),
                             cx,
                         );
                     }
@@ -345,7 +491,8 @@ impl Workspace {
         let refused = config
             .server()
             .and_then(|_| stored_session_settings(&stored, config.engine()).2)
-            .map(|message| format!("{message} It is not applied."));
+            .map(|message| crate::i18n::tf("profiles.it_is_not_applied", &[("message", &message)]));
+        let read_as_postgres = unreadable_engine.is_some();
         let stored_queries = stored_buffers(
             stored.open_queries,
             stored.next_query_id,
@@ -389,24 +536,26 @@ impl Workspace {
             window,
             cx,
         );
+        reopen_boards(&mut session, stored.open_boards);
         // An unreadable sslmode only means anything to an engine that has one.
         let notice = unreadable_engine
-            .map(|message| format!("{message} Reading it as Postgres."))
+            .map(|message| {
+                crate::i18n::tf("profiles.reading_it_as_postgres", &[("message", &message)])
+            })
             .or_else(|| {
                 unreadable_mode
                     .filter(|_| config.server().is_some())
-                    .map(|message| format!("{message} Connecting as verify-full."))
+                    .map(|message| {
+                        crate::i18n::tf(
+                            "profiles.connecting_as_verify_full",
+                            &[("message", &message)],
+                        )
+                    })
             });
         let notice = [notice, refused].into_iter().flatten().collect::<Vec<_>>();
         if !notice.is_empty() {
             session.notice = Some(notice.join(" "));
         }
-        let held = self
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.session.queries)
-            .filter_map(|tab| Some(tab.file.as_ref()?.path.clone()))
-            .collect();
         if let Some(message) = session.unbind_duplicates(held, cx) {
             session.notice.get_or_insert(message);
         }
@@ -418,7 +567,12 @@ impl Workspace {
         );
         let takes_script = config.target().takes_startup_script();
         let keeps_alive = config.target().keeps_alive();
+        let auto_reconnect = config.target().can_auto_reconnect() && stored.auto_reconnect;
         let closes_idle = !config.lives_with_its_connection();
+        let hide = read_as_postgres || config.session_only_visibility();
+        if hide && stored.agent_visible {
+            self.agent.visibility_choices.insert(id.clone());
+        }
         self.profiles.push(Profile {
             id: stored.id,
             name: stored.name,
@@ -426,17 +580,7 @@ impl Workspace {
             // A slug this build cannot read is decoration, so it drops to no
             // colour rather than refusing the profile it was written on.
             color: stored.color.as_deref().and_then(ConnectionColor::from_slug),
-            // No mode at all is a profile written before modes existed, and
-            // Read-write is what it has always been connecting as. A slug this
-            // build cannot read was written by a build that has a mode this one
-            // does not, and it fails closed to Read-only: whatever it named, it
-            // was not a licence this build can vouch for, and the badge says
-            // Read-only where the user can see it and raise it in one click.
-            // Either way the profile loads -- the alternative was every
-            // connection in the file becoming unreadable at once.
-            mode: stored.mode.as_deref().map_or(Mode::default(), |slug| {
-                Mode::from_slug(slug).unwrap_or(Mode::ReadOnly)
-            }),
+            mode,
             // A silenced kind this build cannot read is dropped, which only
             // means that kind still asks.
             // A file is a person's to edit: blanks are dropped and each list is
@@ -455,6 +599,7 @@ impl Workspace {
                 ),
             // A slug this build cannot read costs this one field: every load.
             behaviour: Behaviour {
+                auto_reconnect,
                 depth: stored
                     .introspection_depth
                     .as_deref()
@@ -483,6 +628,21 @@ impl Workspace {
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
             idle_task: None,
+            // Absent reads as hidden: the flag is a grant, and a file written
+            // before it existed granted nothing. A profile read as Postgres
+            // hides too: the grant was for the engine it named, not this one.
+            // The id is this window's unsaved choice so the save `Workspace::new`
+            // makes once every profile is in writes the hide, where
+            // `adopt_saved_visibility` would read the file's grant back; a save
+            // from here would write a partial list.
+            agent_visible: stored.agent_visible && !hide,
+            chat_files: stored.chat_files && !closes_idle,
+            file_grants: if stored.agent_visible && !hide && !closes_idle {
+                stored.file_grants
+            } else {
+                Vec::new()
+            },
+            attached_files: Vec::new(),
             confirmed: stored
                 .confirmed
                 .iter()
@@ -491,8 +651,8 @@ impl Workspace {
             confirmed_stale: stored.confirmed.iter().any(|slug| slug == STALE_ROWS),
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -504,6 +664,8 @@ impl Workspace {
             listings: 0,
             auto_commit: true,
             session_changed: false,
+            scope_revision: 0,
+            unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
             schema_refresh: None,
@@ -534,13 +696,34 @@ impl Workspace {
             session,
         });
         // The saved queries are listed before anything has connected.
-        self.refresh_explorer(&id, cx);
+        // Workspace::new builds the shared tree once the projects and the
+        // active profile are known. Only this session's tree is ready now.
+        self.rebuild_profile_tree(&id, false, None, cx);
     }
 
     // Eight, because a connection is eight things and a struct holding them for
     // two call sites would be a parameter list with extra steps.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_profile(
+        &mut self,
+        name: String,
+        config: ConnectionConfig,
+        color: Option<ConnectionColor>,
+        mode: Mode,
+        origin: Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let index = self.append_profile(name, config, color, mode, origin, window, cx);
+        self.remember_profiles(cx);
+        self.rebuild_connections(cx);
+        index
+    }
+
+    /// The caller saves the profile and updates the connection tree.
+    /// Chat commits its profile and file grants together under one lock.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_profile(
         &mut self,
         name: String,
         config: ConnectionConfig,
@@ -570,8 +753,11 @@ impl Workspace {
             window,
             cx,
         );
+        let workspace = config.databricks_workspace().map(str::to_owned);
         let password = password_to_persist(&config, origin).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
             name,
@@ -580,18 +766,25 @@ impl Workspace {
             mode,
             // Every way a profile is made starts unfiltered, for the same
             // reason it starts hidden: the lists are the owner's to write.
+            // `save_form` applies the form's "List only this database" and
+            // its behaviour once this returns.
             include: Include::default(),
-            // The form's value is applied by `save_form` once this returns.
             behaviour: Behaviour::default(),
             keep_alive_task: None,
             last_activity: cx.background_executor().now(),
             idle_task: None,
+            // Every way a profile is made -- the form, a duplicate, an import --
+            // starts hidden. Visibility and file sharing both require confirmation.
+            agent_visible: false,
+            chat_files: false,
+            file_grants: Vec::new(),
+            attached_files: Vec::new(),
             confirmed: Vec::new(),
             confirmed_stale: false,
             generation: 0,
             state: ProfileState::Idle,
-            cleanup_attempt: None,
             held: false,
+            awaiting_write: false,
             holds: Arc::default(),
             in_transaction: false,
             autocommit_off: false,
@@ -603,6 +796,8 @@ impl Workspace {
             listings: 0,
             auto_commit: true,
             session_changed: false,
+            scope_revision: 0,
+            unconfirmed_scope: None,
             catalog: CatalogState::Loading,
             catalog_include: Include::default(),
             schema_refresh: None,
@@ -626,18 +821,13 @@ impl Workspace {
             recent_generation: 0,
             session,
         });
-        if let Some(password) = password
-            && let Err(message) = store::set_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(&id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        self.remember_profiles(cx);
-        self.rebuild_connections(cx);
+        let saves = [
+            password.map(|password| store::set_password(&id, workspace.as_deref(), &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
+            proxy_password.map(|password| store::set_proxy_password(&id, &password)),
+        ];
+        self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
         self.profiles.len() - 1
     }
 
@@ -646,6 +836,7 @@ impl Workspace {
     pub(crate) fn duplicate_profile(
         &mut self,
         index: usize,
+        return_palette: Option<Entity<Palette>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -663,13 +854,24 @@ impl Workspace {
         );
 
         let tunnelled = profile.config.ssh().is_some();
+        let proxied = profile.config.proxy().is_some();
+        // A login the AWS SDK signs reads no password, so none is copied.
+        // A duplicate can be pointed elsewhere. Never prefill a warehouse token.
+        let passworded = !profile.config.signs_with_aws()
+            && profile.config.target().fields() != Fields::Warehouse;
+        let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
             spawn_blocking(cx.background_executor(), move || {
                 [
-                    store::password(&id).ok().flatten(),
+                    passworded
+                        .then(|| store::password(&id, None).ok().flatten())
+                        .flatten(),
                     tunnelled
                         .then(|| store::ssh_passphrase(&id).ok().flatten())
+                        .flatten(),
+                    proxied
+                        .then(|| store::proxy_password(&id).ok().flatten())
                         .flatten(),
                 ]
             })
@@ -683,7 +885,19 @@ impl Workspace {
                 else {
                     return;
                 };
+                // A form opened while the Keychain answered holds what the
+                // user typed since.
+                if formless && workspace.form.is_some() {
+                    workspace.help_notice(
+                        crate::ui::Status::Idle,
+                        crate::i18n::t("profiles.the_duplicate_was_not_opened_over_this").into(),
+                        cx,
+                    );
+                    return;
+                }
                 let mut form = ConnectionForm::duplicating(profile, name, secrets, window, cx);
+                form.return_palette =
+                    return_palette.filter(|list| list.read(cx).can_resume(workspace));
                 form.project = workspace.group_of(&id).map(str::to_string);
                 workspace.form = Some(form);
                 cx.notify();
@@ -728,38 +942,65 @@ impl Workspace {
             form.auto_name = name.clone();
         }
 
+        // Switch credential slots before taking references to the fields.
+        // A pasted server password must never replace a warehouse token.
+        form.set_target(config.target());
         // Only the fields the URL's own engine has. Blanking the others would
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
         let filled = match &config {
-            ConnectionConfig::Sqlite { path, .. }
-            | ConnectionConfig::Turso { path, .. }
-            | ConnectionConfig::DuckDb { path, .. } => {
-                vec![(&form.name, name.clone()), (&form.path, path.clone())]
-            }
+            ConnectionConfig::SshFile { host, path, .. } => vec![
+                (&form.name, name.clone()),
+                (&form.file_host, host.clone()),
+                (&form.remote_path, path.clone()),
+            ],
+            ConnectionConfig::Sqlite { .. }
+            | ConnectionConfig::Turso { .. }
+            | ConnectionConfig::DuckDb { .. } => vec![
+                (&form.name, name.clone()),
+                (&form.path, config.file().unwrap_or_default().to_owned()),
+            ],
             ConnectionConfig::Postgres(crate::db::PostgresConfig { server, .. })
             | ConnectionConfig::MySql(server)
             | ConnectionConfig::MariaDb(server)
             | ConnectionConfig::SqlServer(server)
+            | ConnectionConfig::Oracle(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => vec![
-                (&form.name, name.clone()),
-                (&form.host, server.host.clone()),
-                (
-                    &form.port,
-                    server.port.map(|port| port.to_string()).unwrap_or_default(),
-                ),
-                (&form.database, server.database.clone()),
-                (&form.user, server.user.clone()),
-                (&form.password, server.password.clone()),
-                (
-                    &form.root_certificate,
-                    server.root_certificate.clone().unwrap_or_default(),
-                ),
-            ],
+            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+                let mut fields = vec![
+                    (&form.name, name.clone()),
+                    (&form.host, server.host.clone()),
+                    (
+                        &form.port,
+                        server.port.map(|port| port.to_string()).unwrap_or_default(),
+                    ),
+                    (&form.database, server.database.clone()),
+                    (&form.user, server.user.clone()),
+                    (&form.password, server.password.clone()),
+                    (
+                        &form.root_certificate,
+                        server.root_certificate.clone().unwrap_or_default(),
+                    ),
+                ];
+                if config.target().takes_client_certificate() {
+                    fields.extend([
+                        (
+                            &form.client_certificate,
+                            server.client_certificate.clone().unwrap_or_default(),
+                        ),
+                        (
+                            &form.client_key,
+                            server.client_key.clone().unwrap_or_default(),
+                        ),
+                    ]);
+                }
+                fields
+            }
             // `from_url` refuses the scheme, so no URL arrives as one.
-            ConnectionConfig::Snowflake(_) | ConnectionConfig::External(_) => Vec::new(),
+            ConnectionConfig::Databricks(_)
+            | ConnectionConfig::Snowflake(_)
+            | ConnectionConfig::External(_) => Vec::new(),
         };
         let mongo = match &config {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
@@ -772,6 +1013,10 @@ impl Workspace {
         let filled = filled
             .into_iter()
             .chain(mongo.map(|mongo| (&form.options, mongo.options.clone())))
+            // Blank in any URL, which is the point: the last cluster's
+            // identity is not this one's.
+            .chain(mongo.map(|mongo| (&form.aws_profile, mongo.aws_profile.clone())))
+            .chain(mongo.map(|mongo| (&form.aws_region, mongo.aws_region.clone())))
             .chain(service);
         for (input, value) in filled {
             if input == &form.name && !name_is_automatic {
@@ -781,22 +1026,26 @@ impl Workspace {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
 
-        let engine = config.engine();
         let sslmode = config.server().map(|server| server.sslmode);
         let has_server = config.server().is_some();
         let srv = mongo.is_some_and(|mongo| mongo.srv);
         if let Some(form) = &mut self.form {
-            // A URL for another kind of engine unmounts the field it was
-            // pasted into, and `set_target` hands focus on.
-            form.set_target(crate::db::Target::built_in(engine));
+            // Only a URL that replaced the Options they belong to.
+            if mongo.is_some() {
+                form.options_before_aws = None;
+            }
             form.srv = srv;
             if has_server {
                 form.auto_host = None;
             }
             if let Some(sslmode) = sslmode {
                 // The URL's own mode, so pasting one that demands verification
-                // cannot land in a form still set to `prefer`.
+                // cannot land in a form still set to `prefer`. Nor may the
+                // picker later put back the mode it moved off before this:
+                // whatever the engine, the URL's is the newer word.
                 form.sslmode = sslmode;
+                form.sslmode_before_aws = None;
+                form.sslmode_picked = false;
             }
             form.error = None;
         }
@@ -901,7 +1150,7 @@ impl Workspace {
     }
 
     /// The menu of `groups` hung off `trigger`, whatever it is dressed as.
-    fn with_menu<T: Clone + PartialEq + 'static>(
+    pub(crate) fn with_menu<T: Clone + PartialEq + 'static>(
         trigger: gpui_component::button::Button,
         selected: T,
         groups: Vec<Vec<T>>,
@@ -972,7 +1221,7 @@ impl Workspace {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Choose an existing project")
+                    .tooltip(crate::i18n::t("profiles.choose_an_existing_project"))
                     .on_click(cx.listener(|workspace, _, _, cx| {
                         if let Some(form) = &mut workspace.form {
                             form.naming_project = false;
@@ -996,9 +1245,9 @@ impl Workspace {
             ProjectChoice::In(form.project.clone()),
             vec![existing, vec![ProjectChoice::New]],
             |choice| match choice {
-                ProjectChoice::In(None) => "No project".into(),
+                ProjectChoice::In(None) => crate::i18n::t("sidebar.no_project").into(),
                 ProjectChoice::In(Some(name)) => name.clone().into(),
-                ProjectChoice::New => "New project…".into(),
+                ProjectChoice::New => crate::i18n::t("palette.new_project").into(),
             },
             move |choice| {
                 let path = match choice {
@@ -1020,7 +1269,7 @@ impl Workspace {
     }
 
     pub(crate) fn connect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_form(window, cx);
+        self.save_form(true, window, cx);
     }
 
     /// The form's Connect, or its Save when editing, from the keyboard.
@@ -1035,18 +1284,38 @@ impl Workspace {
         if self.palette.is_some() {
             return;
         }
-        self.save_form(window, cx);
+        self.save_form(true, window, cx);
     }
 
-    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `connect` is for a new profile: whether it comes to the front and
+    /// opens, or is only added. An edit reconnects as `save_profile` decides.
+    pub(crate) fn save_form(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else {
             return;
         };
+        if form.creating_database.is_some()
+            || (connect && form.editing.is_none() && self.missing_driver(form.target()).is_some())
+        {
+            return;
+        }
+        // Nothing is written in this session, so with no connection opened
+        // either, a save would only look like one.
+        if !connect && self.store_unreadable {
+            if let Some(form) = &mut self.form {
+                form.notice = None;
+                form.error = Some(
+                    crate::i18n::t("profiles.could_not_save_the_connection_because_writes").into(),
+                );
+            }
+            cx.notify();
+            return;
+        }
         let color = form.color;
         let mode = form.mode;
         let shortcuts = form.shortcuts.clone();
         let folds = form.folds.clone();
         let editing = form.editing.clone();
+        let removed = form.removed(cx);
         let typed = form
             .naming_project
             .then(|| form.project_name.read(cx).value().to_string());
@@ -1075,13 +1344,14 @@ impl Workspace {
                 return;
             }
         };
+        let only_database = form.only_database(&config);
         // As Test connection and every connect will judge it: under the mode
         // the profile has, which for a new one is the form's.
         let (script_mode, script_confirmed) = editing
             .as_deref()
             .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
             .map_or((mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         if let Err(error) = sql::startup_statements(
             config.engine(),
@@ -1109,8 +1379,9 @@ impl Workspace {
                 .and_then(|_| self.running_import_into(id))
         }) {
             if let Some(form) = &mut self.form {
-                form.error = Some(format!(
-                    "An import into {running} is running on this connection. Save once it ends."
+                form.error = Some(crate::i18n::tf(
+                    "profiles.an_import_into_is_running_on_this",
+                    &[("running", &running)],
                 ));
             }
             cx.notify();
@@ -1126,9 +1397,18 @@ impl Workspace {
             })
         }) {
             if let Some(form) = &mut self.form {
-                form.error = Some(TRANSACTION_BLOCKS_SAVE.into());
+                form.error = Some(transaction_blocks_save().into());
             }
             cx.notify();
+            return;
+        }
+        if let Some(id) = editing.as_ref()
+            && self
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && p.config.retargets(&config))
+            && self.hold_boards(boards::Exit::Retarget(id.clone()), cx)
+        {
             return;
         }
         self.form = None;
@@ -1145,6 +1425,9 @@ impl Workspace {
                 {
                     profile.behaviour.startup_script = behaviour.startup_script.clone();
                 }
+                // Queued ahead of the reconnect `save_profile` may start, so
+                // its Keychain read finds the removed secrets already gone.
+                self.forget_secrets(&id, &removed, cx);
                 self.save_profile(&id, name, config, color, window, cx);
                 self.set_behaviour(&id, behaviour, cx);
                 if self.group_of(&id) != project.as_deref()
@@ -1154,12 +1437,29 @@ impl Workspace {
                 }
             }
             None => {
+                // The welcome surface lists the new connection. In a session,
+                // leave room for an error that arrived while the form was open.
+                // A failure of the write itself must still replace the confirmation.
+                if !connect
+                    && self
+                        .profile()
+                        .is_some_and(|profile| profile.session.shown_notice().is_none())
+                {
+                    self.confirm(
+                        crate::i18n::tf("profiles.saved_without_connecting", &[("name", &name)]),
+                        cx,
+                    );
+                }
                 let index =
                     self.create_profile(name, config, color, mode, Origin::Form, window, cx);
                 // Before `activate`, which starts the first connect: that
                 // connect has to read with the form's settings.
                 let id = self.profiles[index].id.clone();
                 self.set_behaviour(&id, behaviour, cx);
+                if let Some(database) = only_database {
+                    self.profiles[index].include.databases = vec![database];
+                    self.remember_profiles(cx);
+                }
                 if shortcuts != Shortcuts::default() || !folds.is_empty() {
                     self.profiles[index].shortcuts = shortcuts;
                     self.profiles[index].folds = folds;
@@ -1170,9 +1470,32 @@ impl Workspace {
                 if project.is_some() {
                     self.move_to_project(index, project.as_deref(), cx);
                 }
-                self.activate(index, cx);
+                if connect {
+                    self.activate(index, cx);
+                } else {
+                    self.refocus_front();
+                }
             }
         }
+    }
+
+    pub(super) fn observe_ssm_cleanup(
+        &mut self,
+        attempt: &crate::db::ConnectAttempt,
+        cx: &mut Context<Self>,
+    ) {
+        // Holds only the report's slot, never the attempt: setup that fails
+        // before a Tunnel exists resolves it to None once the attempt goes.
+        let result = attempt.observe_cleanup();
+        let cleanup = self.cleanup.clone();
+        // Delivery and retry ownership survive the originating window and form.
+        // The report carries the original selection a retry needs.
+        cx.spawn(async move |_, _| {
+            if let Some(result) = result.await {
+                cleanup.add(result);
+            }
+        })
+        .detach();
     }
 
     /// The one writer of a profile's [`Behaviour`], which is not part of its
@@ -1213,14 +1536,24 @@ impl Workspace {
         if script_changed {
             // The sessions already open were given the statements the connect
             // ran, and are not changed under the user.
-            profile.session.notice =
-                Some("The startup script applies from the next connect.".to_string());
+            profile.session.notice = Some(
+                crate::i18n::t("profiles.the_startup_script_applies_from_the_next").to_string(),
+            );
         }
         if !depth_changed {
             return;
         }
-        // A refresh declines to start while a read is under way, so the one
-        // that lands reads again with the saved depth.
+        self.queue_schema_refresh(index, true, cx);
+    }
+
+    // A read already in flight may predate a restore or a depth change.
+    pub(super) fn queue_schema_refresh(
+        &mut self,
+        index: usize,
+        announce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = &mut self.profiles[index];
         let under_way = profile.refreshing_schema()
             || matches!(
                 profile.catalog,
@@ -1228,7 +1561,7 @@ impl Workspace {
             );
         profile.reread_after_load = under_way;
         if !under_way {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, announce, cx);
         }
     }
 
@@ -1245,6 +1578,10 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
+        if form.creating_database.is_some() || self.driver_manager.missing(form.target()).is_some()
+        {
+            return;
+        }
         let mut config = match form.config(cx) {
             Ok((_, config)) => config,
             Err(error) => {
@@ -1264,11 +1601,15 @@ impl Workspace {
             }
         };
         let editing = form.editing.clone();
+        // A Test tries what a save would keep: a secret marked to be removed
+        // is not filled in from the Keychain.
+        let removed = form.removed(cx);
+        let keeps = move |field| !removed.contains(&field);
         let (mode, confirmed) = editing
             .as_ref()
             .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
             .map_or((form.mode, Vec::new()), |profile| {
-                (profile.mode, profile.confirmed.clone())
+                (profile.effective_mode(), profile.confirmed.clone())
             });
         let script = behaviour.startup_script;
         let speaks = config.engine();
@@ -1277,6 +1618,7 @@ impl Workspace {
         let attempt = crate::db::ConnectAttempt::default();
         config.set_connect_attempt(attempt.clone());
         let guard = attempt.guard();
+        let cleanup = config.ssm().is_some().then(|| attempt.clone());
         let engine = config.target().label();
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
@@ -1284,19 +1626,39 @@ impl Workspace {
                 // A blank password on an existing profile means "keep the saved
                 // one", which is what the connect would use.
                 if let Some(id) = &editing
+                    && keeps(SecretField::Password)
                     && config.password_command().is_none()
+                    && !config.signs_with_aws()
+                    && config.password().is_some_and(str::is_empty)
+                    && let Some(password) = store::password(id, config.databricks_workspace())?
                     && let Some(slot) = config.password_mut()
-                    && slot.is_empty()
-                    && let Some(password) = store::password(id)?
                 {
                     *slot = password;
                 }
                 if let Some(id) = &editing
                     && let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
-                    && let Some(passphrase) = store::ssh_passphrase(id)?
                 {
-                    ssh.passphrase = passphrase;
+                    if ssh.passphrase.is_empty()
+                        && keeps(SecretField::SshPassphrase)
+                        && let Some(passphrase) = store::ssh_passphrase(id)?
+                    {
+                        ssh.passphrase = passphrase;
+                    }
+                    // Only for the login it was saved for: a form moved to
+                    // another SSH host is never handed it, even by a Test.
+                    if ssh.password.is_empty()
+                        && keeps(SecretField::SshPassword)
+                        && let Some(password) = store::ssh_password(id, ssh)?
+                    {
+                        ssh.password = password;
+                    }
+                }
+                if let Some(id) = &editing
+                    && keeps(SecretField::ProxyPassword)
+                    && let Some(proxy) = config.proxy_mut()
+                    && wants_saved_proxy_password(proxy)
+                {
+                    proxy.password = store::proxy_password(id)?;
                 }
                 let connection = Connection::open(config).map_err(|error| error.message)?;
                 if mode == Mode::ReadOnly {
@@ -1338,6 +1700,9 @@ impl Workspace {
             });
         });
         form.test = Some(ConnectionTest::Running(task, guard));
+        if let Some(attempt) = cleanup {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         cx.notify();
     }
 
@@ -1357,14 +1722,50 @@ impl Workspace {
             return;
         };
 
+        let workspace = config.databricks_workspace().map(str::to_owned);
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
+        let ssh_password = ssh_password_to_persist(&config).cloned();
+        let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         let profile = &mut self.profiles[index];
+        // An idle profile will not reconnect below. Retire any previous
+        // Install and connect action before saving its new destination,
+        // credentials or startup script under the same id and driver.
+        if matches!(profile.state, ProfileState::Idle)
+            && self
+                .driver_manager
+                .missing(profile.config.target())
+                .is_some()
+        {
+            self.next_generation += 1;
+            profile.generation = self.next_generation;
+        }
+        let target_changed = profile.config.needs_reconnect(&config);
+        let former_workspace = profile.config.databricks_workspace().map(str::to_owned);
+        let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
+        // One typed with the edit is saved over it instead.
+        let orphaned_ssh_password =
+            ssh_password.is_none() && drops_saved_ssh_password(&profile.config, &config);
         // A profile left idle, disconnected or never opened, opens on the
         // edited config whenever it is next picked.
         let retargeted = profile.config.retargets(&config);
-        let reconnect =
-            profile.config.needs_reconnect(&config) && !matches!(profile.state, ProfileState::Idle);
+        if retargeted {
+            self.dashboard = None;
+        }
+        let reconnect = target_changed && !matches!(profile.state, ProfileState::Idle);
+        // The visibility dialog's consent was given for the target it described.
+        // A new engine makes its stated server-side facts stale; any other change
+        // `needs_reconnect` sees points that consent at a server the owner did
+        // not name. The whole of `needs_reconnect` counts, a timeout or TLS edit
+        // included, and whether or not the profile is open: narrowing needs no
+        // consent, and one definition of a changed target is all there is to
+        // keep in step.
+        // The hide is recorded whatever this window's flag says: a grant saved
+        // by another window for the old target must not be taken on for the
+        // new one by the save below.
+        let engine_changed = profile.config.engine() != config.engine();
+        let hide = engine_changed || target_changed;
+        let was_visible = profile.agent_visible;
         // Edits staged against the rows the old config reached say nothing
         // about the new one's, where the same key can name another row; kept,
         // a Row view's next leave would send one there unread. A config that
@@ -1386,7 +1787,20 @@ impl Workspace {
         if profile.config.engine().syntax() != syntax {
             profile.session.set_syntax(syntax, window, cx);
         }
-        profile.name = name;
+        // A filter on nothing but the own database means "only this one", so
+        // it follows the profile to another; any other list is left as written.
+        // Compared as the filter compares names, and only between names an entry
+        // can list alone.
+        if let (Some(old), Some(new)) = (profile.config.database_name(), config.database_name())
+            && crate::db::lists_only_itself(&old)
+            && crate::db::lists_only_itself(&new)
+            && !crate::db::same_name(&old, &new)
+            && let [entry] = profile.include.databases.as_slice()
+            && crate::db::same_name(entry, &old)
+        {
+            profile.include.databases = vec![new];
+        }
+        profile.name = name.clone();
         profile.color = color;
         profile.config = config;
         // The tabs stay open on the new target, so a view in a mode it does
@@ -1397,20 +1811,65 @@ impl Workspace {
                 *edit_mode = edit_mode.on(target);
             }
         }
+        // Saved by `remember_profiles` below.
+        if hide && self.withdraw_agent_visibility(id, cx) && was_visible {
+            let notice = if engine_changed {
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_engine",
+                    &[("name", &name)],
+                )
+            } else {
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_connection",
+                    &[("name", &name)],
+                )
+            };
+            self.note(notice, cx);
+        }
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
-        if let Some(password) = password
-            && let Err(message) = store::set_password(id, &password)
+        let mut saves: Vec<_> = [
+            password.map(|password| store::set_password(id, workspace.as_deref(), &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
+            proxy_password.map(|password| store::set_proxy_password(id, &password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        // After the write: a delete cannot be undone, and a profiles.toml that
+        // failed to save, or was skipped as unreadable, still names the proxy
+        // user or the tunnel the password was for.
+        if self.remember_profiles(cx)
+            && !self.store_unreadable
+            && !held_by_unavailable(id, &self.unavailable)
         {
-            self.note(message, cx);
+            // Switching between a warehouse and another engine changes the
+            // Keychain service. Keep the old entry if another profile uses it.
+            if former_workspace.is_some() != workspace.is_some()
+                && !self.profiles.iter().any(|other| {
+                    other.id == id
+                        && other.config.databricks_workspace().is_some()
+                            == former_workspace.is_some()
+                })
+            {
+                saves.push(store::delete_password(id, former_workspace.as_deref()));
+            }
+            if orphaned_proxy_password {
+                saves.push(store::delete_proxy_password(id));
+            }
+            // The item is keyed by profile id alone, which a hand-edited file
+            // can give another profile that still tunnels.
+            let shared =
+                self.profiles.iter().enumerate().any(|(at, other)| {
+                    at != index && other.id == id && other.config.ssh().is_some()
+                });
+            if orphaned_ssh_password && !shared {
+                saves.push(store::delete_ssh_password(id));
+            }
         }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        self.remember_profiles(cx);
+        self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -1447,11 +1906,12 @@ impl Workspace {
                         .any(|tab| tab.results.read(cx).delegate().has_pending());
                 forget_what_was_read(profile, window, cx);
             }
+            // Removing a split pane may activate a different profile.
+            self.drop_board_tabs(index, cx);
         }
         if discarded {
             self.note(
-                "The connection now reaches a different target, so the unapplied edits of its tables and queries were discarded."
-                    .into(),
+                crate::i18n::t("profiles.the_connection_now_reaches_a_different_target").into(),
                 cx,
             );
         }
@@ -1472,8 +1932,9 @@ impl Workspace {
         };
         if let Some(running) = self.running_import_into(&id) {
             self.note(
-                format!(
-                    "An import into {running} is running, so the connection was not refreshed."
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the",
+                    &[("running", &running)],
                 ),
                 cx,
             );
@@ -1514,7 +1975,11 @@ impl Workspace {
     /// one except when a read that was under way when a filter or depth was
     /// saved comes
     /// back after the user moved on.
-    fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn refresh_schema_of(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_schema_refresh(index, true, cx);
+    }
+
+    fn start_schema_refresh(&mut self, index: usize, announce: bool, cx: &mut Context<Self>) {
         let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) else {
             return;
         };
@@ -1590,7 +2055,7 @@ impl Workspace {
                         // among them, leaves the session and the sidebar as
                         // they were rather than trading them for an error.
                         Err((error, false)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             workspace.reread_if_saved(&id, cx);
                             return;
                         }
@@ -1601,13 +2066,17 @@ impl Workspace {
                             Routines::Loaded
                         }
                         Some(Err(error)) => {
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                             Routines::Failed
                         }
                         // The depth's choice, not a failure: no notice.
                         None => Routines::Skipped,
                     };
-                    let complete = matches!(routines, Routines::Loaded | Routines::Skipped);
+                    // A restore may have finished while this read was running.
+                    // Its notice takes precedence over both refresh confirmations.
+                    let complete = announce
+                        && !profile.reread_after_load
+                        && matches!(routines, Routines::Loaded | Routines::Skipped);
                     // Worn until `load_sizes` answers, which a lock can hold up
                     // for as long as the transaction holding it stays open.
                     // What the catalog itself carries stays on top: on some
@@ -1629,7 +2098,7 @@ impl Workspace {
                     workspace.load_sizes(&id, generation, cx);
                     workspace.reload_databases(&id, generation, cx);
                     if complete && workspace.profile().is_some_and(|front| front.id == id) {
-                        workspace.confirm("Schema refreshed.".into(), cx);
+                        workspace.confirm(crate::i18n::t("profiles.schema_refreshed").into(), cx);
                     }
                     workspace.reread_if_saved(&id, cx);
                 })
@@ -1638,14 +2107,13 @@ impl Workspace {
         .detach();
     }
 
-    /// A filter or depth was saved while the read that has just landed was
-    /// under way: read again, which now starts, so what was saved applies.
+    /// A refresh was requested while the read that just landed was under way.
     fn reread_if_saved(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
             return;
         };
         if std::mem::take(&mut self.profiles[index].reread_after_load) {
-            self.refresh_schema_of(index, cx);
+            self.start_schema_refresh(index, false, cx);
         }
     }
 
@@ -1656,6 +2124,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_databases(true, window, cx);
+    }
+
+    /// Both pickers ask the connection for the same list, over a session of
+    /// its own while a transaction is open (`metadata_reader`). The titlebar
+    /// already has a picker open when the answer arrives.
+    pub(crate) fn request_databases(
+        &mut self,
+        open_palette: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(profile) = self.profile() else {
             return;
@@ -1663,26 +2143,31 @@ impl Workspace {
         let target = profile.config.target();
         if !target.switches_database() {
             self.note(
-                format!(
-                    "A {} connection has no other database to switch to.",
-                    target.label()
+                crate::i18n::tf(
+                    "profiles.a_connection_has_no_other_database_to",
+                    &[("target_label", &(target.label()))],
                 ),
                 cx,
             );
             return;
         }
         let Some(connection) = profile.connection() else {
-            self.note("The connection is not open.".into(), cx);
+            self.note(
+                crate::i18n::t("session.the_connection_is_not_open").into(),
+                cx,
+            );
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
+        let in_transaction = profile.in_transaction;
         let shown = profile.shown();
         let asked = shown.clone();
         let Some(listing) = self.profile_mut().map(Profile::start_listing) else {
             return;
         };
         let fetch = spawn_blocking(cx.background_executor(), move || {
-            connection.databases(target.engine, &shown)
+            metadata_reader(&connection, in_transaction)
+                .and_then(|reader| reader.databases(target.engine, &shown))
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let result = fetch.await;
@@ -1697,7 +2182,7 @@ impl Workspace {
                 // asked again, so the keypress is never lost.
                 if !profile.latest_listing(listing) && profile.shown() != asked {
                     if workspace.profile().is_some_and(|profile| profile.id == id) {
-                        workspace.select_database(&SelectDatabase, window, cx);
+                        workspace.request_databases(open_palette, window, cx);
                     }
                     return;
                 }
@@ -1715,7 +2200,9 @@ impl Workspace {
                 // palette would open over that one's databases. And
                 // `open_palette` toggles, so one already up -- a second press,
                 // another list -- is left as it is, as is the form.
-                if workspace.profile().is_some_and(|profile| profile.id == id)
+                cx.notify();
+                if open_palette
+                    && workspace.profile().is_some_and(|profile| profile.id == id)
                     && workspace.palette.is_none()
                     && workspace.form.is_none()
                 {
@@ -1741,7 +2228,20 @@ impl Workspace {
             .and_then(|profile| self.running_import_into(&profile.id))
         {
             self.note(
-                format!("An import into {running} is running, so the database was not switched."),
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the_2",
+                    &[("running", &running)],
+                ),
+                cx,
+            );
+            return false;
+        }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                crate::i18n::t("profiles.wait_for_the_backup_or_restore_to").into(),
                 cx,
             );
             return false;
@@ -1753,7 +2253,7 @@ impl Workspace {
             .is_some_and(|profile| profile.session.exporting.is_some())
         {
             self.note(
-                "An export is running, so the database was not switched.".to_string(),
+                crate::i18n::t("profiles.an_export_is_running_so_the_database").to_string(),
                 cx,
             );
             return false;
@@ -1772,16 +2272,23 @@ impl Workspace {
             return true;
         }
         if let Some(edited) = self.unapplied_edits(cx) {
-            self.note(format!("{edited}, so the database was not switched."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "profiles.so_the_database_was_not_switched",
+                    &[("edited", &edited)],
+                ),
+                cx,
+            );
             return false;
         }
         // A switch reconnects or drops the sessions open for other
         // databases, and the server rolls back what the transaction ran.
         if self.profile().is_some_and(Profile::any_transaction_open) {
-            self.note(TRANSACTION_BLOCKS_SWITCH.into(), cx);
+            self.note(transaction_blocks_switch().into(), cx);
             return false;
         }
 
+        self.dashboard = None;
         self.leave_database(window, cx);
 
         let Some(index) = self.active else {
@@ -1818,6 +2325,21 @@ impl Workspace {
                 });
             }
         }
+        // A grant was given for the database the dialog named, and the lane
+        // follows the profile's config, so it ends here as an edited target's
+        // does in `save_profile`.
+        let id = profile.id.clone();
+        let hidden = profile.agent_visible.then(|| profile.name.clone());
+        self.withdraw_agent_visibility(&id, cx);
+        if let Some(name) = hidden {
+            self.note(
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_database",
+                    &[("name", &name)],
+                ),
+                cx,
+            );
+        }
         self.remember_profiles(cx);
         match in_session {
             true => self.use_database(index, left, cx),
@@ -1841,23 +2363,11 @@ impl Workspace {
     ///
     /// An SSM session the connection held is cleaned up as it closes, and a
     /// cleanup the service did not confirm is said once it answers.
-    pub(super) fn close_sessions(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_sessions(&mut self, index: usize) -> bool {
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {
             return false;
-        };
-        let cleanup = if matches!(
-            profile.state,
-            ProfileState::Connecting { .. } | ProfileState::Connected(_)
-        ) {
-            profile
-                .cleanup_attempt
-                .take()
-                .map(|attempt| attempt.observe_cleanup())
-        } else {
-            profile.cleanup_attempt = None;
-            None
         };
         let rolled_back = profile.in_transaction && profile.connection().is_some();
         tracing::info!(
@@ -1881,44 +2391,54 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         profile.session_changed = false;
         profile.session.clear_prompts();
         mark_objects_stale(profile);
-        if let Some(cleanup) = cleanup {
-            cx.spawn(async move |workspace, cx| {
-                if let Ok(result) = cleanup.await
-                    && !result.accepted
-                {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.cleanup_notices.push(result);
-                            cx.notify();
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
         rolled_back
     }
 
     /// Closes the connection in front and leads to the welcome surface. Its
     /// tabs and buffers stay for the next time it is picked, the rows on them
     /// stale; what goes is the session, and with it an open transaction.
-    pub(crate) fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect(
+        &mut self,
+        _: &Disconnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_notice();
         let Some(id) = self.profile().map(|profile| profile.id.clone()) else {
             return;
         };
         if let Some(running) = self.running_import_into(&id) {
             self.note(
-                format!("An import into {running} is running, so the connection was not closed."),
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the_3",
+                    &[("running", &running)],
+                ),
                 cx,
             );
             return;
         }
         if let Some(edited) = self.unapplied_edits(cx) {
-            self.note(format!("{edited}, so the connection was not closed."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "profiles.so_the_connection_was_not_closed",
+                    &[("edited", &edited)],
+                ),
+                cx,
+            );
+            return;
+        }
+        if self
+            .profile()
+            .is_some_and(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                crate::i18n::t("profiles.wait_for_the_backup_or_restore_to_2").into(),
+                cx,
+            );
             return;
         }
         // Home has no status bar to cancel it from, and the export holds a
@@ -1929,9 +2449,15 @@ impl Workspace {
         {
             let file = exporting.file.clone();
             self.note(
-                format!("An export to {file} is running, so the connection was not closed."),
+                crate::i18n::tf(
+                    "profiles.an_export_to_is_running_so_the",
+                    &[("file", &file)],
+                ),
                 cx,
             );
+            return;
+        }
+        if self.hold_boards(boards::Exit::Disconnect(id.clone()), cx) {
             return;
         }
         let persisted = self.persist_buffer(cx);
@@ -1967,20 +2493,34 @@ impl Workspace {
         let Some(index) = self.active else {
             return;
         };
-        let rolled_back = self.close_sessions(index, cx);
+        self.expire_ssh_visibility(index, cx);
+        let rolled_back = self.close_sessions(index);
         let Some(profile) = self.profiles.get(index) else {
             return;
         };
         let name = profile.name.clone();
+        let departing = profile.id.clone();
+        let was_split = self.split.is_some();
+        // A surviving split pane can become active directly, without
+        // activate_profile clearing the departing connection's snapshots.
+        self.dashboard = None;
         self.active = None;
+        self.leave_connection(&departing, window, cx);
+        self.drop_board_tabs(index, cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
+        if was_split && self.view_mode() == crate::sidebar::ViewMode::Complex {
+            self.select_pane_connection(cx);
+        }
         self.refocus_front();
         if let Err(message) = persisted {
             self.note(message, cx);
         } else if rolled_back {
             self.note(
-                format!("Disconnected from {name}. Its open transaction was rolled back."),
+                crate::i18n::tf(
+                    "profiles.disconnected_from_its_open_transaction_was_rolled",
+                    &[("name", &name)],
+                ),
                 cx,
             );
         }
@@ -2010,7 +2550,9 @@ impl Workspace {
         let mut closing = session
             .objects
             .iter()
-            .filter(|tab| tab.database.is_none())
+            // Dashboards own snapshots. Their refresh source already checks
+            // the original scope, and switching database revokes sharing.
+            .filter(|tab| tab.database.is_none() && !matches!(tab.body, ObjectBody::Board(_)))
             .map(|tab| tab.id)
             .collect::<Vec<_>>();
         // The tab in front closes last, so the one it hands the front to is a
@@ -2107,7 +2649,9 @@ impl Workspace {
         // other tab's transaction control would wait on it until a reconnect.
         profile.transaction_in_flight = None;
         let id = profile.id.clone();
+        let revision = profile.invalidate_scope();
         connection.set_database(profile.config.database_name().as_deref());
+        self.revoke_grants(Some(&id));
         let applying = connection.clone();
         let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
         self.refresh_explorer(&id, cx);
@@ -2120,12 +2664,15 @@ impl Workspace {
                 };
                 if let Err(error) = result {
                     let (database, schema) = left;
+                    profile.invalidate_scope();
                     profile.config.set_database(database);
                     profile.config.set_schema(schema);
                     connection.set_database(profile.config.database_name().as_deref());
                     connection.set_schema(profile.config.schema());
                     profile.session.notice = Some(error.message);
                     workspace.remember_profiles(cx);
+                } else {
+                    profile.confirm_scope(revision);
                 }
                 workspace.load_catalog(&id, generation, cx);
                 cx.notify();
@@ -2161,12 +2708,12 @@ impl Workspace {
         let unready = match (&profile.state, &profile.catalog) {
             (ProfileState::Connected(_), CatalogState::Loaded(..)) => None,
             (ProfileState::Connected(_), CatalogState::Loading) => {
-                Some("The schemas are still loading.")
+                Some(crate::i18n::t("profiles.the_schemas_are_still_loading"))
             }
             (ProfileState::Connected(_), CatalogState::Failed(_)) => {
-                Some("The catalog did not load, so there are no schemas to pick from.")
+                Some(crate::i18n::t("profiles.the_catalog_did_not_load_so_there"))
             }
-            _ => Some("The connection is not open."),
+            _ => Some(crate::i18n::t("session.the_connection_is_not_open")),
         };
         match unready {
             Some(message) => self.note(message.into(), cx),
@@ -2193,7 +2740,7 @@ impl Workspace {
         // reconnect that would hand it the new one can be refused.
         if matches!(profile.state, ProfileState::Connecting { .. }) {
             self.note(
-                "The connection is still opening, so the schema was not switched.".into(),
+                crate::i18n::t("profiles.the_connection_is_still_opening_so_the").into(),
                 cx,
             );
             return false;
@@ -2209,7 +2756,7 @@ impl Workspace {
                 .schema_switch_waits_for_transaction()
         {
             self.note(
-                "A transaction is open on this connection, so the schema was not switched.".into(),
+                crate::i18n::t("profiles.a_transaction_is_open_on_this_connection").into(),
                 cx,
             );
             return false;
@@ -2228,6 +2775,8 @@ impl Workspace {
         profile.config.set_schema(Some(name.clone()));
         let (id, generation) = (profile.id.clone(), profile.generation);
         let connection = profile.connection();
+        let revision = profile.invalidate_scope();
+        self.revoke_grants(Some(&id));
         self.remember_profiles(cx);
         self.rebuild_explorer_opening(&id, true, Some(picked), cx);
         cx.notify();
@@ -2240,16 +2789,20 @@ impl Workspace {
         let applying = connection.clone();
         let set = spawn_blocking(cx.background_executor(), move || applying.apply_schema());
         cx.spawn(async move |workspace, cx| {
-            let Err(error) = set.await else {
-                return;
-            };
+            let result = set.await;
             _ = workspace.update(cx, |workspace, cx| {
                 let Some(profile) = workspace.issued_to(&id, generation) else {
+                    return;
+                };
+                let Err(error) = result else {
+                    profile.confirm_scope(revision);
+                    cx.notify();
                     return;
                 };
                 // A later switch already holds the config, and is its own to
                 // report.
                 if profile.config.schema() == Some(name.as_str()) {
+                    profile.invalidate_scope();
                     profile.config.set_schema(previous.clone());
                     connection.set_schema(previous.as_deref());
                 }
@@ -2286,6 +2839,31 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The saved secrets an edit marked to be removed, deleted from the
+    /// Keychain. Asked for outright, so not held back by a failed write of
+    /// `profiles.toml` as an orphan's delete is; only by a profile this build
+    /// cannot read that may share the id.
+    fn forget_secrets(&mut self, id: &str, removed: &[SecretField], cx: &mut Context<Self>) {
+        if removed.is_empty() || held_by_unavailable(id, &self.unavailable) {
+            return;
+        }
+        let workspace = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.config.databricks_workspace());
+        let deletes = removed
+            .iter()
+            .map(|field| match field {
+                SecretField::Password => store::delete_password(id, workspace),
+                SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
+                SecretField::SshPassword => store::delete_ssh_password(id),
+                SecretField::ProxyPassword => store::delete_proxy_password(id),
+            })
+            .collect();
+        self.note_keychain_failures(id, deletes, cx);
+    }
+
     /// Opens the form over a saved connection, in its own project.
     pub(crate) fn edit_profile(
         &mut self,
@@ -2298,8 +2876,27 @@ impl Workspace {
         };
         let mut form = ConnectionForm::editing(profile, window, cx);
         form.project = self.group_of(&profile.id).map(str::to_string);
+        let id = profile.id.clone();
+        // The form this read is for, told apart from a later one opened on the
+        // same profile.
+        let opened = form.opened;
+        let saved_task = saved_secrets(profile, cx);
         self.form = Some(form);
         cx.notify();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let saved = saved_task.await;
+            _ = workspace.update_in(cx, |workspace, window, cx| {
+                // Closed, or another form opened, while the Keychain answered.
+                let Some(form) = workspace.form.as_mut().filter(|form| {
+                    form.opened == opened && form.editing.as_deref() == Some(id.as_str())
+                }) else {
+                    return;
+                };
+                form.show_saved(saved, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn import_from(
@@ -2324,7 +2921,13 @@ impl Workspace {
             return;
         }
         self.importing = true;
-        self.note(format!("Reading {} connections…", source.label()), cx);
+        self.note(
+            crate::i18n::tf(
+                "profiles.reading_connections",
+                &[("source_label", &(source.label()))],
+            ),
+            cx,
+        );
         let read = spawn_blocking(cx.background_executor(), move || source.read());
         cx.spawn_in(window, async move |workspace, cx| {
             let report = read.await;
@@ -2343,8 +2946,7 @@ impl Workspace {
                 // Nothing new to place, so nothing to ask: the summary says
                 // what was skipped and why.
                 if fresh == 0 {
-                    let summary = workspace.add_imported(source, report, None, window, cx);
-                    return workspace.note(summary, cx);
+                    return workspace.add_imported(source, report, None, window, cx);
                 }
                 // The question takes the reading line's place, as a summary
                 // would.
@@ -2353,7 +2955,10 @@ impl Workspace {
                     source,
                     report,
                     fresh,
-                    project: Some(format!("Imported from {}", source.label())),
+                    project: Some(crate::i18n::tf(
+                        "profiles.imported_from",
+                        &[("source_label", &(source.label()))],
+                    )),
                 });
                 cx.notify();
             });
@@ -2367,12 +2972,11 @@ impl Workspace {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let summary =
-            self.add_imported(pending.source, pending.report, pending.project, window, cx);
-        self.note(summary, cx);
+        self.add_imported(pending.source, pending.report, pending.project, window, cx);
     }
 
-    /// Returns the summary line.
+    /// Notes the summary line once the keychain has answered for every
+    /// password, so it can name one that never reached it.
     fn add_imported(
         &mut self,
         source: Source,
@@ -2380,7 +2984,7 @@ impl Workspace {
         project: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> String {
+    ) {
         let had_none = self.profiles.is_empty();
         let mut ids = Vec::new();
         let mut added = import::Report {
@@ -2388,6 +2992,7 @@ impl Workspace {
             notes: report.notes,
             ..import::Report::default()
         };
+        let mut saves = Vec::new();
         for mut imported in report.imported {
             if import::already_have(
                 self.profiles.iter().map(|profile| &profile.config),
@@ -2395,7 +3000,7 @@ impl Workspace {
             ) {
                 added.skipped.push(import::Skipped {
                     name: imported.name,
-                    reason: "already imported".into(),
+                    reason: crate::i18n::t("profiles.already_imported").into(),
                 });
                 continue;
             }
@@ -2415,6 +3020,10 @@ impl Workspace {
                 .password_mut()
                 .map(std::mem::take)
                 .filter(|password| !password.is_empty());
+            let proxy_password = config
+                .proxy_mut()
+                .and_then(|proxy| proxy.password.take())
+                .filter(|password| !password.is_empty());
             let index = self.create_profile(
                 imported.name.clone(),
                 config,
@@ -2426,13 +3035,26 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_password(
+                        &profile.id,
+                        profile.config.databricks_workspace(),
+                        &password,
+                    ),
+                ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
+                }
+            }
+            if let Some(password) = proxy_password {
+                let profile = &mut self.profiles[index];
+                saves.push((
+                    profile.name.clone(),
+                    store::set_proxy_password(&profile.id, &password),
+                ));
+                if let Some(proxy) = profile.config.proxy_mut() {
+                    proxy.password = Some(password);
                 }
             }
             added.imported.push(imported);
@@ -2454,7 +3076,56 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        added.summary(source)
+        // Until the summary is up, so another import's notes can't come
+        // before it and be written over.
+        self.importing = true;
+        cx.spawn(async move |workspace, cx| {
+            for (name, save) in saves {
+                if let Err(message) = save.await {
+                    let message = format!("{name}: {message}");
+                    if !added.notes.contains(&message) {
+                        added.notes.push(message);
+                    }
+                }
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.importing = false;
+                workspace.note_later(None, added.summary(source), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Notes each of profile `id`'s `saves` that fails, once the keychain has
+    /// answered, which a prompt can put off for minutes: by then another
+    /// connection may be in front, so the note names this one, as it is
+    /// named now, since by then it may be gone.
+    fn note_keychain_failures(
+        &mut self,
+        id: &str,
+        saves: Vec<store::Pending<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if saves.is_empty() {
+            return;
+        }
+        let id = id.to_string();
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.note_later(Some(&id), format!("{name}: {message}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connect_active(&mut self, cx: &mut Context<Self>) {
@@ -2467,7 +3138,28 @@ impl Workspace {
         }
     }
 
+    pub(super) fn recover_connection(&mut self, id: &str, generation: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.profiles.iter().position(|profile| {
+            profile.id == id
+                && profile.generation == generation
+                && matches!(profile.state, ProfileState::Failed(_))
+        }) else {
+            return;
+        };
+        if self.idle_blocked(index, cx) {
+            return;
+        }
+        self.cancel_diagram_reads(index, cx);
+        mark_objects_stale(&mut self.profiles[index]);
+        self.start_connection(index, true, cx);
+    }
+
     pub(crate) fn begin_connect(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.start_connection(index, false, cx);
+    }
+
+    fn start_connection(&mut self, index: usize, recovering: bool, cx: &mut Context<Self>) {
+        self.expire_ssh_visibility(index, cx);
         self.next_generation += 1;
         let generation = self.next_generation;
         let Some(profile) = self.profiles.get_mut(index) else {
@@ -2481,7 +3173,6 @@ impl Workspace {
         profile.keep_alive_task = None;
         profile.idle_task = None;
         let attempt = crate::db::ConnectAttempt::default();
-        profile.cleanup_attempt = profile.config.ssm().map(|_| attempt.clone());
         profile.state = ProfileState::Connecting {
             _attempt: attempt.guard(),
         };
@@ -2491,6 +3182,7 @@ impl Workspace {
         profile.transaction_in_flight = None;
         profile.session.auto_after_end = None;
         profile.session.manual_after_begin = None;
+        profile.session.refresh_on_connect = None;
         // The transaction it was holding died with the session, and silently
         // opening another on a connection the user has just watched drop is
         // the kind of surprise this feature exists to avoid.
@@ -2515,6 +3207,21 @@ impl Workspace {
         profile.roles = RolesState::default();
 
         let id = profile.id.clone();
+        // A saved profile stays editable while the user decides whether to
+        // install. Do not touch the keychain or start a tunnel beforehand.
+        if self
+            .driver_manager
+            .missing(profile.config.target())
+            .is_some()
+        {
+            profile.state = ProfileState::Idle;
+            profile.held = false;
+            profile.catalog =
+                CatalogState::Failed(crate::i18n::t("workspace.driver_required").into());
+            self.refresh_explorer(&id, cx);
+            cx.notify();
+            return;
+        }
         let mut config = profile.config.clone();
         config.set_connect_attempt(attempt.clone());
         let mode = profile.mode;
@@ -2522,6 +3229,9 @@ impl Workspace {
         let script = profile.behaviour.startup_script.clone();
         let ran_script = script.clone();
         let engine_of = config.engine();
+        if config.ssm().is_some() {
+            self.observe_ssm_cleanup(&attempt, cx);
+        }
         // The sidebar draws the tree whenever there are saved queries, so the
         // old catalog's rows have to leave it with the catalog.
         self.refresh_explorer(&id, cx);
@@ -2556,15 +3266,17 @@ impl Workspace {
                     );
                     message
                 };
+                let workspace = config.databricks_workspace().map(str::to_owned);
                 // A file engine has nothing to authenticate to, so it never
                 // reaches the Keychain — and never triggers its prompt. Nor does
                 // a password command: a password saved before it is ignored,
                 // not deleted.
                 if config.password_command().is_none()
+                    && !config.signs_with_aws()
                     && let Some(slot) = config.password_mut()
                     && slot.is_empty()
                 {
-                    match store::password(&id) {
+                    match store::password(&id, workspace.as_deref()) {
                         Ok(Some(password)) => *slot = password,
                         // No keychain item is not a missing password: a blank
                         // one is valid, so this connects with what it has.
@@ -2572,13 +3284,29 @@ impl Workspace {
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
-                // Only a profile with a tunnel reaches for it, and blank is
+                // Only a profile with a tunnel reaches for them, and blank is
                 // none, as it is for the password.
-                if let Some(ssh) = config.ssh_mut()
-                    && ssh.passphrase.is_empty()
+                if let Some(ssh) = config.ssh_mut() {
+                    if ssh.passphrase.is_empty() {
+                        match store::ssh_passphrase(&id) {
+                            Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
+                    }
+                    // Withheld from a login it was not saved for, whatever
+                    // became of the delete an edit to the login queued.
+                    if ssh.password.is_empty() {
+                        match store::ssh_password(&id, ssh) {
+                            Ok(password) => ssh.password = password.unwrap_or_default(),
+                            Err(message) => return Err(failed("keychain", message)),
+                        }
+                    }
+                }
+                if let Some(proxy) = config.proxy_mut()
+                    && wants_saved_proxy_password(proxy)
                 {
-                    match store::ssh_passphrase(&id) {
-                        Ok(passphrase) => ssh.passphrase = passphrase.unwrap_or_default(),
+                    match store::proxy_password(&id) {
+                        Ok(password) => proxy.password = password,
                         Err(message) => return Err(failed("keychain", message)),
                     }
                 }
@@ -2592,18 +3320,20 @@ impl Workspace {
                 // handing back a connection that looks Read-only but isn't is
                 // the one outcome worse than failing to connect.
                 if mode == Mode::ReadOnly {
-                    connection
-                        .set_read_only(true)
-                        .map_err(|error| failed("read-only hold", error.message))?;
+                    connection.set_read_only(true).map_err(|error| {
+                        failed(crate::i18n::t("profiles.read_only_hold"), error.message)
+                    })?;
                 }
                 // The replays the driver makes on later sessions run before
                 // `query_alongside`, `open_database` and `Routed::resolve` apply
                 // the hold. That is safe because every replayed statement passed
                 // the gate under the profile's current mode.
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
-                    .map_err(|message| failed("startup script", message))?;
+                    .map_err(|message| {
+                        failed(crate::i18n::t("profiles.startup_script"), message)
+                    })?;
                 connection.warm();
-                attempt.finish().map_err(|error| error.message)?;
+                attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
                 tracing::info!(connection = number, engine, ?elapsed, "connected");
                 Ok(connection)
@@ -2631,15 +3361,24 @@ impl Workspace {
                     // before the edit lands -- was not the one this ran.
                     let regate = profile.mode < mode && script_refused(profile, profile.mode);
                     let script_moved = profile.behaviour.startup_script != ran_script;
+                    let refresh = profile.session.refresh_on_connect.take();
                     if ((held_otherwise || regate) && result.is_ok()) || script_moved {
                         if let Some(index) = workspace.profiles.iter().position(|p| p.id == id) {
-                            workspace.begin_connect(index, cx);
+                            workspace.start_connection(index, recovering, cx);
+                            if !script_moved {
+                                workspace.profiles[index].session.refresh_on_connect = refresh;
+                            } else if refresh.is_some() {
+                                workspace.profiles[index].session.notice = Some(
+                                    crate::i18n::t("profiles.refresh_cancelled_because_the_startup_script_changed").into(),
+                                );
+                            }
                         }
                         return;
                     }
                     // A picked database or schema that is gone opens where
                     // nothing is picked, and the profile follows it there.
                     let unpicked = result.as_ref().ok().and_then(Connection::unpicked).cloned();
+                    let refresh = refresh.filter(|_| result.is_ok() && unpicked.is_none());
                     if let Some(unpicked) = &unpicked {
                         match unpicked.database {
                             true => {
@@ -2651,6 +3390,8 @@ impl Workspace {
                         profile.session.notice = Some(unpicked.message.clone());
                     }
                     let reported = result.as_ref().ok().and_then(Reported::of);
+                    // A failed SET on the previous connection cannot gate the new one.
+                    profile.holds = Arc::default();
                     profile.held = result.is_ok();
                     profile.connected_script = ran_script;
                     profile.state = match result {
@@ -2673,7 +3414,15 @@ impl Workspace {
                     };
                     // A plugin's driver is the user's own, so what it reached
                     // is news; what a built-in reached is the profile.
-                    if let Some(reported) = reported
+                    if recovering
+                        && matches!(profile.state, ProfileState::Connected(_))
+                        && unpicked.is_none()
+                    {
+                        let sentence = crate::i18n::t("profiles.reconnected_session_state_was_reset_the_failed")
+                            .to_string();
+                        profile.session.notice = Some(sentence.clone());
+                        workspace.clear_notice_later(id.clone(), generation, sentence, cx);
+                    } else if let Some(reported) = reported
                         && profile.session.notice.is_none()
                     {
                         let sentence = reported.sentence();
@@ -2683,6 +3432,7 @@ impl Workspace {
                     if unpicked.is_some() {
                         workspace.remember_profiles(cx);
                     }
+                    workspace.publish_confirmed_mode(&id, generation, cx);
                     workspace.mark_activity(&id, cx);
                     workspace.arm_keep_alive(&id, cx);
                     workspace.arm_idle(&id, cx);
@@ -2691,8 +3441,14 @@ impl Workspace {
                         false => workspace.load_catalog(&id, generation, cx),
                     }
                     workspace.load_import_columns(&id, cx);
-                    workspace.reload_front_object(&id, cx);
-                    workspace.run_waiting_files(&id, cx);
+                    // A failing preview must not start another recovery loop.
+                    if !recovering {
+                        workspace.reload_front_object(&id, cx);
+                        workspace.run_waiting_files(&id, cx);
+                    }
+                    if let Some(refresh) = refresh {
+                        workspace.resume_snapshot_refresh(&id, refresh, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -2749,7 +3505,7 @@ impl Workspace {
         // refused. The reason is the status bar's to carry -- repeating it here
         // paints the same sentence twice in the same red.
         let Some(connection) = profile.connection() else {
-            profile.catalog = CatalogState::Failed("Not connected.".into());
+            profile.catalog = CatalogState::Failed(crate::i18n::t("profiles.not_connected").into());
             profile.reread_after_load = false;
             self.refresh_explorer(id, cx);
             self.catalog_landed(id, cx);
@@ -2767,24 +3523,24 @@ impl Workspace {
                     let Some(profile) = workspace.issued_to(&id, generation) else {
                         return;
                     };
+                    let failed = result.is_err();
                     profile.catalog = match result {
                         Ok(catalog) => {
                             profile.catalog_include = include;
                             CatalogState::Loaded(catalog, Routines::Loading)
                         }
-                        Err(error) => {
-                            // A failed read stored nothing drawn with the old filter, and every
-                            // read takes `shown()` and the depth as it starts, so the next one
-                            // applies what was saved; reading again here would be a retry nobody
-                            // asked for.
-                            profile.reread_after_load = false;
-                            CatalogState::Failed(error.message)
-                        }
+                        Err(error) => CatalogState::Failed(error.message),
                     };
                     workspace.catalog_replaced(&id, generation, false, cx);
                     cx.notify();
-                    workspace.load_routines(&id, generation, cx);
-                    workspace.load_sizes(&id, generation, cx);
+                    if failed {
+                        // No routines will land to consume a queued refresh. Take
+                        // it once here, even if the next read also fails.
+                        workspace.reread_if_saved(&id, cx);
+                    } else {
+                        workspace.load_routines(&id, generation, cx);
+                        workspace.load_sizes(&id, generation, cx);
+                    }
                     workspace.list_databases(&id, generation, cx);
                 })
                 .ok();
@@ -2835,7 +3591,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(databases) => profile.databases = databases,
-                    Err(error) => profile.session.notice = Some(error.message),
+                    Err(error) => profile.session.metadata_error(error.message),
                 }
                 workspace.rebuild_connections(cx);
                 cx.notify();
@@ -2904,6 +3660,7 @@ impl Workspace {
             return;
         };
         let (generation, mode) = (profile.generation, profile.mode);
+        let releasing = profile.awaiting_write;
         profile
             .bound
             .insert(database.clone(), BoundSession::Opening);
@@ -2918,11 +3675,11 @@ impl Workspace {
             let database = database.clone();
             move || {
                 let session = connection.on_database(&database)?;
-                // Only Read-only asks the server for anything, as at connect:
-                // a session that fails to take the hold it was promised is
-                // dropped, not handed back looking held.
-                if mode == Mode::ReadOnly {
-                    session.set_read_only(true)?;
+                // A session opened during a release can inherit the old
+                // Read-only setting from the primary. Confirm its own mode
+                // before registering it alongside the sessions being held.
+                if mode == Mode::ReadOnly || releasing {
+                    session.set_read_only(mode == Mode::ReadOnly)?;
                 }
                 Ok::<_, DbError>(session)
             }
@@ -2971,8 +3728,9 @@ impl Workspace {
     /// What a read or run says when the connection a session was opened for
     /// has ended or been replaced before the session could be kept
     /// ([`Workspace::keep_session`]).
-    pub(super) const SESSION_OUTLIVED: &str =
-        "Not sent: the connection ended while the session opened.";
+    pub(super) fn session_outlived() -> &'static str {
+        crate::i18n::t("profiles.session_outlived")
+    }
 
     /// A session a bound tab's run opened for itself, kept before the run
     /// sends anything on it, so the tree reads the database over it too and a
@@ -3097,6 +3855,10 @@ impl Workspace {
                         profile
                             .database_catalogs_shown
                             .insert(database.clone(), asked);
+                        // As a reload of the connection's own does, and the
+                        // open bars are handed the new cache.
+                        profile.session.completion_columns.forget(&database);
+                        workspace.install_completions(&id, cx);
                         workspace.rebuild_connections(cx);
                         workspace.load_database_routines(&id, &database, generation, cx);
                         workspace.load_database_sizes(&id, &database, generation, cx);
@@ -3110,6 +3872,7 @@ impl Workspace {
                         profile
                             .database_catalogs
                             .insert(database, CatalogState::Failed(error.message));
+                        workspace.publish_confirmed_mode(&id, generation, cx);
                         workspace.rebuild_connections(cx);
                     }
                 }
@@ -3193,7 +3956,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         *routines = Routines::Failed;
-                        profile.session.notice = Some(error.message);
+                        profile.session.metadata_error(error.message);
                     }
                 }
                 workspace.rebuild_connections(cx);
@@ -3323,7 +4086,7 @@ impl Workspace {
         // reach without the relations having changed. A new cache and not a
         // cleared one, so a fetch still out writes into the one left behind:
         // a refresh keeps the generation that would otherwise turn it away.
-        profile.session.completion_columns = completion::ColumnCache::default();
+        profile.session.completion_columns = completion::ColumnCaches::default();
         self.install_completions(id, cx);
         self.rebuild_explorer(id, keep, cx);
         self.catalog_landed(id, cx);
@@ -3385,7 +4148,7 @@ impl Workspace {
                         // whichever one is active, and the user may have moved on.
                         Err(error) => {
                             *routines = Routines::Failed;
-                            profile.session.notice = Some(error.message);
+                            profile.session.metadata_error(error.message);
                         }
                     }
                     workspace.install_completions(&id, cx);
@@ -3622,21 +4385,19 @@ impl Workspace {
         // on the session of its database. A query tab's buffer completes from
         // the profile's own catalog, whichever session it runs on, so the
         // columns come from the same place the names do.
-        let routed = match profile.session.active {
-            active @ Tab::Object(_) => profile.connection_for(active),
-            Tab::Query(_) => profile.route(None),
+        let binding = match profile.session.active {
+            active @ Tab::Object(_) => profile.binding_of(active),
+            Tab::Query(_) => None,
         };
+        let database = binding.as_ref().map(|binding| binding.database.as_str());
+        let columns = profile.session.completion_columns.of(database);
+        let routed = profile.route(binding);
         if !routed.is_available() {
             return false;
         }
         let id = profile.id.clone();
         let generation = profile.generation;
-        let columns = profile.session.completion_columns.clone();
 
-        // ponytail: the cache is keyed by schema and name alone, so a relation
-        // of that name in two databases shares one entry, and a tab of
-        // another database completes from whichever was read first. The
-        // upgrade is the database in the key.
         // Who points back is a second query, asked only while the joins it
         // feeds are being suggested. A failure costs those suggestions and not
         // the columns.
@@ -3700,7 +4461,7 @@ impl Workspace {
             CatalogState::Loaded(catalog, _) => Some(Rc::new(SchemaCompletions::new(
                 engine,
                 Arc::new(catalog.clone()),
-                profile.session.completion_columns.clone(),
+                profile.session.completion_columns.of(None),
                 self.settings.qualify_completions,
                 self.settings.alias_completions,
                 cx.weak_entity(),
@@ -3713,11 +4474,24 @@ impl Workspace {
             .clone()
             .map(|provider| provider as Rc<dyn CompletionProvider>);
 
+        // Ctrl-click on a relation's name answers from the same catalog, so
+        // it comes and goes with completion.
+        let links = provider.as_ref().map(|_| {
+            let links = completion::RelationLinks::new(id.to_string(), cx.weak_entity());
+            Rc::new(links) as Rc<dyn gpui_component::input::DefinitionProvider>
+        });
+
         // Every buffer, not just the one in front: a tab switch must not be a
         // moment where completion quietly stops working.
         for tab in &session.queries {
+            let show = provider
+                .as_ref()
+                .map(|_| completion::show_relation(id.to_string(), tab.id, cx.weak_entity()));
             tab.editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider = provider.clone();
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = provider.clone();
+                lsp.definition_provider = links.clone();
+                lsp.show_document = show;
             });
         }
         // And every raw filter bar, which completes from the same catalog.
@@ -3725,7 +4499,8 @@ impl Workspace {
             let ObjectBody::Relation { filters, .. } = &tab.body else {
                 continue;
             };
-            let completions = session.filter_completions(engine, &tab.schema, &tab.name);
+            let completions =
+                session.filter_completions(engine, tab.database.as_deref(), &tab.schema, &tab.name);
             for row in filters.iter().filter(|row| row.raw) {
                 row.value.update(cx, |editor, _| {
                     editor.lsp_mut().completion_provider = completions.clone();
@@ -3830,7 +4605,16 @@ impl Workspace {
         }
     }
 
-    pub(super) fn rebuild_explorer(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
+    pub(super) fn refresh_explorer_labels(&mut self, cx: &mut Context<Self>) {
+        // Each profile contributes to the combined tree. Rebuild it once.
+        for index in 0..self.profiles.len() {
+            let id = self.profiles[index].id.clone();
+            self.rebuild_profile_tree(&id, true, None, cx);
+        }
+        self.rebuild_connections(cx);
+    }
+
+    fn rebuild_explorer(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
         self.rebuild_explorer_opening(id, keep, None, cx);
     }
 
@@ -3843,8 +4627,22 @@ impl Workspace {
         opening: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // Once the window is live, catalog and query changes must reach
+        // both trees together.
+        if self.rebuild_profile_tree(id, keep, opening, cx) {
+            self.rebuild_connections(cx);
+        }
+    }
+
+    fn rebuild_profile_tree(
+        &mut self,
+        id: &str,
+        keep: bool,
+        opening: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
-            return;
+            return false;
         };
         let filter = profile.session.explorer_filter.read(cx).value();
         let explorer = explorer_content(profile, &filter, self.settings.files_order);
@@ -3853,13 +4651,8 @@ impl Workspace {
         let (mut folds, selected) = match keep {
             true => {
                 let state = tree.read(cx);
-                let roots: Vec<_> = (0..)
-                    .map_while(|ix| state.entry(ix))
-                    .filter(|entry| entry.depth() == 0)
-                    .map(|entry| entry.item().clone())
-                    .collect();
                 let selected = state.selected_item().map(|item| item.id.clone());
-                (explorer::folds(&roots), selected)
+                (explorer::folds(explorer::roots(state)), selected)
             }
             false => (HashMap::new(), None),
         };
@@ -3882,6 +4675,7 @@ impl Workspace {
             profile.session.explorer_leaves = Arc::new(explorer.leaves);
             profile.session.explorer_highlights = Arc::new(explorer.highlights);
             profile.session.explorer_shortcuts = shortcuts.clone();
+            profile.session.explorer_category_sizes = Arc::new(explorer.category_sizes);
         }
         tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -3892,37 +4686,146 @@ impl Workspace {
                 .or_else(|| super::tabs::front_index(tree, front.as_deref(), &shortcuts));
             tree.set_selected_index(row, cx);
         });
-        // Every landing of a catalog, routines, sizes, shortcuts or queries
-        // and every connect starting comes through here, so the connections
-        // tree is rebuilt from the same moments as this one and nowhere else.
-        self.rebuild_connections(cx);
+        true
     }
 
     pub(crate) fn activate(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.activate_connection(index, true, cx);
+    }
+
+    /// Opening a SQL draft must not resume a parked batch or run a restored tab.
+    pub(super) fn focus_for_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return false;
+        };
+        // Manually edited profiles can share an ID. A menu identifies
+        // its target by ID alone, so it cannot disambiguate those entries.
+        if self.profiles[index + 1..]
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            self.note(
+                crate::i18n::t("profiles.multiple_connections_share_this_id_give_each").into(),
+                cx,
+            );
+            return false;
+        }
+        if self.profiles[index].connection().is_none() {
+            self.note(
+                crate::i18n::t("profiles.connect_before_opening_a_draft").into(),
+                cx,
+            );
+            return false;
+        }
+        if self.active != Some(index) {
+            self.activate_connection(index, false, cx);
+        }
+        self.active == Some(index)
+    }
+
+    fn activate_connection(&mut self, index: usize, explicit: bool, cx: &mut Context<Self>) {
         if index >= self.profiles.len() {
             return;
         }
-        if let Err(message) = self.persist_buffer(cx) {
+        if self.active != Some(index) && self.split.is_some() {
+            if self.pane_switch_blocked(cx) {
+                return;
+            }
+            self.show_connection(index);
+        }
+        let owner = self
+            .profile()
+            .filter(|_| self.board().is_some())
+            .map(|profile| board_data::Owner::new(&profile.id, &profile.config));
+        self.activate_profile(index, explicit, owner.as_ref(), cx);
+        // Opening a draft has no switch_view behind it to save the change.
+        if !explicit {
+            self.remember_after_switch(owner.as_ref(), cx);
+        }
+        if self.split.is_some() {
+            self.select_front_row(cx);
+        }
+    }
+
+    // A board can outlive its saved connection. Recheck it under the
+    // profile lock before a switch writes the whole list back.
+    pub(super) fn remember_after_switch(
+        &mut self,
+        owner: Option<&board_data::Owner>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.remember_profiles_after(
+            |workspace, _| {
+                if let Some(owner) = owner {
+                    owner.check_saved()?;
+                }
+                // Picking a connection can also bring its stale board
+                // back to the front without going through switch_view.
+                if workspace.board().is_some()
+                    && let Some(profile) = workspace.profile()
+                    && owner.is_none_or(|old| old.id != profile.id)
+                {
+                    board_data::Owner::new(&profile.id, &profile.config).check_saved()?;
+                }
+                Ok(())
+            },
+            cx,
+        ) {
+            self.note(error, cx);
+        }
+    }
+
+    /// Merely focusing another surface must never send a parked batch.
+    pub(super) fn activate_profile(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        owner: Option<&board_data::Owner>,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.profiles.len() {
+            return;
+        }
+        let persisted = owner
+            .map(board_data::Owner::lock)
+            .transpose()
+            .and_then(|_held| self.persist_buffer(cx));
+        if let Err(message) = persisted {
             self.note(message, cx);
         }
+        if self.active != Some(index) {
+            self.dashboard = None;
+        }
         self.active = Some(index);
+        self.crumb_picker = None;
         self.form = None;
-        // Written here rather than at quit, so the profile in front survives a
-        // crash as well as a close.
-        self.remember_profiles(cx);
+        // A pane switch saves once in switch_view, after restoring the
+        // new tab and checking the outgoing board (even if just closed).
+        if explicit {
+            self.remember_after_switch(owner, cx);
+        }
         // The connection in front decides the sidebar, the listing and the
         // group that starts open.
         self.rebuild_connections(cx);
         if let Some(profile) = self.profile_mut() {
             profile.session.editor_needs_focus = true;
+            // The warning is stored on the profile that asked for the export,
+            // possibly while another was in front, and this is the first time
+            // the user can see it: clearing it would drop the export unasked.
+            let warning = profile.session.pending_extension.take();
             profile.session.clear_prompts();
+            profile.session.pending_extension = warning;
         }
         self.connect_active(cx);
-        self.resume_parked(cx);
+        if explicit {
+            self.resume_parked(cx);
+        }
         // A connect that landed while this profile was behind another one ran
         // nothing on its tab in front, which may still be a restored snapshot
         // waiting for its first run.
-        if let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active) {
+        if explicit
+            && let Some(Tab::Object(object)) = self.profile().map(|profile| profile.session.active)
+        {
             self.load_relation(object, cx);
         }
         cx.notify();
@@ -3954,42 +4857,255 @@ impl Workspace {
         self.cycle_profile(-1, cx);
     }
 
-    /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
-    pub(crate) fn remove_profile(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(profile) = self.profiles.get(index) else {
-            return;
-        };
-        let id = profile.id.clone();
-        let name = profile.name.clone();
-        if self.active == Some(index)
-            && let Err(message) = self.persist_buffer(cx)
+    // Removal is also the next save for a pending hide or kill switch.
+    // Fold in deferred view state here: a later timer or quit would otherwise
+    // write this window’s entire stale profile list over the surviving owners.
+    fn save_removal(&mut self, saved: &mut store::ProfileList, cx: &App) -> Result<(), String> {
+        if self.profiles_unsaved
+            || self.agent.access_choice.is_some()
+            || self.agent.ai_features_choice.is_some()
+            || !self.agent.policy_choices.is_empty()
+            || !self.agent.visibility_choices.is_empty()
+            || !self.agent.mode_choices.is_empty()
+            || self.csv_export_choice.is_some()
         {
-            self.note(message, cx);
-            return;
+            self.merge_pending_choices(saved, cx);
         }
+        store::save_profiles(saved)?;
+        self.profile_choices_saved();
+        self.profiles_unsaved = false;
+        Ok(())
+    }
 
-        // An unavailable profile under the same id owns everything filed
-        // under it, and gets it back in a build that can read it.
-        let shared = held_by_unavailable(&id, &self.unavailable);
-        // Counted before the directory goes, because afterwards there is
-        // nothing left to count and the number is what the note reports.
-        let queries = if shared {
-            0
-        } else {
-            store::saved_queries(&id).len()
+    fn merge_pending_choices(&self, saved: &mut store::ProfileList, cx: &App) {
+        let settings = saved.settings.get_or_insert_default();
+        if let Some(access) = self.agent.access_choice {
+            settings.agent_access = Some(access);
+        }
+        if let Some(enabled) = self.agent.ai_features_choice {
+            settings.ai_features = enabled.then_some(true);
+        }
+        if !self.agent.policy_choices.is_empty() {
+            settings.agent_policy = self.settings.agent_policy.to_stored();
+        }
+        if let Some(csv) = &self.csv_export_choice {
+            settings.csv_export = stored_csv_export(csv);
+        }
+        if self.profiles_unsaved {
+            settings.theme = Some(
+                self.theme_before_preview
+                    .unwrap_or(*theme(cx))
+                    .name
+                    .to_string(),
+            );
+        }
+        let mut owners = HashMap::<String, usize>::new();
+        for id in saved
+            .profiles
+            .iter()
+            .map(|p| &p.id)
+            .chain(saved.unavailable.iter().map(|p| &p.id))
+        {
+            *owners.entry(id.clone()).or_default() += 1;
+        }
+        for stored in &mut saved.profiles {
+            if owners[&stored.id] != 1 {
+                continue;
+            }
+            let Some(profile) = self.sole_profile(&stored.id) else {
+                continue;
+            };
+            if stored_target(stored, &self.plugins)
+                .is_none_or(|target| profile.config.retargets(&target))
+            {
+                continue;
+            }
+            if self.agent.visibility_choices.contains(&stored.id) {
+                stored.agent_visible =
+                    profile.agent_visible && !profile.config.session_only_visibility();
+                stored.file_grants.clone_from(&profile.file_grants);
+            }
+            if self.agent.mode_choices.contains(&stored.id) {
+                stored.mode = Some(profile.effective_mode().slug().into());
+            }
+            if !self.profiles_unsaved || stored.name != profile.name {
+                continue;
+            }
+            let local = profile.stored(cx);
+            stored.open_rows = local.open_rows;
+            stored.selected_rows = local.selected_rows;
+            stored.folds = local.folds;
+            stored.recent_files = local.recent_files;
+            stored.recent_added = local.recent_added;
+            for tab in &mut stored.open_queries {
+                if let Some(current) = local
+                    .open_queries
+                    .iter()
+                    .find(|t| t.id == tab.id && t.path == tab.path)
+                {
+                    tab.saved_hash.clone_from(&current.saved_hash);
+                    tab.data_file_hint.clone_from(&current.data_file_hint);
+                    tab.data_file_stamp.clone_from(&current.data_file_stamp);
+                    tab.kept_mine = current.kept_mine;
+                    tab.asking = current.asking;
+                }
+            }
+            for object in stored.open_objects.iter_mut().filter(|o| o.diagram) {
+                if let Some(current) = local.open_objects.iter().find(|o| {
+                    o.diagram && o.schema == object.schema && o.database == object.database
+                }) {
+                    object.diagram_view.clone_from(&current.diagram_view);
+                }
+            }
+        }
+    }
+
+    // Work from the file under the lock: a window can outlive the owner
+    // it shows, and a new connection can already be using the same id.
+    // Hold the lock while deleting local files and queuing keychain cleanup.
+    fn commit_removal(
+        &mut self,
+        id: &str,
+        name: &str,
+        removal: Removal,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let unreadable = || {
+            crate::i18n::tf(
+                "profiles.cannot_remove_while_profiles_toml_is_unreadable",
+                &[("name", &name)],
+            )
         };
-
-        let stopped = self.abandon_import(&id, cx);
-
-        let removed = self.profiles.remove(index);
-        if let Some(key) = identity_file(&removed.config)
+        if self.store_unreadable {
+            return Err(unreadable());
+        }
+        let _held = store::lock_profiles()?;
+        self.adopt_saved_visibility(cx);
+        let mut saved = store::peek_profiles(&self.plugins).ok_or_else(unreadable)?;
+        let owners = saved.profiles.iter().filter(|p| p.id == id).count()
+            + saved.unavailable.iter().filter(|p| p.id == id).count();
+        let local = self.profiles.iter().filter(|p| p.id == id).count()
+            + self.unavailable.iter().filter(|p| p.id == id).count();
+        let forget = |projects: &mut Vec<store::StoredProject>| {
+            for project in projects {
+                project.connections.retain(|member| member != id);
+            }
+        };
+        if owners == 0 {
+            // A first save that failed, or already removed elsewhere. There
+            // is no saved owner to authorize deleting anything for this id.
+            self.save_removal(&mut saved, cx)?;
+            if local == 1 {
+                forget(&mut self.projects);
+            }
+            return Ok(removal_note(name, 0, None));
+        }
+        let changed = || {
+            crate::i18n::tf(
+                "profiles.cannot_remove_the_saved_connection_changed_reopen",
+                &[("name", &name)],
+            )
+        };
+        if owners != local {
+            return Err(changed());
+        }
+        // Restore can hold a decoded profile back as unavailable, which
+        // shifts the indexes of every supported profile after it. Only a
+        // repeated id needs its original slot to distinguish the owners.
+        let saved_profile = saved.profiles.iter().position(|p| p.id == id);
+        let imported_key = match removal {
+            Removal::Profile(index) => {
+                let profile = &self.profiles[index];
+                let at = if owners == 1 {
+                    saved_profile.ok_or_else(changed)?
+                } else {
+                    index
+                };
+                let stored = saved.profiles.get(at).ok_or_else(changed)?;
+                if stored.id != id
+                    || stored.name != name
+                    || stored_target(stored, &self.plugins)
+                        .is_none_or(|target| profile.config.retargets(&target))
+                {
+                    return Err(changed());
+                }
+                if self.active == Some(index) && owners == 1 {
+                    self.persist_buffer(cx)?;
+                }
+                let removed = saved.profiles.remove(at);
+                if saved.active.as_deref() == Some(id) {
+                    saved.active = active_after_removal(Some(at), at, saved.profiles.len())
+                        .map(|at| saved.profiles[at].id.clone());
+                }
+                removed.ssh.and_then(|ssh| ssh.identity_file)
+            }
+            Removal::Unavailable(index) => {
+                let profile = &self.unavailable[index];
+                let at = if owners == 1 {
+                    saved.unavailable.iter().position(|p| p.id == id)
+                } else {
+                    Some(index)
+                };
+                if let Some(at) = at {
+                    if !saved
+                        .unavailable
+                        .get(at)
+                        .is_some_and(|p| profile.same_entry(p))
+                    {
+                        return Err(changed());
+                    }
+                    saved.unavailable.remove(at);
+                } else {
+                    let at = saved_profile.ok_or_else(changed)?;
+                    let held = store::UnavailableProfile::held_back(
+                        &saved.profiles[at],
+                        std::iter::empty(),
+                    )?;
+                    if !profile.same_entry(&held) {
+                        return Err(changed());
+                    }
+                    saved.profiles.remove(at);
+                }
+                if owners == 1 && saved.active.as_deref() == Some(id) {
+                    saved.active = None;
+                }
+                None
+            }
+        };
+        if owners == 1 {
+            forget(&mut saved.projects);
+        }
+        self.save_removal(&mut saved, cx)?;
+        if owners > 1 {
+            return Ok(removal_note(name, 0, None));
+        }
+        forget(&mut self.projects);
+        let queries = store::saved_queries(id).len();
+        store::delete_secrets(id);
+        let removed_queries = store::delete_queries(id);
+        let _ = store::delete_grids(id);
+        let _ = store::delete_diagrams(id);
+        if let Some(key) = imported_key
             && let Ok(directory) = store::ssh_key_directory()
             && is_unshared_imported_key(
-                key,
+                &key,
                 &directory,
-                self.profiles
+                saved
+                    .profiles
                     .iter()
-                    .filter_map(|profile| identity_file(&profile.config))
+                    .filter_map(|p| p.ssh.as_ref()?.identity_file.as_deref())
+                    .chain(
+                        saved
+                            .unavailable
+                            .iter()
+                            .filter_map(store::UnavailableProfile::identity_file),
+                    )
+                    .chain(
+                        self.profiles
+                            .iter()
+                            .filter(|p| p.id != id)
+                            .filter_map(|p| identity_file(&p.config)),
+                    )
                     .chain(
                         self.unavailable
                             .iter()
@@ -3999,26 +5115,57 @@ impl Workspace {
         {
             let _ = std::fs::remove_file(key);
         }
-        let removed_queries = if shared {
-            Ok(())
-        } else {
-            store::delete_secrets(&id);
-            let removed_queries = store::delete_queries(&id);
-            let _ = store::delete_grids(&id);
-            let _ = store::delete_diagrams(&id);
-            for project in &mut self.projects {
-                project.connections.retain(|member| member != &id);
-            }
-            removed_queries
+        Ok(removal_note(name, queries, removed_queries.err()))
+    }
+
+    /// Asked about first, in the palette's confirmation (`Mode::Confirm`).
+    pub(crate) fn remove_profile(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.get(index) else {
+            return;
         };
-        self.active = active_after_removal(self.active, index, self.profiles.len());
-        self.remember_profiles(cx);
+        if profile.session.native_job.is_some() {
+            self.note(
+                crate::i18n::tf(
+                    "profiles.wait_for_the_backup_or_restore_on",
+                    &[("profile_name", &profile.name)],
+                ),
+                cx,
+            );
+            return;
+        }
+        let id = profile.id.clone();
+        let name = profile.name.clone();
+        if self.hold_boards(boards::Exit::Remove(id.clone()), cx) {
+            return;
+        }
+        let next = active_after_removal(self.active, index, self.profiles.len() - 1);
+        let note = match self.commit_removal(&id, &name, Removal::Profile(index), cx) {
+            Ok(note) => note,
+            Err(message) => return self.note(message, cx),
+        };
+        let stopped = self.abandon_import(&id, cx);
+
+        self.dashboard = None;
+        let removed = self.profiles.remove(index);
+        // Removal does not pass through `set_agent_visible`, so it sweeps here
+        // too: a call waiting on this profile has nothing left to be about.
+        self.reject_calls_for(&removed.id, cx);
+        self.active = next;
+        // The file already has a surviving selection. A deferred save
+        // after closing split panes would write this window's stale list
+        // over connections the locked removal just preserved.
+        self.leave_connection(&id, window, cx);
+        self.refresh_driver_setup();
         self.rebuild_connections(cx);
         if self.profile().is_none() {
             self.refocus_front();
         }
         self.connect_active(cx);
-        let note = removal_note(&name, queries, removed_queries.err());
         self.note(
             match stopped {
                 Some(stopped) => format!("{note} {stopped}"),
@@ -4031,28 +5178,15 @@ impl Workspace {
     /// Removes a profile this build cannot open, asked about first like
     /// [`Self::remove_profile`].
     pub(crate) fn remove_unavailable(&mut self, at: usize, cx: &mut Context<Self>) {
-        if at >= self.unavailable.len() {
+        let Some(profile) = self.unavailable.get(at) else {
             return;
-        }
-        let removed = self.unavailable.remove(at);
-        // Ids are not unique in a hand-edited file, and what is filed under
-        // one belongs to every profile holding it.
-        let shared = self.profiles.iter().any(|profile| profile.id == removed.id)
-            || held_by_unavailable(&removed.id, &self.unavailable);
-        let note = if shared {
-            removal_note(&removed.name, 0, None)
-        } else {
-            let queries = store::saved_queries(&removed.id).len();
-            store::delete_secrets(&removed.id);
-            let removed_queries = store::delete_queries(&removed.id);
-            let _ = store::delete_grids(&removed.id);
-            let _ = store::delete_diagrams(&removed.id);
-            for project in &mut self.projects {
-                project.connections.retain(|member| member != &removed.id);
-            }
-            removal_note(&removed.name, queries, removed_queries.err())
         };
-        self.remember_profiles(cx);
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        let note = match self.commit_removal(&id, &name, Removal::Unavailable(at), cx) {
+            Ok(note) => note,
+            Err(message) => return self.note(message, cx),
+        };
+        self.unavailable.remove(at);
         if self.profile().is_none() {
             self.refocus_front();
         }
@@ -4109,9 +5243,12 @@ fn run_startup(
     if statements.is_empty() {
         return Ok(connection);
     }
-    connection
-        .with_startup(statements)
-        .map_err(|error| format!("The startup script failed: {}", error.message))
+    connection.with_startup(statements).map_err(|error| {
+        crate::i18n::tf(
+            "profiles.the_startup_script_failed",
+            &[("error_message", &error.message)],
+        )
+    })
 }
 
 /// The connection a stored profile describes and any notice it opens with, or,
@@ -4123,20 +5260,105 @@ fn run_startup(
 /// and says so, rather than connecting somewhere the user did not ask for
 /// without mentioning it; a plugin profile is held back here instead, because
 /// read as Postgres it would be saved as one.
+/// What a stored profile connects to, read as a restore reads it, or `None`
+/// when a restore could not read it at all, or read its engine only as the
+/// Postgres stand-in it opens with a notice: that stand-in is not what the
+/// file names, so no grant is matched against it.
+/// Tabs for the dashboards left open, each holding only its name. Its rows
+/// can run to many megabytes, so none is read until its tab is shown.
+fn reopen_boards(session: &mut Session, boards: Vec<store::StoredBoard>) {
+    for board in boards {
+        let id = session.next_object_id;
+        session.next_object_id += 1;
+        if board.active {
+            session.active = Tab::Object(id);
+        }
+        session.objects.push(ObjectTab {
+            id,
+            database: None,
+            schema: String::new(),
+            name: String::new(),
+            kind: None,
+            export_format: Default::default(),
+            body: ObjectBody::Board(Box::new(boards::Studio::reopening(board.name))),
+        });
+    }
+}
+
+pub(super) fn stored_target(
+    stored: &store::StoredProfile,
+    plugins: &[&'static Plugin],
+) -> Option<ConnectionConfig> {
+    // As `restore_profile` reads it: absent is `prefer`, unreadable fails closed.
+    let sslmode = match stored.sslmode.as_deref() {
+        None => SslMode::default(),
+        Some(slug) => SslMode::parse(slug).unwrap_or(SslMode::VerifyFull),
+    };
+    match restored_config(stored, sslmode, plugins) {
+        Ok((config, None)) => Some(config),
+        Ok((_, Some(_))) | Err(_) => None,
+    }
+}
+
 fn restored_config(
     stored: &store::StoredProfile,
     sslmode: SslMode,
     plugins: &[&'static Plugin],
 ) -> Result<(ConnectionConfig, Option<String>), String> {
-    if stored.ssm.is_some() {
-        if stored.ssh.is_some() {
-            return Err("Choose either SSH or AWS SSM, not both.".into());
+    let transports = usize::from(stored.ssh.is_some())
+        + usize::from(stored.ssm.is_some())
+        + usize::from(stored.proxy.is_some())
+        + usize::from(stored.kubernetes.is_some())
+        + usize::from(stored.cloud_sql.is_some())
+        + usize::from(matches!(
+            &stored.engine,
+            Some(store::StoredEngine::SshFile { .. })
+        ));
+    if transports > 1 {
+        return Err(crate::db::ONE_WAY_IN.into());
+    }
+    if let Some(store::StoredEngine::SshFile { ssh_file }) = &stored.engine {
+        let config = ConnectionConfig::ssh_file(
+            Engine::parse(ssh_file)?,
+            stored.host.clone(),
+            stored.path.clone().unwrap_or_default(),
+            stored.statement_timeout.unwrap_or_default(),
+        )?;
+        return Ok((config, None));
+    }
+    // A plugin's connection string carries its own address, so a Cloud SQL
+    // table beside it would be dropped and the plugin would connect directly.
+    let cloud_sql_target = match stored.engine.as_deref() {
+        None => true,
+        Some(tag) if tag.starts_with(store::PLUGIN_TAG) => false,
+        Some(tag) => {
+            Engine::parse(tag).is_ok_and(|engine| Target::built_in(engine).takes_cloud_sql())
         }
-        if let Some(tag) = stored.engine.as_deref()
-            && !tag.starts_with(store::PLUGIN_TAG)
-            && Engine::parse(tag).is_ok_and(|engine| !Target::built_in(engine).takes_ssm_tunnel())
-        {
-            return Err("SSM needs a supported TCP database connection.".into());
+    };
+    if stored.cloud_sql.is_some() && !cloud_sql_target {
+        return Err(crate::i18n::t("profiles.cloud_sql_needs_a_postgres_mysql_or").into());
+    }
+    if let Some(tag) = stored.engine.as_deref()
+        && !tag.starts_with(store::PLUGIN_TAG)
+        && let Ok(engine) = Engine::parse(tag)
+    {
+        let target = Target::built_in(engine);
+        if stored.ssh.is_some() && target.takes_ssh_file() {
+            return Err(crate::i18n::t("profiles.choose_ssh_under_location_to_open_a").into());
+        }
+        if stored.kubernetes.is_some() && !target.takes_k8s_tunnel() {
+            return Err(crate::i18n::t(
+                "profiles.kubernetes_port_forwarding_needs_a_supported_tcp",
+            )
+            .into());
+        }
+        if stored.proxy.is_some() && !target.takes_proxy() {
+            return Err(crate::i18n::t("profiles.a_proxy_needs_a_supported_tcp_database").into());
+        }
+        if stored.ssm.is_some() && !target.takes_ssm_tunnel() {
+            return Err(
+                crate::i18n::t("profiles.ssm_needs_a_supported_tcp_database_connection").into(),
+            );
         }
     }
     let Some(tag) = stored.engine.as_deref() else {
@@ -4148,6 +5370,32 @@ fn restored_config(
             store::through_plugin(id, stored.speaks.as_deref(), connection, plugins)?;
         return Ok((
             ConnectionConfig::External(ExternalConfig {
+                options: if plugin.id == "odbc" {
+                    let postgres = speaks == Engine::Postgres;
+                    crate::db::OdbcOptions {
+                        database: (postgres && !stored.database.is_empty())
+                            .then(|| stored.database.clone()),
+                        schema: stored.schema.clone().filter(|_| postgres),
+                        password_command: stored
+                            .password_command
+                            .as_ref()
+                            .filter(|command| !command.trim().is_empty())
+                            .map(|command| PasswordCommand {
+                                command: command.clone(),
+                                expires: stored.password_expires.unwrap_or_default(),
+                            }),
+                        time_zone: stored.time_zone.clone().filter(|zone| {
+                            (Target {
+                                engine: speaks,
+                                driver: crate::db::Driver::Plugin(plugin),
+                            })
+                            .takes_time_zone()
+                                && crate::db::check_time_zone(zone).is_ok()
+                        }),
+                    }
+                } else {
+                    Default::default()
+                },
                 plugin,
                 speaks,
                 connection: connection.unwrap_or_default().to_string(),
@@ -4156,6 +5404,8 @@ fn restored_config(
                 password: String::new(),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
+                proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
                 ssh: stored.ssh.clone(),
             }),
             None,
@@ -4165,9 +5415,9 @@ fn restored_config(
         Ok(engine) if engine.has_built_in_driver() => {
             (stored_config(stored, engine, sslmode), None)
         }
-        Ok(_) => (
+        Ok(engine) => (
             stored_config(stored, Engine::Postgres, sslmode),
-            Some(crate::db::GENERIC_REFUSAL.to_string()),
+            Some(crate::db::no_driver_refusal(engine)),
         ),
         Err(message) => (
             stored_config(stored, Engine::Postgres, sslmode),
@@ -4209,6 +5459,28 @@ fn stored_session_settings(
     let refused = (!refused.is_empty()).then(|| refused.join(" "));
     (time_zone, properties, refused)
 }
+
+/// Each profile of a `profiles.toml` fixture as the window would restore it, by
+/// id, for the tests that need one of every engine's config.
+#[cfg(test)]
+pub(crate) fn restored(text: &str) -> Vec<(String, ConnectionConfig)> {
+    let store::ProfileList { profiles, .. } =
+        store::decode_profiles(text, &[]).expect("the fixture loads");
+    profiles
+        .iter()
+        .map(|stored| {
+            let engine = Engine::parse(stored.engine.as_deref().unwrap_or("postgres"))
+                .expect("a known engine");
+            let sslmode = stored
+                .sslmode
+                .as_deref()
+                .map_or(Ok(SslMode::default()), SslMode::parse)
+                .expect("a known sslmode");
+            (stored.id.clone(), stored_config(stored, engine, sslmode))
+        })
+        .collect()
+}
+
 /// The connection a stored profile on a built-in `engine` describes, with
 /// `sslmode` as [`Workspace::restore_profile`] read it.
 fn stored_config(
@@ -4225,20 +5497,28 @@ fn stored_config(
             path: stored.path.clone().unwrap_or_default(),
             statement_timeout: stored.statement_timeout.unwrap_or_default(),
         },
-        Engine::DuckDb => ConnectionConfig::DuckDb {
-            path: stored.path.clone().unwrap_or_default(),
-            statement_timeout: stored.statement_timeout.unwrap_or_default(),
-            database: stored.database.clone(),
-            schema: stored.schema.clone(),
-        },
+        Engine::DuckDb => {
+            let mut config = ConnectionConfig::duckdb(
+                stored.path.clone().unwrap_or_default(),
+                stored.statement_timeout.unwrap_or_default(),
+            );
+            config.set_database(stored.database.clone());
+            config.set_schema(stored.schema.clone());
+            config
+        }
         Engine::Postgres
         | Engine::MySql
         | Engine::MariaDb
         | Engine::SqlServer
+        | Engine::Oracle
         | Engine::ClickHouse
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
+            let client = |path: &Option<String>| {
+                path.clone()
+                    .filter(|_| Target::built_in(engine).takes_client_certificate())
+            };
             let server = ServerConfig {
                 host: stored.host.clone(),
                 port: stored.port,
@@ -4249,17 +5529,24 @@ fn stored_config(
                 password_command: stored_password_command(stored, engine),
                 sslmode,
                 root_certificate: stored.root_certificate.clone(),
+                client_certificate: client(&stored.client_certificate),
+                client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
+                proxy: stored.proxy.clone(),
+                kubernetes: stored.kubernetes.clone(),
+                cloud_sql: stored.cloud_sql.clone(),
                 ssh: stored.ssh.clone(),
                 schema: stored.schema.clone(),
                 time_zone,
                 properties,
+                read_only: false,
             };
             match engine {
                 Engine::MySql => ConnectionConfig::MySql(server),
                 Engine::MariaDb => ConnectionConfig::MariaDb(server),
                 Engine::SqlServer => ConnectionConfig::SqlServer(server),
+                Engine::Oracle => ConnectionConfig::Oracle(server),
                 Engine::ClickHouse => ConnectionConfig::ClickHouse(server),
                 Engine::Redis => ConnectionConfig::Redis(server),
                 Engine::MongoDb => ConnectionConfig::MongoDb(crate::db::MongoConfig {
@@ -4267,6 +5554,8 @@ fn stored_config(
                     srv: stored.srv.unwrap_or_default(),
                     options: stored.options.clone().unwrap_or_default(),
                     login_database: stored.login_database.clone(),
+                    aws_profile: stored.aws_profile.clone().unwrap_or_default(),
+                    aws_region: stored.aws_region.clone().unwrap_or_default(),
                 }),
                 _ => ConnectionConfig::Postgres(crate::db::PostgresConfig {
                     server,
@@ -4276,7 +5565,17 @@ fn stored_config(
         }
         // `restored_config` and `decode_profiles` hold such a profile back
         // before it reaches here.
-        Engine::Generic => unreachable!("{}", crate::db::GENERIC_REFUSAL),
+        engine @ Engine::Generic => {
+            unreachable!("{}", crate::db::no_driver_refusal(engine))
+        }
+        Engine::Databricks => ConnectionConfig::Databricks(crate::db::DatabricksConfig {
+            host: stored.host.clone(),
+            warehouse_id: stored.warehouse.clone().unwrap_or_default(),
+            catalog: stored.database.clone(),
+            token: String::new(),
+            schema: stored.schema.clone(),
+            statement_timeout: stored.statement_timeout.unwrap_or_default(),
+        }),
         Engine::Snowflake => ConnectionConfig::Snowflake(SnowflakeConfig {
             account: stored.account.clone().unwrap_or_default(),
             // Blank on disk is the derived host, the same as absent.
@@ -4359,7 +5658,12 @@ pub(crate) fn unavailable_reason(
     gone: &store::UnavailableProfile,
     plugins: &[&'static Plugin],
 ) -> String {
-    let newer = || format!("Made by a newer DBDelve (engine `{}`)", gone.engine);
+    let newer = || {
+        crate::i18n::tf(
+            "profiles.made_by_a_newer_dbdelve_engine",
+            &[("gone_engine", &gone.engine)],
+        )
+    };
     match gone.engine.strip_prefix(store::PLUGIN_TAG) {
         Some(id) if !id.is_empty() => store::through_plugin(
             id,
@@ -4371,7 +5675,7 @@ pub(crate) fn unavailable_reason(
         .unwrap_or_else(newer),
         Some(_) => newer(),
         None => match Engine::parse(&gone.engine) {
-            Ok(_) => crate::db::GENERIC_REFUSAL.to_string(),
+            Ok(engine) => crate::db::no_driver_refusal(engine),
             Err(_) => newer(),
         },
     }
@@ -4380,24 +5684,60 @@ pub(crate) fn unavailable_reason(
 /// Whether a profile this build cannot read holds `id`. Ids are not unique in
 /// a hand-edited file, and the keychain entry, saved queries, grid snapshots
 /// and project membership are filed by id, so they are that profile's too.
+/// Which secrets the Keychain holds for `profile`, read in the background, in
+/// `SecretField::ALL`'s order. Only whether each is there leaves the read:
+/// the values are dropped on its thread, so an edit form can say a secret is
+/// saved without ever holding it. Only the ones the profile has a field for
+/// are asked after, and the SSH password only for the login it was saved
+/// for. One not asked after, or that fails to read, is None, unknown, which
+/// leaves its field as an edit always had it: blank, keeping whatever is
+/// saved.
+fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
+    let id = profile.id.clone();
+    let config = &profile.config;
+    let workspace = config.databricks_workspace().map(str::to_owned);
+    let password = config.password().is_some()
+        && config.password_command().is_none()
+        && !config.signs_with_aws();
+    let ssh = config.ssh().cloned();
+    let proxied = config.proxy().is_some();
+    spawn_blocking(cx.background_executor(), move || {
+        let held = |asked: bool, read: &dyn Fn() -> Result<Option<String>, String>| {
+            asked
+                .then(|| read().ok().map(|secret| secret.is_some()))
+                .flatten()
+        };
+        [
+            held(password, &|| store::password(&id, workspace.as_deref())),
+            held(ssh.is_some(), &|| store::ssh_passphrase(&id)),
+            ssh.as_ref()
+                .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),
+            held(proxied, &|| store::proxy_password(&id)),
+        ]
+    })
+}
+
 fn held_by_unavailable(id: &str, unavailable: &[store::UnavailableProfile]) -> bool {
     unavailable.iter().any(|gone| gone.id == id)
 }
 
-/// What a removal took with it. The count is named because saved queries are
-/// the one thing a person could still want back, and a directory that outlived
-/// its profile is reported rather than passed over -- the id is derived from the
-/// name, so whatever is left there attaches itself to the next profile called
-/// the same thing.
+/// Report a directory that outlived its profile. The name determines
+/// the ID, so recreating a connection can bring old files back into view.
 pub(crate) fn removal_note(name: &str, queries: usize, problem: Option<String>) -> String {
     if let Some(problem) = problem {
-        return format!("Removed {name}, but its saved queries are still on disk: {problem}");
+        return crate::i18n::tf(
+            "profiles.removed_but_some_saved_queries_or_dashboard",
+            &[("name", &name), ("problem", &problem)],
+        );
     }
 
     match queries {
-        0 => format!("Removed {name}."),
-        1 => format!("Removed {name} and its saved query."),
-        _ => format!("Removed {name} and its {queries} saved queries."),
+        0 => crate::i18n::tf("profiles.removed", &[("name", &name)]),
+        1 => crate::i18n::tf("profiles.removed_and_its_saved_query", &[("name", &name)]),
+        _ => crate::i18n::tf(
+            "profiles.removed_and_its_saved_queries",
+            &[("name", &name), ("queries", &queries)],
+        ),
     }
 }
 
@@ -4414,6 +5754,8 @@ fn first_buffer(name: Option<String>) -> Vec<store::StoredQueryTab> {
         schema: None,
         saved_hash: None,
         kept_mine: false,
+        data_file_stamp: None,
+        data_file_hint: None,
         asking: false,
     }]
 }
@@ -4453,7 +5795,9 @@ pub(crate) fn pasted_url(before: &str, after: &str) -> bool {
         .count();
     let inserted = after_chars.len() - prefix - suffix;
     let fills = match super::welcome::recognise(after) {
-        super::welcome::Recognised::Url(engine) => engine.fields() != Fields::Account,
+        super::welcome::Recognised::Url(engine) => {
+            !matches!(engine.fields(), Fields::Account | Fields::Warehouse)
+        }
         super::welcome::Recognised::File(_) => true,
         _ => false,
     };
@@ -4465,21 +5809,7 @@ mod tests {
     use super::*;
 
     fn restored(text: &str) -> Vec<(String, ConnectionConfig)> {
-        let store::ProfileList { profiles, .. } =
-            store::decode_profiles(text, &[]).expect("the fixture loads");
-        profiles
-            .iter()
-            .map(|stored| {
-                let engine = Engine::parse(stored.engine.as_deref().unwrap_or("postgres"))
-                    .expect("a known engine");
-                let sslmode = stored
-                    .sslmode
-                    .as_deref()
-                    .map_or(Ok(SslMode::default()), SslMode::parse)
-                    .expect("a known sslmode");
-                (stored.id.clone(), stored_config(stored, engine, sslmode))
-            })
-            .collect()
+        super::restored(text)
     }
 
     fn restored_configs(text: &str) -> String {
@@ -4490,6 +5820,22 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_temporary_duckdb_path_cannot_trigger_a_reconnect_when_renaming() {
+        for path in ["", "path = \"\"", "path = \" :memory: \""] {
+            let configs = restored(&format!(
+                "[[profiles]]\nid = \"temp\"\nname = \"Scratch\"\nhost = \"\"\n\
+                database = \"other\"\nschema = \"sales\"\nuser = \"\"\nengine = \"duckdb\"\n{path}\n"
+            ));
+            let original = &configs[0].1;
+            let mut edited = ConnectionConfig::duckdb(crate::db::DUCKDB_IN_MEMORY.into(), 0);
+            keep_schema(&mut edited, original);
+            assert!(!original.needs_reconnect(&edited));
+            assert_eq!(edited.database_name().as_deref(), Some("other"));
+            assert_eq!(edited.schema(), Some("sales"));
+        }
+    }
+
+    #[test]
     fn the_tunnel_is_read_where_each_built_in_engine_keeps_it() {
         let configs = restored(include_str!("../testdata/every-engine.toml"));
         for (id, config) in &configs {
@@ -4497,11 +5843,45 @@ mod tests {
             assert_eq!(config.ssh(), server, "{id}");
         }
         assert!(configs.iter().any(|(_, config)| config.ssh().is_some()));
+        assert!(configs.iter().any(|(_, config)| config.proxy().is_some()));
         let sqlite = configs
             .iter()
             .find(|(_, config)| config.engine() == Engine::Sqlite)
             .expect("the fixture has a SQLite profile");
         assert_eq!(sqlite.1.ssh(), None);
+    }
+
+    #[test]
+    fn remote_profiles_cannot_fall_back_to_local_or_use_a_second_transport() {
+        let mut stored = store::decode_profiles(
+            r#"[[profiles]]
+id = 'remote'
+name = 'Remote file'
+engine = { ssh_file = 'sqlite' }
+host = 'vps'
+path = '/srv/app.db'
+database = ''
+user = ''
+"#,
+            &[],
+        )
+        .unwrap()
+        .profiles
+        .remove(0);
+        assert!(matches!(
+            stored_target(&stored, &[]),
+            Some(ConnectionConfig::SshFile { .. })
+        ));
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(stored_target(&stored, &[]).is_none());
+        stored.engine = Some("sqlite".into());
+        assert!(stored_target(&stored, &[]).is_none());
+        stored.ssh = None;
+        stored.engine = Some(store::StoredEngine::SshFile {
+            ssh_file: "sqlite".into(),
+        });
+        stored.host.clear();
+        assert!(stored_target(&stored, &[]).is_none());
     }
 
     #[test]
@@ -4535,6 +5915,85 @@ region = 'ap-northeast-1'
     }
 
     #[test]
+    fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
+        let text = r#"[[profiles]]
+id = 'cert'
+name = 'Certified'
+host = 'db.internal'
+port = 5432
+database = 'app'
+user = 'reader'
+client_certificate = '/c.pem'
+client_key = '/k.pem'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let client = |stored: &store::StoredProfile| {
+            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let server = config.server().unwrap().clone();
+            (server.client_certificate, server.client_key)
+        };
+        assert_eq!(
+            client(&stored),
+            (Some("/c.pem".into()), Some("/k.pem".into()))
+        );
+        stored.engine = Some("mysql".into());
+        assert_eq!(client(&stored), (None, None));
+    }
+
+    #[test]
+    fn proxy_restore_preserves_the_proxy_and_refuses_ambiguous_routes() {
+        let text = r#"[[profiles]]
+id = 'proxied'
+name = 'Behind a proxy'
+engine = { proxy = { engine = 'mysql' } }
+host = 'db.internal'
+port = 3306
+database = 'app'
+user = 'reader'
+[profiles.proxy]
+kind = 'http'
+host = 'proxy.example.test'
+port = 3128
+user = 'relay'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::MySql);
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        assert_eq!(config.server().unwrap().host, "db.internal");
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.proxy(), stored.proxy.as_ref());
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        for engine in ["sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
+    }
+
+    #[test]
     fn ssm_restore_refuses_mongodb_but_preserves_its_ssh_support() {
         let mut stored = store::decode_profiles(
             r#"[[profiles]]
@@ -4561,6 +6020,163 @@ target = 'i-0123456789abcdef0'
         let (ssh, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
         assert_eq!(ssh.engine(), Engine::MongoDb);
         assert_eq!(ssh.ssh(), stored.ssh.as_ref());
+    }
+
+    #[test]
+    fn a_mongodb_profile_keeps_its_aws_profile_and_region_and_no_credentials() {
+        let text = "[[profiles]]\nid = 'atlas'\nname = 'Atlas'\nengine = 'mongodb'\n\
+                    host = 'cluster.example.net'\ndatabase = ''\nuser = ''\nsrv = true\n\
+                    options = 'authMechanism=MONGODB-AWS&authSource=%24external'\n";
+        let restore = |text: &str| {
+            let stored = store::decode_profiles(text, &[]).unwrap();
+            let config = restored_config(&stored.profiles[0], SslMode::Prefer, &[])
+                .unwrap()
+                .0;
+            let ConnectionConfig::MongoDb(mongo) = config else {
+                panic!("not MongoDB");
+            };
+            (mongo, store::encode_profiles(&stored).unwrap())
+        };
+        // Written before either key existed: the AWS SDK's own choice of each.
+        let (before, saved) = restore(text);
+        assert_eq!(
+            (before.aws_profile.as_str(), before.aws_region.as_str()),
+            ("", "")
+        );
+        assert!(!saved.contains("aws_"), "{saved}");
+
+        let (mongo, saved) = restore(&format!(
+            "{text}aws_profile = 'company-sso/DeveloperAccess'\naws_region = 'eu-west-3'\n"
+        ));
+        assert_eq!(mongo.aws_profile, "company-sso/DeveloperAccess");
+        assert_eq!(mongo.aws_region, "eu-west-3");
+        let aws: Vec<&str> = saved.lines().filter(|line| line.contains("aws")).collect();
+        assert_eq!(
+            aws,
+            [
+                "aws_profile = \"company-sso/DeveloperAccess\"",
+                "aws_region = \"eu-west-3\""
+            ],
+            "names only: no key, secret or token is ever written"
+        );
+    }
+
+    #[test]
+    fn cloud_sql_restore_keeps_the_tunnel_and_refuses_engines_it_does_not_run() {
+        let text = r#"[[profiles]]
+id = 'csql'
+name = 'Orders'
+engine = { cloud_sql = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.cloud_sql]
+instance = 'my-proj:europe-west6:db-1'
+ip = 'private'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Disable, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.cloud_sql(), stored.cloud_sql.as_ref());
+
+        for engine in ["mysql", "sqlserver"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_ok(),
+                "{engine}"
+            );
+        }
+        for engine in [
+            "mariadb",
+            "redis",
+            "mongodb",
+            "clickhouse",
+            "sqlite",
+            "plugin:odbc",
+        ] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Disable, &[]).is_err(),
+                "{engine}"
+            );
+        }
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection = Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=db;PORT=50000".into());
+        let error = restored_config(&external, SslMode::Disable, &[store::tests::odbc_plugin()])
+            .unwrap_err();
+        assert!(error.contains("Cloud SQL needs"), "{error}");
+
+        stored.engine = Some("postgres".into());
+        stored.kubernetes = Some(crate::db::k8s::test_tunnel());
+        let error = restored_config(&stored, SslMode::Disable, &[]).unwrap_err();
+        assert!(error.contains("not more than one"), "{error}");
+    }
+
+    #[test]
+    fn kubernetes_restore_preserves_settings_and_refuses_ambiguous_or_unsupported() {
+        let text = r#"[[profiles]]
+id = 'k8s'
+name = 'Cluster DB'
+engine = { kubernetes = { engine = 'postgres' } }
+host = 'localhost'
+port = 5432
+database = 'app'
+user = 'reader'
+[profiles.kubernetes]
+context = 'prod'
+namespace = 'db'
+resource_kind = 'service'
+resource = 'pg-rw'
+remote_port = 5432
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let (config, _) = restored_config(&stored, SslMode::Prefer, &[]).unwrap();
+        assert_eq!(config.engine(), Engine::Postgres);
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        let odbc = store::tests::odbc_plugin();
+        let mut external = stored.clone();
+        external.engine = Some("plugin:odbc".into());
+        external.speaks = Some("generic".into());
+        external.connection =
+            Some("DRIVER={IBM DB2 ODBC DRIVER};HOSTNAME=localhost;PORT=50000".into());
+        let (config, _) = restored_config(&external, SslMode::Prefer, &[odbc]).unwrap();
+        assert!(matches!(config, ConnectionConfig::External(_)));
+        assert_eq!(config.kubernetes(), stored.kubernetes.as_ref());
+
+        stored.ssh = Some(crate::db::SshTunnel::default());
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssh = None;
+        stored.ssm = Some(crate::db::SsmTunnel {
+            target: "i-0123456789abcdef0".into(),
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.ssm = None;
+        stored.proxy = Some(crate::db::proxy::Proxy {
+            host: "proxy.example.test".into(),
+            port: 1080,
+            ..Default::default()
+        });
+        assert!(restored_config(&stored, SslMode::Prefer, &[]).is_err());
+        stored.proxy = None;
+
+        for engine in ["mongodb", "sqlite", "duckdb", "snowflake"] {
+            stored.engine = Some(engine.into());
+            assert!(
+                restored_config(&stored, SslMode::Prefer, &[]).is_err(),
+                "{engine}"
+            );
+        }
     }
 
     #[test]
@@ -4754,7 +6370,10 @@ target = 'i-0123456789abcdef0'
             reason("plugin:", generic, &[odbc]),
             "Made by a newer DBDelve (engine `plugin:`)"
         );
-        assert_eq!(reason("generic", "", &[odbc]), crate::db::GENERIC_REFUSAL);
+        assert_eq!(
+            reason("generic", "", &[odbc]),
+            crate::db::no_driver_refusal(Engine::Generic)
+        );
     }
 
     /// A file the mixed reader falls back on decodes every profile, so the
@@ -4837,6 +6456,20 @@ target = 'i-0123456789abcdef0'
             stored_config(&file("database = ''"), Engine::DuckDb, SslMode::default()),
             ConnectionConfig::duckdb("/data/dev.duckdb".into(), 0)
         );
+    }
+
+    #[test]
+    fn a_stored_engine_read_only_as_a_stand_in_has_no_target() {
+        let file = |engine: &str| -> store::StoredProfile {
+            toml::from_str(&format!(
+                "id = 'dev'\nname = 'Dev'\nhost = 'db.internal'\nuser = 'ada'\n\
+                 database = 'orders'\nengine = '{engine}'\n"
+            ))
+            .expect("a profile")
+        };
+        assert!(stored_target(&file("postgres"), &[]).is_some());
+        // Read as Postgres with a notice: not the target the file names.
+        assert_eq!(stored_target(&file("no-such-engine"), &[]), None);
     }
 
     #[test]
@@ -5008,6 +6641,8 @@ target = 'i-0123456789abcdef0'
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
+            data_file_hint: None,
             asking: false,
         };
         // A connection just made.
@@ -5036,6 +6671,8 @@ target = 'i-0123456789abcdef0'
             schema: None,
             saved_hash: None,
             kept_mine: false,
+            data_file_stamp: None,
+            data_file_hint: None,
             asking: false,
         }];
         assert_eq!(stored_buffers(open.clone(), Some(3), None), open);
@@ -5091,7 +6728,7 @@ target = 'i-0123456789abcdef0'
         // The count is not mentioned when the files are still there to count.
         assert_eq!(
             removal_note("Prod", 7, Some("permission denied".into())),
-            "Removed Prod, but its saved queries are still on disk: permission denied"
+            "Removed Prod, but some saved queries or dashboard snapshots may remain on disk (permission denied)"
         );
     }
 }

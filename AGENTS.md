@@ -1,9 +1,9 @@
 # AGENTS.md
 
 DBDelve is a native database client in Rust on GPUI for macOS, Linux and Windows,
-speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, SQL Server, MongoDB,
-Redis and ClickHouse, and, through a bundled ODBC bridge, anything an ODBC
-driver reaches.
+speaking Postgres, MySQL, MariaDB, SQLite, DuckDB, Snowflake, SQL Server, Oracle,
+MongoDB, Redis, Databricks and ClickHouse, and, through a bundled ODBC bridge,
+anything an ODBC driver reaches.
 
 The split everything below leans on is _whose SQL it is_. An editor buffer is
 the user's and is never touched uninvited; a browsing surface (an object tab's
@@ -82,12 +82,14 @@ require it, stop and raise it instead.
 
    A cell is editable only when DBDelve can name its row by primary key; when
    it cannot, the grid stays read-only and says why, and never guesses at a
-   predicate. The one exception is a table with no primary key, on Postgres,
-   MySQL, MariaDB, SQLite, DuckDB, SQL Server and ClickHouse: a row is named by
+   predicate. The one exception is a table with no enforced primary key, on Postgres,
+   MySQL, MariaDB, SQLite, DuckDB, SQL Server, Databricks and ClickHouse: a row is named by
    all of its values as read, a NULL as `IS NULL`, and a write runs only when
    exactly one row matches (on the six, the re-read and the count inside the
    apply's transaction; on ClickHouse, an exactly-one-row `COUNT(*)` with the
-   identical predicate before each write). A column that cannot be matched by
+   identical predicate before each write; on Databricks, a scalar count
+   of the identical predicate inside each Delta write and exactly one
+   affected row confirmed before continuing). A column that cannot be matched by
    equality leaves the grid read-only and says why; it is never left out of the
    `WHERE`, and no unique key, rowid or subset of the columns stands in for the
    rest. **Multi-row deletion by predicate is not admitted.**
@@ -101,7 +103,10 @@ require it, stop and raise it instead.
 
 3. **No environment-specific behaviour.** No vendor binary names in error
    strings, no assumption that a loopback host means plaintext, no hardcoded
-   ports or hostnames. DBDelve is a generic client.
+   ports or hostnames. DBDelve is a generic client. The one named host is
+   OpenStreetMap's tile server, for the street map under spatial values: opt-in
+   (`MapTiles`), asked only after the user allows it, for tiles and nothing
+   else (`docs/agents/ui.md`, "The map").
 
 4. **Driver types do not reach the UI layer.** The grid receives rendered
    strings and type tags, never a `postgres::Row`, a `mysql::Value`, a
@@ -112,6 +117,9 @@ require it, stop and raise it instead.
    One arm, `Connection::External`, drives an out-of-process plugin over its
    stdin and stdout (`docs/agents/plugins.md`), and its SQL is spelled by a
    built-in `EngineSpec`, the dialect the profile speaks, never by the plugin.
+   The first-party drivers in release packages retain their native enum arms
+   and capabilities. Seven can run in signed child processes. Their private
+   transport is documented in `docs/agents/native-drivers.md`.
    A UI that knows which engine it is talking to grows an engine-shaped special
    case in every view, and those are the special cases nobody ever removes. An
    enum rather than a trait for the same reason in miniature: an arm per engine
@@ -214,7 +222,8 @@ in the graph.
   changes what DBDelve sends to the server. Treat them like the driver pins.
 - **gpui and gpui-component are vendored** under `vendor/` through
   `[patch.crates-io]`: five crates, for the backdrop blur and for a renderer
-  blend-factor fix that keeps glass from going grey. `Cargo.toml` says which
+  blend-factor fix that keeps glass from going grey. A sixth, `oracledb`, is
+  vendored for its own reasons (`docs/agents/stack.md`). `Cargo.toml` says which
   patch each crate carries and when it can be dropped. Every change there is
   marked `dbdelve patch` and re-applied by hand on a bump, so anything that can
   live in DBDelve's own code goes there instead.
@@ -258,6 +267,7 @@ postgresql://dbdelve:dbdelve@127.0.0.1:55432/dbdelve_dev
 mysql://dbdelve:dbdelve@127.0.0.1:53306/dbdelve_dev
 mariadb://dbdelve:dbdelve@127.0.0.1:53307/dbdelve_dev
 mssql://dbdelve:DBDelve_dev1@127.0.0.1:51433/dbdelve_dev
+oracle://dbdelve:dbdelve@127.0.0.1:51521/FREEPDB1?sslmode=disable
 redis://dbdelve:dbdelve@127.0.0.1:56379/0
 mongodb://dbdelve:dbdelve@127.0.0.1:57017/dbdelve_dev
 clickhouse://dbdelve:dbdelve@127.0.0.1:58123/dbdelve_dev?sslmode=disable
@@ -354,6 +364,15 @@ Hard-won and easy to rediscover. The ones only animation work reaches are in
   rule or gotcha only one area's work reaches goes in that area's file. Record
   a decision and its reason, not its history, and not a list a grep would give.
 
+## UI translations
+
+- Put new UI messages in `locales/en.json` under stable, namespaced keys.
+  Look them up with `crate::i18n::t` or `crate::i18n::tf` at display time.
+  Use whole sentences with named placeholders. Keep action IDs, stored values,
+  SQL, user data, server errors and logs independent of display language.
+- Preserve community translations. Missing entries fall back to English.
+  Run `python3 dev/i18n.py` after UI changes. See [TRANSLATING.md](TRANSLATING.md).
+
 ## Reference
 
 Read the file a task touches before changing that area:
@@ -373,8 +392,10 @@ Read the file a task touches before changing that area:
 - `docs/agents/stack.md`: **dependencies**: why each `default-features = false`,
   how the tokio-based drivers stay off GPUI's executor, and where the MongoDB
   and Redis code lives.
-- `docs/agents/ssh-tunnels.md`: **SSH tunnels**: the system-`ssh` forward, its
-  readiness check, watchdog and TLS naming, and the ODBC string rewrite.
+- `docs/agents/ssh-tunnels.md`: **SSH tunnels, SSM, proxies, Kubernetes and
+  Cloud SQL**: the system-`ssh` forward, its readiness check, watchdog and TLS
+  naming, the ODBC string rewrite, the SSM and SOCKS5/HTTP proxy forwards, and
+  the `kubectl` and `cloud-sql-proxy` children.
 - `docs/agents/dev-databases.md`: **dev databases** beyond the URLs above:
   SQLite and DuckDB seeds, Snowflake's mock and live tests, Db2 and psqlODBC
   through the bridge, moving ports, and telling a half-seeded container from a

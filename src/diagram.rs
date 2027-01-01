@@ -8,6 +8,7 @@ pub mod index;
 pub mod layout;
 pub mod mermaid;
 pub mod png;
+pub mod schema_color;
 pub mod svg;
 
 #[cfg(test)]
@@ -15,7 +16,7 @@ pub(crate) mod tests {
     use crate::db::{GraphColumn, GraphKey, GraphTable, KeyTarget, SchemaGraph};
 
     use super::geometry::{Point, Rect};
-    use super::layout::{MAX_SWEEPS, schema};
+    use super::layout::{Layout, MAX_SWEEPS, schema};
 
     fn column(name: &str, primary: bool) -> GraphColumn {
         GraphColumn {
@@ -32,11 +33,13 @@ pub(crate) mod tests {
     /// `(child, parent)` pair, from a column of its own to the parent's `id`.
     pub(crate) fn graph(tables: usize, keys: &[(u32, u32)]) -> SchemaGraph {
         let mut graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: (0..tables)
                 .map(|table| GraphTable {
+                    schema: "public".into(),
                     name: format!("t{table}").into(),
                     columns: vec![column("id", true)],
+                    composite_unique_keys: Vec::new(),
                 })
                 .collect(),
             types: vec!["bigint".into()],
@@ -46,6 +49,7 @@ pub(crate) mod tests {
             let columns = &mut graph.tables[child as usize].columns;
             columns.push(column(&format!("t{parent}_id"), false));
             graph.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{index}").into(),
                 table: child,
                 columns: vec![columns.len() as u32 - 1],
@@ -56,6 +60,72 @@ pub(crate) mod tests {
             });
         }
         graph
+    }
+
+    /// `graph` with its tables spread over `schemas`, table `t` in the one at
+    /// `of(t)`, every one of them read.
+    pub(crate) fn spread(
+        mut graph: SchemaGraph,
+        schemas: &[&str],
+        of: impl Fn(usize) -> usize,
+    ) -> SchemaGraph {
+        graph.schemas = schemas.iter().map(|&schema| schema.into()).collect();
+        for (index, table) in graph.tables.iter_mut().enumerate() {
+            table.schema = schemas[of(index)].into();
+        }
+        graph
+    }
+
+    /// Three schemas, as cards: in `a`, two components (0-1, 2-3) and a
+    /// table with no keys (10); in `b`, a component (4-5) whose 5 also has a
+    /// key into an unread schema (stub card 11); in `c`, a table with no keys
+    /// (9); and a component across `b`, `c` and `a` (6-7-8). Tables 0 and 4
+    /// are both `users`.
+    pub(crate) fn three_schemas() -> SchemaGraph {
+        let mut graph = graph(11, &[(1, 0), (3, 2), (5, 4), (6, 7), (7, 8)]);
+        let columns = &mut graph.tables[5].columns;
+        columns.push(column("account_id", false));
+        graph.keys.push(GraphKey {
+            child_unique: None,
+            name: "fk_account".into(),
+            table: 5,
+            columns: vec![columns.len() as u32 - 1],
+            referenced: KeyTarget::Elsewhere {
+                schema: "billing".into(),
+                table: "accounts".into(),
+            },
+        });
+        graph.tables[0].name = "users".into();
+        graph.tables[4].name = "users".into();
+        let of = [0, 0, 0, 0, 1, 1, 1, 2, 0, 2, 0];
+        spread(graph, &["a", "b", "c"], |table| of[table])
+    }
+
+    /// Each card is inside the one frame that lists it, and no two frames
+    /// meet.
+    pub(crate) fn assert_framed(layout: &Layout) {
+        let inside = |outer: Rect, inner: Rect| {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.right() <= outer.right()
+                && inner.bottom() <= outer.bottom()
+        };
+        for card in 0..layout.cards.len() as u32 {
+            let holding: Vec<usize> = (0..layout.groups.len())
+                .filter(|&group| layout.groups[group].cards.contains(&card))
+                .collect();
+            assert_eq!(holding.len(), 1, "card {card} is in {holding:?}");
+            let rect = layout.card_rect(card, super::geometry::Detail::Columns, 1.0);
+            assert!(inside(layout.groups[holding[0]].rect, rect), "card {card}");
+        }
+        for (at, group) in layout.groups.iter().enumerate() {
+            for other in &layout.groups[at + 1..] {
+                assert!(
+                    !group.rect.intersects(&other.rect),
+                    "{group:?} meets {other:?}"
+                );
+            }
+        }
     }
 
     /// A schema shaped like a large real one, the same on every run: mostly
@@ -118,6 +188,7 @@ pub(crate) mod tests {
                 });
             }
             generated.keys.push(GraphKey {
+                child_unique: None,
                 name: format!("fk_{index}").into(),
                 table: child as u32,
                 columns: (first..first + width).collect(),
@@ -165,13 +236,25 @@ pub(crate) mod tests {
     /// flattened path stays out of the card.
     #[test]
     fn no_edge_passes_under_a_card_it_does_not_join() {
-        let graph = synthetic(300, 600);
-        for keys_only in [false, true] {
-            let layout = schema(&graph, keys_only);
+        // And with the tables in three schemas, a frame each and one across
+        // them: an edge never runs under a card of another frame.
+        let one = synthetic(300, 600);
+        let three = spread(synthetic(300, 600), &["a", "b", "c"], |table| {
+            table * 3 / 300
+        });
+        for (graph, keys_only) in [&one, &three]
+            .into_iter()
+            .flat_map(|graph| [(graph, false), (graph, true)])
+        {
+            let layout = schema(graph, keys_only);
             assert!(
                 layout.stats.dummies > 0,
                 "the graph has long edges to route"
             );
+            assert_eq!(layout.groups.is_empty(), graph.schemas.len() == 1);
+            if !layout.groups.is_empty() {
+                assert_framed(&layout);
+            }
             for zoom in [1.0, 0.7, 0.3] {
                 let detail = layout.detail(zoom);
                 let rects: Vec<Rect> = (0..layout.cards.len() as u32)
@@ -191,7 +274,8 @@ pub(crate) mod tests {
                             !points
                                 .windows(2)
                                 .any(|pair| crosses(pair[0], pair[1], inside)),
-                            "edge {index} passes under card {card} at {zoom} (keys only: {keys_only})"
+                            "edge {index} passes under card {card} at {zoom} (keys only: {keys_only}, {} schemas)",
+                            graph.schemas.len()
                         );
                     }
                 }
@@ -211,6 +295,7 @@ pub(crate) mod tests {
         assert!(stats.dummies as usize <= 6 * graph.keys.len(), "{stats:?}");
         assert!(stats.crossings <= stats.crossings_before, "{stats:?}");
         assert_eq!(layout, schema(&graph, false));
+        assert!(layout.groups.is_empty(), "one schema draws no frames");
         let keys_only = schema(&graph, true);
         assert_eq!(
             keys_only.stats.dummies, stats.dummies,

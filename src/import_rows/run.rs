@@ -39,6 +39,12 @@ pub(crate) enum Outcome {
     Cancelled {
         committed: usize,
     },
+    CommitUnconfirmed(String),
+    Unconfirmed {
+        message: String,
+        chunk: usize,
+        committed: usize,
+    },
     Failed {
         message: String,
         chunk: Option<usize>,
@@ -54,54 +60,104 @@ fn rows(n: usize) -> String {
 }
 
 impl Outcome {
+    // An implicit transaction has no Begin step. Only the final COMMIT
+    // can fail outside a chunk. A later ROLLBACK cannot tell us its outcome.
+    pub(crate) fn commit_unconfirmed(&self, plan: &Plan) -> bool {
+        plan.engine.implicit_import_transaction()
+            && matches!(self, Self::Failed { chunk: None, .. })
+    }
+
     pub(crate) fn summary(&self, plan: &Plan) -> String {
         let target = format!("`{}.{}`", plan.schema, plan.table);
         let kept = |committed: usize| match committed {
-            0 => "Nothing was imported.".to_string(),
-            1 => "1 row was committed.".into(),
-            n => format!("{} were committed.", rows(n)),
+            0 => crate::i18n::t("import_rows.run.nothing_was_imported").to_string(),
+            1 => crate::i18n::t("import_rows.run.1_row_was_committed").into(),
+            n => crate::i18n::tf("import_rows.run.were_committed", &[("rows_n", &(rows(n)))]),
         };
         match self {
             Self::Imported {
                 rows: sent,
                 affected: Some(affected),
             } if *affected != *sent as u64 => match plan.skip && *affected < *sent as u64 {
-                true => format!(
-                    "Imported {} into {target} ({} skipped as duplicates).",
-                    rows(*affected as usize),
-                    group_thousands(*sent as u64 - affected)
+                true => crate::i18n::tf(
+                    "import_rows.run.imported_into_skipped_as_duplicates",
+                    &[
+                        ("rows_affected_as_usize", &(rows(*affected as usize))),
+                        ("target", &target),
+                        ("value2", &(group_thousands(*sent as u64 - affected))),
+                    ],
                 ),
                 // A trigger can take rows in, or drop them, without counting
                 // them, so a shortfall is no sign of duplicates.
-                false => format!(
-                    "Sent {} to {target}; the server reported {} written.",
-                    rows(*sent),
-                    rows(*affected as usize)
+                false => crate::i18n::tf(
+                    "import_rows.run.sent_to_the_server_reported_written",
+                    &[
+                        ("rows_sent", &(rows(*sent))),
+                        ("target", &target),
+                        ("rows_affected_as_usize", &(rows(*affected as usize))),
+                    ],
                 ),
             },
-            Self::Imported { rows: sent, .. } => format!("Imported {} into {target}.", rows(*sent)),
-            Self::Cancelled { committed: 0 } => "Cancelled: nothing was imported.".into(),
-            Self::Cancelled { committed: 1 } => "Cancelled after 1 row was committed.".into(),
-            Self::Cancelled { committed } => {
-                format!("Cancelled after {} were committed.", rows(*committed))
+            Self::Imported { rows: sent, .. } => crate::i18n::tf(
+                "import_rows.run.imported_into",
+                &[("rows_sent", &(rows(*sent))), ("target", &target)],
+            ),
+            Self::Cancelled { committed: 0 } => {
+                crate::i18n::t("import_rows.run.cancelled_nothing_was_imported").into()
+            }
+            Self::Cancelled { committed: 1 } => {
+                crate::i18n::t("import_rows.run.cancelled_after_1_row_was_committed").into()
+            }
+            Self::Cancelled { committed } => crate::i18n::tf(
+                "import_rows.run.cancelled_after_were_committed",
+                &[("rows_committed", &(rows(*committed)))],
+            ),
+            Self::CommitUnconfirmed(message) => crate::i18n::tf(
+                "import_rows.run.commit_was_not_confirmed_check_before_retrying",
+                &[("message", &message), ("target", &target)],
+            ),
+            Self::Unconfirmed {
+                message,
+                chunk,
+                committed,
+            } => {
+                let covered = plan.lines(*chunk);
+                crate::i18n::tf(
+                    "import_rows.run.earlier_chunks_committed_the_statement_covering_lines",
+                    &[
+                        ("message", &message),
+                        ("rows_committed", &(rows(*committed))),
+                        ("covered_start", &(covered.start())),
+                        ("covered_end", &(covered.end())),
+                        ("target", &target),
+                    ],
+                )
             }
             Self::Failed {
                 message,
                 chunk,
                 committed,
             } => {
+                if self.commit_unconfirmed(plan) {
+                    return crate::i18n::tf(
+                        "import_rows.run.commit_was_not_confirmed_check_before_retrying_2",
+                        &[("message", &message), ("target", &target)],
+                    );
+                }
                 let covered = chunk.map(|chunk| {
                     let lines = plan.lines(chunk);
                     let (first, last) = (*lines.start() as u64, *lines.end() as u64);
                     match first == last {
-                        true => format!(
-                            "The failing statement covered line {}. ",
-                            group_thousands(first)
+                        true => crate::i18n::tf(
+                            "import_rows.run.the_failing_statement_covered_line",
+                            &[("group_thousands_first", &(group_thousands(first)))],
                         ),
-                        false => format!(
-                            "The failing statement covered lines {}–{}. ",
-                            group_thousands(first),
-                            group_thousands(last)
+                        false => crate::i18n::tf(
+                            "import_rows.run.the_failing_statement_covered_lines",
+                            &[
+                                ("group_thousands_first", &(group_thousands(first))),
+                                ("group_thousands_last", &(group_thousands(last))),
+                            ],
                         ),
                     }
                 });
@@ -136,6 +192,15 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(crate) fn for_plan(plan: &Plan) -> Self {
+        let mut run = Self::new(
+            plan.chunks.iter().map(|chunk| chunk.len()).collect(),
+            plan.atomic(),
+        );
+        run.begun = plan.engine.implicit_import_transaction();
+        run
+    }
+
     pub(crate) fn new(chunk_rows: Vec<usize>, atomic: bool) -> Self {
         let mut run = Self {
             chunk_rows,
@@ -187,10 +252,21 @@ impl Run {
                     },
                 });
             }
+            (Step::Commit, Err(failure)) if failure.error.lost_reply() => {
+                self.outcome = Some(Outcome::CommitUnconfirmed(failure.error.message));
+            }
             (Step::Begin | Step::Commit, Err(failure)) => {
                 self.failure.get_or_insert((failure.error.message, None));
             }
             (Step::Chunk(chunk), Err(failure)) => {
+                if !self.atomic && (failure.error.lost_reply() || failure.error.stopped_waiting()) {
+                    self.outcome = Some(Outcome::Unconfirmed {
+                        message: failure.error.message,
+                        chunk,
+                        committed: self.inserted(),
+                    });
+                    return;
+                }
                 if !self.atomic {
                     self.partial = failure.applied as usize;
                 }
@@ -264,13 +340,15 @@ pub(crate) fn admitted(
     confirmed: &[Destructive],
 ) -> Result<(), String> {
     if !sql::is_generated_write_on(engine, sql) {
-        return Err("DBDelve refused to run a statement it wrote itself.".into());
+        return Err(crate::i18n::t("import_rows.run.dbdelve_refused_to_run_a_statement_it").into());
     }
     match sql::gate(&sql::classify(engine, sql), mode, confirmed) {
         None => Ok(()),
-        Some(Stop::Upgrade(_)) => Err("Read-only does not allow the import's writes.".into()),
+        Some(Stop::Upgrade(_)) => {
+            Err(crate::i18n::t("import_rows.run.read_only_does_not_allow_the_import").into())
+        }
         Some(Stop::Confirm(_) | Stop::RunOnce) => {
-            Err("DBDelve refused to run a statement it wrote itself.".into())
+            Err(crate::i18n::t("import_rows.run.dbdelve_refused_to_run_a_statement_it").into())
         }
     }
 }
@@ -309,13 +387,28 @@ pub(crate) fn send(
         message,
         position: None,
     })?;
+    // A Cancel marks the import's token permanently. Roll back under a
+    // fresh token so a late interrupt cannot stop the cleanup itself.
+    let cleanup;
+    let cancel = if engine.implicit_import_transaction() && sql == "ROLLBACK" {
+        cleanup = CancelToken::default();
+        &cleanup
+    } else {
+        cancel
+    };
     connection
-        .generated(sql, cancel, None, None)
+        .import_step(sql, cancel)
         .map(|result| result.rows_affected)
-        .map_err(|error| Failure {
-            cancel: db::is_cancel(target, &error),
-            applied: db::applied(engine, &error),
-            error,
+        .map_err(|error| {
+            if target.odbc() && connection.is_lost() {
+                db::lost_reply(&error.message).into()
+            } else {
+                Failure {
+                    cancel: db::is_cancel(target, &error),
+                    applied: db::applied(engine, &error),
+                    error,
+                }
+            }
         })
 }
 
@@ -815,6 +908,178 @@ mod tests {
             server.sslmode = SslMode::Disable;
         }
         Connection::open(config).unwrap()
+    }
+
+    #[test]
+    fn oracle_imports_use_one_gated_insert_per_row_and_a_single_commit() {
+        use crate::import_rows::{Format, Options, TargetColumn, Transaction, prepare};
+        let engine = Engine::Oracle;
+        let columns =
+            [("ID", "NUMBER"), ("LABEL", "VARCHAR2(20)")].map(|(name, ty)| TargetColumn {
+                name: name.into(),
+                data_type: ty.into(),
+                nullable: false,
+                has_default: false,
+                generated: false,
+            });
+        let bytes = b"id,label\n1.25,O'Brien\n2,two\n";
+        let mut options = Options::detected(Format::Csv, bytes);
+        options.transaction = Transaction::CommitAsItGoes;
+        let checked = prepare(bytes, &options, &columns, None, engine)
+            .unwrap()
+            .checked;
+        assert_eq!(checked.problems, []);
+        let plan = Plan::new(engine, "APP".into(), "T".into(), checked, &options, false);
+        assert_eq!(plan.chunks, [0..1, 1..2]);
+        let script = plan.script().unwrap();
+        assert!(script.starts_with("INSERT INTO \"APP\".\"T\""));
+        assert!(script.contains("('125E-2', 'O''Brien')"));
+        assert!(script.ends_with("COMMIT;"));
+        let mut run = Run::for_plan(&plan);
+        for step in [Step::Chunk(0), Step::Chunk(1), Step::Commit] {
+            assert_eq!(run.next(), Some(step));
+            let sql = plan.sql(step).unwrap();
+            admitted(engine, &sql, Mode::ReadWrite, &[]).unwrap();
+            if matches!(step, Step::Chunk(_)) {
+                assert!(admitted(engine, &sql, Mode::ReadOnly, &[]).is_err());
+            }
+            run.landed(step, Ok(Some(1)));
+        }
+        assert!(matches!(
+            run.outcome(),
+            Some(Outcome::Imported { rows: 2, .. })
+        ));
+        let mut run = Run::for_plan(&plan);
+        run.landed(Step::Chunk(0), Ok(Some(1)));
+        run.cancel();
+        assert_eq!(run.next(), Some(Step::Rollback));
+        let mut uncertain = Run::for_plan(&plan);
+        for i in 0..plan.chunks.len() {
+            uncertain.landed(Step::Chunk(i), Ok(Some(1)));
+        }
+        uncertain.landed(Step::Commit, failure("lost reply", false, 0));
+        uncertain.landed(Step::Rollback, Ok(None));
+        let outcome = uncertain.outcome().unwrap();
+        assert!(outcome.commit_unconfirmed(&plan));
+        assert!(outcome.summary(&plan).contains("COMMIT was not confirmed"));
+        let mut unsupported = columns;
+        unsupported[1].data_type = "DATE".into();
+        assert!(
+            !prepare(bytes, &options, &unsupported, None, engine)
+                .unwrap()
+                .checked
+                .problems
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the compose Oracle database"]
+    fn live_an_import_round_trips_on_oracle() {
+        use crate::db::Fetch;
+        use crate::import_rows::{Format, Options, TargetColumn, prepare};
+        let engine = Engine::Oracle;
+        let connection = live(&var("dbdelve_ORACLE_URL"));
+        let query = |sql: &str| {
+            connection
+                .query(sql, &CancelToken::default(), Fetch::default())
+                .unwrap()
+        };
+        let owner = query("SELECT USER FROM DUAL").rows[0]
+            .get(0)
+            .unwrap()
+            .to_owned();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let table = format!("DBD_IMP_{nonce:X}");
+        query(&format!(
+            "CREATE TABLE {table} (ID NUMBER GENERATED ALWAYS AS IDENTITY, LABEL VARCHAR2(20) UNIQUE, COST NUMBER(12,2), STAMP DATE DEFAULT SYSDATE NOT NULL)"
+        ));
+        struct Cleanup<'a>(&'a Connection, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.query(
+                    &format!("DROP TABLE {} PURGE", self.1),
+                    &CancelToken::default(),
+                    Fetch::default(),
+                );
+            }
+        }
+        let _cleanup = Cleanup(&connection, &table);
+        let targets =
+            TargetColumn::from_structure(&connection.structure(&owner, &table).unwrap(), engine);
+        assert!(targets[0].generated && targets[3].has_default);
+        let import = |bytes: &[u8], stop: bool| {
+            let options = Options::detected(Format::Csv, bytes);
+            let checked = prepare(bytes, &options, &targets, None, engine)
+                .unwrap()
+                .checked;
+            assert_eq!(checked.problems, []);
+            let plan = Plan::new(
+                engine,
+                owner.clone(),
+                table.clone(),
+                checked,
+                &options,
+                false,
+            );
+            let mut run = Run::for_plan(&plan);
+            let own = connection.apart().unwrap();
+            let cancel = CancelToken::default();
+            while let Some(step) = run.next() {
+                let sql = plan.sql(step).unwrap();
+                let result = send(
+                    &own,
+                    Target::built_in(engine),
+                    &sql,
+                    Mode::ReadWrite,
+                    &[],
+                    &cancel,
+                );
+                if stop && step == Step::Rollback {
+                    assert!(result.is_ok());
+                }
+                run.landed(step, result);
+                if stop && step == Step::Chunk(0) {
+                    run.cancel();
+                    cancel.ask();
+                }
+            }
+            run.outcome().unwrap().clone()
+        };
+        let count = || {
+            query(&format!("SELECT COUNT(*) FROM {table}")).rows[0]
+                .get(0)
+                .unwrap()
+                .to_owned()
+        };
+        let clean = b"label,cost\nO'Brien,1.25\ntwo,2\n";
+        assert!(matches!(
+            import(b"label,cost\na,1\na,2\n", false),
+            Outcome::Failed {
+                chunk: Some(1),
+                committed: 0,
+                ..
+            }
+        ));
+        assert_eq!(count(), "0");
+        assert_eq!(import(clean, true), Outcome::Cancelled { committed: 0 });
+        assert_eq!(count(), "0");
+        assert!(matches!(
+            import(clean, false),
+            Outcome::Imported { rows: 2, .. }
+        ));
+        assert_eq!(count(), "2");
+        assert_eq!(
+            query(&format!(
+                "SELECT COST FROM {table} WHERE LABEL = 'O''Brien'"
+            ))
+            .rows[0]
+                .get(0),
+            Some("1.25")
+        );
     }
 
     #[test]

@@ -14,10 +14,12 @@ fn answer(out: &mut String, engine: Engine, case: &str, value: impl std::fmt::De
 
 fn column(default: Option<&str>) -> ColumnDefinition {
     ColumnDefinition {
+        choices: Vec::new(),
         name: "c".into(),
         data_type: "int".into(),
         nullable: true,
         default: default.map(Into::into),
+        comment: None,
     }
 }
 
@@ -121,6 +123,12 @@ fn engine_answers_per_engine() {
         answer(
             &mut out,
             engine,
+            "groups_keys_as_tree",
+            engine.groups_keys_as_tree(),
+        );
+        answer(
+            &mut out,
+            engine,
             "sorts_on_server",
             engine.sorts_on_server(),
         );
@@ -137,6 +145,12 @@ fn engine_answers_per_engine() {
             engine,
             "copies_ddl",
             Target::built_in(engine).copies_ddl(),
+        );
+        answer(
+            &mut out,
+            engine,
+            "reads_routine_ddl",
+            Target::built_in(engine).reads_routine_ddl(),
         );
         answer(
             &mut out,

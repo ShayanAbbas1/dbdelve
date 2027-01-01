@@ -1,5 +1,5 @@
-//! A query: run as typed, its first result set streamed under credit, the rest
-//! counted.
+//! Run SQL as typed. All result sets stream under the same credit window
+//! when negotiated. Older hosts receive the first set and a count of the rest.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -209,14 +209,18 @@ impl Control {
     }
 }
 
-/// Runs `sql` as typed and answers with its terminal response, having written
-/// the first result set's frames to `out` on the way.
+pub struct Sets {
+    pub limit: Option<u64>,
+}
+
+/// Runs SQL as typed, streaming results to the host before the terminal response.
 pub fn query(
     session: &Session,
     control: &Control,
     out: &mut impl Write,
     id: u64,
     sql: &str,
+    sets: Option<Sets>,
 ) -> Response {
     let statement = match session.statement() {
         Ok(statement) => statement,
@@ -228,6 +232,7 @@ pub fn query(
         out,
         id,
         messages: Vec::new(),
+        sets,
         reads_bound: session.reads_bound_columns(),
     }
     .run(sql);
@@ -244,16 +249,17 @@ struct Run<'a, W: Write> {
     /// Columns may be bound, since `SQLGetData` can still read one whose
     /// value outgrew its buffer.
     reads_bound: bool,
+    sets: Option<Sets>,
 }
 
-/// What a statement's results add up to: the first result set's rows, the
-/// counts of every statement that returned none, and the sets protocol 1
-/// does not carry.
+/// The last streamed set's rows, the affected count for statements
+/// returning no rows, and the number of sets omitted.
 #[derive(Default)]
 struct Tally {
     rows: Option<u64>,
     affected: Option<u64>,
     more_sets: u32,
+    boundaries: usize,
 }
 
 impl Tally {
@@ -328,6 +334,14 @@ impl<W: Write> Run<'_, W> {
         match (columns, tally.rows) {
             (0, _) => tally.count(raw::row_count(self.statement)),
             (_, None) => tally.rows = Some(self.stream(columns)?),
+            (_, Some(rows))
+                if self.sets.is_some()
+                    && tally.boundaries + 1 < dbdelve_plugin_protocol::MAX_RESULT_SETS =>
+            {
+                self.send(&dbdelve_plugin_protocol::set_boundary(rows))?;
+                tally.boundaries += 1;
+                tally.rows = Some(self.stream(columns)?);
+            }
             (_, Some(_)) => tally.more_sets += 1,
         }
         Ok(())
@@ -364,7 +378,8 @@ impl<W: Write> Run<'_, W> {
             fetched.push(read);
         }
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        let mut draining = self.send(&encode_schema(&schema))?;
+        let limit = self.sets.as_ref().and_then(|sets| sets.limit);
+        let mut draining = self.send(&encode_schema(&schema))? || limit == Some(0);
         let mut bindings = raw::Bindings::new(self.statement, &plan);
         let slots: Vec<Option<usize>> = (1..=columns)
             .map(|column| bindings.as_ref().and_then(|b| b.slot(column)))
@@ -410,6 +425,12 @@ impl<W: Write> Run<'_, W> {
                     draining = true;
                     break;
                 }
+            }
+            if !draining && limit == Some(total) {
+                if let Some(batch) = batcher.finish() {
+                    self.send_batch(&schema, batch)?;
+                }
+                draining = true;
             }
         }
         if !draining && let Some(batch) = batcher.finish() {

@@ -142,7 +142,11 @@ where
     S: tracing::Subscriber,
 {
     tracing_subscriber::filter::filter_fn(|metadata| {
-        !(metadata.target().starts_with("tiberius") && *metadata.level() <= tracing::Level::WARN)
+        let target = metadata.target();
+        // The AWS SDK logs the access key ID it loaded at info, and at warn
+        // whatever a failed `credential_process` printed.
+        !(target.starts_with("tiberius") && *metadata.level() <= tracing::Level::WARN)
+            && !target.starts_with("aws_")
     })
 }
 
@@ -468,10 +472,13 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::error!(target: "tiberius::tds::stream::token", "quoted SQL");
             tracing::info!(target: "tiberius::tds::stream::token", "PRINT text");
+            tracing::warn!(target: "aws_config::profile::credentials", "helper stderr");
+            tracing::info!(target: "aws_config::profile::credentials", "access key");
         });
         let written = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(!written.contains("quoted SQL"));
         assert!(written.contains("PRINT text"));
+        assert!(!written.contains("helper stderr") && !written.contains("access key"));
     }
 
     #[test]

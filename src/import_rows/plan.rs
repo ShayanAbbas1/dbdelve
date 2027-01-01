@@ -90,7 +90,11 @@ impl Plan {
         options: &Options,
         skips: bool,
     ) -> Self {
+        // Servers before Oracle 23 do not accept a list of VALUES tuples.
+        // The first row opens the transaction itself, without a BEGIN.
+        let implicit = engine.implicit_import_transaction();
         let begin = match options.transaction {
+            _ if implicit => None,
             Transaction::AllOrNothing => engine.all_or_nothing().ok(),
             Transaction::CommitAsItGoes => None,
         };
@@ -100,7 +104,7 @@ impl Plan {
             table,
             chunks: chunks(
                 &checked.rows,
-                CHUNK_ROWS,
+                if implicit { 1 } else { CHUNK_ROWS },
                 CHUNK_BYTES,
                 !engine.takes_new_fields(),
             ),
@@ -108,6 +112,10 @@ impl Plan {
             begin,
             checked,
         }
+    }
+
+    pub(crate) fn atomic(&self) -> bool {
+        self.begin.is_some() || self.engine.implicit_import_transaction()
     }
 
     pub(crate) fn statement(&self, chunk: usize) -> Result<String, String> {
@@ -154,7 +162,7 @@ impl Plan {
         let mut parts = Vec::new();
         parts.extend(self.begin.map(|begin| format!("{begin};")));
         parts.push(format!("{};", self.statement(0)?));
-        if self.begin.is_some() {
+        if self.atomic() {
             parts.push("COMMIT;".into());
         }
         Ok(parts.join("\n"))
@@ -166,7 +174,7 @@ impl Plan {
         for chunk in 0..self.chunks.len() {
             parts.push(format!("{};", self.statement(chunk)?));
         }
-        if self.begin.is_some() {
+        if self.atomic() {
             parts.push("COMMIT;".into());
         }
         Ok(parts.join("\n"))

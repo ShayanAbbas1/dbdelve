@@ -30,7 +30,8 @@ const PIN_FILLED_DATA: IconData = IconData {
     ..*icondata_lu::LuPin
 };
 
-const ICONS: [(&str, &IconData); 92] = [
+const ICONS: &[(&str, &IconData)] = &[
+    ("icons/chart.svg", icondata_lu::LuChartColumn),
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -65,7 +66,11 @@ const ICONS: [(&str, &IconData); 92] = [
     ("icons/eye-off.svg", icondata_lu::LuEyeOff),
     ("icons/hard-drive.svg", icondata_lu::LuHardDrive),
     ("icons/globe.svg", icondata_lu::LuGlobe),
+    ("icons/map.svg", icondata_lu::LuMap),
     ("icons/users.svg", icondata_lu::LuUsers),
+    ("icons/user-plus.svg", icondata_lu::LuUserPlus),
+    ("icons/user-check.svg", icondata_lu::LuUserCheck),
+    ("icons/user-x.svg", icondata_lu::LuUserX),
     ("icons/user.svg", icondata_lu::LuUser),
     ("icons/shield.svg", icondata_lu::LuShield),
     ("icons/lock.svg", icondata_lu::LuLock),
@@ -78,10 +83,15 @@ const ICONS: [(&str, &IconData); 92] = [
     ("icons/square-play.svg", icondata_lu::LuSquarePlay),
     ("icons/list-ordered.svg", icondata_lu::LuListOrdered),
     ("icons/play.svg", icondata_lu::LuPlay),
+    ("icons/paperclip.svg", icondata_lu::LuPaperclip),
+    ("icons/sparkles.svg", icondata_lu::LuSparkles),
+    ("icons/circle-stop.svg", icondata_lu::LuCircleStop),
     ("icons/square-pen.svg", icondata_lu::LuSquarePen),
     ("icons/history.svg", icondata_lu::LuHistory),
     ("icons/refresh-cw.svg", icondata_lu::LuRefreshCw),
     ("icons/panel-left.svg", icondata_lu::LuPanelLeft),
+    ("icons/rows-2.svg", icondata_lu::LuRows2),
+    ("icons/columns-2.svg", icondata_lu::LuColumns2),
     ("icons/panel-right.svg", icondata_lu::LuPanelRight),
     ("icons/panel-bottom.svg", icondata_lu::LuPanelBottom),
     ("icons/copy.svg", icondata_lu::LuCopy),
@@ -112,10 +122,12 @@ const ICONS: [(&str, &IconData); 92] = [
     ),
     ("icons/keyboard.svg", icondata_lu::LuKeyboard),
     ("icons/link.svg", icondata_lu::LuLink),
+    ("icons/info.svg", icondata_lu::LuInfo),
     ("icons/network.svg", icondata_lu::LuNetwork),
     ("icons/import.svg", icondata_lu::LuImport),
     ("icons/ban.svg", icondata_lu::LuBan),
     ("icons/rotate-ccw.svg", icondata_lu::LuRotateCcw),
+    ("icons/funnel-x.svg", icondata_lu::LuFunnelX),
     ("icons/scan.svg", icondata_lu::LuScan),
     ("icons/download.svg", icondata_lu::LuDownload),
     ("icons/engine-postgres.svg", icondata_si::SiPostgresql),
@@ -124,15 +136,40 @@ const ICONS: [(&str, &IconData); 92] = [
     ("icons/engine-sqlite.svg", icondata_si::SiSqlite),
     ("icons/engine-turso.svg", icondata_si::SiTurso),
     ("icons/engine-duckdb.svg", icondata_si::SiDuckdb),
+    ("icons/engine-databricks.svg", icondata_si::SiDatabricks),
     ("icons/engine-snowflake.svg", icondata_si::SiSnowflake),
     ("icons/engine-clickhouse.svg", icondata_si::SiClickhouse),
     ("icons/engine-sqlserver.svg", icondata_lu::LuServer),
+    ("icons/engine-oracle.svg", icondata_lu::LuHardDrive),
     ("icons/engine-mongodb.svg", icondata_si::SiMongodb),
     ("icons/engine-redis.svg", icondata_si::SiRedis),
+    ("icons/bot.svg", icondata_lu::LuBot),
     ("icons/engine-generic.svg", icondata_lu::LuDatabase),
     ("icons/plugin.svg", icondata_lu::LuPlug),
+    ("icons/mcp.svg", &MCP),
     ("icons/unplug.svg", icondata_lu::LuUnplug),
+    ("icons/harness-claude.svg", icondata_si::SiClaude),
+    ("icons/harness-codex.svg", icondata_si::SiOpenai),
+    ("icons/harness-antigravity.svg", icondata_si::SiGooglegemini),
 ];
+
+/// The Model Context Protocol's mark, the three strokes of the protocol's own
+/// logo with its wordmark left off. `icondata_si` at its pin has no entry for
+/// it, so the paths are written here.
+const MCP: IconData = IconData {
+    style: None,
+    x: None,
+    y: None,
+    width: None,
+    height: None,
+    view_box: Some("0 0 195 195"),
+    stroke_linecap: Some("round"),
+    stroke_linejoin: None,
+    stroke_width: Some("12"),
+    stroke: Some("currentColor"),
+    fill: Some("none"),
+    data: r#"<path d="M25 97.8528L92.8823 29.9706C102.255 20.598 117.451 20.598 126.823 29.9706V29.9706C136.196 39.3431 136.196 54.5391 126.823 63.9117L75.5581 115.177"/><path d="M76.2653 114.47L126.823 63.9117C136.196 54.5391 151.392 54.5391 160.765 63.9117L161.118 64.2652C170.491 73.6378 170.491 88.8338 161.118 98.2063L99.7248 159.6C96.6006 162.724 96.6006 167.789 99.7248 170.913L112.331 183.52"/><path d="M109.853 46.9411L59.6482 97.1457C50.2757 106.518 50.2757 121.714 59.6482 131.087V131.087C69.0208 140.459 84.2168 140.459 93.5894 131.087L143.794 80.8822"/>"#,
+};
 
 /// The Files group's icon for a connection's query language.
 pub fn queries_group_icon(syntax: Syntax) -> &'static str {
@@ -173,6 +210,8 @@ pub mod icon {
     pub const SIDEBAR: &str = "icons/panel-left.svg";
     pub const COLLAPSE_ALL: &str = "icons/chevrons-down-up.svg";
     pub const EXPAND_ALL: &str = "icons/chevrons-up-down.svg";
+    pub const SPLIT_DOWN: &str = "icons/rows-2.svg";
+    pub const SPLIT: &str = "icons/columns-2.svg";
     /// Folds the row panel beside a grid away, and brings it back.
     pub const ROW_PANEL: &str = "icons/panel-right.svg";
     /// Hides the results pane under a query's editor, and brings it back.
@@ -213,6 +252,8 @@ pub mod icon {
     pub const LEAVE_PROJECT: &str = "icons/folder-minus.svg";
     pub const ADD_TO_PROJECT: &str = "icons/folder-plus.svg";
     pub const TABLE: &str = "icons/table.svg";
+    pub const CHART: &str = "icons/chart.svg";
+    pub const MAP: &str = "icons/map.svg";
     pub const PARTITIONED_TABLE: &str = "icons/layers.svg";
     pub const VIEW: &str = "icons/eye.svg";
     pub const MATERIALIZED_VIEW: &str = "icons/hard-drive.svg";
@@ -226,6 +267,10 @@ pub mod icon {
     pub const USERS: &str = "icons/users.svg";
     /// One login.
     pub const USER: &str = "icons/user.svg";
+    pub const NEW_USER: &str = "icons/user-plus.svg";
+    pub const ALLOW_LOGIN: &str = "icons/user-check.svg";
+    pub const BLOCK_LOGIN: &str = "icons/user-x.svg";
+    pub const PASSWORD: &str = "icons/key.svg";
     /// Show Grants, and a superuser.
     pub const SHIELD: &str = "icons/shield.svg";
     /// A role that cannot log in.
@@ -246,6 +291,10 @@ pub mod icon {
     pub const SAVE: &str = "icons/save.svg";
     pub const RENAME: &str = "icons/pencil.svg";
     pub const RUN: &str = "icons/play.svg";
+    pub const SEND: &str = "icons/arrow-up.svg";
+    pub const ATTACH: &str = "icons/paperclip.svg";
+    pub const MODEL: &str = "icons/sparkles.svg";
+    pub const STOP: &str = "icons/circle-stop.svg";
     /// A query plan: the branching the server said it would do.
     pub const PLAN: &str = "icons/git-fork.svg";
     pub const SCRATCH_QUERY: &str = "icons/square-pen.svg";
@@ -265,10 +314,21 @@ pub mod icon {
     pub const KEYBOARD: &str = "icons/keyboard.svg";
     /// The welcome surface's URL field, before it knows the engine.
     pub const LINK: &str = "icons/link.svg";
+    pub const INFO: &str = "icons/info.svg";
     /// Connections read in from another client.
     pub const IMPORT: &str = "icons/import.svg";
     /// Back to the default: a font's family or size.
     pub const RESET: &str = "icons/rotate-ccw.svg";
+    pub const CLEAR_FILTERS: &str = "icons/funnel-x.svg";
+    /// A connection an agent may reach, beside its name.
+    pub const AGENT_VISIBLE: &str = "icons/bot.svg";
+    /// The titlebar's agent mark, the MCP logo: dim while DBDelve listens and
+    /// lit once an agent is attached.
+    pub const AGENT_MARK: &str = "icons/mcp.svg";
+    /// Brand icons for the MCP agent harnesses in Connect an agent.
+    pub const HARNESS_CLAUDE: &str = "icons/harness-claude.svg";
+    pub const HARNESS_CODEX: &str = "icons/harness-codex.svg";
+    pub const HARNESS_ANTIGRAVITY: &str = "icons/harness-antigravity.svg";
 }
 
 pub fn icon(path: &'static str) -> Icon {
@@ -390,6 +450,8 @@ mod tests {
             icon::READ_WRITE,
             icon::FULL_ACCESS,
             icon::SIDEBAR,
+            icon::SPLIT_DOWN,
+            icon::SPLIT,
             icon::ROW_PANEL,
             icon::RESULTS,
             icon::SORT_UP,
@@ -418,6 +480,10 @@ mod tests {
             icon::SAVE,
             icon::RENAME,
             icon::RUN,
+            icon::SEND,
+            icon::ATTACH,
+            icon::MODEL,
+            icon::STOP,
             icon::PLAN,
             icon::SCRATCH_QUERY,
             icon::FONT,
@@ -432,6 +498,16 @@ mod tests {
             icon::IMPORT,
             icon::CHOOSE,
             icon::NO_COLOR,
+            icon::CLEAR_FILTERS,
+            icon::NEW_USER,
+            icon::ALLOW_LOGIN,
+            icon::BLOCK_LOGIN,
+            icon::PASSWORD,
+            icon::AGENT_VISIBLE,
+            icon::AGENT_MARK,
+            icon::HARNESS_CLAUDE,
+            icon::HARNESS_CODEX,
+            icon::HARNESS_ANTIGRAVITY,
         ] {
             assert_draws(path);
         }

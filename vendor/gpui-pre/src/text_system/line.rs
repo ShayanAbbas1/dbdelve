@@ -548,9 +548,12 @@ fn paint_line(
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
+        // dbdelve patch: kept to restart the walk below.
+        let all_decoration_runs = decoration_runs;
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
+        let mut run_start = 0;
         let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
@@ -634,6 +637,13 @@ fn paint_line(
                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
                     None;
                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
+                // dbdelve patch: a right-to-left run comes in visual order, so a
+                // glyph's byte index can fall before the style run the walk is
+                // in. Walk again from the first.
+                if glyph.index < run_start {
+                    decoration_runs = all_decoration_runs.iter();
+                    run_end = 0;
+                }
                 if glyph.index >= run_end {
                     let mut style_run = decoration_runs.next();
 
@@ -648,12 +658,18 @@ fn paint_line(
 
                     if let Some(style_run) = style_run {
                         let style_run_start = run_end;
+                        run_start = style_run_start;
                         if let Some((_, underline_style, underline_range)) = &mut current_underline
                         {
                             if style_run.underline.as_ref() != Some(underline_style) {
                                 finished_underline = current_underline.take();
                             } else {
-                                underline_range.end = style_run_start + style_run.len as usize;
+                                // dbdelve patch: after a walk back, the run can
+                                // start before the range does.
+                                underline_range.start = underline_range.start.min(style_run_start);
+                                underline_range.end = underline_range
+                                    .end
+                                    .max(style_run_start + style_run.len as usize);
                             }
                         }
                         if let Some(run_underline) = style_run.underline.as_ref() {
@@ -689,6 +705,7 @@ fn paint_line(
                         run_end += style_run.len as usize;
                         color = style_run.color;
                     } else {
+                        run_start = run_end;
                         run_end = layout.len;
                         finished_underline = current_underline.take();
                         finished_strikethrough = current_strikethrough.take();
@@ -808,9 +825,12 @@ fn paint_line_background(
         wrap_boundaries,
     );
     window.paint_layer(line_bounds, |window| {
+        // dbdelve patch: kept to restart the walk below.
+        let all_decoration_runs = decoration_runs;
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
+        let mut run_start = 0;
         let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
         let text_system = cx.text_system().clone();
         let mut glyph_origin = point(
@@ -867,6 +887,13 @@ fn paint_line_background(
                 prev_glyph_position = glyph.position;
 
                 let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
+                // dbdelve patch: a right-to-left run comes in visual order, so a
+                // glyph's byte index can fall before the style run the walk is
+                // in. Walk again from the first.
+                if glyph.index < run_start {
+                    decoration_runs = all_decoration_runs.iter();
+                    run_end = 0;
+                }
                 if glyph.index >= run_end {
                     let mut style_run = decoration_runs.next();
 
@@ -880,6 +907,7 @@ fn paint_line_background(
                     }
 
                     if let Some(style_run) = style_run {
+                        run_start = run_end;
                         if let Some((_, background_color)) = &mut current_background
                             && style_run.background_color.as_ref() != Some(background_color)
                         {
@@ -893,6 +921,7 @@ fn paint_line_background(
                         }
                         run_end += style_run.len as usize;
                     } else {
+                        run_start = run_end;
                         run_end = layout.len;
                         finished_background = current_background.take();
                     }

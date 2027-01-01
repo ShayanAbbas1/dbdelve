@@ -1,0 +1,27 @@
+# Databricks SQL built-ins that compute a result without external access.
+# The agent gate asks before running unlisted functions.
+abs
+avg
+ceil
+coalesce
+concat
+contains
+count
+current_catalog
+current_date
+current_schema
+current_timestamp
+current_user
+endswith
+floor
+length
+lower
+max
+min
+nullif
+round
+startswith
+substring
+sum
+trim
+upper

@@ -128,10 +128,12 @@ fn serve(input: &mut impl Read, jobs: &Sender<Job>, control: &Control) -> Result
                     if matches!(
                         request,
                         Request::Query { .. }
+                            | Request::QuerySets { .. }
                             | Request::Catalog
                             | Request::Structure { .. }
                             | Request::References { .. }
                             | Request::Write { .. }
+                            | Request::Change { .. }
                             | Request::Graph { .. }
                     ) {
                         control.start(id);
@@ -154,6 +156,7 @@ struct Bridge<W: Write> {
     control: Arc<Control>,
     environment: Option<&'static handles::Environment>,
     session: Option<Session>,
+    transaction: write::State,
 }
 
 impl<W: Write> Bridge<W> {
@@ -164,6 +167,7 @@ impl<W: Write> Bridge<W> {
             control,
             environment: None,
             session: None,
+            transaction: write::State::Idle,
         }
     }
 
@@ -192,7 +196,13 @@ impl<W: Write> Bridge<W> {
             Request::Hello { .. } => Response::Hello {
                 protocol: PROTOCOL,
                 implementation: format!("dbdelve-odbc {}", env!("CARGO_PKG_VERSION")),
-                optional: vec![REFERENCES.to_string(), WRITE.to_string(), GRAPH.to_string()],
+                optional: vec![
+                    REFERENCES.to_string(),
+                    WRITE.to_string(),
+                    GRAPH.to_string(),
+                    dbdelve_plugin_protocol::RESULT_SETS.to_string(),
+                    dbdelve_plugin_protocol::TRANSACTIONS.to_string(),
+                ],
             },
             // The driver verifies whatever host the string names, and the
             // bridge has no way to give it another name to check.
@@ -211,9 +221,33 @@ impl<W: Write> Bridge<W> {
                 .unwrap_or_else(|error| error),
             // `eligible` is not read: the bridge always drains (`stops_early`).
             Request::Query { sql, .. } => match &self.session {
-                Some(session) => run::query(session, &self.control, &mut self.out, id, &sql),
+                Some(session) => run::query(session, &self.control, &mut self.out, id, &sql, None),
                 None => not_open(),
             },
+            Request::QuerySets { sql, limit } => match &self.session {
+                Some(session) => run::query(
+                    session,
+                    &self.control,
+                    &mut self.out,
+                    id,
+                    &sql,
+                    Some(run::Sets { limit }),
+                ),
+                None => not_open(),
+            },
+            Request::Transaction { action } => match &self.session {
+                Some(session) => self.transaction.control(session, action),
+                None => not_open(),
+            },
+            Request::Change { sql } => match (&self.session, &self.transaction) {
+                (Some(session), write::State::Verified(_)) => {
+                    write::one(session, &self.control, &sql)
+                }
+                _ => failure::plain("A checked change needs a verified transaction."),
+            },
+            Request::Write { .. } if !matches!(self.transaction, write::State::Idle) => {
+                failure::plain("A transaction is already open.")
+            }
             Request::Write { statements } => match &self.session {
                 Some(session) => write::write(session, &self.control, &statements),
                 None => not_open(),
@@ -358,7 +392,13 @@ mod tests {
         assert_eq!(*protocol, PROTOCOL);
         assert_eq!(
             optional,
-            &[REFERENCES.to_string(), WRITE.to_string(), GRAPH.to_string()]
+            &[
+                REFERENCES.to_string(),
+                WRITE.to_string(),
+                GRAPH.to_string(),
+                dbdelve_plugin_protocol::RESULT_SETS.to_string(),
+                dbdelve_plugin_protocol::TRANSACTIONS.to_string()
+            ]
         );
     }
 

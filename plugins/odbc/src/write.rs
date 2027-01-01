@@ -10,6 +10,124 @@ use crate::connect::Session;
 use crate::run::{self, Control};
 use crate::{failure, raw};
 
+/// A verified apply temporarily raises isolation. Imports only need an
+/// atomic bracket. Never turn autocommit back on after a failed rollback.
+#[derive(Clone, Copy)]
+pub enum State {
+    Idle,
+    Import,
+    Verified(u32),
+}
+
+impl State {
+    pub fn control(
+        &mut self,
+        session: &Session,
+        action: dbdelve_plugin_protocol::Transaction,
+    ) -> Response {
+        use dbdelve_plugin_protocol::Transaction::*;
+        use odbc_api::sys::ConnectionAttribute;
+        const SERIALIZABLE: u32 = 8;
+        let failed = |message: &str| Response::Error {
+            kind: ErrorKind::Server,
+            message: message.into(),
+            sqlstate: None,
+            position: None,
+            lost: true,
+        };
+        let handle = session.handle();
+        let auto = || raw::connection_setting(handle, ConnectionAttribute::AUTOCOMMIT);
+        match (*self, action) {
+            (Self::Idle, Begin | Verify) => {
+                if !raw::transactions(handle) || auto() != Some(1) {
+                    return failure::plain(
+                        "The ODBC driver cannot confirm transaction support and autocommit.",
+                    );
+                }
+                if action == Verify {
+                    let Some(previous) =
+                        raw::connection_setting(handle, ConnectionAttribute::TXN_ISOLATION)
+                    else {
+                        return failure::plain("The driver cannot report transaction isolation.");
+                    };
+                    if !raw::isolation(handle, SERIALIZABLE) {
+                        if !raw::isolation(handle, previous) {
+                            return failed(
+                                "The ODBC driver could not restore transaction isolation.",
+                            );
+                        }
+                        return failure::plain(
+                            "The ODBC driver could not guarantee serializable isolation. No edits were sent.",
+                        );
+                    }
+                    *self = Self::Verified(previous);
+                } else {
+                    *self = Self::Import;
+                }
+                if !session.set_autocommit(false) || auto() != Some(0) {
+                    return failed(
+                        "The driver could not disable autocommit. No changes were sent.",
+                    );
+                }
+            }
+            (Self::Import | Self::Verified(_), Commit | Rollback) => {
+                let commit = action == Commit;
+                if !session.end(commit) {
+                    return failed(if commit {
+                        "The ODBC driver could not confirm the commit. Check the database before retrying."
+                    } else {
+                        "The ODBC driver could not confirm rollback."
+                    });
+                }
+                let reset = session.set_autocommit(true)
+                    && auto() == Some(1)
+                    && match *self {
+                        Self::Verified(previous) => raw::isolation(handle, previous),
+                        _ => true,
+                    };
+                *self = Self::Idle;
+                return Response::TransactionEnded {
+                    committed: commit,
+                    lost: !reset,
+                };
+            }
+            _ => {
+                return failure::plain("The transaction request does not match the current state.");
+            }
+        }
+        Response::End {
+            rows: 0,
+            rows_affected: None,
+            stopped: false,
+            messages: vec![],
+            more_sets: 0,
+        }
+    }
+}
+
+/// The host controls the surrounding transaction, including rollback on
+/// a refusal. Reuse the one-row and no-additional-results checks.
+pub fn one(session: &Session, control: &Control, sql: &str) -> Response {
+    let statement = match session.statement() {
+        Ok(statement) => statement,
+        Err(error) => return error,
+    };
+    let mut messages = Vec::new();
+    let changed = change(&statement, control, sql, &mut messages);
+    control.settle(&statement);
+    match changed {
+        Ok(()) => Response::End {
+            rows: 0,
+            rows_affected: Some(1),
+            stopped: false,
+            messages,
+            more_sets: 0,
+        },
+        Err(Failed::Error(error)) => error,
+        Err(Failed::Refused(why)) => refusal(&format!("The statement {}", why.said())),
+    }
+}
+
 /// Runs `statements` with autocommit off, commits only when each changed
 /// exactly one row, rolls back otherwise, and turns autocommit back on.
 ///

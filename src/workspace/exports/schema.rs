@@ -24,7 +24,9 @@ impl Workspace {
         };
         let engine = profile.config.engine();
         let refusal = match &profile.session.exporting {
-            Some(_) => Some("an export of every row is already running on this connection."),
+            Some(_) => Some(crate::i18n::t(
+                "exports.schema.an_export_of_every_row_is_already",
+            )),
             None => request.tables.iter().find_map(|table| {
                 match relation_refetch(engine, &schema, table, "", &[], &[]) {
                     Ok(refetch) => refetch_refusal(
@@ -41,9 +43,13 @@ impl Workspace {
         // The schema is the connection's own database's: the explorer offers
         // the export on no other.
         let routed = profile.route(None);
-        let refusal = refusal.or((!routed.is_available()).then_some("the connection is not open."));
+        let refusal = refusal.or((!routed.is_available())
+            .then_some(crate::i18n::t("exports.schema.the_connection_is_not_open")));
         if let Some(reason) = refusal {
-            profile.session.notice = Some(format!("The schema was not exported: {reason}"));
+            profile.session.notice = Some(crate::i18n::tf(
+                "exports.schema.the_schema_was_not_exported",
+                &[("reason", &reason)],
+            ));
             cx.notify();
             return;
         }
@@ -52,7 +58,7 @@ impl Workspace {
             generation,
             routed,
             path,
-            FileAs::Inserts,
+            ExportFormat::Inserts,
             request.rows,
             move |connection, read_only, path, progress| {
                 export_schema(
@@ -99,10 +105,55 @@ pub(super) fn export_schema(
     path: &Path,
     progress: &ExportProgress,
 ) -> Result<usize, Ended> {
-    let refused = |reason: String| Ended::Failed(format!("The schema was not exported: {reason}"));
-    let export = Target::built_in(engine)
-        .exports_schema()
-        .ok_or_else(|| refused("this engine's structure does not run back as written.".into()))?;
+    write_schema(
+        connection,
+        schema,
+        request,
+        read_only,
+        engine,
+        Output::File(path),
+        progress,
+    )
+}
+
+pub(super) enum Output<'a> {
+    File(&'a Path),
+    Review(&'a mut dyn Write, Option<&'a str>),
+}
+
+pub(super) fn write_schema(
+    connection: &Connection,
+    schema: &str,
+    request: &SchemaRequest,
+    read_only: bool,
+    engine: Engine,
+    output: Output<'_>,
+    progress: &ExportProgress,
+) -> Result<usize, Ended> {
+    let path = match &output {
+        Output::File(path) => *path,
+        Output::Review(..) => Path::new(crate::i18n::t("exports.schema.table_copy")),
+    };
+    let refused = |reason: String| {
+        Ended::Failed(crate::i18n::tf(
+            "exports.schema.the_schema_was_not_exported",
+            &[("reason", &reason)],
+        ))
+    };
+    let review = matches!(output, Output::Review(..));
+    let database = match &output {
+        Output::Review(_, database) => *database,
+        Output::File(_) => None,
+    };
+    let target = Target::built_in(engine);
+    let export = if review {
+        target.table_export()
+    } else {
+        target.exports_schema()
+    }
+    .ok_or_else(|| {
+        refused(crate::i18n::t("exports.schema.this_engine_s_structure_does_not_run").into())
+    })?;
     let (asking, named, names) = (
         connection.clone(),
         schema.to_string(),
@@ -112,10 +163,11 @@ pub(super) fn export_schema(
     // schema lock must not hold a Cancel up.
     // `own` is the export's session for what it reads of the catalog, apart
     // from the one a query tab's transaction may be open on.
-    let (read, sequences, own) =
-        unless_cancelled(progress, move || read_tables(&asking, &named, &names))?
-            .ok_or_else(|| refused("the read of its tables stopped.".into()))?
-            .map_err(refused)?;
+    let (read, sequences, own) = unless_cancelled(progress, move || {
+        read_tables(&asking, &named, &names, review.then_some(engine))
+    })?
+    .ok_or_else(|| refused(crate::i18n::t("exports.schema.the_read_of_its_tables_stopped").into()))?
+    .map_err(refused)?;
     if let Some(reason) = sequence_refusal(request, &sequences) {
         return Err(refused(reason));
     }
@@ -143,11 +195,17 @@ pub(super) fn export_schema(
             .iter()
             .find(|table| &table.name == name)
             .expect("ordered from what was read");
-        let refetch = relation_refetch(engine, schema, name, "", &[], &[])
+        let mut refetch = relation_refetch(engine, schema, name, "", &[], &[])
             .map_err(|reason| refused(reason.into()))?;
+        if request.rows {
+            refetch.sql = connection
+                .schema_export_read(schema, name, &table.structure, refetch.sql)
+                .map_err(|reason| refused(reason.into()))?;
+        }
         let target = InsertTarget {
-            relation: Some((schema.to_string(), name.clone())),
-            unqualified: !export.names.qualifies(schema),
+            relation: Some((database.unwrap_or(schema).to_string(), name.clone())),
+            unqualified: database.is_none() && !export.names.qualifies(schema),
+            batch: review,
             ..InsertTarget::default()
         }
         .knowing(engine, &table.structure.columns);
@@ -161,17 +219,20 @@ pub(super) fn export_schema(
         false => (&[], &[]),
     };
     let checks = match export.foreign_keys {
-        ForeignKeyReplay::ChecksOff => Some(
-            crate::db::checks_off(engine)
-                .ok_or_else(|| refused("this engine has no way to turn its checks off.".into()))?,
-        ),
+        // A failed query queue would never reach the statement restoring
+        // the session's checks. Leave them on in an interactive SQL tab.
+        ForeignKeyReplay::ChecksOff if matches!(output, Output::File(_)) => {
+            Some(crate::db::checks_off(engine).ok_or_else(|| {
+                refused(crate::i18n::t("exports.schema.this_engine_has_no_way_to_turn").into())
+            })?)
+        }
         _ => None,
     };
     let sequenced = !before_tables.is_empty()
         || (request.structure && !sequences.identity.is_empty())
         || (request.rows && !sequences.values.is_empty());
 
-    write_replacing(path, |out| {
+    let write = |out: &mut dyn Write| {
         let failed = could_not_write(path);
         out.write_all(header(schema, request, &ordered, sequenced).as_bytes())
             .map_err(&failed)?;
@@ -183,7 +244,14 @@ pub(super) fn export_schema(
         }
         if request.structure {
             for (table, _, _) in &planned {
-                write!(out, "{}\n\n", table.ddl.create).map_err(&failed)?;
+                if let Some(database) = database {
+                    let create = Target::built_in(engine)
+                        .copy_create_in(&table.ddl.create, database, &table.name)
+                        .map_err(|error| refused(error.into()))?;
+                    write!(out, "{create}\n\n").map_err(&failed)?;
+                } else {
+                    write!(out, "{}\n\n", table.ddl.create).map_err(&failed)?;
+                }
             }
             for statement in &sequences.identity {
                 write!(out, "{statement}\n\n").map_err(&failed)?;
@@ -193,10 +261,12 @@ pub(super) fn export_schema(
         if request.rows {
             for (_, refetch, target) in &planned {
                 let sink = Sink {
-                    format: FileAs::Inserts,
+                    format: ExportFormat::Inserts,
                     engine,
                     target,
                     path,
+                    // INSERTs, which the CSV options do not shape.
+                    csv: &Delimited::default(),
                     out: Some(&mut *out),
                     writer: None,
                     progress,
@@ -215,12 +285,21 @@ pub(super) fn export_schema(
             let (asking, named, names) = (own.clone(), schema.to_string(), request.tables.clone());
             let again =
                 unless_cancelled(progress, move || asking.export_sequences(&named, &names))?
-                    .ok_or_else(|| refused("the read of its sequences stopped.".into()))?
-                    .map_err(|error| refused(format!("could not read its sequences: {error}")))?;
+                    .ok_or_else(|| {
+                        refused(
+                            crate::i18n::t("exports.schema.the_read_of_its_sequences_stopped")
+                                .into(),
+                        )
+                    })?
+                    .map_err(|error| {
+                        refused(crate::i18n::tf(
+                            "exports.schema.could_not_read_its_sequences",
+                            &[("error", &error)],
+                        ))
+                    })?;
             if let Some(reason) = sequence_refusal(request, &again).or_else(|| {
                 (request.structure && redefined(&sequences, &again)).then(|| {
-                    "its sequences were changed while it was written, so the file would \
-                     create them as they were and set them as they are. Export it again."
+                    crate::i18n::t("exports.schema.its_sequences_were_changed_while_it_was")
                         .to_string()
                 })
             }) {
@@ -247,15 +326,19 @@ pub(super) fn export_schema(
             true => Err(Ended::Cancelled),
             false => Ok(written),
         }
-    })
+    };
+    match output {
+        Output::File(path) => write_replacing(path, |out| write(out)),
+        Output::Review(out, _) => write(out),
+    }
 }
 
 /// Why an engine that refuses cycles (`ForeignKeyReplay::RefusesCycles`)
 /// writes no structure for `cyclic`.
 pub(super) fn cycle_refusal(cyclic: &[String]) -> String {
-    format!(
-        "{} reference each other or themselves, so no order of them runs back.",
-        cyclic.join(", ")
+    crate::i18n::tf(
+        "exports.schema.reference_each_other_or_themselves_so_no",
+        &[("cyclic_join", &(cyclic.join(", ")))],
     )
 }
 
@@ -283,10 +366,12 @@ fn redefined(first: &Sequences, again: &Sequences) -> bool {
 /// into a key the next `INSERT` collides with. The structure alone sets none.
 fn sequence_refusal(request: &SchemaRequest, sequences: &Sequences) -> Option<String> {
     (request.rows && !sequences.unreadable.is_empty()).then(|| {
-        format!(
-            "this role may not read where these sequences stand, so the file cannot set them: \
-             {}. Grant it SELECT on them, or export the structure alone.",
-            sequences.unreadable.join(", ")
+        crate::i18n::tf(
+            "exports.schema.this_role_may_not_read_where_these",
+            &[(
+                "sequences_unreadable_join",
+                &(sequences.unreadable.join(", ")),
+            )],
         )
     })
 }
@@ -295,6 +380,7 @@ fn read_tables(
     connection: &Connection,
     schema: &str,
     tables: &[String],
+    review: Option<Engine>,
 ) -> Result<(Vec<Table>, Sequences, Connection), String> {
     let own = connection
         .apart_unpathed()
@@ -302,17 +388,29 @@ fn read_tables(
     let read = tables
         .iter()
         .map(|name| {
-            let failed = |error: DbError| format!("could not read {name}: {error}");
+            let failed = |error: DbError| {
+                crate::i18n::tf(
+                    "exports.schema.could_not_read",
+                    &[("name", &name), ("error", &error)],
+                )
+            };
             Ok(Table {
                 structure: own.structure(schema, name).map_err(failed)?,
-                ddl: own.export_ddl(schema, name).map_err(failed)?,
+                ddl: match review {
+                    Some(engine) => own.table_copy_ddl(engine, schema, name),
+                    None => own.export_ddl(schema, name),
+                }
+                .map_err(failed)?,
                 name: name.clone(),
             })
         })
         .collect::<Result<_, String>>()?;
-    let sequences = own
-        .export_sequences(schema, tables)
-        .map_err(|error| format!("could not read its sequences: {error}"))?;
+    let sequences = own.export_sequences(schema, tables).map_err(|error| {
+        crate::i18n::tf(
+            "exports.schema.could_not_read_its_sequences",
+            &[("error", &error)],
+        )
+    })?;
     Ok((read, sequences, own))
 }
 

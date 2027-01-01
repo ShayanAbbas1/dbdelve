@@ -1,6 +1,7 @@
 //! Which file column feeds which table column, and the check of every row
 //! against that choice. Pure state: nothing here touches a database.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Cell, Format, Json, Options, Problem, Rule, Table, Value};
@@ -61,29 +62,32 @@ pub(crate) fn auto_map(
     engine: Engine,
 ) -> Vec<Mapping> {
     let mut claimed = vec![false; targets.len()];
-    let mut new_fields: Vec<&str> = Vec::new();
+    let mut new_fields = HashSet::new();
     let mut by_position = targets
         .iter()
         .enumerate()
         .filter(|(_, target)| !target.generated)
         .map(|(i, _)| i);
+    // A collision always names the first writable target, even after
+    // it is claimed. A repeat skips rather than falling through to another.
+    let mut by_name = HashMap::new();
+    if header {
+        for i in by_position.clone() {
+            by_name.entry(normalized(&targets[i].name)).or_insert(i);
+        }
+    }
     columns
         .iter()
         .map(|name| {
             let target = if header {
-                let wanted = normalized(name);
-                let found = targets
-                    .iter()
-                    .position(|t| !t.generated && normalized(&t.name) == wanted);
-                match found {
+                match by_name.get(&normalized(name)).copied() {
                     Some(i) if !claimed[i] => {
                         claimed[i] = true;
                         Target::Column(i)
                     }
                     // A repeat of a name already mapped must not become a second field of that name.
                     Some(_) => Target::Skip,
-                    None if engine.takes_new_fields() && !new_fields.contains(&name.as_str()) => {
-                        new_fields.push(name);
+                    None if engine.takes_new_fields() && new_fields.insert(name.as_str()) => {
                         Target::NewField
                     }
                     None => Target::Skip,
@@ -221,21 +225,24 @@ pub(crate) fn check(
     }
 
     if table.rows.is_empty() {
-        problems.push(file_wide(None, "The file has no rows to import.".into()));
+        problems.push(file_wide(
+            None,
+            crate::i18n::t("import_rows.mapping.the_file_has_no_rows_to_import").into(),
+        ));
     }
     if columns.is_empty() {
         problems.push(file_wide(
             None,
-            "No file column is mapped to a column.".into(),
+            crate::i18n::t("import_rows.mapping.no_file_column_is_mapped_to_a").into(),
         ));
     }
     for (i, what) in unmapped(targets, mappings, engine) {
         if what == Unmapped::Required {
             problems.push(file_wide(
                 None,
-                format!(
-                    "`{}` is NOT NULL, has no default, and nothing maps to it",
-                    targets[i].name
+                crate::i18n::tf(
+                    "import_rows.mapping.is_not_null_has_no_default_and",
+                    &[("targets_i_name", &(targets[i].name))],
                 ),
             ));
         }
@@ -247,7 +254,10 @@ pub(crate) fn check(
         if columns[..k].iter().any(|(earlier, _)| earlier == name) {
             problems.push(file_wide(
                 Some(sources[k]),
-                format!("`{name}` is mapped from more than one file column"),
+                crate::i18n::tf(
+                    "import_rows.mapping.is_mapped_from_more_than_one_file",
+                    &[("name", &name)],
+                ),
             ));
         }
     }
@@ -272,7 +282,13 @@ pub(crate) fn check(
                     None
                 }
                 Ok(Some(Value::Null)) if !nullable[k] => {
-                    problems.push(problem(source, format!("empty, but `{name}` is NOT NULL")));
+                    problems.push(problem(
+                        source,
+                        crate::i18n::tf(
+                            "import_rows.mapping.empty_but_is_not_null",
+                            &[("name", &name)],
+                        ),
+                    ));
                     None
                 }
                 Ok(Some(value)) if engine.takes_new_fields() => match mql::imported(&value) {
@@ -283,7 +299,10 @@ pub(crate) fn check(
                     Ok(document) if !mql::operator_free(&document) => {
                         problems.push(problem(
                             source,
-                            format!("`{name}` holds a field starting with `$`, which is an operator, not a field DBDelve writes"),
+                            crate::i18n::tf(
+                                "import_rows.mapping.holds_a_field_starting_with_which_is",
+                                &[("name", &name)],
+                            ),
                         ));
                         None
                     }
@@ -295,7 +314,10 @@ pub(crate) fn check(
                     if required {
                         problems.push(problem(
                             source,
-                            format!("missing, but `{name}` is NOT NULL"),
+                            crate::i18n::tf(
+                                "import_rows.mapping.missing_but_is_not_null",
+                                &[("name", &name)],
+                            ),
                         ));
                     }
                     None
@@ -310,7 +332,8 @@ pub(crate) fn check(
                 row: Some(r),
                 line: Some(file_row.line),
                 column: None,
-                message: "This row has no values to import.".into(),
+                message: crate::i18n::t("import_rows.mapping.this_row_has_no_values_to_import")
+                    .into(),
             });
         }
         rows.push(CheckedRow {
@@ -469,6 +492,26 @@ mod tests {
         assert_eq!(
             targets_of(&auto_map(&file, &targets, true, Engine::MongoDb)),
             [Target::Column(0), Target::NewField, Target::Skip]
+        );
+    }
+
+    #[test]
+    fn normalized_collisions_keep_the_first_writable_target_and_exact_new_fields() {
+        let targets = [
+            col("Å-id", "int", false, false, true),
+            col("å_id", "int", false, false, false),
+            col("ÅID", "int", false, false, false),
+        ];
+        let file = ["Å ID", "ÅID", "Tag", "tag", "Tag"].map(String::from);
+        assert_eq!(
+            targets_of(&auto_map(&file, &targets, true, Engine::MongoDb)),
+            [
+                Target::Column(1),
+                Target::Skip,
+                Target::NewField,
+                Target::NewField,
+                Target::Skip
+            ]
         );
     }
 
@@ -704,10 +747,12 @@ mod tests {
         let structure = Structure {
             columns: ["_id", "email"]
                 .map(|name| ColumnDefinition {
+                    choices: Vec::new(),
                     name: name.into(),
                     data_type: "string".into(),
                     nullable: false,
                     default: None,
+                    comment: None,
                 })
                 .to_vec(),
             ..Default::default()

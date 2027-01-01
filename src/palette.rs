@@ -4,12 +4,11 @@
 //! its tables and routines, its saved queries, the statements it has run and
 //! the other connections -- and the scope pills narrow it to one of those.
 //! `cmd+p` opens on Objects, `cmd+shift+p` on Commands, and the titlebar's
-//! connection name on Connections, a tree of every project and the
+//! Connections button on Connections, a tree of every project and the
 //! connections in it; `tab` moves between scopes, and so do `left` and
 //! `right` once the caret is at the field's edge. The pickers a command opens (themes, fonts, databases,
-//! schemas, columns, projects) are the same card over a list of their own,
-//! and so is what can be done to one connection or one project, which
-//! `shift-enter` puts up from its row.
+//! schemas, columns, projects) are the same card over a list of their own.
+//! `shift-enter` opens a menu beside the row without replacing the list.
 //!
 //! The command scope offers only the verbs that apply to what is on screen: a
 //! Run on a tab with no buffer is a row to read past.
@@ -31,10 +30,12 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder, px, size,
 };
 use gpui_component::{
-    VirtualListScrollHandle,
+    Side, VirtualListScrollHandle,
     input::{InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     Workspace,
@@ -48,18 +49,18 @@ use crate::{
     diagram_view::DiagramFile,
     explorer::ROW_LIMITS,
     explorer::{ExplorerTarget, ObjectKind},
-    export::{ClipboardFormat, FileAs, Format, RowsAs},
+    export::{ExportFormat, FixedCopy},
     fuzzy::{Fuzzy, Query},
     i18n::{self, Language},
     icons::{icon, saved_query_icon},
     import::Source,
     session::{
-        CatalogState, ObjectBody, Profile, QueryState, RowCount, Session, StructureState, Tab,
-        routine_name,
+        CatalogState, ObjectBody, Profile, QueryState, ResultView, RowCount, Session,
+        StructureState, Tab, routine_name,
     },
     sidebar::{
         ListingScope, NodeAction, SelectedNode, SelectionAction, ViewMode, connection_row,
-        count_label, node_actions, scoped_row, selection_header,
+        count_text, node_actions, scoped_row, selection_header,
     },
     sql,
     store::{HistoryEntry, StoredProject},
@@ -70,11 +71,14 @@ use crate::{
     },
     ui::{
         Control, Tone, chord_for, group_thousands, highlighted, icon_button, key_chip,
-        keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon_tinted,
-        search_field, status_dot,
+        keycap_parts, keycaps, kind_color, object_icon, one_line, raised_card, row_icon,
+        row_icon_tinted, rows_label, search_field, status_dot,
     },
     update,
-    workspace::{ReferenceSource, opacity_for},
+    workspace::{
+        ReferenceSource, depth_of, opacity_for, parent_of, project_placed, project_short_name,
+        project_within,
+    },
 };
 
 /// How many rows each group shows under All, which is for reaching across
@@ -165,6 +169,8 @@ pub enum Mode {
     /// Every theme one app has on this machine, or one side's, previewed as
     /// the theme list previews, and imported when confirmed.
     ImportTheme(user::Source, Option<Appearance>),
+    NameTheme(&'static str),
+    LinkPalette,
     /// The databases on the active profile's server, as last fetched.
     Database,
     /// The schemas in the active profile's catalog, for what the pick is for.
@@ -178,21 +184,22 @@ pub enum Mode {
     RowLimit,
     /// Every engine, to pick the connection form's.
     Engine,
+    K8s(K8sPicker),
     /// Where the connections an import is asking about go.
     ImportProject,
     /// The relations holding rows that reference the key in the active cell,
     /// as the arrow on it lists them.
     References,
-    /// What can be done to one connection, by index into the profiles, and to
-    /// the project it is in.
-    ConnectionActions(usize),
-    /// What can be done to one project, by index into the projects.
-    ProjectActions(usize),
     /// The projects one connection can move into, and No project.
     MoveToProject(usize),
+    /// The projects the one at this index can be nested in, and the top level.
+    NestProject(usize),
     /// The field takes a project's name, and the one row confirms it: a new
     /// project, or the one at this index renamed.
     NameProject(Option<usize>),
+    /// [`Mode::NameProject`] for a new project, its name begun with the one at
+    /// this index, which is what nests it there.
+    NameProjectIn(usize),
     /// Every project, to rename or delete one.
     Projects(ProjectVerb),
     /// Every saved query, to delete one.
@@ -200,6 +207,20 @@ pub enum Mode {
     /// The one row that removes a connection or deletes a project, so a
     /// keystroke aimed at something else never does.
     Confirm(Target),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum K8sPicker {
+    Context,
+    Namespace,
+    Resource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum K8sChoice {
+    Context(String),
+    Namespace(String),
+    Resource { name: String, port: Option<u16> },
 }
 
 /// What a confirmation is about, by index into the profiles, the projects or
@@ -228,25 +249,31 @@ impl Mode {
     fn placeholder(self) -> &'static str {
         match self {
             Mode::Search(scope) => scope.placeholder(),
+            Mode::Language => i18n::t("palette.placeholder.language"),
             Mode::Font(_) => i18n::t("palette.placeholder.font"),
             Mode::Theme(None) => i18n::t("palette.placeholder.theme"),
             Mode::Theme(Some(Appearance::Light)) => i18n::t("palette.placeholder.theme_light"),
             Mode::Theme(Some(Appearance::Dark)) => i18n::t("palette.placeholder.theme_dark"),
-            Mode::Language => i18n::t("palette.placeholder.language"),
             Mode::ImportTheme(..) => i18n::t("palette.placeholder.import_theme"),
+            Mode::NameTheme(_) => crate::i18n::t("palette.rename_the_theme"),
+            Mode::LinkPalette => crate::i18n::t("palette.choose_how_to_use_the_palette"),
             Mode::Database => i18n::t("palette.placeholder.database"),
             Mode::Schema(SchemaPick::Activate) => i18n::t("palette.placeholder.schema_activate"),
             Mode::Schema(SchemaPick::Export) => i18n::t("palette.placeholder.schema_export"),
             Mode::Columns => i18n::t("palette.placeholder.columns"),
             Mode::RowLimit => i18n::t("palette.placeholder.row_limit"),
             Mode::Engine => i18n::t("palette.placeholder.engine"),
+            Mode::K8s(K8sPicker::Context) => crate::i18n::t("palette.pick_a_kube_context"),
+            Mode::K8s(K8sPicker::Namespace) => crate::i18n::t("palette.pick_a_namespace"),
+            Mode::K8s(K8sPicker::Resource) => crate::i18n::t("palette.explore_resources_and_ports"),
             Mode::ImportProject => i18n::t("palette.placeholder.import_project"),
             Mode::References => i18n::t("palette.placeholder.references"),
-            Mode::ConnectionActions(_) | Mode::ProjectActions(_) => {
-                i18n::t("palette.placeholder.actions")
+            Mode::MoveToProject(_) | Mode::NestProject(_) => {
+                i18n::t("palette.placeholder.move_to_project")
             }
-            Mode::MoveToProject(_) => i18n::t("palette.placeholder.move_to_project"),
-            Mode::NameProject(None) => i18n::t("palette.placeholder.name_project"),
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => {
+                i18n::t("palette.placeholder.name_project")
+            }
             Mode::NameProject(Some(_)) => i18n::t("palette.placeholder.rename_project"),
             Mode::Projects(ProjectVerb::Rename) => i18n::t("palette.placeholder.rename_a_project"),
             Mode::Projects(ProjectVerb::Delete) => i18n::t("palette.placeholder.delete_a_project"),
@@ -268,44 +295,67 @@ impl Mode {
             Mode::Theme(None) => i18n::t("settings.group.theme"),
             Mode::Theme(Some(side)) => side.theme_label(),
             Mode::Language => i18n::t("settings.group.language"),
-            Mode::ImportTheme(..) => "Import theme",
-            Mode::Database => "Databases",
-            Mode::Schema(_) => "Schemas",
-            Mode::Columns => "Columns",
-            Mode::RowLimit => "Row limit",
-            Mode::Engine => "Engines",
-            Mode::ImportProject => "Project",
-            Mode::References => "Referenced by",
-            Mode::DeleteQuery => "Delete query",
-            Mode::ConnectionActions(_) => "Connection",
-            Mode::ProjectActions(_) => "Project",
-            Mode::MoveToProject(_) => "Move to project",
-            Mode::NameProject(None) => "New project",
-            Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => "Rename project",
-            Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
-                "Delete project"
+            Mode::ImportTheme(..) => crate::i18n::t("palette.import_theme"),
+            Mode::NameTheme(_) => crate::i18n::t("palette.rename_theme"),
+            Mode::LinkPalette => crate::i18n::t("palette.link_palette_file"),
+            Mode::Database => crate::i18n::t("palette.databases"),
+            Mode::Schema(_) => crate::i18n::t("palette.schemas"),
+            Mode::Columns => crate::i18n::t("palette.columns"),
+            Mode::RowLimit => crate::i18n::t("settings.row.row_limit.title"),
+            Mode::Engine => crate::i18n::t("palette.engines"),
+            Mode::K8s(K8sPicker::Context) => crate::i18n::t("palette.kube_contexts"),
+            Mode::K8s(K8sPicker::Namespace) => crate::i18n::t("palette.namespaces"),
+            Mode::K8s(K8sPicker::Resource) => crate::i18n::t("palette.kubernetes_resources"),
+            Mode::ImportProject => crate::i18n::t("form.project"),
+            Mode::References => crate::i18n::t("palette.referenced_by"),
+            Mode::DeleteQuery => crate::i18n::t("palette.delete_query"),
+            Mode::MoveToProject(_) | Mode::NestProject(_) => {
+                crate::i18n::t("palette.move_to_project")
             }
-            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => "Remove connection",
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => {
+                crate::i18n::t("welcome.new_project")
+            }
+            Mode::NameProject(Some(_)) | Mode::Projects(ProjectVerb::Rename) => {
+                crate::i18n::t("palette.rename_project")
+            }
+            Mode::Projects(ProjectVerb::Delete) | Mode::Confirm(Target::Project(_)) => {
+                crate::i18n::t("palette.delete_project")
+            }
+            Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
+                crate::i18n::t("palette.remove_connection")
+            }
         }
     }
 
     /// What `enter` does to the row, for the footer.
     fn verb(self) -> &'static str {
         match self {
-            Mode::Search(Scope::Commands)
-            | Mode::ConnectionActions(_)
-            | Mode::ProjectActions(_) => i18n::t("palette.verb.run"),
+            Mode::Search(Scope::Commands) => i18n::t("palette.verb.run"),
             Mode::Search(Scope::Connections) => i18n::t("palette.verb.switch"),
             Mode::Search(_) | Mode::Columns | Mode::References => i18n::t("palette.verb.open"),
-            Mode::MoveToProject(_) => i18n::t("palette.verb.move"),
-            Mode::NameProject(None) => i18n::t("palette.verb.create"),
-            Mode::NameProject(Some(_)) => i18n::t("palette.verb.rename"),
+            Mode::MoveToProject(_) | Mode::NestProject(_) => i18n::t("palette.verb.move"),
+            Mode::NameProject(None) | Mode::NameProjectIn(_) => i18n::t("palette.verb.create"),
+            Mode::NameProject(Some(_)) | Mode::NameTheme(_) => i18n::t("palette.verb.rename"),
             Mode::Confirm(Target::Connection(_) | Target::Unavailable(_)) => {
                 i18n::t("palette.verb.remove")
             }
             Mode::Confirm(Target::Project(_)) | Mode::DeleteQuery => i18n::t("palette.verb.delete"),
             _ => i18n::t("palette.verb.select"),
         }
+    }
+
+    /// Modes that rename, move, or remove projects or connections and cannot
+    /// run while an import is asking where its connections go.
+    pub(crate) fn blocked_by_import(self) -> bool {
+        matches!(
+            self,
+            Mode::NameProject(_)
+                | Mode::NameProjectIn(_)
+                | Mode::Projects(_)
+                | Mode::MoveToProject(_)
+                | Mode::NestProject(_)
+                | Mode::Confirm(_)
+        )
     }
 }
 
@@ -331,13 +381,22 @@ pub enum Command {
     /// Pick a folder and move every saved query into it.
     MoveSavedQueries,
     SetTarget(crate::db::Target),
+    SetK8s(K8sChoice),
     OpenScratch,
     NewQuery,
+    ServerReport {
+        profile: String,
+        generation: u64,
+        report: crate::db::ServerReport,
+    },
     RunQuery,
     /// Ask how the statement would run. Both modes are offered as their own
     /// row: which one is which is the whole decision, and a palette that made
     /// the user guess would be hiding the one that writes.
     ExplainQuery(ExplainMode),
+    /// Open a dashboard on the rows in front, to lay out by hand or by script.
+    NewDashboard,
+    SavedDashboards,
     /// Rewrite the buffer as formatted SQL.
     FormatQuery,
     /// Flip the results pane between the rows and the plan.
@@ -353,8 +412,9 @@ pub enum Command {
     /// palette up rather than doing something behind it.
     QueryHistory,
     /// Put a statement that has already been run back in the buffer.
-    RecallStatement(String),
+    RecallStatement(SharedString),
     ShowStructure(bool),
+    ToggleKeyTree(bool),
     RefreshRelation(u64),
     /// Run the relation's `COUNT(*)` under its filter: the status bar's Count.
     CountRows(u64),
@@ -378,6 +438,7 @@ pub enum Command {
     SetNull,
     SetEmpty,
     SetDefault,
+    RevertCell,
     /// Generate the one-row `DELETE` and show it for confirmation. Offered only
     /// where the grid can name the row by its primary key (spec §5).
     DeleteRow,
@@ -385,29 +446,30 @@ pub enum Command {
     DiscardEdits,
     NextEdit,
     PreviousEdit,
-    /// The format here only picks the extension the save dialog suggests. What
-    /// the file is written as is read back off the path the user confirmed, so
-    /// these rows are one code path — see `export::FileAs::for_path`.
-    ExportResults(FileAs),
+    /// Write the result in front to a file, in the format its tab has selected.
+    ExportResults,
+    /// Select the format the tab in front writes its result in.
+    SetExportFormat(ExportFormat),
+    /// Open the dialog over how every CSV and TSV file is written.
+    CsvExportOptions,
     /// Write the diagram in front to a file, as its toolbar's Export menu does.
     ExportDiagram(DiagramFile),
     CopyDiagramMermaid,
     /// Stop the export of every row this connection is running.
     CancelExport,
     CopyRow,
-    CopyResults(ClipboardFormat),
+    /// The result in front on the clipboard: in the tab's selected format, or
+    /// in the one named, which is what the `copy_results` binding fixes.
+    CopyResults(Option<ExportFormat>),
     SwitchProfile(usize),
     /// Narrow the palette to the Connections scope.
     SwitchConnection,
     /// Close the connection in front and go to the welcome surface.
     Disconnect,
-    /// Put the palette back up over what can be done to this connection.
-    ConnectionActions(usize),
+    ShowSsmCleanup,
     /// Fold or unfold a project's connections in the Connections scope. The
     /// one row the palette stays up for, since it changes only the list.
     ToggleProject(usize),
-    /// Put the palette back up over what can be done to this project.
-    ProjectActions(usize),
     /// A project's sidebar: its own choice, or with `None` the global setting.
     SetProjectViewMode(usize, Option<ViewMode>),
     /// A project's listing scope: its own choice, or with `None` the global
@@ -415,10 +477,26 @@ pub enum Command {
     SetProjectListing(usize, Option<ListingScope>),
     EditConnection(usize),
     DuplicateConnection(usize),
+    /// Open the dialog that makes this connection visible to agents. Changes
+    /// nothing itself: the dialog's own button does.
+    ShowToAgents(usize),
+    /// Hide this connection from agents, at once and with no dialog.
+    HideFromAgents(usize),
+    /// Open the socket agents reach DBDelve on, and keep access on across
+    /// launches.
+    TurnOnAgentAccess,
+    /// The kill switch: answer every waiting call `rejected`, close every
+    /// agent connection, and turn access off across launches.
+    DisconnectAgents,
+    /// Copy the `claude mcp add` line that registers this DBDelve with Claude
+    /// Code. Runs nothing: the user pastes it.
+    CopyAgentRegistration,
     /// Put the palette back up over the projects this connection can join.
     ChooseProject(usize),
     /// `None` is No project.
     MoveToProject(usize, Option<String>),
+    /// Put the palette back up over the projects this one can be nested in.
+    ChooseParentProject(usize),
     /// Put the palette back up over the one row that does it.
     Confirm(Target),
     RemoveConnection(usize),
@@ -434,6 +512,8 @@ pub enum Command {
     PickProject(ProjectVerb),
     /// Put the palette back up to take a project's name.
     NameProject(Option<usize>),
+    /// The same for a new project nested in this one.
+    NameProjectIn(usize),
     CreateProject(String),
     /// From the first name to the second.
     RenameProject(String, String),
@@ -447,6 +527,7 @@ pub enum Command {
     SelectTheme,
     /// For the side a light or dark theme list was opened for, if any.
     SetTheme(Option<Appearance>, Box<Theme>),
+    MatchSystemColors,
     /// Put the palette back up over the display language list.
     SelectLanguage,
     SetLanguage(Language),
@@ -454,6 +535,12 @@ pub enum Command {
     BrowseThemes(user::Source, Option<Appearance>),
     /// By index into [`user::Source::found`], which stands for the process.
     ImportTheme(user::Source, usize, Option<Appearance>),
+    NameTheme(user::ThemeFile),
+    RenameTheme(user::ThemeFile, String),
+    LinkPalette,
+    AddTheme(user::Add),
+    OpenThemesFolder,
+    RemoveTheme(user::ThemeFile),
     /// Fetch the server's databases and put the palette back up over them.
     SelectDatabase,
     /// Open the filter picker over the front connection's databases.
@@ -467,6 +554,7 @@ pub enum Command {
     SetSchema(String),
     /// Put the palette back up over the catalog's schemas, to export one.
     PickSchemaToExport,
+    DatabaseTool(crate::workspace::DatabaseTool),
     /// The schema, and the database the list was of where the connections
     /// tree names one, so a switch that landed meanwhile is refused.
     ExportSchema(Option<String>, String),
@@ -474,13 +562,24 @@ pub enum Command {
     PickFont(FontSlot),
     SetFont(FontSlot, String),
     ToggleSidebar,
+    ToggleAgentPanel,
     FocusSidebar,
     CollapseAllSchemas,
     ExpandAllSchemas,
     ToggleResultsFocus,
     ToggleResults,
+    ToggleSplit,
+    SplitRight,
+    SplitLeft,
+    SplitUp,
+    SplitDown,
+    FocusPane(crate::tab_drag::Side),
+    HidePane,
     ToggleRowPanel,
     ToggleRowEdit,
+    /// Show the result in front as the view the row names, even if a chord
+    /// flipped it while the palette was up.
+    ShowResults(ResultView),
     ResetEditorZoom,
     OpenSettings,
     /// Pick data files to open in DuckDB.
@@ -498,6 +597,8 @@ pub enum Command {
     ResetConfirmations,
     OpenLogsFolder,
     CopyDiagnostics,
+    CheckForUpdates,
+    About,
     /// The cell menu's column verbs, on the active cell's column.
     HideColumn,
     TogglePinColumn,
@@ -521,7 +622,7 @@ pub enum Command {
     /// of [`crate::sidebar::selection_actions`], acting on the rows selected
     /// when it is confirmed.
     SelectionAction(SelectionAction),
-    CopyRows(RowsAs),
+    CopyRows(FixedCopy),
     FollowForeignKey,
     /// Add a filter bar and put the cursor in it.
     AddFilter,
@@ -554,19 +655,22 @@ pub enum Command {
     RestartIntoUpdate(std::path::PathBuf),
 }
 
-struct Item {
+pub(crate) struct Item {
     /// What the matcher scores, and what the row reads as. One string for both,
     /// so nothing can be found by text that is not on screen.
-    label: String,
+    pub(crate) label: SharedString,
     /// What else the matcher scores, each on its own, for a row also found by
     /// what is drawn beside it: a connection by its host, which its detail
     /// shows. Built once per open.
     also: Vec<String>,
-    /// Muted and monospaced, inline after the label: where a connection points.
+    /// Muted and monospaced, after the label and any agent marker: where a
+    /// connection points. The first part of the row to give way when it runs out.
     detail: Option<SharedString>,
     /// Muted, at the far end: what kind of object this is, or which row is the
     /// one in force.
     hint: SharedString,
+    /// Selection is independent of the display hint, which can also be user data.
+    selected: bool,
     /// The chord the action holds, drawn as a keycap per key.
     keys: Option<String>,
     icon: &'static str,
@@ -579,13 +683,22 @@ struct Item {
     mono: bool,
     /// A label drawn muted: a connection this build cannot open.
     muted: bool,
+    /// A connection an agent may reach, marked after its name.
+    agent_visible: bool,
     scope: Scope,
     /// Listed under All as well as in its own scope.
     in_all: bool,
     /// The header the row sits under.
     group: Group,
+    /// How far in the Connections tree draws it: a project by how many it is
+    /// nested in, what it holds one further.
+    depth: usize,
     /// What History filters and sorts a row by.
     ran: Ran,
+    /// Stable `(is_routine, schema, name)` identity for catalog objects, so
+    /// colliding qualified labels (e.g. `a` + `b.c` vs `a.b` + `c`) stay distinct
+    /// across catalog reloads without relying on catalog indices.
+    object_identity: Option<(bool, String, String)>,
     command: Command,
 }
 
@@ -642,9 +755,9 @@ impl HistoryStatus {
 
     fn title(self) -> &'static str {
         match self {
-            HistoryStatus::All => "All",
-            HistoryStatus::Succeeded => "Succeeded",
-            HistoryStatus::Failed => "Failed",
+            HistoryStatus::All => crate::i18n::t("palette.scope.all"),
+            HistoryStatus::Succeeded => crate::i18n::t("palette.succeeded"),
+            HistoryStatus::Failed => crate::i18n::t("palette.failed"),
         }
     }
 
@@ -676,9 +789,9 @@ impl HistoryOrder {
 
     fn title(self) -> &'static str {
         match self {
-            HistoryOrder::Newest => "Newest",
-            HistoryOrder::Slowest => "Slowest",
-            HistoryOrder::MostRows => "Most rows",
+            HistoryOrder::Newest => crate::i18n::t("palette.newest"),
+            HistoryOrder::Slowest => crate::i18n::t("palette.slowest"),
+            HistoryOrder::MostRows => crate::i18n::t("palette.most_rows"),
         }
     }
 
@@ -718,23 +831,46 @@ enum Group {
 }
 
 impl Item {
-    fn new(label: impl Into<String>, icon: &'static str, command: Command) -> Self {
+    fn new(label: impl Into<SharedString>, icon: &'static str, command: Command) -> Self {
         Self {
             label: label.into(),
             also: Vec::new(),
             detail: None,
             hint: SharedString::default(),
+            selected: false,
             keys: None,
             icon,
             tint: None,
             status: None,
             mono: false,
             muted: false,
+            agent_visible: false,
             scope: Scope::Commands,
             in_all: true,
             group: Group::Bare,
+            depth: 0,
             ran: Ran::default(),
+            object_identity: None,
             command,
+        }
+    }
+
+    fn object_identity(mut self, routine: bool, schema: &str, name: &str) -> Self {
+        self.object_identity = Some((routine, schema.to_string(), name.to_string()));
+        self
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn current(self, selected: bool) -> Self {
+        let item = self.selected(selected);
+        if selected {
+            item.hint(i18n::t("palette.language.current"))
+        } else {
+            item
         }
     }
 
@@ -768,6 +904,17 @@ impl Item {
         self
     }
 
+    fn depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Whether a project's row is among the `collapsed`, which are by whole
+    /// name: what it is labelled can be another project's label too.
+    fn is_folded(&self, collapsed: &HashSet<String>) -> bool {
+        matches!(&self.group, Group::Project(_, name) if collapsed.contains(name.as_str()))
+    }
+
     fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
@@ -786,6 +933,13 @@ impl Item {
     fn status(mut self, profile: usize) -> Self {
         self.status = Some(profile);
         self
+    }
+
+    fn agent_visible(self, visible: bool) -> Self {
+        Self {
+            agent_visible: visible,
+            ..self
+        }
     }
 
     fn beyond_all(mut self) -> Self {
@@ -905,7 +1059,7 @@ fn arrange(
         let header = match group {
             Group::Bare if alone => None,
             Group::Bare => scope.map(|scope| scope.title().into()),
-            Group::Named(name) => Some(name.into()),
+            Group::Named(name) => Some(group_title(name).into()),
             Group::Project(_, name) => Some(name),
         };
         rows.extend(header.map(Row::Header));
@@ -923,7 +1077,7 @@ enum Branch {
     /// A connection in no project.
     Loose,
     /// A project's own row, or a row beneath it.
-    Project(usize),
+    Project,
     Manage,
 }
 
@@ -932,7 +1086,7 @@ fn branch(item: &Item) -> Branch {
         return Branch::Front;
     }
     match item.group {
-        Group::Project(at, _) => Branch::Project(at),
+        Group::Project(..) => Branch::Project,
         Group::Named(MANAGE) => Branch::Manage,
         _ => Branch::Loose,
     }
@@ -942,13 +1096,15 @@ fn branch(item: &Item) -> Branch {
 /// project's own row with its connections beneath it, then the ways to add
 /// one or a project, which stay at the bottom whatever is typed.
 ///
+/// A project nested in another is drawn beneath it, after its connections.
+///
 /// With nothing typed, a folded project shows its row alone. With something
 /// typed nothing is folded, so a match is never hidden: a connection that
-/// matches comes with its project's row above it, and a project that matches
-/// with every connection it holds. The project holding the best match comes
-/// first, and the loose connections go above the projects or below them by
-/// the same rule. The best match is where the list opens, which is not its
-/// first row when a project's row stands above it as context.
+/// matches comes with the row of every project it is in above it, and a
+/// project that matches with everything it holds. The project holding the
+/// best match comes first, and the loose connections go above the projects or
+/// below them by the same rule. The best match is where the list opens, which
+/// is not its first row when a project's row stands above it as context.
 fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<String>) -> Arranged {
     let ranked: Vec<usize> = fuzzy
         .rank(
@@ -979,35 +1135,23 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
     let loose = in_branch(Branch::Loose);
     let manage = in_branch(Branch::Manage);
 
-    // Each project as its row and the rows beneath it, with the rank of the
-    // best of them.
+    // Each project no other holds, as its row and the rows beneath it, with
+    // the rank of the best of them.
     let mut projects: Vec<(usize, Vec<usize>)> = Vec::new();
     for (head, item) in items.iter().enumerate() {
-        let Command::ToggleProject(at) = item.command else {
+        if item.depth > 0 || !matches!(item.command, Command::ToggleProject(_)) {
             continue;
-        };
-        let members = (0..items.len())
-            .filter(|&index| index != head && branch(&items[index]) == Branch::Project(at));
-        let (best, beneath): (Option<usize>, Vec<usize>) = if !searching {
-            let open = !collapsed.contains(&item.label);
-            (Some(head), members.filter(|_| open).collect())
-        } else if let Some(hit) = rank[head] {
-            let beneath: Vec<usize> = members.collect();
-            let best = beneath.iter().filter_map(|&index| rank[index]).min();
-            (Some(best.map_or(hit, |best| best.min(hit))), beneath)
+        }
+        if searching {
+            projects.extend(matched_project(items, head, &rank, false));
         } else {
-            let mut hits: Vec<usize> = members.filter(|&index| rank[index].is_some()).collect();
-            hits.sort_by_key(|&index| rank[index]);
-            (hits.first().and_then(|&index| rank[index]), hits)
-        };
-        if let Some(best) = best {
-            projects.push((best, std::iter::once(head).chain(beneath).collect()));
+            projects.push((head, open_project(items, head, collapsed)));
         }
     }
     projects.sort_by_key(|(best, _)| *best);
 
     let loose_header = loose.first().and_then(|&index| match items[index].group {
-        Group::Named(name) => Some(SharedString::from(name)),
+        Group::Named(name) => Some(SharedString::from(group_title(name))),
         _ if !projects.is_empty() || !manage.is_empty() => Some(Scope::Connections.title().into()),
         _ => None,
     });
@@ -1016,7 +1160,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
         .into_iter()
         .chain(loose.iter().map(|&index| Row::Item(index)));
     let project_rows = (!projects.is_empty())
-        .then(|| Row::Header(PROJECTS.into()))
+        .then(|| Row::Header(group_title(PROJECTS).into()))
         .into_iter()
         .chain(
             projects
@@ -1034,7 +1178,7 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
         rows.extend(project_rows.chain(loose_rows));
     }
     if !manage.is_empty() {
-        rows.push(Row::Header(MANAGE.into()));
+        rows.push(Row::Header(group_title(MANAGE).into()));
         rows.extend(manage.into_iter().map(Row::Item));
     }
     // Never on Disconnect while anything else is listed: its label holds the
@@ -1054,24 +1198,89 @@ fn tree(items: &[Item], query: &Query, fuzzy: &mut Fuzzy, collapsed: &HashSet<St
     Arranged { rows, lead }
 }
 
+/// The rows a project's row at `head` has directly beneath it: its connections
+/// and the projects nested in it. They follow it in `items`, further in than
+/// it is, up to the next row that is not.
+fn held_by(items: &[Item], head: usize) -> impl Iterator<Item = usize> {
+    let depth = items[head].depth;
+    (head + 1..items.len())
+        .take_while(move |&index| items[index].depth > depth)
+        .filter(move |&index| items[index].depth == depth + 1)
+}
+
+/// A project's row and what is beneath it with nothing typed: none of it where
+/// the project is folded.
+fn open_project(items: &[Item], head: usize, collapsed: &HashSet<String>) -> Vec<usize> {
+    let mut rows = vec![head];
+    if items[head].is_folded(collapsed) {
+        return rows;
+    }
+    for index in held_by(items, head) {
+        match items[index].command {
+            Command::ToggleProject(_) => rows.extend(open_project(items, index, collapsed)),
+            _ => rows.push(index),
+        }
+    }
+    rows
+}
+
+/// A project's row and what is kept beneath it with something typed, with the
+/// rank of the best match among them, or `None` where nothing matches. `whole`
+/// is that a project it is nested in matched, which brings everything.
+fn matched_project(
+    items: &[Item],
+    head: usize,
+    rank: &[Option<usize>],
+    whole: bool,
+) -> Option<(usize, Vec<usize>)> {
+    let whole = whole || rank[head].is_some();
+    // Each connection as itself, and each nested project as its own rows.
+    let mut held: Vec<(usize, Vec<usize>)> = held_by(items, head)
+        .filter_map(|index| match items[index].command {
+            Command::ToggleProject(_) => matched_project(items, index, rank, whole),
+            _ if whole => Some((rank[index].unwrap_or(usize::MAX), vec![index])),
+            _ => rank[index].map(|at| (at, vec![index])),
+        })
+        .collect();
+    let best = held
+        .iter()
+        .map(|(best, _)| *best)
+        .chain(rank[head])
+        .min()
+        .or(whole.then_some(usize::MAX))?;
+    if !whole {
+        // Connections stay above the projects beside them, as when nothing is
+        // typed: below one, a row reads as something that project holds.
+        held.sort_by_key(|(best, rows)| {
+            let project = matches!(items[rows[0]].command, Command::ToggleProject(_));
+            (project, *best)
+        });
+    }
+    let rows = std::iter::once(head)
+        .chain(held.into_iter().flat_map(|(_, rows)| rows))
+        .collect();
+    Some((best, rows))
+}
+
 /// The row `delta` rows on from `from`, skipping headers and wrapping: a list
 /// this short is faster to reach the end of from the top than by holding a key.
 fn step(rows: &[Row], from: Option<usize>, delta: isize) -> Option<usize> {
-    let selectable: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(at, row)| matches!(row, Row::Item(_)).then_some(at))
-        .collect();
-    if selectable.is_empty() {
-        return None;
+    // The keyboard usually needs only the next row, even in a catalog
+    // with thousands of objects. Walk over headers, wrapping at either end.
+    let from = from.filter(|&at| matches!(rows.get(at), Some(Row::Item(_))));
+    if delta == 0 && from.is_some() {
+        return from;
     }
-    let count = selectable.len() as isize;
-    let next = match from.and_then(|row| selectable.iter().position(|&at| at == row)) {
-        Some(at) => (at as isize + delta).rem_euclid(count),
-        None if delta < 0 => count - 1,
-        None => 0,
-    };
-    Some(selectable[next as usize])
+    let pivot = from.map_or(0, |at| at + usize::from(delta > 0));
+    let order = (pivot..rows.len())
+        .chain(0..pivot)
+        .filter(|&at| matches!(rows[at], Row::Item(_)));
+    let skip = from.map_or(0, |_| delta.unsigned_abs() - 1);
+    if delta < 0 {
+        order.rev().cycle().nth(skip)
+    } else {
+        order.cycle().nth(skip)
+    }
 }
 
 fn first_item(rows: &[Row]) -> Option<usize> {
@@ -1106,6 +1315,12 @@ pub fn remembered(scope: Scope, command: &Command) -> bool {
                 | Command::RemoveConnection(_)
                 | Command::RemoveUnavailable(_)
                 | Command::DeleteProject(_)
+                // A trust change is never one `enter` from a list the user
+                // did not open for it.
+                | Command::ShowToAgents(_)
+                | Command::HideFromAgents(_)
+                | Command::TurnOnAgentAccess
+                | Command::DisconnectAgents
         )
 }
 
@@ -1118,12 +1333,11 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
         || matches!(
             command,
             Command::SwitchConnection
-                | Command::ConnectionActions(_)
-                | Command::ProjectActions(_)
                 | Command::SetProjectViewMode(..)
                 | Command::SetProjectListing(..)
                 | Command::ChooseProject(_)
                 | Command::MoveToProject(..)
+                | Command::ChooseParentProject(_)
                 | Command::Confirm(_)
                 | Command::RemoveConnection(_)
                 | Command::RemoveUnavailable(_)
@@ -1131,6 +1345,7 @@ pub fn waits_for_import(scope: Scope, command: &Command) -> bool {
                 | Command::NewProject
                 | Command::PickProject(_)
                 | Command::NameProject(_)
+                | Command::NameProjectIn(_)
                 | Command::CreateProject(_)
                 | Command::RenameProject(..)
                 | Command::DeleteProject(_)
@@ -1192,19 +1407,74 @@ pub enum PaletteEvent {
         command: Command,
         scope: Scope,
     },
+    Back,
     Dismiss,
 }
 
-/// What the name field of [`Mode::NameProject`] is checked against.
+/// Renaming must allow the current name through the duplicate check.
 struct Naming {
-    /// The project's name as it was, on a rename.
     renaming: Option<String>,
     taken: Vec<String>,
     /// Why what is typed cannot be the name, drawn where the row would be.
     refusal: Option<String>,
 }
 
+struct RowLabel {
+    text: SharedString,
+    ranges: Vec<Range<usize>>,
+}
+
+const HISTORY_CAP: usize = 32;
+
+#[derive(PartialEq)]
+enum SelectionKey {
+    Profile(usize),
+    Project(usize),
+    Unavailable(usize),
+    File(std::path::PathBuf),
+    Object {
+        routine: bool,
+        schema: String,
+        name: String,
+    },
+    Action(Scope, std::mem::Discriminant<Command>),
+}
+
+impl Item {
+    fn selection_key(&self) -> SelectionKey {
+        if let Some((routine, schema, name)) = &self.object_identity {
+            return SelectionKey::Object {
+                routine: *routine,
+                schema: schema.clone(),
+                name: name.clone(),
+            };
+        }
+        match &self.command {
+            Command::SwitchProfile(index) => SelectionKey::Profile(*index),
+            Command::ToggleProject(index) => SelectionKey::Project(*index),
+            Command::Confirm(Target::Unavailable(at)) => SelectionKey::Unavailable(*at),
+            Command::OpenFile(path) => SelectionKey::File(path.clone()),
+            _ => SelectionKey::Action(self.scope, std::mem::discriminant(&self.command)),
+        }
+    }
+}
+
+struct PaletteOrigin {
+    active: Option<usize>,
+    profiles: Vec<String>,
+    projects: Vec<String>,
+    unavailable: Vec<String>,
+}
+
+struct ScopeVisit {
+    scope: Scope,
+    text: SharedString,
+    selected: Option<(SelectionKey, SharedString)>,
+}
+
 pub struct Palette {
+    pub(crate) parent: Option<Entity<Palette>>,
+    visits: Vec<ScopeVisit>,
     mode: Mode,
     items: Vec<Item>,
     rows: Vec<Row>,
@@ -1214,9 +1484,8 @@ pub struct Palette {
     selected: Option<usize>,
     query: Query,
     fuzzy: Fuzzy,
-    /// The matched characters of each item drawn so far under this query, so a
-    /// repaint draws them rather than matching again.
-    highlights: HashMap<usize, Rc<[Range<usize>]>>,
+    /// Only the visible rows, keyed by position until the next rebuild.
+    labels: HashMap<usize, Rc<RowLabel>>,
     recents: Vec<(Scope, String)>,
     /// The projects the Connections scope shows folded, by name, as the
     /// workspace keeps them.
@@ -1229,14 +1498,21 @@ pub struct Palette {
     /// on from last time would hide runs from someone who forgot setting it.
     history: HistoryView,
     naming: Option<Naming>,
+    pub(crate) rename_file: Option<user::ThemeFile>,
+    row_menu: Option<(usize, Entity<PopupMenu>, Subscription)>,
     /// The mode the palette opened in, for [`stroke`].
     opened: Mode,
     /// Where each connection row reads its state from as it is drawn.
     workspace: WeakEntity<Workspace>,
+    // Every mode can be retained as a parent while a child picker is open, and
+    // index-addressed modes go stale if the active profile, profile list,
+    // project list, or unavailable list changes underneath them.
+    origin: PaletteOrigin,
     /// Whether the catalog was still on its way the last time it was read, so
     /// an empty Objects scope can say it is coming rather than that there is
     /// nothing.
     catalog_loading: bool,
+    k8s_status: Option<(String, String)>,
     /// Whether an import was asking where its connections go as the palette
     /// opened, which leaves the Connections scope empty.
     import_pending: bool,
@@ -1245,17 +1521,24 @@ pub struct Palette {
     /// The theme in force when a theme list opened, for a filter that
     /// matches nothing, or a row that is not a theme, to fall back to.
     unpreviewed: Option<Theme>,
+    system_colors_preview: Theme,
     /// Opacity per theme as of opening, so a previewed theme paints at its own.
     theme_opacity: HashMap<String, f32>,
     fallback_opacity: f32,
     _input_events: Subscription,
+    _driver_changes: Option<Subscription>,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Focusable for Palette {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+        // Workspace restores the modal's focus on every render. While its
+        // menu is open, arrows and Escape belong to the menu.
+        match &self.row_menu {
+            Some((_, menu, _)) => menu.focus_handle(cx),
+            None => self.input.focus_handle(cx),
+        }
     }
 }
 
@@ -1268,24 +1551,38 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut items = match (mode, workspace.profile()) {
-            (Mode::Theme(side), _) => theme_items(side, picked_theme(workspace, side, cx)),
+            (Mode::Theme(side), _) => theme_items(
+                side,
+                picked_theme(workspace, side, cx),
+                workspace.matches_system_colors(),
+            ),
             (Mode::Language, _) => language_items(workspace.settings.language),
             (Mode::ImportTheme(source, side), _) => import_items(source, side),
-            (Mode::ConnectionActions(index), _) => connection_action_items(workspace, index),
-            (Mode::ProjectActions(at), _) => workspace
-                .projects
-                .get(at)
-                .map(|project| project_action_items(at, project, Group::Bare))
-                .unwrap_or_default(),
+            (Mode::NameTheme(_), _) => Vec::new(),
+            (Mode::LinkPalette, _) => vec![
+                Item::new(
+                    crate::i18n::t("palette.full_palette"),
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Full),
+                )
+                .hint(crate::i18n::t("palette.use_the_palette_colours")),
+                Item::new(
+                    crate::i18n::t("palette.glass_accent"),
+                    icon::THEME,
+                    Command::AddTheme(user::Add::Glass),
+                )
+                .hint(crate::i18n::t("palette.keep_glass_surfaces")),
+            ],
             (Mode::MoveToProject(index), _) => workspace
                 .profiles
                 .get(index)
                 .map(|profile| move_items(index, &profile.id, &workspace.projects))
                 .unwrap_or_default(),
+            (Mode::NestProject(at), _) => nest_items(at, &workspace.projects),
             (Mode::Projects(verb), _) => project_items(verb, &workspace.projects),
             (Mode::DeleteQuery, Some(profile)) => delete_query_items(profile),
             (Mode::Confirm(target), _) => confirm_items(workspace, target),
-            (Mode::NameProject(_), _) => Vec::new(),
+            (Mode::NameProject(_) | Mode::NameProjectIn(_), _) => Vec::new(),
             (Mode::Search(_), Some(profile)) => search_items(workspace, profile, cx),
             (Mode::Font(slot), _) => font_items(slot, cx),
             (Mode::Database, Some(profile)) => database_items(profile),
@@ -1294,6 +1591,7 @@ impl Palette {
             (Mode::RowLimit, Some(profile)) => row_limit_items(&profile.session),
             (Mode::Search(_), None) => welcome_items(workspace),
             (Mode::Engine, _) => engine_items(workspace),
+            (Mode::K8s(picker), _) => k8s_items(picker, workspace, cx),
             (Mode::ImportProject, _) => import_project_items(workspace),
             (Mode::References, _) => reference_items(workspace),
             (_, None) => Vec::new(),
@@ -1303,10 +1601,20 @@ impl Palette {
             items.retain(|item| !waits_for_import(item.scope, &item.command));
         }
         let naming = match mode {
-            Mode::NameProject(renaming) => Some(Naming {
-                renaming: renaming
-                    .and_then(|at| workspace.projects.get(at))
-                    .map(|project| project.name.clone()),
+            Mode::NameTheme(name) => Some(Naming {
+                renaming: Some(name.to_string()),
+                taken: Theme::all()
+                    .into_iter()
+                    .map(|t| t.name.to_string())
+                    .collect(),
+                refusal: None,
+            }),
+            Mode::NameProject(_) | Mode::NameProjectIn(_) => Some(Naming {
+                renaming: match mode {
+                    Mode::NameProject(Some(at)) => workspace.projects.get(at),
+                    _ => None,
+                }
+                .map(|project| project.name.clone()),
                 taken: workspace
                     .projects
                     .iter()
@@ -1316,17 +1624,29 @@ impl Palette {
             }),
             _ => None,
         };
-        let prefill = naming
-            .as_ref()
-            .and_then(|naming| naming.renaming.clone())
-            .unwrap_or_default();
+        let prefill = match mode {
+            Mode::NameProjectIn(at) => workspace
+                .projects
+                .get(at)
+                .map(|project| format!("{}/", project.name)),
+            _ => naming.as_ref().and_then(|naming| naming.renaming.clone()),
+        }
+        .unwrap_or_default();
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(mode.placeholder());
             input.set_value(prefill, window, cx);
             input
         });
         let input_events = cx.subscribe_in(&input, window, Self::on_input_event);
+        // Driver progress and completion change the trailing action only.
+        // Keep the current filter, selection and scroll position intact.
+        let driver_changes = (mode == Mode::Engine)
+            .then(|| handle.upgrade())
+            .flatten()
+            .map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
         let mut palette = Self {
+            parent: None,
+            visits: Vec::new(),
             mode,
             items,
             rows: Vec::new(),
@@ -1334,7 +1654,7 @@ impl Palette {
             selected: None,
             query: Query::new(""),
             fuzzy: Fuzzy::new(),
-            highlights: HashMap::new(),
+            labels: HashMap::new(),
             recents: workspace.palette_recents.clone(),
             collapsed: workspace.collapsed_projects.clone(),
             hint_chords: [
@@ -1350,18 +1670,29 @@ impl Palette {
             .map(|id| chord_for(id, &workspace.settings.custom_keybindings)),
             history: HistoryView::default(),
             naming,
+            rename_file: None,
+            row_menu: None,
             opened: mode,
             workspace: handle,
+            origin: PaletteOrigin {
+                active: workspace.active,
+                profiles: workspace.profiles.iter().map(|p| p.id.clone()).collect(),
+                projects: workspace.projects.iter().map(|p| p.name.clone()).collect(),
+                unavailable: workspace.unavailable.iter().map(|p| p.id.clone()).collect(),
+            },
             catalog_loading: workspace
                 .profile()
                 .is_some_and(|profile| matches!(profile.catalog, CatalogState::Loading)),
+            k8s_status: k8s_status_for(mode, workspace, cx),
             import_pending,
             input,
             scroll: VirtualListScrollHandle::new(),
             unpreviewed: matches!(mode, Mode::Theme(_) | Mode::ImportTheme(..)).then(|| *theme(cx)),
+            system_colors_preview: workspace.system_colors_preview(*theme(cx)),
             theme_opacity: workspace.settings.theme_opacity.clone(),
             fallback_opacity: workspace.settings.opacity,
             _input_events: input_events,
+            _driver_changes: driver_changes,
         };
         let typed = palette.input.read(cx).value();
         palette.name_row(&typed);
@@ -1373,10 +1704,38 @@ impl Palette {
     /// The name field's one row for what is typed, or why there is none.
     fn name_row(&mut self, typed: &str) {
         if let Some(naming) = &mut self.naming {
-            let (items, refusal) = naming_items(typed, naming);
+            let (items, refusal) = match self.mode {
+                Mode::NameTheme(_) => match &self.rename_file {
+                    Some(file) => theme_name_items(file, typed.trim(), naming),
+                    None => (Vec::new(), None),
+                },
+                _ => naming_items(typed, naming),
+            };
             self.items = items;
             naming.refusal = refusal;
         }
+    }
+
+    pub(crate) fn can_resume(&self, workspace: &Workspace) -> bool {
+        if workspace.pending_import.is_some() && self.mode.blocked_by_import() {
+            return false;
+        }
+        self.origin.active == workspace.active
+            && self
+                .origin
+                .profiles
+                .iter()
+                .eq(workspace.profiles.iter().map(|p| &p.id))
+            && self
+                .origin
+                .projects
+                .iter()
+                .eq(workspace.projects.iter().map(|p| &p.name))
+            && self
+                .origin
+                .unavailable
+                .iter()
+                .eq(workspace.unavailable.iter().map(|p| &p.id))
     }
 
     pub fn mode(&self) -> Mode {
@@ -1389,14 +1748,100 @@ impl Palette {
 
     /// Narrow to another scope, keeping what has been typed.
     pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, Mode::Search(_)) || self.mode == Mode::Search(scope) {
+        let Mode::Search(current) = self.mode else {
+            return;
+        };
+        if current == scope {
             return;
         }
+        self.remember_scope(current, cx);
+        self.show_scope(scope, window, cx);
+    }
+
+    fn remember_scope(&mut self, current: Scope, cx: &App) {
+        // Holding an arrow at the edge of the field repeats scope changes.
+        if self.visits.len() == HISTORY_CAP {
+            self.visits.remove(0);
+        }
+        self.visits.push(ScopeVisit {
+            scope: current,
+            text: self.input.read(cx).value(),
+            selected: self.selection_key(),
+        });
+    }
+
+    pub(crate) fn opened_from(&mut self, parent: Entity<Palette>, cx: &mut Context<Self>) {
+        // Commands like Query History open another search. Keep its history
+        // and original opening mode without retaining a second copy of every
+        // catalog and query row.
+        if let (Mode::Search(_), Mode::Search(scope)) = (self.mode, parent.read(cx).mode) {
+            let (opened, visits, history) = parent.update(cx, |previous, cx| {
+                previous.remember_scope(scope, cx);
+                (
+                    previous.opened,
+                    std::mem::take(&mut previous.visits),
+                    previous.history,
+                )
+            });
+            self.opened = opened;
+            self.visits = visits;
+            // The new search already built its rows with the default filter and sort.
+            if history != self.history {
+                self.set_history(history, cx);
+            }
+        } else {
+            self.parent = Some(parent);
+        }
+    }
+
+    fn show_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = Mode::Search(scope);
         self.input.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), window, cx)
         });
         self.rearrange();
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(visit) = self.visits.pop() {
+            if self.input.read(cx).value() != visit.text {
+                // set_value suppresses the Change event that normally rebuilds the query.
+                self.query = Query::new(&visit.text);
+                self.input
+                    .update(cx, |input, cx| input.set_value(visit.text, window, cx));
+            }
+            self.show_scope(visit.scope, window, cx);
+            self.restore_selection(visit.selected);
+        } else if self.parent.is_some() {
+            cx.emit(PaletteEvent::Back);
+        }
+    }
+
+    pub fn k8s_changed(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
+        let Mode::K8s(picker) = self.mode else {
+            return;
+        };
+        let selected = self.selected.and_then(|row| match self.rows.get(row) {
+            Some(&Row::Item(index)) => Some(self.items[index].label.clone()),
+            _ => None,
+        });
+        self.items = k8s_items(picker, workspace, cx);
+        self.k8s_status = k8s_status_for(self.mode, workspace, cx);
+        self.rearrange();
+        let index = match selected {
+            Some(label) => {
+                self.selected = None;
+                self.items.iter().position(|item| item.label == label)
+            }
+            None => configured_k8s_item(workspace, picker, &self.items, cx),
+        };
+        if let Some(index) = index
+            && let Some(row) = self.rows.iter().position(|row| *row == Row::Item(index))
+        {
+            self.selected = Some(row);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 
@@ -1416,6 +1861,7 @@ impl Palette {
     /// The rows for what is typed, leaving the selection and the scroll to
     /// the caller. Returns the row the list would open on.
     fn rebuild(&mut self) -> Option<usize> {
+        self.row_menu = None;
         // The name field is not a filter: what is typed is the name.
         let Arranged { rows, lead } = if self.naming.is_some() {
             let rows: Vec<Row> = (0..self.items.len()).map(Row::Item).collect();
@@ -1444,7 +1890,7 @@ impl Palette {
                 })
                 .collect(),
         );
-        self.highlights.clear();
+        self.labels.clear();
         lead
     }
 
@@ -1477,13 +1923,7 @@ impl Palette {
         if !matches!(self.mode, Mode::Search(_)) {
             return;
         }
-        let selected = self
-            .selected
-            .and_then(|row| match self.rows.get(row) {
-                Some(&Row::Item(index)) => Some(&self.items[index]),
-                _ => None,
-            })
-            .map(|item| (item.scope, item.label.clone()));
+        let selected = self.selection_key();
         self.items.retain(|item| item.scope != Scope::Objects);
         // Where `search_items` puts them: after the queries.
         let at = self
@@ -1494,16 +1934,25 @@ impl Palette {
         self.items.splice(at..at, object_items(profile));
         self.catalog_loading = matches!(profile.catalog, CatalogState::Loading);
         self.rearrange();
-        if let Some((scope, label)) = selected
+        self.restore_selection(selected);
+        cx.notify();
+    }
+
+    fn selection_key(&self) -> Option<(SelectionKey, SharedString)> {
+        let item = &self.items[self.selected_item()?];
+        Some((item.selection_key(), item.label.clone()))
+    }
+
+    fn restore_selection(&mut self, selected: Option<(SelectionKey, SharedString)>) {
+        if let Some((key, label)) = selected
             && let Some(row) = self.rows.iter().position(|row| {
                 matches!(row, Row::Item(index)
-                    if self.items[*index].scope == scope && self.items[*index].label == label)
+                    if self.items[*index].selection_key() == key && self.items[*index].label == label)
             })
         {
             self.selected = Some(row);
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
-        cx.notify();
     }
 
     fn on_input_event(
@@ -1559,6 +2008,22 @@ impl Palette {
     #[cfg(test)]
     pub fn labels(&self) -> Vec<&str> {
         self.items.iter().map(|item| item.label.as_str()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn selected_row(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[cfg(test)]
+    pub fn matched_labels(&self) -> Vec<&str> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Item(index) => Some(self.items[*index].label.as_str()),
+                Row::Header(_) => None,
+            })
+            .collect()
     }
 
     /// Each row's label with the detail drawn beside it.
@@ -1625,7 +2090,7 @@ impl Palette {
         cx.emit(PaletteEvent::Confirm {
             command: item.command.clone(),
             scope: item.scope,
-            label: item.label.clone(),
+            label: item.label.to_string(),
         });
     }
 
@@ -1640,50 +2105,81 @@ impl Palette {
         }
     }
 
-    /// A row's secondary action, if it has one.
-    fn action_at(&self, row: usize) -> Option<Command> {
-        if !matches!(self.mode, Mode::Search(_)) {
-            return None;
-        }
+    fn action_at(&self, row: usize) -> Option<&Item> {
         let &Row::Item(index) = self.rows.get(row)? else {
             return None;
         };
-        match self.items[index].command {
-            Command::SwitchProfile(profile) => Some(Command::ConnectionActions(profile)),
-            Command::ToggleProject(at) => Some(Command::ProjectActions(at)),
+        let item = &self.items[index];
+        match &item.command {
+            Command::SetTheme(_, theme) if user::is_imported(theme.name) => Some(item),
+            Command::SwitchProfile(_) | Command::ToggleProject(_)
+                if matches!(self.mode, Mode::Search(_)) =>
+            {
+                Some(item)
+            }
             _ => None,
         }
     }
 
-    fn row_action(&self) -> Option<Command> {
-        self.action_at(self.selected?)
-    }
-
-    fn act_on(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(command) = self.action_at(row) else {
+    fn act_on(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.action_at(row) else {
             return;
         };
-        let &Row::Item(index) = &self.rows[row] else {
+        let scope = item.scope;
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let scope = self.items[index].scope;
-        cx.emit(PaletteEvent::Act { command, scope });
+        let items = match &item.command {
+            Command::SetTheme(_, theme) => theme_action_items(theme.name),
+            Command::SwitchProfile(index) => connection_action_items(workspace.read(cx), *index),
+            Command::ToggleProject(at) => {
+                project_action_items(*at, &workspace.read(cx).projects, Group::Bare)
+            }
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        let focus = self.input.focus_handle(cx);
+        let palette = cx.weak_entity();
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            action_menu(
+                menu.action_context(focus),
+                items,
+                window,
+                cx,
+                move |command, _, cx| {
+                    _ = palette.update(cx, |_, cx| cx.emit(PaletteEvent::Act { command, scope }));
+                },
+            )
+        });
+        let dismissed = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
+            this.row_menu = None;
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.row_menu = Some((row, menu, dismissed));
+        cx.notify();
     }
 
-    /// `shift-enter` on a row with no actions, and in the name field, is the
-    /// `enter` the field would have taken it for.
-    fn act(&mut self, cx: &mut Context<Self>) {
+    fn act(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected.filter(|&row| self.action_at(row).is_some()) {
-            Some(row) => self.act_on(row, cx),
+            Some(row) => self.act_on(row, window, cx),
             None => self.confirm(self.selected, cx),
         }
     }
 
-    /// The system changed side under an open theme list, so a row that is not
-    /// a theme falls back to the theme for the side it is on now.
-    pub fn set_unpreviewed(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
+    /// Refresh the themes the picker previews and restores after live changes.
+    pub fn set_theme_previews(
+        &mut self,
+        theme: Theme,
+        system_colors: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.unpreviewed.is_some() {
             self.unpreviewed = Some(theme);
+            self.system_colors_preview = system_colors;
             self.preview(window, cx);
         }
     }
@@ -1703,6 +2199,7 @@ impl Palette {
                 .filter(|candidate| on_side(*side, candidate))
                 .or(Some(unpreviewed)),
             Some(Command::ImportTheme(source, index, _)) => source.theme(*index),
+            Some(Command::MatchSystemColors) => Some(self.system_colors_preview),
             _ => Some(unpreviewed),
         };
         if let Some(previewed) = previewed {
@@ -1712,21 +2209,27 @@ impl Palette {
         }
     }
 
-    fn highlights(&mut self, index: usize) -> Rc<[Range<usize>]> {
-        if let Some(ranges) = self.highlights.get(&index) {
-            return ranges.clone();
-        }
-        // The row echoes the name being typed, and every letter of it would
-        // light up.
-        if self.naming.is_some() {
-            return Rc::from([]);
-        }
-        let ranges: Rc<[Range<usize>]> = self
-            .fuzzy
-            .highlights(&self.query, &self.items[index].label)
-            .into();
-        self.highlights.insert(index, ranges.clone());
-        ranges
+    fn row_label(&mut self, at: usize, index: usize) -> Rc<RowLabel> {
+        self.labels
+            .entry(at)
+            .or_insert_with(|| {
+                let item = &self.items[index];
+                // A naming row echoes the input, so every letter would light up.
+                let ranges = if self.naming.is_some() {
+                    Vec::new()
+                } else {
+                    self.fuzzy.highlights(&self.query, &item.label)
+                };
+                Rc::new(if item.scope == Scope::History {
+                    history_excerpt(&item.label, ranges)
+                } else {
+                    RowLabel {
+                        text: item.label.clone(),
+                        ranges,
+                    }
+                })
+            })
+            .clone()
     }
 
     fn render_row(&mut self, at: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1747,29 +2250,49 @@ impl Palette {
             }
             &Row::Item(index) => index,
         };
-        let ranges = self.highlights(index);
+        let label = self.row_label(at, index);
         let selected = self.selected == Some(at);
         let acts = self.action_at(at).is_some();
+        let menu = self
+            .row_menu
+            .as_ref()
+            .filter(|(row, ..)| *row == at)
+            .map(|(_, menu, _)| menu.clone());
         let item = &self.items[index];
         let tree = self.mode == Mode::Search(Scope::Connections);
         // Only drawn in the Connections scope: under All the same rows are a
         // flat list of the project in front.
         let folded = match item.command {
-            Command::ToggleProject(_) if tree => Some(self.collapsed.contains(&item.label)),
+            Command::ToggleProject(_) if tree => Some(item.is_folded(&self.collapsed)),
             _ => None,
         };
-        let nested = tree && folded.is_none() && matches!(item.group, Group::Project(..));
+        let depth = if tree { item.depth } else { 0 };
         let status = item.status.and_then(|profile| {
             let workspace = self.workspace.upgrade()?;
             let state = &workspace.read(cx).profiles.get(profile)?.state;
             Some(status_dot(t, state))
         });
+        let install = match item.command {
+            Command::SetTarget(target) => self.workspace.upgrade().and_then(|workspace| {
+                let button = workspace.read(cx).picker_driver_button(target, t)?;
+                Some(
+                    button.on_click(cx.listener(move |palette, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        palette.input.focus_handle(cx).focus(window, cx);
+                        _ = palette.workspace.update(cx, |workspace, cx| {
+                            workspace.install_from_picker(target, cx);
+                        });
+                    })),
+                )
+            }),
+            _ => None,
+        };
         let mono = fonts(cx).family(FontSlot::Editor).clone();
         let row_height = layout::chrome(layout::PALETTE_ROW_HEIGHT);
         let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
         let bar = layout::chrome(layout::PALETTE_ACCENT_BAR_HEIGHT);
-        // A project's connections start where its name does, and the guide
-        // runs down from the middle of its tile.
+        // What a project holds starts where its name does, and the guide runs
+        // down from the middle of its tile: one for each project a row is in.
         let indent = tile + layout::SPACE_MD;
         let guide = 2. * layout::SPACE_SM + tile / 2.;
 
@@ -1779,17 +2302,16 @@ impl Palette {
             .relative()
             .h(px(row_height))
             .px(px(layout::SPACE_SM))
-            .when(nested, |row| {
-                row.pl(px(layout::SPACE_SM + indent)).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(guide))
-                        .border_l_1()
-                        .border_color(t.border),
-                )
-            })
+            .pl(px(layout::SPACE_SM + depth as f32 * indent))
+            .children((0..depth).map(|level| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(guide + level as f32 * indent))
+                    .border_l_1()
+                    .border_color(t.border)
+            }))
             .child(
                 div()
                     .relative()
@@ -1822,11 +2344,25 @@ impl Palette {
                             .border_1()
                             .border_color(t.border)
                             .bg(t.element_hover)
-                            .child(row_icon_tinted(
-                                t,
-                                item.icon,
-                                item.tint.or_else(|| kind_color(item.icon)),
-                            )),
+                            .child(match item.ran.outcome {
+                                Some(outcome) => {
+                                    let (path, ink) = match outcome {
+                                        Outcome::Succeeded => (icon::CHECK, t.success),
+                                        Outcome::Failed => (icon::INFO, t.danger),
+                                        Outcome::Cancelled => (icon::CLOSE, t.text_muted),
+                                    };
+                                    icon(path)
+                                        .size(px(layout::chrome(layout::ICON_SIZE)))
+                                        .text_color(ink)
+                                        .into_any_element()
+                                }
+                                None => row_icon_tinted(
+                                    t,
+                                    item.icon,
+                                    item.tint.or_else(|| kind_color(item.icon)),
+                                )
+                                .into_any_element(),
+                            }),
                     )
                     .children(status)
                     .child(
@@ -1841,11 +2377,13 @@ impl Palette {
                             // The name keeps its width and the detail gives
                             // way first: a long host otherwise squeezes the
                             // name to nothing, and the name is what tells two
-                            // connections on similar hosts apart.
+                            // connections on similar hosts apart. The detail
+                            // takes only the room left over, so the name gives
+                            // way only to keep the agent marker in view.
+                            .debug_selector(move || format!("palette-row-text-{at}"))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .max_w_full()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_color(if item.muted { t.text_muted } else { t.text })
@@ -1853,17 +2391,30 @@ impl Palette {
                                         label.font_weight(FontWeight::MEDIUM)
                                     })
                                     .when(item.mono, |label| label.font_family(mono.clone()))
-                                    .debug_selector(|| format!("palette-label-{}", item.label))
-                                    .child(highlighted(item.label.clone(), &ranges, t)),
+                                    .debug_selector(|| format!("palette-label-{}", label.text))
+                                    .child(highlighted(label.text.clone(), &label.ranges, t)),
                             )
+                            // Muted and still, like the hint: it says what is
+                            // true, it does not ask for attention.
+                            .children(item.agent_visible.then(|| {
+                                div()
+                                    .flex_shrink_0()
+                                    .debug_selector(move || format!("palette-row-marker-{at}"))
+                                    .child(row_icon(t, icon::AGENT_VISIBLE))
+                            }))
+                            // An endpoint can be a file path longer than the row, and
+                            // the name and the marker are what the row is for, so the
+                            // endpoint gives way first.
                             .children(item.detail.clone().map(|detail| {
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .font_family(mono.clone())
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .text_color(t.text_faint)
+                                    .debug_selector(move || format!("palette-row-detail-{at}"))
                                     .child(detail)
                             })),
                     )
@@ -1879,6 +2430,7 @@ impl Palette {
                                 .child(item.hint.clone()),
                         )
                     })
+                    .children(install)
                     .children(item.keys.as_deref().map(|chord| keycaps(chord, t)))
                     .children(folded.map(|folded| {
                         icon(if folded {
@@ -1893,8 +2445,10 @@ impl Palette {
                     .when(acts, |row| {
                         row.child(
                             div()
+                                .debug_selector(|| format!("palette-actions-{}", item.label))
                                 .flex_shrink_0()
-                                .when(!selected, |more| {
+                                .relative()
+                                .when(!selected && menu.is_none(), |more| {
                                     more.opacity(0.)
                                         .group_hover(ROW_GROUP, |style| style.opacity(1.))
                                 })
@@ -1906,14 +2460,34 @@ impl Palette {
                                         Control::Inline,
                                         t,
                                     )
-                                    .tooltip("Actions")
+                                    .tooltip(crate::i18n::t("palette.actions"))
                                     .on_click(cx.listener(
-                                        move |palette, _: &ClickEvent, _, cx| {
+                                        move |palette, _: &ClickEvent, window, cx| {
                                             cx.stop_propagation();
-                                            palette.act_on(at, cx);
+                                            palette.act_on(at, window, cx);
                                         },
                                     )),
-                                ),
+                                )
+                                .children(menu.map(|menu| {
+                                    div()
+                                        .absolute()
+                                        .left_full()
+                                        .top_0()
+                                        .ml(px(layout::SPACE_XS))
+                                        .child(
+                                            gpui::deferred(
+                                                gpui::anchored().child(
+                                                    div()
+                                                        .occlude()
+                                                        .debug_selector(|| {
+                                                            "palette-row-menu".into()
+                                                        })
+                                                        .child(menu),
+                                                ),
+                                            )
+                                            .with_priority(gpui_base::POPUP_PRIORITY),
+                                        )
+                                })),
                         )
                     }),
             )
@@ -1925,6 +2499,7 @@ impl Palette {
                 // nor over the row that removes something, which a click only
                 // selects while it is not selected.
                 if palette.selected != Some(at)
+                    && palette.row_menu.is_none()
                     && palette.unpreviewed.is_none()
                     && !matches!(palette.mode, Mode::Confirm(_))
                 {
@@ -1934,9 +2509,9 @@ impl Palette {
             .when(acts, |row| {
                 row.on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |palette, _, _, cx| {
+                    cx.listener(move |palette, _, window, cx| {
                         cx.stop_propagation();
-                        palette.act_on(at, cx);
+                        palette.act_on(at, window, cx);
                     }),
                 )
             })
@@ -2036,7 +2611,7 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
-                    .child(label("Status"))
+                    .child(label(crate::i18n::t("palette.status")))
                     .children(statuses),
             )
             .child(
@@ -2044,60 +2619,89 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
-                    .child(label("Sort"))
+                    .child(label(crate::i18n::t("palette.sort")))
                     .children(orders),
             )
     }
 
     fn render_empty(&self, t: Theme) -> impl IntoElement {
         let (title, line) = match self.mode {
-            Mode::NameProject(_) => match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
-                Some(refusal) => ("Pick another name".to_string(), refusal),
-                None => (
-                    "Name the project".to_string(),
-                    "Type its name, then press Enter.".to_string(),
-                ),
-            },
-            Mode::ImportTheme(source, side) if self.items.is_empty() => (
-                "No themes found".to_string(),
-                match side {
-                    Some(side) => format!(
-                        "{} has no {} themes on this machine.",
-                        source.name(),
-                        side.name()
+            Mode::NameProject(_) | Mode::NameProjectIn(_) | Mode::NameTheme(_) => {
+                match self.naming.as_ref().and_then(|n| n.refusal.clone()) {
+                    Some(refusal) => (
+                        crate::i18n::t("palette.pick_another_name").to_string(),
+                        refusal,
                     ),
-                    None => format!("{} has no themes on this machine.", source.name()),
+                    None => (
+                        if matches!(self.mode, Mode::NameTheme(_)) {
+                            crate::i18n::t("palette.name_the_theme")
+                        } else {
+                            crate::i18n::t("palette.name_the_project")
+                        }
+                        .to_string(),
+                        crate::i18n::t("palette.type_its_name_then_press_enter").to_string(),
+                    ),
+                }
+            }
+            Mode::ImportTheme(source, side) if self.items.is_empty() => (
+                crate::i18n::t("palette.no_themes_found").to_string(),
+                match side {
+                    Some(side) => crate::i18n::tf(
+                        "palette.has_no_themes_on_this_machine",
+                        &[
+                            ("source_name", &(source.name())),
+                            ("side_name", &(side.name())),
+                        ],
+                    ),
+                    None => crate::i18n::tf(
+                        "palette.has_no_themes_on_this_machine_2",
+                        &[("source_name", &(source.name()))],
+                    ),
                 },
             ),
+            Mode::K8s(_) if self.items.is_empty() => self.k8s_status.clone().unwrap_or_else(|| {
+                (
+                    crate::i18n::t("palette.no_results").to_string(),
+                    crate::i18n::t("palette.type_a_value_in_the_form_directly").to_string(),
+                )
+            }),
             Mode::Search(Scope::Objects) if self.catalog_loading => (
-                "Loading database objects…".to_string(),
-                "They are listed here as soon as they arrive.".to_string(),
+                crate::i18n::t("palette.loading_database_objects").to_string(),
+                crate::i18n::t("palette.they_are_listed_here_as_soon_as").to_string(),
             ),
             Mode::Search(Scope::History) if self.history.status != HistoryStatus::All => (
-                format!("No {} runs", self.history.status.title().to_lowercase()),
-                "Show All to see every statement.".to_string(),
+                crate::i18n::t("palette.no_matching_runs").to_string(),
+                crate::i18n::t("palette.choose_all_to_search_across_statuses").to_string(),
+            ),
+            Mode::Search(Scope::History) if self.query.is_empty() => (
+                crate::i18n::t("palette.no_query_history_available").to_string(),
+                crate::i18n::t("palette.history_lists_statements_run_on_the_current").to_string(),
             ),
             Mode::Search(Scope::Connections) if self.import_pending => (
-                "Connections are on hold".to_string(),
-                "Choose where the imported connections go first.".to_string(),
+                crate::i18n::t("palette.connections_are_on_hold").to_string(),
+                crate::i18n::t("palette.choose_where_the_imported_connections_go_first")
+                    .to_string(),
             ),
             // `cmd+p` opens on Objects, which is empty on a connection that
             // has none.
             Mode::Search(scope) if self.query.is_empty() && scope != Scope::All => (
-                format!("No {} here", scope.title().to_lowercase()),
-                "Press Tab to search another scope.".to_string(),
+                crate::i18n::tf(
+                    "palette.no_here",
+                    &[("scope_title_to_lowercase", &(scope.title().to_lowercase()))],
+                ),
+                crate::i18n::t("palette.press_tab_to_search_another_scope").to_string(),
             ),
             Mode::Search(Scope::All) => (
-                "No results".to_string(),
-                "Try another word, or fewer letters of it.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_fewer_letters_of").to_string(),
             ),
             Mode::Search(_) => (
-                "No results".to_string(),
-                "Try another word, or press Tab to search another scope.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_press_tab_to").to_string(),
             ),
             _ => (
-                "No results".to_string(),
-                "Try another word, or fewer letters of it.".to_string(),
+                crate::i18n::t("palette.no_results").to_string(),
+                crate::i18n::t("palette.try_another_word_or_fewer_letters_of").to_string(),
             ),
         };
         div()
@@ -2151,27 +2755,63 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_LG))
-                    .child(footer_hint(&[previous, next], "Navigate", t))
-                    .child(footer_hint(&[Some("enter")], self.verb(), t))
-                    .when(self.row_action().is_some(), |hints| {
-                        hints.child(footer_hint(&[actions], "Actions", t))
+                    .when(!self.rows.is_empty(), |hints| {
+                        hints.child(footer_hint(
+                            &[previous, next],
+                            crate::i18n::t("palette.navigate"),
+                            t,
+                        ))
                     })
+                    .when(self.selected.is_some(), |hints| {
+                        hints.child(footer_hint(&[Some("enter")], self.verb(), t))
+                    })
+                    .when(
+                        self.selected.and_then(|row| self.action_at(row)).is_some(),
+                        |hints| {
+                            hints.child(footer_hint(
+                                &[actions],
+                                crate::i18n::t("palette.actions"),
+                                t,
+                            ))
+                        },
+                    )
                     .when(matches!(self.mode, Mode::Search(_)), |hints| {
-                        hints.child(footer_hint(&[left, right], "Scope", t))
+                        hints.child(footer_hint(
+                            &[left, right],
+                            crate::i18n::t("palette.scope"),
+                            t,
+                        ))
                     })
                     .when(in_history, |hints| {
                         hints
-                            .child(footer_hint(&[history_filter], "Status", t))
-                            .child(footer_hint(&[history_sort], "Sort", t))
+                            .child(footer_hint(
+                                &[history_filter],
+                                crate::i18n::t("palette.status"),
+                                t,
+                            ))
+                            .child(footer_hint(
+                                &[history_sort],
+                                crate::i18n::t("palette.sort"),
+                                t,
+                            ))
                     }),
             )
-            .child(footer_hint(&[close], "Close", t))
+            .child(footer_hint(
+                &[close],
+                if self.parent.is_some() {
+                    crate::i18n::t("palette.back")
+                } else {
+                    crate::i18n::t("palette.close")
+                },
+                t,
+            ))
     }
 }
 
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = popup_theme(cx);
+        let window_radii = gpui_component::window_corner_radii(window);
         let viewport = window.viewport_size();
         let top = layout::TITLEBAR_HEIGHT * 2.;
         let width = layout::PALETTE_WIDTH
@@ -2187,6 +2827,30 @@ impl Render for Palette {
             - layout::chrome(layout::PALETTE_CHROME_HEIGHT)
             - history_bar)
             .clamp(layout::PALETTE_MIN_HEIGHT, layout::PALETTE_MAX_HEIGHT);
+
+        let trailing = if self.naming.is_none() && !self.query.is_empty() {
+            let clear = icon_button(
+                "palette-clear",
+                icon::CLOSE,
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .accessibility_label(crate::i18n::t("palette.clear_search"))
+            .tab_stop(false)
+            .tooltip(crate::i18n::t("palette.clear_search"))
+            .on_click(cx.listener(|palette, _: &ClickEvent, window, cx| {
+                palette.input.update(cx, |input, cx| {
+                    input.clean(window, cx);
+                    input.focus(window, cx);
+                });
+            }));
+            Some(div().debug_selector(|| "palette-clear".into()).child(clear))
+        } else {
+            self.hint_chords[4]
+                .as_deref()
+                .map(|chord| keycaps(chord, t))
+        };
 
         let list = if self.rows.is_empty() {
             self.render_empty(t).into_any_element()
@@ -2204,6 +2868,19 @@ impl Render for Palette {
                         "palette-rows",
                         self.sizes.clone(),
                         |palette, range, _, cx| {
+                            // GPUI first requests 0..1 to measure the list. Only the
+                            // viewport pass can unmount the menu without a DismissEvent.
+                            if range != (0..1) {
+                                palette.labels.retain(|row, _| range.contains(row));
+                                if palette
+                                    .row_menu
+                                    .as_ref()
+                                    .is_some_and(|(row, _, _)| !range.contains(row))
+                                {
+                                    palette.row_menu = None;
+                                    cx.notify();
+                                }
+                            }
                             range
                                 .map(|at| palette.render_row(at, cx))
                                 .collect::<Vec<_>>()
@@ -2221,6 +2898,10 @@ impl Render for Palette {
             .inset_0()
             .occlude()
             .bg(t.scrim())
+            .rounded_tl(window_radii.top_left)
+            .rounded_tr(window_radii.top_right)
+            .rounded_bl(window_radii.bottom_left)
+            .rounded_br(window_radii.bottom_right)
             .backdrop_blur(px(layout::SCRIM_BLUR))
             .flex()
             .justify_center()
@@ -2277,7 +2958,9 @@ impl Render for Palette {
                     .on_action(cx.listener(|palette, _: &PaletteScopeRight, window, cx| {
                         palette.arrow(1, window, cx)
                     }))
-                    .on_action(cx.listener(|palette, _: &PaletteRowActions, _, cx| palette.act(cx)))
+                    .on_action(cx.listener(|palette, _: &PaletteRowActions, window, cx| {
+                        palette.act(window, cx)
+                    }))
                     .on_action(cx.listener(|palette, _: &PaletteHistoryFilter, _, cx| {
                         palette.cycle_history(
                             |view| HistoryView {
@@ -2298,17 +2981,31 @@ impl Render for Palette {
                     }))
                     .child(
                         search_field(
-                            icon(icon::SEARCH)
-                                .size(px(layout::chrome(layout::ICON_SIZE)))
-                                .text_color(t.text_muted),
+                            if self.parent.is_some() || !self.visits.is_empty() {
+                                icon_button(
+                                    "palette-back",
+                                    icon::CHEVRON_LEFT,
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .debug_selector(|| "palette-back".into())
+                                .accessibility_label(crate::i18n::t("palette.back"))
+                                .tooltip(crate::i18n::t("palette.back"))
+                                .on_click(
+                                    cx.listener(|palette, _, window, cx| palette.back(window, cx)),
+                                )
+                                .into_any_element()
+                            } else {
+                                icon(icon::SEARCH)
+                                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                                    .text_color(t.text_muted)
+                                    .into_any_element()
+                            },
                             &self.input,
                             t,
                         )
-                        .children(
-                            self.hint_chords[4]
-                                .as_deref()
-                                .map(|chord| keycaps(chord, t)),
-                        ),
+                        .children(trailing),
                     )
                     .child(self.render_scopes(t, cx))
                     .when(in_history, |card| {
@@ -2396,16 +3093,20 @@ fn search_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item>
 /// saved query.
 fn query_items(profile: &Profile) -> Vec<Item> {
     let saved = saved_query_icon(profile.config.engine().syntax());
-    let scratch = Item::new("Scratch query", icon::SCRATCH_QUERY, Command::OpenScratch)
-        .hint("scratch")
-        .scope(Scope::Queries);
+    let scratch = Item::new(
+        crate::i18n::t("palette.scratch_query"),
+        icon::SCRATCH_QUERY,
+        Command::OpenScratch,
+    )
+    .hint(crate::i18n::t("palette.scratch"))
+    .scope(Scope::Queries);
     let listed = profile.listed_files();
     let labels = crate::explorer::file_labels(&listed);
     let files = listed.into_iter().zip(labels).map(|(path, label)| {
         let detail = path.display().to_string();
         Item::new(label, saved, Command::OpenFile(path))
             .detail(detail)
-            .hint("file")
+            .hint(crate::i18n::t("palette.file"))
             .scope(Scope::Queries)
     });
     std::iter::once(scratch)
@@ -2416,7 +3117,7 @@ fn query_items(profile: &Profile) -> Vec<Item> {
                 saved,
                 Command::OpenQuery(name.clone()),
             )
-            .hint("query")
+            .hint(crate::i18n::t("palette.query"))
             .scope(Scope::Queries)
         }))
         .collect()
@@ -2436,7 +3137,7 @@ fn delete_query_items(profile: &Profile) -> Vec<Item> {
                 Command::DeleteQuery(name.clone()),
             )
             .hint(match profile.session.tab_holding(name) {
-                Some(_) => "open",
+                Some(_) => crate::i18n::t("status.tx_open"),
                 None => "query",
             })
         })
@@ -2467,6 +3168,7 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                             relation_index,
                         }),
                     )
+                    .object_identity(false, &schema.name, &relation.name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -2478,14 +3180,16 @@ fn object_items(profile: &Profile) -> Vec<Item> {
                 .enumerate()
                 .map(|(routine_index, routine)| {
                     let kind = ObjectKind::Routine(routine.kind);
+                    let name = routine_name(routine);
                     Item::new(
-                        format!("{}.{}", schema.name, routine_name(routine)),
+                        format!("{}.{}", schema.name, name),
                         object_icon(kind),
                         Command::OpenObject(ExplorerTarget::Routine {
                             schema_index,
                             routine_index,
                         }),
                     )
+                    .object_identity(true, &schema.name, &name)
                     .hint(kind_label(kind))
                     .scope(Scope::Objects)
                 }),
@@ -2498,15 +3202,20 @@ fn object_items(profile: &Profile) -> Vec<Item> {
 fn row_verb(mode: Mode, item: Option<&Item>, collapsed: &HashSet<String>) -> &'static str {
     match item {
         Some(item) if matches!(item.command, Command::ToggleProject(_)) => {
-            if collapsed.contains(&item.label) {
-                "Expand"
+            if item.is_folded(collapsed) {
+                crate::i18n::t("palette.expand")
             } else {
-                "Collapse"
+                crate::i18n::t("palette.collapse")
             }
         }
-        Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => "Remove",
+        Some(item) if matches!(item.command, Command::Confirm(Target::Unavailable(_))) => {
+            crate::i18n::t("palette.verb.remove")
+        }
         Some(item) if matches!(item.command, Command::Disconnect) => {
-            i18n::t("palette.verb.disconnect")
+            crate::i18n::t("menu.disconnect")
+        }
+        Some(item) if matches!(item.command, Command::RecallStatement(_)) => {
+            crate::i18n::t("palette.append")
         }
         _ => mode.verb(),
     }
@@ -2525,16 +3234,19 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
         | Mode::Language
         | Mode::ImportTheme(..)
         | Mode::Engine
+        | Mode::NameTheme(_)
+        | Mode::LinkPalette
+        | Mode::K8s(_)
         | Mode::Font(_)
         | Mode::ImportProject => Some(mode),
         Mode::Search(Scope::Commands | Scope::All | Scope::Connections) if profiles => Some(mode),
         Mode::Search(_) if profiles || unavailable => Some(Mode::Search(Scope::Connections)),
         Mode::Search(Scope::Commands | Scope::All) => Some(mode),
-        Mode::ConnectionActions(_)
-        | Mode::ProjectActions(_)
-        | Mode::MoveToProject(_)
+        Mode::MoveToProject(_)
+        | Mode::NestProject(_)
         | Mode::Projects(_)
         | Mode::NameProject(_)
+        | Mode::NameProjectIn(_)
         | Mode::Confirm(_)
             if profiles =>
         {
@@ -2545,7 +3257,33 @@ pub fn without_a_connection(mode: Mode, profiles: bool, unavailable: bool) -> Op
     }
 }
 
+fn group_title(name: &'static str) -> &'static str {
+    match name {
+        RECENT_GROUP => crate::i18n::t("palette.group.recent_group"),
+        NO_PROJECT => crate::i18n::t("palette.group.no_project"),
+        TOP_LEVEL => crate::i18n::t("palette.group.top_level"),
+        PROJECTS => crate::i18n::t("palette.group.projects"),
+        MANAGE => crate::i18n::t("palette.group.manage"),
+        QUERY => crate::i18n::t("palette.group.query"),
+        ROWS => crate::i18n::t("palette.group.rows"),
+        CELL => crate::i18n::t("palette.group.cell"),
+        EDITS => crate::i18n::t("palette.group.edits"),
+        RESULTS => crate::i18n::t("palette.group.results"),
+        TAB => crate::i18n::t("palette.group.tab"),
+        SIDEBAR => crate::i18n::t("palette.group.sidebar"),
+        CONNECTION => crate::i18n::t("palette.group.connection"),
+        AGENTS => crate::i18n::t("palette.group.agents"),
+        PROJECT => crate::i18n::t("palette.group.project"),
+        APPEARANCE => crate::i18n::t("palette.group.appearance"),
+        WINDOW => crate::i18n::t("palette.group.window"),
+        HELP => crate::i18n::t("palette.group.help"),
+        "Server Reports" => crate::i18n::t("palette.group.reports"),
+        other => other,
+    }
+}
+
 const NO_PROJECT: &str = "No project";
+const TOP_LEVEL: &str = "Top level";
 const PROJECTS: &str = "Projects";
 const MANAGE: &str = "Manage";
 
@@ -2560,6 +3298,8 @@ struct Listed<'a> {
     endpoint: String,
     logo: &'static str,
     color: Option<ConnectionColor>,
+    /// Whether an agent may reach it. Never true for one this build cannot open.
+    agent_visible: bool,
     /// A connection this build cannot open, by index into
     /// `Workspace::unavailable`, and why.
     unavailable: Option<(usize, String)>,
@@ -2575,6 +3315,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
             name: &profile.name,
             host: match &profile.config {
                 ConnectionConfig::Snowflake(snowflake) => snowflake.host(),
+                ConnectionConfig::Databricks(config) => config.host.clone(),
                 config => config
                     .server()
                     .map(|server| server.host.clone())
@@ -2583,6 +3324,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
             endpoint: profile.config.listed_endpoint(),
             logo: profile.config.target().logo(),
             color: profile.color,
+            agent_visible: profile.agent_visible,
             unavailable: None,
         })
         .chain(
@@ -2597,6 +3339,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
                     endpoint: String::new(),
                     logo: icon::DATABASE,
                     color: None,
+                    agent_visible: false,
                     unavailable: Some((
                         at,
                         crate::workspace::unavailable_reason(gone, &workspace.plugins),
@@ -2613,18 +3356,26 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
         workspace.active,
     ));
     items.push(
-        Item::new("New connection…", icon::PLUS, Command::NewConnection)
-            .keys(chord_for("new_connection", overrides))
-            .scope(Scope::Connections)
-            .group(Group::Named(MANAGE))
-            .beyond_all(),
+        Item::new(
+            crate::i18n::t("palette.crumb.new_connection"),
+            icon::PLUS,
+            Command::NewConnection,
+        )
+        .keys(chord_for("new_connection", overrides))
+        .scope(Scope::Connections)
+        .group(Group::Named(MANAGE))
+        .beyond_all(),
     );
     items.push(
-        Item::new("New project…", icon::ADD_TO_PROJECT, Command::NewProject)
-            .keys(chord_for("new_project", overrides))
-            .scope(Scope::Connections)
-            .group(Group::Named(MANAGE))
-            .beyond_all(),
+        Item::new(
+            crate::i18n::t("palette.new_project"),
+            icon::ADD_TO_PROJECT,
+            Command::NewProject,
+        )
+        .keys(chord_for("new_project", overrides))
+        .scope(Scope::Connections)
+        .group(Group::Named(MANAGE))
+        .beyond_all(),
     );
     items
 }
@@ -2634,7 +3385,7 @@ fn disconnect_row(front: Option<&str>) -> Option<Item> {
     let name = front?;
     Some(
         Item::new(
-            format!("Disconnect from {name}"),
+            crate::i18n::tf("palette.disconnect_from", &[("name", &name)]),
             icon::DISCONNECT,
             Command::Disconnect,
         )
@@ -2645,7 +3396,9 @@ fn disconnect_row(front: Option<&str>) -> Option<Item> {
 
 /// The connections by project: No project first, then each project in its
 /// order, its own row ahead of its members in the order the profiles are
-/// kept, which [`tree`] draws beneath it. An empty project keeps its place
+/// kept, which [`tree`] draws beneath it, and those ahead of the projects
+/// nested in it, which are next in that order. A project's count is of every
+/// connection in it, however deep. An empty project keeps its place
 /// with a row that adds a connection to it. Under All only the other
 /// connections in the project in front are listed, which is all the palette
 /// ever offered there.
@@ -2673,20 +3426,36 @@ fn listed_connections(
             None if projects.is_empty() => Group::Bare,
             None => Group::Named(NO_PROJECT),
         };
+        // Found by the names above it too, which only its place in the tree
+        // says: two clients can each hold a Dev.
+        let depth = group.map_or(0, |at| depth_of(&projects[at].name, projects));
+        let holds = |other: usize| {
+            group.is_some_and(|at| {
+                other == at || project_within(&projects[other].name, &projects[at].name)
+            })
+        };
         if let Some(at) = group {
-            let held = project_of.iter().filter(|of| **of == group).count();
+            let held = project_of.iter().flatten().filter(|of| holds(**of)).count();
+            let name = &projects[at].name;
             items.push(
                 Item::new(
-                    projects[at].name.clone(),
+                    project_short_name(name, projects).to_string(),
                     icon::PROJECT,
                     Command::ToggleProject(at),
                 )
+                .also(if depth > 0 {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                })
                 .hint(connection_count(held))
                 .scope(Scope::Connections)
                 .group(header.clone())
+                .depth(depth)
                 .beyond_all(),
             );
         }
+        let beneath = if group.is_some() { depth + 1 } else { 0 };
         let before = items.len();
         for (index, connection) in connections.iter().enumerate() {
             if project_of[index] != group {
@@ -2703,6 +3472,7 @@ fn listed_connections(
                     .muted()
                     .scope(Scope::Connections)
                     .group(header.clone())
+                    .depth(beneath)
                     .beyond_all(),
                 );
                 continue;
@@ -2714,11 +3484,13 @@ fn listed_connections(
             )
             .detail(connection.endpoint.clone())
             .tint(connection.color)
+            .agent_visible(connection.agent_visible)
             .status(index)
-            .hint(if Some(index) == active { "current" } else { "" })
+            .current(Some(index) == active)
             .also(vec![connection.host.clone()])
             .scope(Scope::Connections)
-            .group(header.clone());
+            .group(header.clone())
+            .depth(beneath);
             items.push(if Some(index) == active || group != current {
                 item.beyond_all()
             } else {
@@ -2727,21 +3499,62 @@ fn listed_connections(
         }
         if let Some(at) = group
             && items.len() == before
+            && !(0..projects.len()).any(|other| other != at && holds(other))
         {
             let name = &projects[at].name;
             items.push(
                 Item::new(
-                    format!("New connection in {name}…"),
+                    crate::i18n::tf("palette.new_connection_in", &[("name", &name)]),
                     icon::PLUS,
                     Command::NewConnectionIn(Some(name.clone())),
                 )
                 .scope(Scope::Connections)
                 .group(header)
+                .depth(beneath)
                 .beyond_all(),
             );
         }
     }
     items
+}
+
+fn action_menu(
+    mut menu: PopupMenu,
+    items: Vec<Item>,
+    window: &Window,
+    cx: &App,
+    run: impl Fn(Command, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let t = popup_theme(cx);
+    // PopupMenu reserves a scrollbar even when every item fits.
+    let limit = (window.viewport_size().height * 0.5).min(px(450.));
+    menu = menu
+        .scrollable(px(layout::CONTROL_HEIGHT * items.len() as f32) > limit)
+        // On the left, a row's icon is drawn in place of its check.
+        .check_side(Side::Right);
+    let mut group = None;
+    for item in items {
+        if group
+            .as_ref()
+            .is_some_and(|previous| previous != &item.group)
+        {
+            menu = menu.separator();
+        }
+        group = Some(item.group);
+        let run = run.clone();
+        let command = item.command;
+        let glyph = icon(item.icon).when(item.icon == icon::DELETE, |i| i.text_color(t.danger));
+        menu = menu.item(
+            PopupMenuItem::new(item.label)
+                .icon(glyph)
+                .checked(item.selected)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(command.clone(), window, cx);
+                }),
+        );
+    }
+    menu
 }
 
 /// Everything that can be done to one connection, then to the project it is
@@ -2762,7 +3575,7 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     if Some(index) != workspace.active {
         items.push(
             row(
-                format!("Switch to {name}"),
+                crate::i18n::tf("palette.switch_to", &[("name", &name)]),
                 profile.config.target().logo(),
                 Command::SwitchProfile(index),
                 CONNECTION,
@@ -2771,20 +3584,35 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
         );
     }
     items.push(row(
-        format!("Edit {name}…"),
+        crate::i18n::tf("palette.edit", &[("name", &name)]),
         icon::RENAME,
         Command::EditConnection(index),
         CONNECTION,
     ));
     items.push(row(
-        format!("Duplicate {name}…"),
+        crate::i18n::tf("palette.duplicate", &[("name", &name)]),
         icon::COPY,
         Command::DuplicateConnection(index),
         CONNECTION,
     ));
+    items.push(if profile.agent_visible {
+        row(
+            crate::i18n::tf("palette.hide_from_agents", &[("name", &name)]),
+            icon::AGENT_VISIBLE,
+            Command::HideFromAgents(index),
+            CONNECTION,
+        )
+    } else {
+        row(
+            crate::i18n::tf("palette.make_visible_to_agents", &[("name", &name)]),
+            icon::AGENT_VISIBLE,
+            Command::ShowToAgents(index),
+            CONNECTION,
+        )
+    });
     if !workspace.projects.is_empty() {
         items.push(row(
-            format!("Move {name} to a project…"),
+            crate::i18n::tf("palette.move_to_a_project", &[("name", &name)]),
             icon::ADD_TO_PROJECT,
             Command::ChooseProject(index),
             CONNECTION,
@@ -2792,14 +3620,20 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     }
     if let Some(at) = project {
         items.push(row(
-            format!("Remove {name} from {}", workspace.projects[at].name),
+            crate::i18n::tf(
+                "palette.remove_from",
+                &[
+                    ("name", &name),
+                    ("workspace_projects_at_name", &(workspace.projects[at].name)),
+                ],
+            ),
             icon::LEAVE_PROJECT,
             Command::MoveToProject(index, None),
             CONNECTION,
         ));
     }
     items.push(row(
-        format!("Remove {name}…"),
+        crate::i18n::tf("palette.remove", &[("name", &name)]),
         icon::DELETE,
         Command::Confirm(Target::Connection(index)),
         CONNECTION,
@@ -2807,7 +3641,7 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
     if let Some(at) = project {
         items.extend(project_action_items(
             at,
-            &workspace.projects[at],
+            &workspace.projects,
             Group::Named(PROJECT),
         ));
     }
@@ -2815,65 +3649,88 @@ fn connection_action_items(workspace: &Workspace, index: usize) -> Vec<Item> {
 }
 
 /// Everything that can be done to one project.
-fn project_action_items(at: usize, project: &StoredProject, group: Group) -> Vec<Item> {
+fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> Vec<Item> {
+    let Some(project) = projects.get(at) else {
+        return Vec::new();
+    };
     let name = project.name.as_str();
     let view = ViewMode::parse(project.view_mode.as_deref());
     let scope = ListingScope::parse(project.listing_scope.as_deref());
-    let hint = |here: bool| if here { "current" } else { "" };
     [
         Item::new(
-            format!("New connection in {name}…"),
+            crate::i18n::tf("palette.new_connection_in", &[("name", &name)]),
             icon::PLUS,
             Command::NewConnectionIn(Some(name.to_string())),
         ),
         Item::new(
-            format!("Rename {name}…"),
+            crate::i18n::tf("palette.new_project_in", &[("name", &name)]),
+            icon::ADD_TO_PROJECT,
+            Command::NameProjectIn(at),
+        ),
+        Item::new(
+            crate::i18n::tf("palette.move_to_a_project", &[("name", &name)]),
+            icon::PROJECT,
+            Command::ChooseParentProject(at),
+        ),
+        Item::new(
+            crate::i18n::tf("palette.rename", &[("name", &name)]),
             icon::RENAME,
             Command::NameProject(Some(at)),
         ),
         Item::new(
-            format!("Delete {name}…"),
+            crate::i18n::tf("palette.delete", &[("name", &name)]),
             icon::DELETE,
             Command::Confirm(Target::Project(at)),
         ),
         Item::new(
-            format!("Sidebar in {name}: follow the setting"),
+            crate::i18n::tf("palette.sidebar_in_follow_the_setting", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, None),
         )
-        .hint(hint(view.is_none())),
+        .current(view.is_none()),
         Item::new(
-            format!("Sidebar in {name}: the connection in front"),
+            crate::i18n::tf(
+                "palette.sidebar_in_the_connection_in_front",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Simple)),
         )
-        .hint(hint(view == Some(ViewMode::Simple))),
+        .current(view == Some(ViewMode::Simple)),
         Item::new(
-            format!("Sidebar in {name}: every connection"),
+            crate::i18n::tf("palette.sidebar_in_every_connection", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Complex)),
         )
-        .hint(hint(view == Some(ViewMode::Complex))),
+        .current(view == Some(ViewMode::Complex)),
         Item::new(
-            format!("Connections in {name}: follow the setting"),
+            crate::i18n::tf(
+                "palette.connections_in_follow_the_setting",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectListing(at, None),
         )
-        .hint(hint(scope.is_none())),
+        .current(scope.is_none()),
         Item::new(
-            format!("Connections in {name}: only this project"),
+            crate::i18n::tf(
+                "palette.connections_in_only_this_project",
+                &[("name", &name)],
+            ),
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::Current)),
         )
-        .hint(hint(scope == Some(ListingScope::Current))),
+        .current(scope == Some(ListingScope::Current)),
         Item::new(
-            format!("Connections in {name}: every project"),
+            crate::i18n::tf("palette.connections_in_every_project", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::All)),
         )
-        .hint(hint(scope == Some(ListingScope::All))),
+        .current(scope == Some(ListingScope::All)),
     ]
     .into_iter()
+    // With no other project there is nowhere to move it.
+    .filter(|item| projects.len() > 1 || !matches!(item.command, Command::ChooseParentProject(_)))
     .map(|item| item.group(group.clone()))
     .collect()
 }
@@ -2884,14 +3741,13 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
     let current = projects
         .iter()
         .position(|project| project.connections.iter().any(|member| member == id));
-    let hint = |here: bool| if here { "current" } else { "" };
     std::iter::once(
         Item::new(
-            NO_PROJECT,
+            group_title(NO_PROJECT),
             icon::LEAVE_PROJECT,
             Command::MoveToProject(index, None),
         )
-        .hint(hint(current.is_none())),
+        .current(current.is_none()),
     )
     .chain(projects.iter().enumerate().map(|(at, project)| {
         Item::new(
@@ -2899,9 +3755,57 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
             icon::PROJECT,
             Command::MoveToProject(index, Some(project.name.clone())),
         )
-        .hint(hint(current == Some(at)))
+        .current(current == Some(at))
     }))
     .collect()
+}
+
+/// The top level, then every project the one at `at` can be nested in: not
+/// itself, nor one nested in it. Nesting is part of the name, so each row is
+/// the rename that puts it there.
+fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
+    let Some(name) = projects.get(at).map(|project| project.name.as_str()) else {
+        return Vec::new();
+    };
+    let own = project_short_name(name, projects);
+    let current = parent_of(name, projects);
+    let row = |label: &str, icon, above: Option<&str>, here: bool| {
+        Item::new(
+            label.to_string(),
+            icon,
+            Command::RenameProject(name.to_string(), project_placed(own, above, projects)),
+        )
+        .current(here)
+    };
+    std::iter::once(row(
+        group_title(TOP_LEVEL),
+        icon::LEAVE_PROJECT,
+        None,
+        current.is_none(),
+    ))
+    .chain(
+        projects
+            .iter()
+            .enumerate()
+            .filter(|(other, project)| *other != at && !project_within(&project.name, name))
+            .map(|(other, project)| {
+                row(
+                    &project.name,
+                    icon::PROJECT,
+                    Some(&project.name),
+                    current == Some(other),
+                )
+            }),
+    )
+    .collect()
+}
+
+/// Where [`nest_items`] lists the project's own place, for the palette to open
+/// on.
+pub(crate) fn current_parent_row(at: usize, projects: &[StoredProject]) -> Option<usize> {
+    nest_items(at, projects)
+        .iter()
+        .position(|item| item.selected)
 }
 
 /// Where an import's connections can go, as its dialog's list offers them.
@@ -2916,19 +3820,16 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
         .into_iter()
         .flatten()
         .map(|project| {
-            let hint = if picked.as_ref() == Some(&project) {
-                "current"
-            } else {
-                ""
-            };
+            let selected = picked.as_ref() == Some(&project);
             let (label, icon) = match &project {
-                None => (NO_PROJECT.to_string(), icon::LEAVE_PROJECT),
-                Some(name) if workspace.import_makes(&project) => {
-                    (format!("{name} (new project)"), icon::PLUS)
-                }
+                None => (group_title(NO_PROJECT).to_string(), icon::LEAVE_PROJECT),
+                Some(name) if workspace.import_makes(&project) => (
+                    crate::i18n::tf("palette.new_project_2", &[("name", &name)]),
+                    icon::PLUS,
+                ),
                 Some(name) => (name.clone(), icon::PROJECT),
             };
-            Item::new(label, icon, Command::SetImportProject(project)).hint(hint)
+            Item::new(label, icon, Command::SetImportProject(project)).current(selected)
         })
         .collect()
 }
@@ -2938,7 +3839,7 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
 pub(crate) fn picked_import_row(workspace: &Workspace) -> Option<usize> {
     import_project_items(workspace)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// The relations the last reference check found rows in. One whose check
@@ -2958,7 +3859,12 @@ fn reference_items(workspace: &Workspace) -> Vec<Item> {
             let item = Item::new(label.to_string(), icon::TABLE, command);
             match answer {
                 Ok(()) => item,
-                Err(message) => item.hint(format!("Could not check: {message}")).muted(),
+                Err(message) => item
+                    .hint(crate::i18n::tf(
+                        "palette.could_not_check",
+                        &[("message", &message)],
+                    ))
+                    .muted(),
             }
         })
         .collect()
@@ -2973,7 +3879,7 @@ pub(crate) fn current_project_row(
 ) -> Option<usize> {
     move_items(index, id, projects)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// Every project, with how many connections it holds.
@@ -2994,9 +3900,9 @@ fn project_items(verb: ProjectVerb, projects: &[StoredProject]) -> Vec<Item> {
 
 pub(crate) fn connection_count(count: usize) -> String {
     match count {
-        0 => "empty".to_string(),
-        1 => "1 connection".to_string(),
-        count => format!("{count} connections"),
+        0 => crate::i18n::t("palette.empty").to_string(),
+        1 => crate::i18n::t("palette.1_connection").to_string(),
+        count => crate::i18n::tf("palette.connections", &[("count", &count)]),
     }
 }
 
@@ -3008,9 +3914,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Remove {}", profile.name),
+                crate::i18n::tf("palette.remove_2", &[("profile_name", &profile.name)]),
                 Command::RemoveConnection(index),
-                "its saved queries go too",
+                crate::i18n::t("palette.also_deletes_saved_queries_and_dashboard_snapshots"),
             )
         }
         Target::Project(at) => {
@@ -3018,9 +3924,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Delete {}", project.name),
+                crate::i18n::tf("palette.delete_2", &[("project_name", &project.name)]),
                 Command::DeleteProject(project.name.clone()),
-                "its connections are kept",
+                crate::i18n::t("palette.its_connections_are_kept"),
             )
         }
         Target::Unavailable(at) => {
@@ -3028,9 +3934,9 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
                 return Vec::new();
             };
             (
-                format!("Remove {}", gone.name),
+                crate::i18n::tf("palette.remove_3", &[("gone_name", &gone.name)]),
                 Command::RemoveUnavailable(at),
-                "its saved queries go too",
+                crate::i18n::t("palette.also_deletes_saved_queries_and_dashboard_snapshots"),
             )
         }
     };
@@ -3046,7 +3952,8 @@ fn confirm_items(workspace: &Workspace, target: Target) -> Vec<Item> {
 /// has now, which would rename it to itself.
 fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
     let name = typed.trim();
-    if name.is_empty() {
+    // As the field opens for a nested project, with its own name still to type.
+    if name.is_empty() || name.ends_with('/') {
         return (Vec::new(), None);
     }
     if let Some(refusal) = crate::workspace::project_name_refusal(
@@ -3057,16 +3964,22 @@ fn naming_items(typed: &str, naming: &Naming) -> (Vec<Item>, Option<String>) {
         return (Vec::new(), Some(refusal));
     }
     if naming.renaming.as_deref() == Some(name) {
-        return (Vec::new(), Some(format!("Type a new name for {name}.")));
+        return (
+            Vec::new(),
+            Some(crate::i18n::tf(
+                "palette.type_a_new_name_for",
+                &[("name", &name)],
+            )),
+        );
     }
     let item = match &naming.renaming {
         Some(old) => Item::new(
-            format!("Rename {old} to {name}"),
+            crate::i18n::tf("palette.rename_to", &[("old", &old), ("name", &name)]),
             icon::RENAME,
             Command::RenameProject(old.clone(), name.to_string()),
         ),
         None => Item::new(
-            format!("Create project {name}"),
+            crate::i18n::tf("palette.create_project", &[("name", &name)]),
             icon::ADD_TO_PROJECT,
             Command::CreateProject(name.to_string()),
         ),
@@ -3079,10 +3992,8 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
     let Some(results) = profile.session.active_results() else {
         return Vec::new();
     };
-    results
-        .read(cx)
-        .delegate()
-        .columns()
+    let grid = results.read(cx).delegate();
+    grid.columns()
         .iter()
         .enumerate()
         .map(|(index, column)| {
@@ -3091,14 +4002,50 @@ fn column_items(profile: &Profile, cx: &App) -> Vec<Item> {
                 icon::STRUCTURE,
                 Command::RevealColumn(index),
             )
-            .hint(column.data_type.clone().unwrap_or_default())
+            .hint(grid.type_label(index).unwrap_or_default().to_string())
         })
         .collect()
 }
 
+/// A pasted statement can be thousands of lines. Bound the text sent to
+/// the shaper and let a late match show through even when every statement
+/// starts with the same SELECT. Recall still carries the original statement.
+fn history_excerpt(sql: &str, mut ranges: Vec<Range<usize>>) -> RowLabel {
+    // Leave room for the time and outcome. A longer excerpt lets the
+    // layout do the final ellipsis even at the smallest font size.
+    const LEAD: usize = 24;
+    const CONTEXT: usize = 10;
+    const EXCERPT: usize = 120;
+    let anchor = ranges.last().map_or(0, |range| range.start);
+    let before = sql[..anchor].grapheme_indices(true);
+    let start = if before.clone().nth(LEAD).is_some() {
+        before.rev().nth(CONTEXT - 1).map_or(0, |(at, _)| at)
+    } else {
+        0
+    };
+    let end = sql[start..]
+        .grapheme_indices(true)
+        .nth(EXCERPT)
+        .map_or(sql.len(), |(at, _)| start + at);
+    let prefix = if start == 0 { "" } else { "…" };
+    let suffix = if end == sql.len() { "" } else { "…" };
+    ranges.retain_mut(|range| {
+        if range.start >= end || range.end <= start {
+            return false;
+        }
+        *range = range.start.max(start) - start + prefix.len()
+            ..range.end.min(end) - start + prefix.len();
+        true
+    });
+    RowLabel {
+        text: format!("{prefix}{}{suffix}", &sql[start..end]).into(),
+        ranges,
+    }
+}
+
 /// Every statement this profile has run, newest first, each with when it last
 /// ran and how that went.
-fn history_items(profile: &Profile) -> Vec<Item> {
+fn history_items(profile: &Profile) -> impl Iterator<Item = Item> + '_ {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
@@ -3106,41 +4053,63 @@ fn history_items(profile: &Profile) -> Vec<Item> {
         .session
         .history
         .iter()
-        // The label is what the matcher scores as well as what the row reads
-        // as, so collapsing the whitespace is also what makes `select from
-        // accounts` find a statement whose `FROM` was on its own line.
-        .map(|entry| {
-            Item::new(
-                one_line(&entry.sql),
-                icon::HISTORY,
-                Command::RecallStatement(entry.sql.clone()),
-            )
-            .mono()
-            .scope(Scope::History)
-            .hint(history_hint(entry, now))
-            .ran(Ran::of(entry))
-        })
-        .collect()
+        .map(move |entry| history_item(entry, now))
+}
+
+fn history_item(entry: &HistoryEntry, now: u64) -> Item {
+    Item::new(
+        history_label(&entry.sql),
+        icon::HISTORY,
+        Command::RecallStatement(entry.sql.clone()),
+    )
+    .mono()
+    .scope(Scope::History)
+    .hint(history_hint(entry, now))
+    .ran(Ran::of(entry))
+}
+
+/// Keep `one_line`'s search text without allocating a word list and a
+/// second statement for rows already separated by single spaces.
+fn history_label(sql: &SharedString) -> SharedString {
+    let mut space = true;
+    for ch in sql.chars() {
+        if ch.is_whitespace() && (ch != ' ' || space) {
+            return one_line(sql).into();
+        }
+        space = ch == ' ';
+    }
+    if space {
+        sql.trim_end().into()
+    } else {
+        sql.clone()
+    }
 }
 
 /// A run, at a glance: when, what it came to, and how long it took. Empty for
 /// a statement from before runs were timed, which has none of the three.
 fn history_hint(entry: &HistoryEntry, now: u64) -> String {
     let outcome = if entry.error.is_some() {
-        Some("failed".to_string())
+        Some(crate::i18n::t("status.tx_failed").to_string())
     } else if entry.cancelled {
-        Some("cancelled".to_string())
+        Some(crate::i18n::t("palette.cancelled").to_string())
     } else if let Some(rows) = entry.rows {
         Some(match rows {
-            1 => "1 row".to_string(),
-            rows => format!("{} rows", group_thousands(rows)),
+            1 => crate::i18n::t("palette.1_row").to_string(),
+            rows => crate::i18n::tf(
+                "palette.rows",
+                &[("group_thousands_rows", &(group_thousands(rows)))],
+            ),
         })
     } else {
-        entry
-            .affected
-            .map(|affected| format!("{} affected", group_thousands(affected)))
+        entry.affected.map(|affected| {
+            crate::i18n::tf(
+                "palette.affected",
+                &[("group_thousands_affected", &(group_thousands(affected)))],
+            )
+        })
     };
-    let capped = (entry.capped && entry.error.is_none()).then(|| "capped".to_string());
+    let capped = (entry.capped && entry.error.is_none())
+        .then(|| crate::i18n::t("palette.capped").to_string());
     [
         entry.at.map(|at| ago(at, now)),
         outcome,
@@ -3164,11 +4133,13 @@ fn ago(at: u64, now: u64) -> String {
     const DAY: u64 = 24 * HOUR;
     let since = now.saturating_sub(at);
     match since {
-        _ if since < MINUTE => "just now".to_string(),
-        _ if since < HOUR => format!("{}m ago", since / MINUTE),
-        _ if since < DAY => format!("{}h ago", since / HOUR),
-        _ if since < 2 * DAY => "yesterday".to_string(),
-        _ if since < 7 * DAY => format!("{}d ago", since / DAY),
+        _ if since < MINUTE => crate::i18n::t("palette.just_now").to_string(),
+        _ if since < HOUR => {
+            crate::i18n::tf("palette.m_ago", &[("since_minute", &(since / MINUTE))])
+        }
+        _ if since < DAY => crate::i18n::tf("palette.h_ago", &[("since_hour", &(since / HOUR))]),
+        _ if since < 2 * DAY => crate::i18n::t("palette.yesterday").to_string(),
+        _ if since < 7 * DAY => crate::i18n::tf("palette.d_ago", &[("since_day", &(since / DAY))]),
         _ => {
             let date = |ms: u64| {
                 time::OffsetDateTime::from_unix_timestamp((ms / 1_000) as i64)
@@ -3229,11 +4200,11 @@ fn font_items_from(slot: FontSlot, current: &str, mut names: Vec<String>) -> Vec
         .into_iter()
         .filter(|name| !name.starts_with('.'))
         .map(|name| {
-            let hint = if name == current { "current" } else { "" };
-            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).hint(hint)
+            let selected = name == current;
+            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).current(selected)
         });
     std::iter::once(Item::new(
-        format!("Default ({default})"),
+        crate::i18n::tf("palette.default", &[("default", &default)]),
         icon::RESET,
         Command::SetFont(slot, default),
     ))
@@ -3268,12 +4239,28 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// Every theme [`listed_themes`] lists, the one picked marked the way the
 /// font list marks its family. The ways to import one follow under their own
 /// header, so the list opens on a theme and reads as themes first.
-fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
+fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> Vec<Item> {
+    let automatic = Item::new(
+        crate::i18n::t("palette.match_system_colors"),
+        icon::THEME,
+        Command::MatchSystemColors,
+    )
+    .hint(crate::i18n::t("palette.use_the_desktop_accent"))
+    .current(system_colors)
+    .group(Group::Named(crate::i18n::t("palette.themes")));
+    let files = user::files();
     let themes = listed_themes(side).map(|candidate| {
-        let hint = if candidate.name == picked {
-            "current"
-        } else {
-            ""
+        let current = !system_colors && candidate.name == picked;
+        let file = files
+            .iter()
+            .find(|file| file.name == candidate.name && user::is_imported(candidate.name));
+        let hint = match (file.map(user::ThemeFile::linked), current) {
+            (Some(true), true) => crate::i18n::t("palette.linked_current"),
+            (Some(true), false) => crate::i18n::t("palette.linked"),
+            (Some(false), true) => crate::i18n::t("palette.local_current"),
+            (Some(false), false) => crate::i18n::t("connection_form.local"),
+            (None, true) => crate::i18n::t("palette.language.current"),
+            (None, false) => "",
         };
         Item::new(
             candidate.name,
@@ -3281,17 +4268,114 @@ fn theme_items(side: Option<Appearance>, picked: &str) -> Vec<Item> {
             Command::SetTheme(side, Box::new(candidate)),
         )
         .hint(hint)
-        .group(Group::Named("Themes"))
+        .selected(current)
+        .group(Group::Named(crate::i18n::t("palette.themes")))
     });
     let imports = user::Source::ALL.into_iter().map(|source| {
         Item::new(
-            format!("Import from {}…", source.name()),
+            crate::i18n::tf("palette.import_from", &[("source_name", &(source.name()))]),
             icon::PLUS,
             Command::BrowseThemes(source, side),
         )
-        .group(Group::Named("Import"))
+        .group(Group::Named(crate::i18n::t("settings.button.import")))
     });
-    themes.chain(imports).collect()
+    let actions = [
+        Item::new(
+            crate::i18n::t("palette.import_theme_file"),
+            icon::PLUS,
+            Command::AddTheme(user::Add::Import),
+        )
+        .hint(crate::i18n::t("palette.copy_json_or_toml")),
+        Item::new(
+            crate::i18n::t("palette.link_palette_file_2"),
+            icon::LINK,
+            Command::LinkPalette,
+        )
+        .hint(crate::i18n::t("palette.follow_a_toml_file")),
+        Item::new(
+            crate::i18n::t("palette.open_themes_folder"),
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        ),
+    ];
+    std::iter::once(automatic)
+        .chain(themes)
+        .chain(imports)
+        .chain(
+            actions
+                .into_iter()
+                .map(|item| item.group(Group::Named(crate::i18n::t("settings.button.import")))),
+        )
+        .collect()
+}
+
+fn theme_action_items(name: &'static str) -> Vec<Item> {
+    let Some(file) = user::files().into_iter().find(|file| file.name == name) else {
+        return vec![Item::new(
+            crate::i18n::t("palette.open_themes_folder"),
+            icon::FOLDER,
+            Command::OpenThemesFolder,
+        )];
+    };
+    let mut items = Vec::new();
+    if file.can_rename() {
+        items.push(Item::new(
+            crate::i18n::t("palette.rename_2"),
+            icon::RENAME,
+            Command::NameTheme(file.clone()),
+        ));
+    }
+    let (label, icon) = if file.linked() {
+        (crate::i18n::t("palette.unlink"), icon::LINK)
+    } else {
+        (crate::i18n::t("palette.remove_4"), icon::DELETE)
+    };
+    items.push(Item::new(label, icon, Command::RemoveTheme(file)).tint(Some(ConnectionColor::Red)));
+    items
+}
+
+fn theme_name_items(
+    file: &user::ThemeFile,
+    name: &str,
+    naming: &Naming,
+) -> (Vec<Item>, Option<String>) {
+    if name.is_empty() {
+        return (Vec::new(), None);
+    }
+    if let Err(reason) = file.validate_name(name) {
+        return (Vec::new(), Some(reason));
+    }
+    let old = file.name;
+    if name == old {
+        return (
+            Vec::new(),
+            Some(crate::i18n::tf(
+                "palette.type_a_new_name_for_2",
+                &[("old", &old)],
+            )),
+        );
+    }
+    if naming
+        .taken
+        .iter()
+        .any(|taken| taken != old && taken.eq_ignore_ascii_case(name))
+    {
+        return (
+            Vec::new(),
+            Some(crate::i18n::tf(
+                "palette.a_theme_named_already_exists",
+                &[("name", &name)],
+            )),
+        );
+    }
+    (
+        vec![Item::new(
+            crate::i18n::tf("palette.rename_to", &[("old", &old), ("name", &name)]),
+            icon::RENAME,
+            Command::RenameTheme(file.clone(), name.to_string()),
+        )],
+        None,
+    )
 }
 
 fn language_items(current: Language) -> Vec<Item> {
@@ -3299,7 +4383,7 @@ fn language_items(current: Language) -> Vec<Item> {
         .into_iter()
         .map(|language| {
             let hint = if language == current {
-                "current"
+                i18n::t("palette.language.current")
             } else {
                 language.hint()
             };
@@ -3309,6 +4393,7 @@ fn language_items(current: Language) -> Vec<Item> {
                 Command::SetLanguage(language),
             )
             .hint(hint)
+            .selected(language == current)
             .group(Group::Named(i18n::t("settings.group.language")))
         })
         .collect()
@@ -3336,7 +4421,7 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
                 .split_once(": ")
                 .map_or(candidate.name, |(_, name)| name);
             let hint = if user::is_imported(candidate.name) {
-                "imported"
+                crate::i18n::t("palette.imported")
             } else {
                 ""
             };
@@ -3350,6 +4435,9 @@ fn import_items(source: user::Source, side: Option<Appearance>) -> Vec<Item> {
         .collect()
 }
 
+mod crumb;
+pub(crate) use crumb::{Crumb, CrumbPicker};
+
 /// The server's databases in the order it listed them, its own after the
 /// user's, the one this connection is in marked the way the theme list marks
 /// its theme.
@@ -3360,10 +4448,8 @@ fn database_items(profile: &Profile) -> Vec<Item> {
         .names
         .iter()
         .map(|name| {
-            let hint = if databases.current.as_ref() == Some(name) {
-                "current"
-            } else if engine.is_system_database(name) {
-                "system"
+            let hint = if engine.is_system_database(name) {
+                crate::i18n::t("palette.system")
             } else {
                 ""
             };
@@ -3373,6 +4459,7 @@ fn database_items(profile: &Profile) -> Vec<Item> {
                 Command::SetDatabase(name.clone()),
             )
             .hint(hint)
+            .current(databases.current.as_ref() == Some(name))
         })
         .collect()
 }
@@ -3384,8 +4471,7 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
     crate::db::Target::tiles(&workspace.plugins)
         .map(|target| {
             let picked = current.is_some_and(|current| target.is_tile_of(current));
-            let hint = if picked { "current" } else { "" };
-            Item::new(target.label(), target.logo(), Command::SetTarget(target)).hint(hint)
+            Item::new(target.label(), target.logo(), Command::SetTarget(target)).current(picked)
         })
         .collect()
 }
@@ -3393,16 +4479,236 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
 /// Where [`engine_items`] lists the form's current engine, for the palette to
 /// open on.
 pub(crate) fn active_engine_row(workspace: &Workspace) -> Option<usize> {
-    engine_items(workspace)
-        .iter()
-        .position(|item| item.hint.as_ref() == "current")
+    let current = workspace.form.as_ref()?.target();
+    crate::db::Target::tiles(&workspace.plugins).position(|target| target.is_tile_of(current))
+}
+
+fn k8s_empty_status<T>(
+    state: Option<&crate::connection_form::K8sDiscovery<T>>,
+    loading: (String, String),
+    fail_title: String,
+    empty: (String, String),
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Option<(String, String)> {
+    use crate::connection_form::K8sDiscovery;
+    match state {
+        None | Some(K8sDiscovery::Loading) => Some(loading),
+        Some(K8sDiscovery::Failed(error)) => Some((fail_title, error.clone())),
+        Some(K8sDiscovery::Loaded(value)) if is_empty(value) => Some(empty),
+        Some(K8sDiscovery::Loaded(_)) => None,
+    }
+}
+
+fn k8s_status_for(mode: Mode, workspace: &Workspace, cx: &App) -> Option<(String, String)> {
+    let Mode::K8s(picker) = mode else {
+        return None;
+    };
+    let form = workspace.form.as_ref()?;
+    if picker != K8sPicker::Context && form.k8s_namespace_key(cx).is_none() {
+        return Some((
+            crate::i18n::t("palette.cluster_required").into(),
+            crate::i18n::t("palette.select_or_type_a_kube_context_in").into(),
+        ));
+    }
+    match picker {
+        K8sPicker::Context => k8s_empty_status(
+            form.k8s_contexts_state(cx),
+            (
+                crate::i18n::t("palette.loading_kube_contexts").into(),
+                crate::i18n::t("palette.reading_your_kubeconfig").into(),
+            ),
+            crate::i18n::t("palette.could_not_load_kube_contexts").into(),
+            (
+                crate::i18n::t("palette.no_kube_contexts_found").into(),
+                crate::i18n::t("palette.check_your_kubeconfig_or_type_a_context").into(),
+            ),
+            |summary| summary.contexts.is_empty(),
+        ),
+        K8sPicker::Namespace => k8s_empty_status(
+            form.k8s_namespaces_state(cx),
+            (
+                crate::i18n::t("palette.loading_namespaces").into(),
+                crate::i18n::t("palette.asking_the_cluster_for_namespaces").into(),
+            ),
+            crate::i18n::t("palette.could_not_list_namespaces").into(),
+            (
+                crate::i18n::t("palette.no_namespaces_found").into(),
+                crate::i18n::t("palette.type_a_namespace_in_the_form_directly").into(),
+            ),
+            Vec::is_empty,
+        ),
+        K8sPicker::Resource => {
+            let noun = format!("{}s", form.k8s_resource_kind.prefix());
+            k8s_empty_status(
+                form.k8s_resources_state(cx),
+                (
+                    crate::i18n::tf("palette.loading", &[("noun", &noun)]),
+                    crate::i18n::t("palette.fetching_resources_and_exposed_ports").into(),
+                ),
+                crate::i18n::tf("palette.could_not_list", &[("noun", &noun)]),
+                (
+                    crate::i18n::tf("palette.no_found", &[("noun", &noun)]),
+                    crate::i18n::t("palette.type_a_resource_name_in_the_form").into(),
+                ),
+                Vec::is_empty,
+            )
+        }
+    }
+}
+
+fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
+    use crate::connection_form::K8sDiscovery;
+    let Some(form) = workspace.form.as_ref() else {
+        return Vec::new();
+    };
+    match picker {
+        K8sPicker::Context => {
+            let Some(K8sDiscovery::Loaded(summary)) = form.k8s_contexts_state(cx) else {
+                return Vec::new();
+            };
+            summary
+                .contexts
+                .iter()
+                .map(|ctx| {
+                    let current = summary.current_context.as_deref() == Some(ctx.name.as_str());
+                    let mut hint_parts = Vec::new();
+                    if current {
+                        hint_parts.push(i18n::t("palette.language.current"));
+                    }
+                    if let Some(ns) = &ctx.namespace {
+                        hint_parts.push(ns.as_str());
+                    }
+                    if !ctx.cluster.is_empty() && ctx.cluster != ctx.name {
+                        hint_parts.push(ctx.cluster.as_str());
+                    }
+                    let also = (!ctx.cluster.is_empty())
+                        .then(|| ctx.cluster.clone())
+                        .into_iter()
+                        .collect();
+                    Item::new(
+                        ctx.name.clone(),
+                        icon::PARTITIONED_TABLE,
+                        Command::SetK8s(K8sChoice::Context(ctx.name.clone())),
+                    )
+                    .hint(hint_parts.join(" · "))
+                    .also(also)
+                })
+                .collect()
+        }
+        K8sPicker::Namespace => {
+            let Some(K8sDiscovery::Loaded(namespaces)) = form.k8s_namespaces_state(cx) else {
+                return Vec::new();
+            };
+            let context_ns = form.k8s_default_namespace(cx);
+            namespaces
+                .iter()
+                .map(|ns| {
+                    let hint = if context_ns == Some(ns.as_str()) {
+                        crate::i18n::t("palette.context_default")
+                    } else {
+                        ""
+                    };
+                    Item::new(
+                        ns.clone(),
+                        icon::SCHEMA,
+                        Command::SetK8s(K8sChoice::Namespace(ns.clone())),
+                    )
+                    .hint(hint)
+                })
+                .collect()
+        }
+        K8sPicker::Resource => {
+            let Some(K8sDiscovery::Loaded(resources)) = form.k8s_resources_state(cx) else {
+                return Vec::new();
+            };
+            let mut items = Vec::new();
+            for resource in resources {
+                if resource.ports.is_empty() {
+                    items.push(
+                        Item::new(
+                            resource.name.clone(),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: None,
+                            }),
+                        )
+                        .hint(crate::i18n::t("palette.no_declared_ports")),
+                    );
+                    continue;
+                }
+                for port in &resource.ports {
+                    let mut also = vec![port.port.to_string()];
+                    if let Some(name) = &port.name {
+                        also.push(name.clone());
+                    }
+                    items.push(
+                        Item::new(
+                            format!("{} : {}", resource.name, port.port),
+                            icon::DIAGRAM,
+                            Command::SetK8s(K8sChoice::Resource {
+                                name: resource.name.clone(),
+                                port: Some(port.port),
+                            }),
+                        )
+                        .hint(port.name.as_deref().unwrap_or(""))
+                        .also(also),
+                    );
+                }
+            }
+            items
+        }
+    }
+}
+
+pub(crate) fn active_k8s_row(workspace: &Workspace, picker: K8sPicker, cx: &App) -> Option<usize> {
+    configured_k8s_item(workspace, picker, &k8s_items(picker, workspace, cx), cx)
+}
+
+fn configured_k8s_item(
+    workspace: &Workspace,
+    picker: K8sPicker,
+    items: &[Item],
+    cx: &App,
+) -> Option<usize> {
+    let form = workspace.form.as_ref()?;
+    match picker {
+        K8sPicker::Context => {
+            let current = form.k8s_context.read(cx).value();
+            items.iter().position(|item| item.label == current.trim())
+        }
+        K8sPicker::Namespace => {
+            let current = form.effective_k8s_namespace(cx)?;
+            items.iter().position(|item| item.label == current)
+        }
+        K8sPicker::Resource => {
+            let resource = form.k8s_resource.read(cx).value();
+            let resource = resource.trim();
+            let port = form.k8s_port.read(cx).value().trim().parse::<u16>().ok();
+            let mut first = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Command::SetK8s(K8sChoice::Resource {
+                    name,
+                    port: exposed,
+                }) = &item.command
+                    && name == resource
+                {
+                    if *exposed == port {
+                        return Some(index);
+                    }
+                    first.get_or_insert(index);
+                }
+            }
+            first
+        }
+    }
 }
 
 /// Where [`schema_items`] lists the active schema, for the palette to open on.
 pub(crate) fn active_schema_row(profile: &Profile, pick: SchemaPick) -> Option<usize> {
     schema_items(profile, pick)
         .iter()
-        .position(|item| item.hint.as_ref() == "active")
+        .position(|item| item.selected)
 }
 
 /// The catalog's schemas by name, the active one marked as the current
@@ -3432,8 +4738,9 @@ fn schema_items_from<'a>(
 ) -> Vec<Item> {
     names
         .map(|name| {
-            let hint = if active == Some(name.as_str()) {
-                "active"
+            let selected = active == Some(name.as_str());
+            let hint = if selected {
+                i18n::t("palette.active")
             } else {
                 ""
             };
@@ -3443,7 +4750,9 @@ fn schema_items_from<'a>(
                     Command::ExportSchema(database.map(str::to_string), name.clone())
                 }
             };
-            Item::new(name.clone(), icon::SCHEMA, command).hint(hint)
+            Item::new(name.clone(), icon::SCHEMA, command)
+                .hint(hint)
+                .selected(selected)
         })
         .collect()
 }
@@ -3453,10 +4762,11 @@ fn schema_items_from<'a>(
 /// bar while its rows are not loading.
 pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option<usize>)> {
     if let Some(tab) = session.active_query_tab() {
-        return Some((LimitTarget::Query(tab.id), tab.row_limit));
+        return Some((LimitTarget::Query(tab.editor.entity_id()), tab.row_limit));
     }
     let tab = session.active_object()?;
     match &tab.body {
+        ObjectBody::Board(studio) => studio.row_limit_target(),
         ObjectBody::Relation { limit, .. } if !session.running(session.active) => {
             Some((LimitTarget::Relation(tab.id), *limit))
         }
@@ -3464,23 +4774,26 @@ pub(crate) fn row_limit_target(session: &Session) -> Option<(LimitTarget, Option
     }
 }
 
-fn rows_label(rows: usize) -> String {
-    format!("{} rows", group_thousands(rows as u64))
-}
-
 /// What the row limit menu offers, the limit in force marked current.
 fn row_limit_items(session: &Session) -> Vec<Item> {
     let Some((_, limit)) = row_limit_target(session) else {
         return Vec::new();
     };
-    let current = |rows: Option<usize>| if limit == rows { "current" } else { "" };
     let custom = limit.filter(|rows| !ROW_LIMITS.contains(rows));
     let custom_label = match custom {
-        Some(rows) => format!("Custom ({})…", group_thousands(rows as u64)),
-        None => "Custom…".to_string(),
+        Some(rows) => crate::i18n::tf(
+            "palette.custom",
+            &[("value1", &(group_thousands(rows as u64)))],
+        ),
+        None => crate::i18n::t("row_limit.custom").to_string(),
     };
     std::iter::once(
-        Item::new("No limit", icon::TABLE, Command::SetRowLimit(None)).hint(current(None)),
+        Item::new(
+            crate::i18n::t("row_limit.no_limit"),
+            icon::TABLE,
+            Command::SetRowLimit(None),
+        )
+        .current(limit.is_none()),
     )
     .chain(ROW_LIMITS.into_iter().map(|rows| {
         Item::new(
@@ -3488,14 +4801,10 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
             icon::TABLE,
             Command::SetRowLimit(Some(rows)),
         )
-        .hint(current(Some(rows)))
+        .current(limit == Some(rows))
     }))
     .chain(std::iter::once(
-        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).hint(if custom.is_some() {
-            "current"
-        } else {
-            ""
-        }),
+        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).current(custom.is_some()),
     ))
     .collect()
 }
@@ -3505,7 +4814,7 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
 pub(crate) fn active_row_limit_row(profile: &Profile) -> Option<usize> {
     row_limit_items(&profile.session)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 fn mode_icon(mode: sql::Mode) -> &'static str {
@@ -3522,6 +4831,7 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
     let overrides = &workspace.settings.custom_keybindings;
     let mut items = starting_items(workspace);
     items.extend(appearance_items(overrides));
+    items.extend(agent_items(workspace));
     items.extend(workspace.update.iter().flat_map(update_items));
     items.extend(move_queries_item(workspace));
     if !workspace.profiles.is_empty() || !workspace.unavailable.is_empty() {
@@ -3535,12 +4845,47 @@ fn welcome_items(workspace: &Workspace) -> Vec<Item> {
 fn move_queries_item(workspace: &Workspace) -> Option<Item> {
     workspace.has_saved_queries().then(|| {
         command(
-            "Move saved queries to a folder…",
+            crate::i18n::t("palette.move_saved_queries_to_a_folder"),
             icon::FOLDER,
             Command::MoveSavedQueries,
             QUERY,
         )
     })
+}
+
+/// The agent rows: the one that governs access, turning it on while this window
+/// is not listening and the kill switch while it is, and the one that copies the
+/// line registering DBDelve with Claude Code.
+pub(crate) fn agent_items(workspace: &Workspace) -> Vec<Item> {
+    let overrides = &workspace.settings.custom_keybindings;
+    let access = if workspace.agent.bridge.is_none() {
+        command(
+            crate::i18n::t("palette.turn_agent_access_on"),
+            icon::AGENT_VISIBLE,
+            Command::TurnOnAgentAccess,
+            AGENTS,
+        )
+    } else {
+        with_chord(
+            command(
+                crate::i18n::t("palette.disconnect_agents_and_turn_access_off"),
+                icon::AGENT_VISIBLE,
+                Command::DisconnectAgents,
+                AGENTS,
+            ),
+            "disconnect_agents",
+            overrides,
+        )
+    };
+    vec![
+        access,
+        command(
+            crate::i18n::t("palette.copy_claude_code_registration"),
+            icon::COPY,
+            Command::CopyAgentRegistration,
+            AGENTS,
+        ),
+    ]
 }
 
 /// The update's rows, as its pill offers them.
@@ -3552,11 +4897,11 @@ fn update_items(update: &update::Update) -> Vec<Item> {
     // date stamp.
     let release = match channel {
         Channel::Stable => format!("{name} {version}"),
-        Channel::Nightly => "the new nightly".to_string(),
+        Channel::Nightly => crate::i18n::t("palette.the_new_nightly").to_string(),
     };
     let download = || {
         command(
-            &format!("Download {release}"),
+            &crate::i18n::tf("palette.download", &[("release", &release)]),
             icon::LINK,
             Command::DownloadUpdate(update.release.url.clone()),
             WINDOW,
@@ -3564,14 +4909,14 @@ fn update_items(update: &update::Update) -> Vec<Item> {
     };
     match &update.state {
         update::State::Ready(_) => vec![command(
-            &format!("Update to {release} and restart"),
+            &crate::i18n::tf("palette.update_to_and_restart", &[("release", &release)]),
             icon::REFRESH,
             Command::InstallUpdate,
             WINDOW,
         )],
         update::State::Failed(..) => vec![
             command(
-                &format!("Try updating to {release} again"),
+                &crate::i18n::tf("palette.try_updating_to_again", &[("release", &release)]),
                 icon::REFRESH,
                 Command::InstallUpdate,
                 WINDOW,
@@ -3579,7 +4924,10 @@ fn update_items(update: &update::Update) -> Vec<Item> {
             download(),
         ],
         update::State::Superseded(installed) => vec![command(
-            &format!("Restart {name} to finish updating to {version}"),
+            &crate::i18n::tf(
+                "palette.restart_to_finish_updating_to",
+                &[("name", &name), ("version", &version)],
+            ),
             icon::REFRESH,
             Command::RestartIntoUpdate(installed.clone()),
             WINDOW,
@@ -3603,7 +4951,7 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
     let mut items = vec![
         with_chord(
             command(
-                "New connection…",
+                crate::i18n::t("palette.crumb.new_connection"),
                 icon::PLUS,
                 Command::NewConnection,
                 CONNECTION,
@@ -3612,14 +4960,14 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
             overrides,
         ),
         command(
-            "Open data file (CSV, Excel, Parquet, JSON)…",
+            crate::i18n::t("palette.open_data_file_csv_excel_parquet_json"),
             icon::TABLE,
             Command::OpenDataFiles,
             CONNECTION,
         ),
         with_chord(
             command(
-                "New project…",
+                crate::i18n::t("palette.new_project"),
                 icon::ADD_TO_PROJECT,
                 Command::NewProject,
                 CONNECTION,
@@ -3630,9 +4978,17 @@ fn starting_items(workspace: &Workspace) -> Vec<Item> {
     ];
     if workspace.stable_connections > 0 {
         items.push(command(
-            "Import from DBDelve…",
+            crate::i18n::t("palette.import_from_dbdelve"),
             icon::PLUS,
             Command::ImportFromStable,
+            CONNECTION,
+        ));
+    }
+    if workspace.pending_cleanup_count() > 0 {
+        items.push(command(
+            crate::i18n::t("palette.show_pending_aws_session_cleanup"),
+            icon::REFRESH,
+            Command::ShowSsmCleanup,
             CONNECTION,
         ));
     }
@@ -3644,12 +5000,12 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     [
         (
             Source::DBeaver,
-            "Import connections from DBeaver…",
+            crate::i18n::t("palette.import_connections_from_dbeaver"),
             "import_dbeaver",
         ),
         (
             Source::TablePlus,
-            "Import connections from TablePlus…",
+            crate::i18n::t("palette.import_connections_from_tableplus"),
             "import_tableplus",
         ),
     ]
@@ -3670,7 +5026,8 @@ fn import_connection_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     .collect()
 }
 
-/// The theme and font lists, Settings, and the Help menu's two.
+/// The theme and font lists, Settings, the CSV options and the Help menu's
+/// commands: the app-wide rows, listed with a connection in front or none.
 fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     let mut items = vec![
         with_chord(
@@ -3691,9 +5048,9 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ),
     ];
     for (label, slot) in [
-        (i18n::t("settings.font.chrome"), FontSlot::Chrome),
-        (i18n::t("settings.font.editor"), FontSlot::Editor),
-        (i18n::t("settings.font.grid"), FontSlot::Grid),
+        (i18n::t("palette.command.chrome_font"), FontSlot::Chrome),
+        (i18n::t("palette.command.editor_font"), FontSlot::Editor),
+        (i18n::t("palette.command.grid_font"), FontSlot::Grid),
     ] {
         items.push(command(
             label,
@@ -3712,6 +5069,13 @@ fn appearance_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         "open_settings",
         overrides,
     ));
+    // Set before there is anything to export, so never only over a result.
+    items.push(command(
+        crate::i18n::t("palette.export_csv_options"),
+        icon::SAVE,
+        Command::CsvExportOptions,
+        RESULTS,
+    ));
     items.extend(help_items(overrides));
     items
 }
@@ -3724,6 +5088,7 @@ const RESULTS: &str = "Results";
 const TAB: &str = "Tab";
 const SIDEBAR: &str = "Sidebar";
 const CONNECTION: &str = "Connection";
+const AGENTS: &str = "Agents";
 const PROJECT: &str = "Project";
 const APPEARANCE: &str = "Appearance";
 const WINDOW: &str = "Window";
@@ -3741,7 +5106,7 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
     vec![
         with_chord(
             command(
-                "Copy diagnostics",
+                crate::i18n::t("palette.copy_diagnostics"),
                 icon::COPY,
                 Command::CopyDiagnostics,
                 HELP,
@@ -3752,13 +5117,39 @@ fn help_items(overrides: &HashMap<String, String>) -> Vec<Item> {
         ),
         with_chord(
             command(
-                "Open logs folder",
+                crate::i18n::t("palette.open_logs_folder"),
                 icon::FOLDER,
                 Command::OpenLogsFolder,
                 HELP,
             )
             .also(words()),
             "open_logs_folder",
+            overrides,
+        ),
+        with_chord(
+            command(
+                crate::i18n::t("settings.row.check_for_updates.title"),
+                icon::REFRESH,
+                Command::CheckForUpdates,
+                HELP,
+            )
+            .also(
+                ["help", "update", "upgrade", "release", "version"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            "check_for_updates",
+            overrides,
+        ),
+        with_chord(
+            command(
+                &crate::i18n::tf("menu.about", &[("app", &Channel::current().display_name())]),
+                icon::INFO,
+                Command::About,
+                HELP,
+            )
+            .also(["help", "version", "info"].map(String::from).to_vec()),
+            "about",
             overrides,
         ),
     ]
@@ -3772,13 +5163,18 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     let bound = |item: Item, id: &str| with_chord(item, id, overrides);
     let runnable = session.editor(session.active).is_some();
     let mut items = vec![bound(
-        command("New query", icon::SCRATCH_QUERY, Command::NewQuery, QUERY),
+        command(
+            crate::i18n::t("toolbar.new_query"),
+            icon::SCRATCH_QUERY,
+            Command::NewQuery,
+            QUERY,
+        ),
         "new_query",
     )];
     if profile.config.engine().syntax() == Syntax::Sql {
         items.push(bound(
             command(
-                "Open SQL file…",
+                crate::i18n::t("palette.open_sql_file"),
                 icon::SCRATCH_QUERY,
                 Command::OpenSqlFiles,
                 QUERY,
@@ -3789,7 +5185,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
 
     if runnable {
         items.push(bound(
-            command("Run query", icon::RUN, Command::RunQuery, QUERY),
+            command(
+                crate::i18n::t("palette.run_query"),
+                icon::RUN,
+                Command::RunQuery,
+                QUERY,
+            ),
             "run_query",
         ));
         // Offered only in the modes this engine has: SQLite cannot report what
@@ -3810,15 +5211,30 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
         items.push(bound(
-            command("Format query", icon::STRUCTURE, Command::FormatQuery, QUERY),
+            command(
+                crate::i18n::t("palette.format_query"),
+                icon::STRUCTURE,
+                Command::FormatQuery,
+                QUERY,
+            ),
             "format_query",
         ));
         if let Some(tab) = session.active_query_tab()
             && tab.flips_to_plan()
         {
             items.push(match tab.plan_shown().is_some() {
-                true => command("Show data", icon::TABLE, Command::ShowPlan(false), QUERY),
-                false => command("Show plan", icon::PLAN, Command::ShowPlan(true), QUERY),
+                true => command(
+                    crate::i18n::t("palette.show_data"),
+                    icon::TABLE,
+                    Command::ShowPlan(false),
+                    QUERY,
+                ),
+                false => command(
+                    crate::i18n::t("palette.show_plan"),
+                    icon::PLAN,
+                    Command::ShowPlan(true),
+                    QUERY,
+                ),
             });
         }
         if session
@@ -3826,19 +5242,52 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             .is_some_and(|tab| tab.plan_shown().is_some())
         {
             items.push(bound(
-                command("Copy plan", icon::COPY, Command::CopyPlan, QUERY),
+                command(
+                    crate::i18n::t("palette.copy_plan"),
+                    icon::COPY,
+                    Command::CopyPlan,
+                    QUERY,
+                ),
                 "copy_plan",
             ));
         }
         items.push(bound(
-            command("Save", icon::SAVE, Command::SaveQuery, QUERY),
+            command(
+                crate::i18n::t("toolbar.save"),
+                icon::SAVE,
+                Command::SaveQuery,
+                QUERY,
+            ),
             "save_query",
         ));
         items.push(bound(
-            command("Save as…", icon::SAVE, Command::SaveQueryAs, QUERY),
+            command(
+                crate::i18n::t("palette.save_as"),
+                icon::SAVE,
+                Command::SaveQueryAs,
+                QUERY,
+            ),
             "save_query_as",
         ));
     }
+
+    if session
+        .active_results()
+        .is_some_and(|results| !results.read(cx).delegate().columns().is_empty())
+    {
+        items.push(command(
+            crate::i18n::t("palette.new_dashboard_from_these_rows"),
+            icon::CHART,
+            Command::NewDashboard,
+            RESULTS,
+        ));
+    }
+    items.push(command(
+        crate::i18n::t("palette.saved_dashboards"),
+        icon::CHART,
+        Command::SavedDashboards,
+        CONNECTION,
+    ));
 
     // Where the status bar offers its Cancel: a run in flight, or a count.
     let counting = session.active_object().is_some_and(|tab| {
@@ -3852,7 +5301,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     });
     if session.running(session.active) || counting {
         items.push(bound(
-            command("Cancel query", icon::CLOSE, Command::CancelQuery, QUERY),
+            command(
+                crate::i18n::t("palette.cancel_query"),
+                icon::CLOSE,
+                Command::CancelQuery,
+                QUERY,
+            ),
             "cancel_query",
         ));
     }
@@ -3862,7 +5316,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Not gated on a query tab: a saved query need not be open to be deleted.
     if !session.saved_queries.is_empty() {
         items.push(command(
-            "Delete saved query…",
+            crate::i18n::t("palette.delete_saved_query"),
             icon::DELETE,
             Command::PickQueryToDelete,
             QUERY,
@@ -3873,7 +5327,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // it forward, which is where the statement is going anyway.
     if !session.history.is_empty() {
         items.push(command(
-            "Query history…",
+            crate::i18n::t("palette.query_history"),
             icon::HISTORY,
             Command::QueryHistory,
             QUERY,
@@ -3886,7 +5340,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if session.active_query_tab().is_some() {
         if let Some((_, table, _)) = session.query_insert_target(profile.config.target(), cx) {
             items.push(command(
-                &format!("Insert in {table}…"),
+                &crate::i18n::tf("palette.insert_in", &[("table", &table)]),
                 icon::PLUS,
                 Command::NewRow,
                 ROWS,
@@ -3894,7 +5348,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         if profile.config.target().edits_query_rows() && workspace.nameable_rows(cx) == 1 {
             items.push(command(
-                "Delete row…",
+                crate::i18n::t("palette.delete_row"),
                 icon::DELETE,
                 Command::DeleteRow,
                 ROWS,
@@ -3908,14 +5362,17 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             && view.read(cx).keys_only().is_some()
         {
             items.push(command(
-                "Copy diagram as Mermaid",
+                crate::i18n::t("palette.copy_diagram_as_mermaid"),
                 icon::COPY,
                 Command::CopyDiagramMermaid,
                 TAB,
             ));
             items.extend(DiagramFile::ALL.into_iter().map(|file| {
                 command(
-                    &format!("Export diagram as {}…", file.label()),
+                    &crate::i18n::tf(
+                        "palette.export_diagram_as",
+                        &[("file_label", &(file.label()))],
+                    ),
                     icon::EXPORT,
                     Command::ExportDiagram(file),
                     TAB,
@@ -3927,7 +5384,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         } = &tab.body
         {
             items.push(bound(
-                command("Show data", icon::TABLE, Command::ShowStructure(false), TAB),
+                command(
+                    crate::i18n::t("palette.show_data"),
+                    icon::TABLE,
+                    Command::ShowStructure(false),
+                    TAB,
+                ),
                 "toggle_structure",
             ));
             // The chips above the structure, less the one already showing.
@@ -3939,7 +5401,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         .filter(|section| *section != shown && section.offered(structure))
                         .map(|section| {
                             command(
-                                &format!("Structure: {}", section.label()),
+                                &crate::i18n::tf(
+                                    "palette.structure",
+                                    &[("section_label", &(section.label()))],
+                                ),
                                 icon::STRUCTURE,
                                 Command::ShowStructureSection(section),
                                 TAB,
@@ -3949,7 +5414,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             items.push(bound(
                 command(
-                    "Refresh structure",
+                    crate::i18n::t("palette.refresh_structure"),
                     icon::RUN,
                     Command::RefreshRelation(tab.id),
                     TAB,
@@ -3970,7 +5435,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         {
             items.push(bound(
                 command(
-                    "Show structure",
+                    crate::i18n::t("palette.show_structure"),
                     icon::STRUCTURE,
                     Command::ShowStructure(true),
                     TAB,
@@ -3979,7 +5444,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
             items.push(bound(
                 command(
-                    "Refresh rows",
+                    crate::i18n::t("palette.refresh_rows"),
                     icon::RUN,
                     Command::RefreshRelation(tab.id),
                     ROWS,
@@ -3993,7 +5458,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 QueryState::Complete { rows, .. } if limit.is_some_and(|limit| *rows >= limit)
             ) {
                 items.push(command(
-                    "Next page",
+                    crate::i18n::t("palette.next_page"),
                     icon::CHEVRON_RIGHT,
                     Command::NextPage,
                     ROWS,
@@ -4001,7 +5466,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             if *offset > 0 {
                 items.push(command(
-                    "Previous page",
+                    crate::i18n::t("palette.previous_page"),
                     icon::CHEVRON_LEFT,
                     Command::PreviousPage,
                     ROWS,
@@ -4009,14 +5474,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             }
             if !count.answers(filter) {
                 items.push(command(
-                    "Count rows",
+                    crate::i18n::t("palette.count_rows"),
                     icon::TABLE,
                     Command::CountRows(tab.id),
                     ROWS,
                 ));
             }
             items.push(command(
-                "Filter rows…",
+                crate::i18n::t("palette.filter_rows"),
                 icon::SEARCH,
                 Command::FilterRows,
                 ROWS,
@@ -4024,12 +5489,20 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // With no bar yet, Filter rows… adds the first.
             if !filters.is_empty() {
                 items.push(bound(
-                    command("Add filter", icon::PLUS, Command::AddFilter, ROWS),
+                    command(
+                        crate::i18n::t("palette.add_filter"),
+                        icon::PLUS,
+                        Command::AddFilter,
+                        ROWS,
+                    ),
                     "add_filter",
                 ));
                 items.push(bound(
                     command(
-                        &format!("Join the next filter with {}", next_join.toggled().as_str()),
+                        &crate::i18n::tf(
+                            "palette.join_the_next_filter_with",
+                            &[("next_join_toggled", &(next_join.toggled().as_str()))],
+                        ),
                         icon::CHOOSE,
                         Command::ToggleNextJoin,
                         ROWS,
@@ -4040,25 +5513,33 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // A row that would do nothing is worse than no row at all.
             if !filter.is_empty() {
                 items.push(command(
-                    "Clear filter",
+                    crate::i18n::t("palette.clear_filter"),
                     icon::CLOSE,
                     Command::ClearFilter,
                     ROWS,
                 ));
             }
-            if tab.takes_inserts(profile.config.target()) {
-                items.push(command("Insert…", icon::PLUS, Command::NewRow, ROWS));
-            }
-            if tab.takes_imports(profile.config.target()) {
+            if tab.takes_inserts(profile.config.target()) && session.shows_table(cx) {
                 items.push(command(
-                    &format!("Import Rows into {}…", tab.name),
+                    crate::i18n::t("palette.insert"),
+                    icon::PLUS,
+                    Command::NewRow,
+                    ROWS,
+                ));
+            }
+            if workspace.importable_object(cx).is_some() {
+                items.push(command(
+                    &crate::i18n::tf("palette.import_rows_into", &[("tab_name", &tab.name)]),
                     icon::PLUS,
                     Command::ImportRows,
                     ROWS,
                 ));
                 items.push(bound(
                     command(
-                        &format!("Import Rows into {} from Clipboard…", tab.name),
+                        &crate::i18n::tf(
+                            "palette.import_rows_into_from_clipboard",
+                            &[("tab_name", &tab.name)],
+                        ),
                         icon::PLUS,
                         Command::ImportRowsFromClipboard,
                         ROWS,
@@ -4072,7 +5553,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             // one; it deletes nothing until the draft is applied.
             if workspace.has_markable_row(cx) {
                 items.push(command(
-                    "Mark row for deletion",
+                    crate::i18n::t("palette.mark_row_for_deletion"),
                     icon::DELETE,
                     Command::DeleteRow,
                     ROWS,
@@ -4080,8 +5561,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             } else {
                 let label = match workspace.nameable_rows(cx) {
                     0 => None,
-                    1 => Some("Delete row…".to_string()),
-                    n => Some(format!("Delete {n} rows…")),
+                    1 => Some(crate::i18n::t("palette.delete_row").to_string()),
+                    n => Some(crate::i18n::tf("palette.delete_rows", &[("n", &n)])),
                 };
                 if let Some(label) = label {
                     items.push(command(&label, icon::DELETE, Command::DeleteRow, ROWS));
@@ -4099,7 +5580,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             && profile.connection().is_some()
         {
             items.push(command(
-                &format!("Show {} in diagram", tab.name),
+                &crate::i18n::tf("palette.show_in_diagram", &[("tab_name", &tab.name)]),
                 icon::DIAGRAM,
                 Command::ShowDiagram {
                     database: tab.database.clone(),
@@ -4130,7 +5611,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             );
         }
         items.push(bound(
-            command("Close tab", icon::CLOSE, Command::CloseObject(tab.id), TAB),
+            command(
+                crate::i18n::t("palette.close_tab"),
+                icon::CLOSE,
+                Command::CloseObject(tab.id),
+                TAB,
+            ),
             "close_tab",
         ));
     }
@@ -4165,32 +5651,48 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 }),
         );
     } else if let Some(node) = workspace.selected_node(cx)
-        && let Some((target, filterable)) = workspace
+        && let Some((target, filterable, connected)) = workspace
             .profiles
             .iter()
             .find(|found| found.id == node.profile)
-            .map(|found| (found.config.target(), found.offers_filter()))
+            .map(|found| {
+                (
+                    found.config.target(),
+                    found.offers_filter(),
+                    found.connection().is_some(),
+                )
+            })
     {
         items.extend(
             node_actions(node.kind, &node.name, target)
                 .into_iter()
+                .chain(workspace.table_maintenance(&node))
                 // The profile's own `Filter databases…` runs the same
                 // command where the node is the profile in front: listed
                 // once, as that one, which carries the count.
                 .filter(|action| match action {
                     NodeAction::FilterDatabases => filterable && node.profile != profile.id,
+                    NodeAction::ServerReport(_) => connected && node.profile != profile.id,
                     NodeAction::FilterTables => workspace.table_scope_of(&node).is_some(),
                     _ => true,
                 })
                 .map(|action| {
                     let icon = match action {
+                        NodeAction::Maintenance { .. } => icon::SETTINGS,
                         NodeAction::NewQueryHere => icon::PLUS,
-                        NodeAction::CopyName(_) => icon::COPY,
+                        NodeAction::CopyName(_) | NodeAction::CopyDdl => icon::COPY,
+                        NodeAction::DuplicateTable | NodeAction::CopyTableTo => icon::COPY,
                         NodeAction::ShowDdl => icon::STRUCTURE,
                         NodeAction::ShowGrants => icon::SHIELD,
                         NodeAction::Refresh => icon::REFRESH,
                         NodeAction::FilterDatabases => icon::DATABASE,
                         NodeAction::FilterTables => icon::TABLE,
+                        NodeAction::ServerReport(_) => icon::SCRATCH_QUERY,
+                    };
+                    let detail = if matches!(action, NodeAction::Maintenance { .. }) {
+                        crate::i18n::tf("palette.table_maintenance", &[("node_name", &node.name)])
+                    } else {
+                        node.name.clone()
                     };
                     command(
                         action.label(),
@@ -4198,24 +5700,44 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                         Command::NodeAction(node.clone(), action),
                         SIDEBAR,
                     )
-                    .detail(node.name.clone())
+                    .detail(detail)
                 }),
         );
     }
 
     if let Some((_, limit)) = row_limit_target(session) {
         items.push(
-            command("Set row limit…", icon::TABLE, Command::PickRowLimit, ROWS)
-                .hint(limit.map_or_else(|| "No limit".to_string(), rows_label)),
+            command(
+                crate::i18n::t("palette.set_row_limit"),
+                icon::TABLE,
+                Command::PickRowLimit,
+                ROWS,
+            )
+            .hint(limit.map_or_else(
+                || crate::i18n::t("row_limit.no_limit").to_string(),
+                rows_label,
+            )),
         );
     }
 
-    let strip = session.strip_tabs();
-    if let Some(at) = strip.iter().position(|tab| *tab == session.active) {
+    let (at, len) = match workspace.pane() {
+        Some(pane) => (
+            pane.tabs.iter().position(|view| view == &pane.selected),
+            pane.tabs.len(),
+        ),
+        None => {
+            let strip = session.strip_tabs();
+            (
+                strip.iter().position(|tab| *tab == session.active),
+                strip.len(),
+            )
+        }
+    };
+    if let Some(at) = at {
         if at > 0 {
             items.push(bound(
                 command(
-                    "Move tab left",
+                    crate::i18n::t("palette.move_tab_left"),
                     icon::CHEVRON_LEFT,
                     Command::MoveTabLeft,
                     TAB,
@@ -4223,10 +5745,10 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 "move_tab_left",
             ));
         }
-        if at + 1 < strip.len() {
+        if at + 1 < len {
             items.push(bound(
                 command(
-                    "Move tab right",
+                    crate::i18n::t("palette.move_tab_right"),
                     icon::CHEVRON_RIGHT,
                     Command::MoveTabRight,
                     TAB,
@@ -4239,7 +5761,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Wherever the user is standing: the export runs apart from every tab.
     if session.exporting.is_some() {
         items.push(command(
-            "Cancel export",
+            crate::i18n::t("palette.cancel_export"),
             icon::CLOSE,
             Command::CancelExport,
             RESULTS,
@@ -4251,7 +5773,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.has_results(cx) {
         items.push(bound(
             command(
-                "Go to column…",
+                crate::i18n::t("palette.go_to_column"),
                 icon::STRUCTURE,
                 Command::GoToColumn,
                 RESULTS,
@@ -4259,39 +5781,37 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "go_to_column",
         ));
         items.push(command(
-            "Export results as CSV…",
+            crate::i18n::t("palette.export_results_to_file"),
             icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Csv)),
+            Command::ExportResults,
             RESULTS,
         ));
         items.push(command(
-            "Export results as JSON…",
-            icon::SAVE,
-            Command::ExportResults(FileAs::Rows(Format::Json)),
+            crate::i18n::t("palette.copy_results_to_clipboard"),
+            icon::COPY,
+            Command::CopyResults(None),
             RESULTS,
         ));
-        if profile.config.engine().syntax() == Syntax::Sql {
-            items.push(command(
-                "Export results as SQL…",
-                icon::SAVE,
-                Command::ExportResults(FileAs::Inserts),
-                RESULTS,
-            ));
-        }
         items.push(bound(
             command(
-                "Copy results as TSV",
+                crate::i18n::t("palette.copy_results_as_tsv"),
                 icon::COPY,
-                Command::CopyResults(ClipboardFormat::Tsv),
+                Command::CopyResults(Some(ExportFormat::Tsv)),
                 RESULTS,
             ),
             "copy_results",
         ));
-        for format in ClipboardFormat::ALL.into_iter().skip(1) {
+        let engine = profile.config.engine();
+        let target = workspace.insert_target(cx);
+        let selected = session.export_format().effective(engine, &target);
+        for format in ExportFormat::ALL
+            .into_iter()
+            .filter(|format| format.offered_on(engine, &target) && *format != selected)
+        {
             items.push(command(
-                &format!("Copy results as {}", format.label()),
-                icon::COPY,
-                Command::CopyResults(format),
+                &crate::i18n::tf("palette.export_as", &[("format_label", &(format.label()))]),
+                icon::SAVE,
+                Command::SetExportFormat(format),
                 RESULTS,
             ));
         }
@@ -4303,7 +5823,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if !chips.is_empty() {
             items.push(bound(
                 command(
-                    "Next result",
+                    crate::i18n::t("palette.next_result"),
                     icon::CHEVRON_RIGHT,
                     Command::NextResult,
                     RESULTS,
@@ -4312,7 +5832,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
             items.push(bound(
                 command(
-                    "Previous result",
+                    crate::i18n::t("palette.previous_result"),
                     icon::CHEVRON_LEFT,
                     Command::PreviousResult,
                     RESULTS,
@@ -4322,8 +5842,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         if chips.contains(&None) {
             let label = match tab.switcher_selected() {
-                Some(_) => "Show messages",
-                None => "Show result",
+                Some(_) => crate::i18n::t("palette.show_messages"),
+                None => crate::i18n::t("palette.show_result"),
             };
             items.push(bound(
                 command(label, icon::HISTORY, Command::ToggleMessages, RESULTS),
@@ -4334,7 +5854,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
 
     if workspace.has_active_cell(cx) {
         items.push(bound(
-            command("Copy row", icon::COPY, Command::CopyRow, RESULTS),
+            command(
+                crate::i18n::t("palette.copy_row"),
+                icon::COPY,
+                Command::CopyRow,
+                RESULTS,
+            ),
             "copy_row",
         ));
     }
@@ -4353,24 +5878,30 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         && let Some(name) = grid.columns().get(col).map(|column| column.name.clone())
     {
         let rows = match grid.copied_row_count() {
-            0 | 1 => "row",
-            _ => "rows",
+            0 | 1 => crate::i18n::t("palette.row"),
+            _ => crate::i18n::t("palette.rows_2"),
         };
         let engine = profile.config.engine();
-        for kind in RowsAs::ALL
+        for kind in FixedCopy::ALL
             .into_iter()
             .filter(|kind| kind.offered_on(engine))
         {
             let (shape, id) = match kind {
-                RowsAs::Text => ("text", "copy_rows_text"),
-                RowsAs::Csv => ("CSV", "copy_rows_csv"),
-                RowsAs::CsvWithHeader => ("CSV with header", "copy_rows_csv_header"),
-                RowsAs::Json => ("JSON", "copy_rows_json"),
-                RowsAs::InsertSql => ("INSERT SQL", "copy_rows_insert"),
+                FixedCopy::Text => ("text", "copy_rows_text"),
+                FixedCopy::Csv => ("CSV", "copy_rows_csv"),
+                FixedCopy::CsvWithHeader => (
+                    crate::i18n::t("palette.csv_with_header"),
+                    "copy_rows_csv_header",
+                ),
+                FixedCopy::Json => ("JSON", "copy_rows_json"),
+                FixedCopy::InsertSql => (
+                    crate::i18n::t("export.format.insert_sql"),
+                    "copy_rows_insert",
+                ),
             };
             items.push(bound(
                 command(
-                    &format!("Copy {rows} as {shape}"),
+                    &crate::i18n::tf("palette.copy_as", &[("rows", &rows), ("shape", &shape)]),
                     icon::COPY,
                     Command::CopyRows(kind),
                     RESULTS,
@@ -4381,7 +5912,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.follows_a_key(col) && grid.cell(row, col).is_some() {
             items.push(bound(
                 command(
-                    "Follow foreign key",
+                    crate::i18n::t("palette.follow_foreign_key"),
                     icon::FOLLOW_KEY,
                     Command::FollowForeignKey,
                     CELL,
@@ -4391,7 +5922,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         } else if let Some(opens) = grid.opens(row) {
             items.push(bound(
                 command(
-                    &format!("Open \u{201c}{opens}\u{201d}"),
+                    &crate::i18n::tf("palette.open", &[("opens", &(opens))]),
                     icon::FOLLOW_KEY,
                     Command::FollowForeignKey,
                     CELL,
@@ -4402,7 +5933,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.is_referenced(row, col) {
             items.push(bound(
                 command(
-                    "Show references…",
+                    crate::i18n::t("palette.show_references"),
                     icon::REFERENCED_BY,
                     Command::ShowReferences,
                     CELL,
@@ -4412,7 +5943,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         }
         items.push(bound(
             command(
-                &format!("Sort by \u{201c}{name}\u{201d}"),
+                &crate::i18n::tf("palette.sort_by", &[("name", &(name))]),
                 icon::SORTABLE,
                 Command::SortActiveColumn,
                 RESULTS,
@@ -4422,7 +5953,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         if grid.columns().len() - grid.hidden_columns() > 1 {
             items.push(bound(
                 command(
-                    &format!("Hide column \u{201c}{name}\u{201d}"),
+                    &crate::i18n::tf("palette.hide_column", &[("name", &(name))]),
                     icon::CLOSE,
                     Command::HideColumn,
                     RESULTS,
@@ -4431,8 +5962,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             ));
         }
         let pin = match grid.is_pinned(col) {
-            true => format!("Unpin column \u{201c}{name}\u{201d}"),
-            false => format!("Pin column \u{201c}{name}\u{201d} to the left"),
+            true => crate::i18n::tf("palette.unpin_column", &[("name", &(name))]),
+            false => crate::i18n::tf("palette.pin_column_to_the_left", &[("name", &(name))]),
         };
         items.push(bound(
             command(&pin, icon::CHEVRON_LEFT, Command::TogglePinColumn, RESULTS),
@@ -4442,8 +5973,8 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // The status bar's Server and Client, as the one that is not in force.
     if let Some(client) = crate::views::view_sorts_on_client(profile, cx) {
         let label = match client {
-            true => "Sort on the server",
-            false => "Sort on the client",
+            true => crate::i18n::t("palette.sort_on_the_server"),
+            false => crate::i18n::t("palette.sort_on_the_client"),
         };
         items.push(command(
             label,
@@ -4459,7 +5990,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             .filter(|other| *other != mode)
         {
             items.push(command(
-                &format!("Edit in {} mode", other.label()),
+                &crate::i18n::tf("palette.edit_in_mode", &[("other_label", &(other.label()))]),
                 icon::RENAME,
                 Command::SetEditMode(other),
                 RESULTS,
@@ -4473,7 +6004,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     {
         items.push(bound(
             command(
-                &format!("Show all columns ({hidden} hidden)"),
+                &crate::i18n::tf("palette.show_all_columns_hidden", &[("hidden", &hidden)]),
                 icon::VIEW,
                 Command::ShowAllColumns,
                 RESULTS,
@@ -4485,11 +6016,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Only where the ring is on a cell that can actually take one.
     if workspace.has_editable_cell(cx) {
         items.push(bound(
-            command("Set cell to NULL", icon::RENAME, Command::SetNull, CELL),
+            command(
+                crate::i18n::t("palette.set_cell_to_null"),
+                icon::RENAME,
+                Command::SetNull,
+                CELL,
+            ),
             "set_null",
         ));
         items.push(command(
-            "Set cell to empty",
+            crate::i18n::t("palette.set_cell_to_empty"),
             icon::RENAME,
             Command::SetEmpty,
             CELL,
@@ -4498,9 +6034,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         // known. The palette is reached from anywhere and knows no column; the
         // cell menu is the surface that hides what would be refused.
         items.push(command(
-            "Set cell to default",
+            crate::i18n::t("palette.set_cell_to_default"),
             icon::RENAME,
             Command::SetDefault,
+            CELL,
+        ));
+    }
+
+    // Only where the active cell holds an edit to drop.
+    if workspace.has_revertible_cell(cx) {
+        items.push(command(
+            crate::i18n::t("palette.revert_cell"),
+            icon::RENAME,
+            Command::RevertCell,
             CELL,
         ));
     }
@@ -4515,19 +6061,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             EDITS,
         ));
         items.push(command(
-            "Discard edits",
+            crate::i18n::t("palette.discard_edits"),
             icon::DELETE,
             Command::DiscardEdits,
             EDITS,
         ));
         items.push(command(
-            "Next edit",
+            crate::i18n::t("palette.next_edit"),
             icon::CHEVRON_RIGHT,
             Command::NextEdit,
             EDITS,
         ));
         items.push(command(
-            "Previous edit",
+            crate::i18n::t("palette.previous_edit"),
             icon::CHEVRON_LEFT,
             Command::PreviousEdit,
             EDITS,
@@ -4537,7 +6083,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if workspace.current_group_members().len() > 1 {
         items.push(bound(
             command(
-                "Next connection",
+                crate::i18n::t("palette.next_connection"),
                 icon::DATABASE,
                 Command::NextProfile,
                 CONNECTION,
@@ -4546,7 +6092,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
         items.push(bound(
             command(
-                "Previous connection",
+                crate::i18n::t("palette.previous_connection"),
                 icon::DATABASE,
                 Command::PreviousProfile,
                 CONNECTION,
@@ -4561,7 +6107,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     let active = workspace.active.unwrap_or_default();
     items.push(bound(
         command(
-            "Switch connection…",
+            crate::i18n::t("palette.switch_connection"),
             icon::DATABASE,
             Command::SwitchConnection,
             CONNECTION,
@@ -4570,7 +6116,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ));
     items.push(bound(
         command(
-            "Disconnect",
+            crate::i18n::t("menu.disconnect"),
             icon::DISCONNECT,
             Command::Disconnect,
             CONNECTION,
@@ -4578,34 +6124,49 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         "disconnect",
     ));
     items.push(command(
-        "Edit connection…",
+        crate::i18n::t("palette.crumb.edit_connection"),
         icon::RENAME,
         Command::EditConnection(active),
         CONNECTION,
     ));
     items.push(command(
-        "Duplicate connection…",
+        crate::i18n::t("palette.duplicate_connection"),
         icon::COPY,
         Command::DuplicateConnection(active),
         CONNECTION,
     ));
+    items.push(if profile.agent_visible {
+        command(
+            crate::i18n::t("palette.hide_connection_from_agents"),
+            icon::AGENT_VISIBLE,
+            Command::HideFromAgents(active),
+            CONNECTION,
+        )
+    } else {
+        command(
+            crate::i18n::t("palette.make_connection_visible_to_agents"),
+            icon::AGENT_VISIBLE,
+            Command::ShowToAgents(active),
+            CONNECTION,
+        )
+    });
     if !workspace.projects.is_empty() {
         items.push(command(
-            "Move connection to a project…",
+            crate::i18n::t("palette.move_connection_to_a_project"),
             icon::ADD_TO_PROJECT,
             Command::ChooseProject(active),
             CONNECTION,
         ));
     }
     items.push(command(
-        "Remove connection…",
+        crate::i18n::t("palette.remove_connection_2"),
         icon::DELETE,
         Command::Confirm(Target::Connection(active)),
         CONNECTION,
     ));
     items.push(bound(
         command(
-            "Cycle access level",
+            crate::i18n::t("palette.cycle_access_level"),
             mode_icon(profile.mode.next()),
             Command::CycleMode,
             CONNECTION,
@@ -4619,12 +6180,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ]) {
         items.push(bound(
             command(
-                &format!("Access level: {}", mode.label()),
+                &crate::i18n::tf("palette.access_level", &[("mode_label", &(mode.label()))]),
                 mode_icon(mode),
                 Command::SetMode(mode),
                 CONNECTION,
             )
-            .hint(if mode == profile.mode { "current" } else { "" }),
+            .current(mode == profile.mode),
             id,
         ));
     }
@@ -4633,12 +6194,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         .confirmed
         .iter()
         .map(|kind| kind.label())
-        .chain(profile.confirmed_stale.then_some("stale rows"))
+        .chain(
+            profile
+                .confirmed_stale
+                .then_some(crate::i18n::t("palette.stale_rows")),
+        )
         .collect::<Vec<_>>();
     if !silenced.is_empty() {
         items.push(bound(
             command(
-                &format!("Reset silenced confirmations ({})", silenced.join(", ")),
+                &crate::i18n::tf(
+                    "palette.reset_silenced_confirmations",
+                    &[("silenced_join", &(silenced.join(", ")))],
+                ),
                 icon::RESET,
                 Command::ResetConfirmations,
                 CONNECTION,
@@ -4648,13 +6216,13 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     if !workspace.projects.is_empty() {
         items.push(command(
-            "Rename project…",
+            crate::i18n::t("palette.crumb.rename_project"),
             icon::RENAME,
             Command::PickProject(ProjectVerb::Rename),
             PROJECT,
         ));
         items.push(command(
-            "Delete project…",
+            crate::i18n::t("palette.crumb.delete_project"),
             icon::DELETE,
             Command::PickProject(ProjectVerb::Delete),
             PROJECT,
@@ -4662,7 +6230,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.push(bound(
         command(
-            "Refresh schema",
+            crate::i18n::t("palette.refresh_schema"),
             icon::REFRESH,
             Command::RefreshConnection,
             CONNECTION,
@@ -4672,15 +6240,34 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // For a socket that hangs rather than fails, which nothing else can tell
     // from a slow server. A refresh keeps the session; this is the way out of it.
     items.push(command(
-        "Reconnect",
+        crate::i18n::t("palette.reconnect"),
         icon::DATABASE,
         Command::Reconnect,
         CONNECTION,
     ));
+    const REPORTS: &str = "Server Reports";
+    if profile.connection().is_some() {
+        for report in profile.config.target().server_reports() {
+            items.push(
+                command(
+                    report.label,
+                    icon::SCRATCH_QUERY,
+                    Command::ServerReport {
+                        profile: profile.id.clone(),
+                        generation: profile.generation,
+                        report,
+                    },
+                    REPORTS,
+                )
+                .also(vec![REPORTS.into(), report.aliases.into()])
+                .hint(crate::i18n::t("palette.open_sql")),
+            );
+        }
+    }
     if profile.config.target().switches_database() {
         items.push(bound(
             command(
-                "Select database…",
+                crate::i18n::t("palette.select_database"),
                 icon::DATABASE,
                 Command::SelectDatabase,
                 CONNECTION,
@@ -4694,8 +6281,11 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 .into_iter()
                 .map(|(database, schema)| {
                     let label = match &database {
-                        Some(database) => format!("Show diagram of {schema} in {database}"),
-                        None => format!("Show diagram of {schema}"),
+                        Some(database) => crate::i18n::tf(
+                            "palette.show_diagram_of_in",
+                            &[("schema", &schema), ("database", &database)],
+                        ),
+                        None => crate::i18n::tf("palette.show_diagram_of", &[("schema", &schema)]),
                     };
                     command(
                         &label,
@@ -4713,18 +6303,19 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // Offered where there are databases to choose between, and omitted rather
     // than disabled where there are none.
     if profile.offers_filter() {
-        // The count the tree draws, from what it already holds: simple mode
-        // has no count slot and shows none.
+        // Only the count the tree draws, which simple mode and Show counts
+        // off both leave out.
         let row = connection_row(&profile.id);
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(
-            "Filter databases…",
+            crate::i18n::t("palette.filter_databases"),
             icon::DATABASE,
             Command::FilterDatabases,
             CONNECTION,
@@ -4746,15 +6337,16 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             under,
             &crate::explorer::schema_row(&scope.schema),
         );
-        let counted = (workspace.view_mode() == ViewMode::Complex)
+        let counted = (workspace.view_mode() == ViewMode::Complex
+            && workspace.settings.show_counts)
             .then(|| {
                 let shown = workspace.connections.counts.get(&row)?;
                 let total = workspace.connections.totals.get(&row)?;
-                Some(count_label(*shown, Some(*total)))
+                Some(count_text(*shown, Some(*total)))
             })
             .flatten();
         let item = command(
-            "Filter tables…",
+            crate::i18n::t("palette.filter_tables"),
             icon::TABLE,
             Command::FilterTables,
             CONNECTION,
@@ -4766,25 +6358,42 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     if profile.config.target().picks_schema() {
         items.push(command(
-            "Select schema…",
+            crate::i18n::t("palette.select_schema"),
             icon::PROJECT,
             Command::SelectSchema,
             CONNECTION,
         ));
     }
+    for tool in crate::workspace::database_tools(profile) {
+        items.push(
+            command(
+                tool.label(),
+                icon::DATABASE,
+                Command::DatabaseTool(tool),
+                crate::i18n::t("palette.database_tools"),
+            )
+            .also(vec![crate::i18n::t("palette.database_tools").into()]),
+        );
+    }
     if profile.config.target().exports_schema().is_some() {
         items.push(command(
-            "Export Schema as SQL…",
+            crate::i18n::t("palette.export_schema_as_sql"),
             icon::SAVE,
             Command::PickSchemaToExport,
             CONNECTION,
         ));
     }
     items.extend(appearance_items(overrides));
+    items.extend(agent_items(workspace));
     items.extend(workspace.update.iter().flat_map(update_items));
     if !profile.session.strip_tabs().is_empty() {
         items.push(bound(
-            command("Close all tabs", icon::CLOSE, Command::CloseAllTabs, TAB),
+            command(
+                crate::i18n::t("palette.close_all_tabs"),
+                icon::CLOSE,
+                Command::CloseAllTabs,
+                TAB,
+            ),
             "close_all_tabs",
         ));
     }
@@ -4792,16 +6401,27 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     // session, which does not know whether the column is folded.
     items.push(bound(
         command(
-            "Toggle sidebar",
+            crate::i18n::t("palette.toggle_sidebar"),
             icon::SIDEBAR,
             Command::ToggleSidebar,
             WINDOW,
         ),
         "toggle_sidebar",
     ));
+    if workspace.settings.ai_features {
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.toggle_agent_panel"),
+                icon::AGENT_VISIBLE,
+                Command::ToggleAgentPanel,
+                AGENTS,
+            ),
+            "toggle_agent_panel",
+        ));
+    }
     items.push(bound(
         command(
-            "Focus sidebar",
+            crate::i18n::t("palette.focus_sidebar"),
             icon::SIDEBAR,
             Command::FocusSidebar,
             WINDOW,
@@ -4811,7 +6431,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if matches!(&profile.catalog, CatalogState::Loaded(catalog, _) if !catalog.schemas.is_empty()) {
         items.push(bound(
             command(
-                "Expand all schemas",
+                crate::i18n::t("palette.expand_all_schemas"),
                 icon::EXPAND_ALL,
                 Command::ExpandAllSchemas,
                 WINDOW,
@@ -4820,7 +6440,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
         ));
         items.push(bound(
             command(
-                "Collapse all schemas",
+                crate::i18n::t("palette.collapse_all_schemas"),
                 icon::COLLAPSE_ALL,
                 Command::CollapseAllSchemas,
                 WINDOW,
@@ -4828,10 +6448,98 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
             "collapse_all_schemas",
         ));
     }
+    if workspace.split.is_some() {
+        use crate::tab_drag::Side;
+        for (label, id, side) in [
+            (
+                crate::i18n::t("palette.focus_pane_left"),
+                "focus_pane_left",
+                Side::Left,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_right"),
+                "focus_pane_right",
+                Side::Right,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_up"),
+                "focus_pane_up",
+                Side::Up,
+            ),
+            (
+                crate::i18n::t("palette.focus_pane_down"),
+                "focus_pane_down",
+                Side::Down,
+            ),
+        ] {
+            items.push(bound(
+                command(label, icon::SPLIT, Command::FocusPane(side), WINDOW),
+                id,
+            ));
+        }
+    }
+    if session.is_open(session.active) {
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.split_right"),
+                icon::SPLIT,
+                Command::SplitRight,
+                WINDOW,
+            ),
+            "split_right",
+        ));
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.split_left"),
+                icon::SPLIT,
+                Command::SplitLeft,
+                WINDOW,
+            ),
+            "split_left",
+        ));
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.split_up"),
+                icon::SPLIT_DOWN,
+                Command::SplitUp,
+                WINDOW,
+            ),
+            "split_up",
+        ));
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.split_down"),
+                icon::SPLIT_DOWN,
+                Command::SplitDown,
+                WINDOW,
+            ),
+            "split_down",
+        ));
+        if workspace.split.is_some() {
+            items.push(bound(
+                command(
+                    crate::i18n::t("palette.hide_pane"),
+                    icon::CLOSE,
+                    Command::HidePane,
+                    WINDOW,
+                ),
+                "hide_pane",
+            ));
+        }
+        items.push(bound(
+            command(
+                crate::i18n::t("palette.toggle_split_screen"),
+                icon::SPLIT,
+                Command::ToggleSplit,
+                WINDOW,
+            ),
+            "toggle_split",
+        ));
+    }
     if session.active_results().is_some() || session.active_object().is_some() {
         items.push(bound(
             command(
-                "Focus results",
+                crate::i18n::t("palette.focus_results"),
                 icon::ROW_PANEL,
                 Command::ToggleResultsFocus,
                 WINDOW,
@@ -4842,7 +6550,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(
-                "Toggle results",
+                crate::i18n::t("palette.toggle_results"),
                 icon::RESULTS,
                 Command::ToggleResults,
                 WINDOW,
@@ -4852,7 +6560,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.push(bound(
         command(
-            "Toggle row panel",
+            crate::i18n::t("palette.toggle_row_panel"),
             icon::ROW_PANEL,
             Command::ToggleRowPanel,
             WINDOW,
@@ -4861,17 +6569,39 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     ));
     items.push(bound(
         command(
-            "Toggle row panel edit mode",
+            crate::i18n::t("palette.toggle_row_panel_edit_mode"),
             icon::EDIT,
             Command::ToggleRowEdit,
             WINDOW,
         ),
         "toggle_row_edit",
     ));
+    if session.offers_result_views(cx) {
+        let shown = session.shown_view(cx);
+        for view in ResultView::ALL {
+            if view == ResultView::Table || !session.offers(view, cx) {
+                continue;
+            }
+            let to = match shown == view {
+                true => ResultView::Table,
+                false => view,
+            };
+            let item = command(
+                &crate::i18n::tf("palette.show_results", &[("to_phrase", &(to.phrase()))]),
+                to.icon(),
+                Command::ShowResults(to),
+                WINDOW,
+            );
+            items.push(match view.binding() {
+                Some(binding) => bound(item, binding),
+                None => item,
+            });
+        }
+    }
     if matches!(session.active, Tab::Query(_)) {
         items.push(bound(
             command(
-                "Reset editor zoom",
+                crate::i18n::t("palette.reset_editor_zoom"),
                 icon::SEARCH,
                 Command::ResetEditorZoom,
                 WINDOW,
@@ -4911,6 +6641,7 @@ fn beside_import(command: &Command) -> bool {
             | Command::SetLanguage(_)
             | Command::PickFont(_)
             | Command::OpenSettings
+            | Command::ShowSsmCleanup
             | Command::ToggleSidebar
             | Command::CollapseAllSchemas
             | Command::ExpandAllSchemas
@@ -4919,23 +6650,31 @@ fn beside_import(command: &Command) -> bool {
             | Command::ResetConfirmations
             | Command::OpenLogsFolder
             | Command::CopyDiagnostics
+            | Command::CheckForUpdates
+            | Command::About
             | Command::DownloadUpdate(_)
             | Command::InstallUpdate
             | Command::RestartIntoUpdate(_)
+            // The kill switch is never out of reach.
+            | Command::DisconnectAgents
     )
 }
 
 pub(crate) fn kind_label(kind: ObjectKind) -> &'static str {
     match kind {
-        ObjectKind::Relation(RelationKind::Table) => "table",
-        ObjectKind::Relation(RelationKind::PartitionedTable) => "partitioned table",
-        ObjectKind::Relation(RelationKind::View) => "view",
-        ObjectKind::Relation(RelationKind::MaterializedView) => "materialized view",
-        ObjectKind::Relation(RelationKind::ForeignTable) => "foreign table",
-        ObjectKind::Relation(RelationKind::Dictionary) => "dictionary",
-        ObjectKind::Routine(RoutineKind::Function) => "function",
-        ObjectKind::Routine(RoutineKind::Procedure) => "procedure",
-        ObjectKind::Sequence => "sequence",
+        ObjectKind::Relation(RelationKind::Table) => crate::i18n::t("palette.table"),
+        ObjectKind::Relation(RelationKind::PartitionedTable) => {
+            crate::i18n::t("palette.partitioned_table")
+        }
+        ObjectKind::Relation(RelationKind::View) => crate::i18n::t("palette.view"),
+        ObjectKind::Relation(RelationKind::MaterializedView) => {
+            crate::i18n::t("palette.materialized_view")
+        }
+        ObjectKind::Relation(RelationKind::ForeignTable) => crate::i18n::t("palette.foreign_table"),
+        ObjectKind::Relation(RelationKind::Dictionary) => crate::i18n::t("palette.dictionary"),
+        ObjectKind::Routine(RoutineKind::Function) => crate::i18n::t("palette.function"),
+        ObjectKind::Routine(RoutineKind::Procedure) => crate::i18n::t("palette.procedure"),
+        ObjectKind::Sequence => crate::i18n::t("palette.sequence"),
     }
 }
 
@@ -4957,13 +6696,14 @@ mod tests {
         rows.iter()
             .map(|row| match row {
                 Row::Header(name) => format!("# {name}"),
-                Row::Item(index) => items[*index].label.clone(),
+                Row::Item(index) => items[*index].label.to_string(),
             })
             .collect()
     }
 
     fn update_in(state: update::State) -> update::Update {
         update::Update {
+            driver_list: None,
             release: update::Release {
                 version: "9.9.9".into(),
                 url: "https://example.test/v9.9.9".into(),
@@ -4974,6 +6714,11 @@ mod tests {
 
     // `Failed` holds the platform's installer, which a test cannot build
     // here; `Ready` is the same row as a retry without the download.
+    #[test]
+    fn the_kill_switch_stays_beside_an_import() {
+        assert!(beside_import(&Command::DisconnectAgents));
+    }
+
     #[test]
     fn an_update_installed_elsewhere_offers_a_restart_into_it() {
         let installed = std::path::PathBuf::from("/home/me/.local/bin/dbdelve");
@@ -5014,6 +6759,16 @@ mod tests {
             assert!(found.contains(&"Copy diagnostics".to_string()), "{query}");
             assert!(found.contains(&"Open logs folder".to_string()), "{query}");
         }
+        let about = format!(
+            "About {}",
+            crate::channel::Channel::current().display_name()
+        );
+        for query in ["update", "version"] {
+            let found = arranged(&items, None, query, &[]);
+            assert!(found.contains(&"Check for updates".to_string()), "{query}");
+        }
+        assert!(arranged(&items, None, "version", &[]).contains(&about));
+        assert!(arranged(&items, None, "about", &[]).contains(&about));
     }
 
     fn arranged(
@@ -5219,14 +6974,16 @@ mod tests {
     #[test]
     fn a_side_list_holds_that_side_and_imports_for_it() {
         let light = Some(Appearance::Light);
-        let items = theme_items(light, "GitHub Light");
-        for item in &items {
+        let items = theme_items(light, "GitHub Light", false);
+        assert!(matches!(items[0].command, Command::MatchSystemColors));
+        for item in &items[1..] {
             match &item.command {
                 Command::SetTheme(side, candidate) => {
                     assert_eq!(*side, light);
                     assert_eq!(candidate.appearance, Appearance::Light);
                 }
                 Command::BrowseThemes(_, side) => assert_eq!(*side, light),
+                Command::AddTheme(_) | Command::LinkPalette | Command::OpenThemesFolder => {}
                 _ => panic!("{} is neither a theme nor an import", item.label),
             }
         }
@@ -5236,6 +6993,9 @@ mod tests {
             .map(|item| item.label.as_str())
             .collect();
         assert_eq!(picked, ["GitHub Light"]);
+        let matching = theme_items(light, "GitHub Light", true);
+        assert_eq!(matching[0].hint.as_ref(), "current");
+        assert_eq!(hint_of(&matching, "GitHub Light"), "");
     }
 
     #[test]
@@ -5306,6 +7066,58 @@ mod tests {
         assert_eq!(
             arranged(&items, Some(Scope::History), "from accounts", &[]).len(),
             1
+        );
+    }
+
+    #[test]
+    fn history_shares_long_statements_and_only_normalizes_the_label() {
+        let sql = format!("SELECT {}id FROM records", "column, ".repeat(1024));
+        let entry = HistoryEntry::started(sql.as_str());
+        let item = history_item(&entry, 0);
+        assert_eq!(item.label.as_ptr(), entry.sql.as_ptr());
+        let Command::RecallStatement(recalled) = item.command else {
+            panic!()
+        };
+        assert_eq!(recalled.as_ptr(), entry.sql.as_ptr());
+        for sql in [
+            "",
+            " ",
+            " a",
+            "a ",
+            "a b",
+            "a  b",
+            "SELECT\n  'a  b'\tFROM\u{2003}café",
+        ] {
+            let entry = HistoryEntry::started(sql);
+            let item = history_item(&entry, 0);
+            assert_eq!(item.label, one_line(sql));
+            assert!(matches!(item.command, Command::RecallStatement(original) if original == sql));
+        }
+    }
+
+    #[test]
+    fn history_excerpts_show_late_matches_without_shaping_the_whole_statement() {
+        let sql = format!(
+            "select {} from café where {}",
+            "column, ".repeat(300),
+            "x".repeat(500)
+        );
+        let ranges = Fuzzy::new().highlights(&Query::new("select café"), &sql);
+        let label = history_excerpt(&sql, ranges);
+        assert!(label.text.starts_with('…') && label.text.ends_with('…'));
+        assert!(label.text.len() < 150);
+        assert_eq!(label.ranges.len(), 1);
+        assert_eq!(&label.text[label.ranges[0].clone()], "café");
+
+        let sql = format!("{}z", "e\u{301}".repeat(121));
+        let clipped = history_excerpt(&sql, Vec::new());
+        assert_eq!(
+            clipped.text.as_ref(),
+            format!("{}…", "e\u{301}".repeat(120))
+        );
+        assert_eq!(
+            history_excerpt("select 1", Vec::new()).text.as_ref(),
+            "select 1"
         );
     }
 
@@ -5461,6 +7273,18 @@ mod tests {
     }
 
     #[test]
+    fn the_csv_options_are_listed_with_a_connection_or_none_and_a_result_or_none() {
+        // Both the welcome palette and a connection's list every app-wide row,
+        // whether or not a result is in front.
+        let labels: Vec<_> = appearance_items(&HashMap::new())
+            .into_iter()
+            .filter(|item| matches!(item.command, Command::CsvExportOptions))
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(labels, ["Export: CSV Options…"]);
+    }
+
+    #[test]
     fn the_filter_rows_are_found_by_the_word_the_user_would_type() {
         // A palette row nobody can find by typing the obvious word is a row
         // that is not in the palette.
@@ -5483,6 +7307,7 @@ mod tests {
             endpoint: host.to_string(),
             logo: Engine::Postgres.logo(),
             color: None,
+            agent_visible: false,
             unavailable: None,
         }
     }
@@ -5523,6 +7348,62 @@ mod tests {
     }
 
     #[test]
+    fn object_selection_survives_reindexing_and_colliding_labels_stay_distinct() {
+        let relation = |schema: &str, name: &str, relation_index| {
+            Item::new(
+                format!("{schema}.{name}"),
+                icon::TABLE,
+                Command::OpenObject(ExplorerTarget::Relation {
+                    schema_index: 0,
+                    relation_index,
+                }),
+            )
+            .object_identity(false, schema, name)
+            .scope(Scope::Objects)
+        };
+        let routine = |schema: &str, name: &str| {
+            Item::new(
+                format!("{schema}.{name}"),
+                icon::FUNCTION,
+                Command::OpenObject(ExplorerTarget::Routine {
+                    schema_index: 0,
+                    routine_index: 0,
+                }),
+            )
+            .object_identity(true, schema, name)
+            .scope(Scope::Objects)
+        };
+        let unavailable = |index| {
+            Item::new(
+                "Offline",
+                icon::DATABASE,
+                Command::Confirm(Target::Unavailable(index)),
+            )
+        };
+        let file = |path: &str| {
+            Item::new(
+                "q.sql — reports",
+                QUERY,
+                Command::OpenFile(std::path::PathBuf::from(path)),
+            )
+            .scope(Scope::Queries)
+        };
+        assert!(
+            relation("main", "birds", 1).selection_key()
+                == relation("main", "birds", 0).selection_key()
+        );
+        assert!(relation("a", "b.c", 0).selection_key() != relation("a.b", "c", 0).selection_key());
+        assert!(
+            relation("main", "birds", 0).selection_key()
+                != routine("main", "birds").selection_key()
+        );
+        assert!(
+            file("/a/reports/q.sql").selection_key() != file("/b/reports/q.sql").selection_key()
+        );
+        assert!(unavailable(1).selection_key() != unavailable(0).selection_key());
+    }
+
+    #[test]
     fn an_unavailable_connection_is_listed_greyed_in_its_project() {
         let (rows, projects) = with_unavailable();
         let items = listed_connections(&rows, &projects, Some(0));
@@ -5540,6 +7421,42 @@ mod tests {
             .find(|item| matches!(item.command, Command::ToggleProject(0)))
             .unwrap();
         assert_eq!(billing.hint.as_ref(), "3 connections");
+    }
+
+    #[test]
+    fn a_visible_connection_row_carries_the_agent_marker() {
+        let (mut rows, projects) = with_unavailable();
+        rows[1] = Listed {
+            agent_visible: true,
+            ..listed("scratch", "Scratch", "localhost")
+        };
+        let items = listed_connections(&rows, &projects, Some(0));
+        let marked = |label: &str| {
+            items
+                .iter()
+                .find(|item| item.label == label)
+                .unwrap()
+                .agent_visible
+        };
+        assert!(marked("Scratch"));
+        assert!(!marked("Orders"));
+        assert!(!marked("Oracle"));
+    }
+
+    #[test]
+    fn a_visibility_command_is_never_remembered() {
+        for scope in [Scope::Commands, Scope::Connections] {
+            assert!(!remembered(scope, &Command::ShowToAgents(0)));
+            assert!(!remembered(scope, &Command::HideFromAgents(0)));
+        }
+    }
+
+    #[test]
+    fn agent_access_rows_are_never_remembered() {
+        for scope in [Scope::Commands, Scope::Connections] {
+            assert!(!remembered(scope, &Command::TurnOnAgentAccess));
+            assert!(!remembered(scope, &Command::DisconnectAgents));
+        }
     }
 
     #[test]
@@ -5590,6 +7507,19 @@ mod tests {
     }
 
     #[test]
+    fn a_translated_selection_mark_is_independent_of_hint_text() {
+        i18n::set_language(Language::ZhCn);
+        let items = language_items(Language::ZhCn);
+        let active = items.iter().find(|item| item.selected).unwrap();
+        let same_hint = Item::new("Test", icon::SETTINGS, Command::SetLanguage(Language::En))
+            .hint(active.hint.clone());
+        i18n::set_language(Language::En);
+        assert_eq!(active.label.as_str(), "简体中文");
+        assert_ne!(active.hint.as_ref(), "current");
+        assert!(!same_hint.selected);
+    }
+
+    #[test]
     fn the_schema_list_exports_or_activates_as_it_was_opened_for() {
         let names = ["main".to_string(), "sales".to_string()];
         let rows = |pick| schema_items_from(names.iter(), Some("sales"), Some("shop"), pick);
@@ -5615,8 +7545,8 @@ mod tests {
         }
     }
 
-    /// The Connections scope's rows, each child of a project marked with
-    /// `|`, and the row it opens on.
+    /// The Connections scope's rows, each marked with a `|` for every project
+    /// it is in, and the row it opens on.
     fn tree_of(items: &[Item], query: &str, collapsed: &[&str]) -> (Vec<String>, Option<String>) {
         let collapsed = collapsed.iter().map(|name| name.to_string()).collect();
         let Arranged { rows, lead } = arrange(
@@ -5634,9 +7564,7 @@ mod tests {
                 Row::Header(name) => format!("# {name}"),
                 Row::Item(index) => {
                     let item = &items[*index];
-                    let child = matches!(item.group, Group::Project(..))
-                        && !matches!(item.command, Command::ToggleProject(_));
-                    format!("{}{}", if child { "| " } else { "" }, item.label)
+                    format!("{}{}", "| ".repeat(item.depth), item.label)
                 }
             })
             .collect();
@@ -5727,8 +7655,6 @@ mod tests {
             assert!(open(Mode::Search(scope)) == Some(Mode::Search(Scope::Connections)));
         }
         for mode in [
-            Mode::ConnectionActions(0),
-            Mode::ProjectActions(0),
             Mode::MoveToProject(0),
             Mode::Confirm(Target::Connection(0)),
             Mode::NameProject(None),
@@ -5800,6 +7726,97 @@ mod tests {
         assert_eq!(lead.as_deref(), Some("Analytics"));
     }
 
+    fn nested() -> Vec<Item> {
+        let (listed, _) = connections();
+        let projects = [
+            project("Clients", &["orders"]),
+            project("Clients/Acme", &[]),
+            project("Clients/Acme/Dev", &["ledger"]),
+            project("Clients/Beta", &["warehouse"]),
+            project("Dev", &["scratch"]),
+        ];
+        listed_connections(&listed, &projects, Some(0))
+    }
+
+    #[test]
+    fn a_nested_project_is_drawn_in_the_one_that_holds_it_and_folds_with_it() {
+        let items = nested();
+        let (rows, _) = tree_of(&items, "", &[]);
+        assert_eq!(
+            rows,
+            [
+                "# Projects",
+                "Clients",
+                "| Orders",
+                "| Acme",
+                "| | Dev",
+                "| | | Ledger",
+                "| Beta",
+                "| | Warehouse",
+                "Dev",
+                "| Scratch",
+            ]
+        );
+        assert_eq!(hint_of(&items, "Clients"), "3 connections");
+        assert_eq!(hint_of(&items, "Acme"), "1 connection");
+        // Told apart by its whole name: folding one Dev leaves the other open.
+        let (rows, _) = tree_of(&items, "", &["Clients/Acme/Dev", "Clients/Beta"]);
+        assert_eq!(rows[4..], ["| | Dev", "| Beta", "Dev", "| Scratch"]);
+        let (rows, _) = tree_of(&items, "", &["Clients"]);
+        assert_eq!(rows, ["# Projects", "Clients", "Dev", "| Scratch"]);
+    }
+
+    #[test]
+    fn a_match_in_a_nested_project_brings_every_project_it_is_in() {
+        let items = nested();
+        let (rows, lead) = tree_of(&items, "ledg", &["Clients"]);
+        assert_eq!(
+            rows,
+            ["# Projects", "Clients", "| Acme", "| | Dev", "| | | Ledger"]
+        );
+        assert_eq!(lead.as_deref(), Some("Ledger"));
+        // A project that matches brings what is nested in it, and is found by
+        // the names above it.
+        let (rows, lead) = tree_of(&items, "acme/dev", &[]);
+        assert_eq!(
+            rows,
+            ["# Projects", "Clients", "| Acme", "| | Dev", "| | | Ledger"]
+        );
+        assert_eq!(lead.as_deref(), Some("Dev"));
+        let (rows, _) = tree_of(&items, "acme", &[]);
+        assert_eq!(rows[1..], ["Clients", "| Acme", "| | Dev", "| | | Ledger"]);
+    }
+
+    #[test]
+    fn a_project_moves_to_the_top_level_or_any_project_not_inside_it() {
+        let projects =
+            ["Clients", "Clients/Acme", "Clients/Acme/Dev", "Ops"].map(|name| project(name, &[]));
+        let rows = |at| {
+            nest_items(at, &projects)
+                .into_iter()
+                .map(|item| match item.command {
+                    Command::RenameProject(_, to) => (item.label.to_string(), to),
+                    _ => unreachable!("every row renames"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let row = |label: &str, to: &str| (label.to_string(), to.to_string());
+        assert_eq!(
+            rows(1),
+            [
+                row("Top level", "Acme"),
+                row("Clients", "Clients/Acme"),
+                row("Ops", "Ops/Acme")
+            ]
+        );
+        assert_eq!(current_parent_row(1, &projects), Some(1));
+        assert_eq!(
+            rows(0),
+            [row("Top level", "Clients"), row("Ops", "Ops/Clients")]
+        );
+        assert_eq!(current_parent_row(0, &projects), Some(0));
+    }
+
     #[test]
     fn an_empty_project_holds_one_row_that_adds_a_connection_to_it() {
         let (listed, projects) = connections();
@@ -5819,7 +7836,7 @@ mod tests {
     #[test]
     fn a_projects_actions_offer_its_sidebar_view_with_its_own_choice_marked() {
         let rows = |project: &StoredProject| {
-            project_action_items(0, project, Group::Bare)
+            project_action_items(0, std::slice::from_ref(project), Group::Bare)
                 .into_iter()
                 .filter(|item| item.label.starts_with("Sidebar in "))
                 .map(|item| (item.label, item.hint.to_string(), item.command))
@@ -5868,7 +7885,7 @@ mod tests {
     #[test]
     fn a_projects_actions_offer_its_listing_scope_with_its_own_choice_marked() {
         let rows = |project: &StoredProject| {
-            project_action_items(0, project, Group::Bare)
+            project_action_items(0, std::slice::from_ref(project), Group::Bare)
                 .into_iter()
                 .filter(|item| item.label.starts_with("Connections in "))
                 .map(|item| (item.label, item.hint.to_string(), item.command))
@@ -5920,7 +7937,7 @@ mod tests {
         let billing = items.iter().find(|item| item.label == "Billing").unwrap();
         assert!(matches!(billing.command, Command::ToggleProject(0)));
         assert!(!billing.in_all);
-        let actions: Vec<String> = project_action_items(0, &project("Billing", &[]), Group::Bare)
+        let actions: Vec<_> = project_action_items(0, &[project("Billing", &[])], Group::Bare)
             .into_iter()
             .map(|item| item.label)
             .collect();
@@ -5928,6 +7945,7 @@ mod tests {
             actions,
             [
                 "New connection in Billing…",
+                "New project in Billing…",
                 "Rename Billing…",
                 "Delete Billing…",
                 "Sidebar in Billing: follow the setting",
@@ -5938,10 +7956,11 @@ mod tests {
                 "Connections in Billing: every project",
             ]
         );
-        assert!(waits_for_import(
-            Scope::Commands,
-            &Command::ProjectActions(0)
-        ));
+        assert!(
+            project_action_items(0, &[project("Billing", &[])], Group::Bare)
+                .iter()
+                .all(|item| waits_for_import(Scope::Commands, &item.command))
+        );
     }
 
     #[test]

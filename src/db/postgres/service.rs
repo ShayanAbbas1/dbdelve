@@ -8,8 +8,9 @@
 //!
 //! ponytail: libpq's last file sits in a directory compiled into libpq, which
 //! dbdelve has no equivalent of, so without `PGSYSCONFDIR` there is no system
-//! file. libpq's last resorts for a host and a user, its socket directory and
-//! the OS user, are not taken either: the connection says which is missing.
+//! file. libpq's last resort for a host, its socket directory, is not taken
+//! either: the connection says it is missing. Its last resort for a user, the
+//! system login, is (`PostgresConfig::resolved`).
 //! A database nothing names stays dbdelve's `postgres`, where libpq would take
 //! the user's name.
 
@@ -40,13 +41,11 @@ fn resolved_from(
     settings.extend(environment(variable));
     let filled =
         filled(&config.server, &settings).map_err(|error| format!("Service {name}: {error}"))?;
-    for (key, value) in [("host", &filled.host), ("user", &filled.user)] {
-        if value.is_empty() {
-            return Err(format!(
-                "Service {name} in {} does not set {key}.",
-                file.display()
-            ));
-        }
+    if filled.host.is_empty() {
+        return Err(format!(
+            "Service {name} in {} does not set host.",
+            file.display()
+        ));
     }
     Ok(filled)
 }
@@ -85,6 +84,8 @@ fn environment(variable: &dyn Fn(&str) -> Option<OsString>) -> Vec<(String, Stri
         ("PGPASSWORD", "password"),
         ("PGSSLMODE", "sslmode"),
         ("PGSSLROOTCERT", "sslrootcert"),
+        ("PGSSLCERT", "sslcert"),
+        ("PGSSLKEY", "sslkey"),
     ]
     .into_iter()
     .filter_map(|(name, key)| {
@@ -192,6 +193,14 @@ fn filled(server: &ServerConfig, settings: &[(String, String)]) -> Result<Server
             }
             "sslrootcert" => {
                 filled.root_certificate.get_or_insert_with(|| value.clone());
+            }
+            "sslcert" => {
+                filled
+                    .client_certificate
+                    .get_or_insert_with(|| value.clone());
+            }
+            "sslkey" => {
+                filled.client_key.get_or_insert_with(|| value.clone());
             }
             "service" => return Err("a service cannot name another service.".to_string()),
             // Refused rather than dropped, like a URL parameter: a connection
@@ -347,21 +356,13 @@ host=replica.harness.test
     }
 
     #[test]
-    fn a_service_leaving_a_host_or_user_to_nobody_says_which() {
-        for (test, contents, missing) in [
-            ("host", "[harness]\nuser=svc\n", "host"),
-            ("user", "[harness]\nhost=h\n", "user"),
-        ] {
-            let (file, config) = service_file(test, contents);
-            let failure = resolved_from(&config, &|name| {
-                (name == "PGSERVICEFILE").then(|| file.clone().into())
-            })
-            .unwrap_err();
-            assert!(
-                failure.contains(&format!("does not set {missing}")),
-                "{failure}"
-            );
-        }
+    fn a_service_leaving_the_host_to_nobody_says_so() {
+        let (file, config) = service_file("host", "[harness]\nuser=svc\n");
+        let failure = resolved_from(&config, &|name| {
+            (name == "PGSERVICEFILE").then(|| file.clone().into())
+        })
+        .unwrap_err();
+        assert!(failure.contains("does not set host"), "{failure}");
     }
 
     #[test]
@@ -420,6 +421,29 @@ host=replica.harness.test
         let service = settings("[harness]\nsslrootcert=/theirs.pem\n", "harness");
         let server = filled(&stated, &service).unwrap();
         assert_eq!(server.root_certificate.as_deref(), Some("/mine.pem"));
+    }
+
+    #[test]
+    fn a_service_finishes_the_client_certificate_a_profile_half_states() {
+        let certificate = ServerConfig {
+            client_certificate: Some("/mine.crt".into()),
+            ..ServerConfig::default()
+        };
+        let service = settings(
+            "[harness]\nsslcert=/theirs.crt\nsslkey=/theirs.key\n",
+            "harness",
+        );
+        let server = filled(&certificate, &service).unwrap();
+        assert_eq!(server.client_certificate.as_deref(), Some("/mine.crt"));
+        assert_eq!(server.client_key.as_deref(), Some("/theirs.key"));
+
+        let key = ServerConfig {
+            client_key: Some("/mine.key".into()),
+            ..ServerConfig::default()
+        };
+        let server = filled(&key, &service).unwrap();
+        assert_eq!(server.client_certificate.as_deref(), Some("/theirs.crt"));
+        assert_eq!(server.client_key.as_deref(), Some("/mine.key"));
     }
 
     #[test]
@@ -494,9 +518,9 @@ host=replica.harness.test
     fn a_setting_dbdelve_cannot_carry_is_refused_by_name() {
         let failure = filled(
             &ServerConfig::default(),
-            &settings("[harness]\nsslcert=/c\n", "harness"),
+            &settings("[harness]\nsslcompression=1\n", "harness"),
         );
-        assert!(failure.unwrap_err().contains("sslcert"));
+        assert!(failure.unwrap_err().contains("sslcompression"));
     }
 
     #[test]

@@ -1,30 +1,34 @@
-//! The settings panel: a card docked at the window's right edge, beside the
-//! workspace rather than over it, so the change a setting makes can be watched
-//! as it is made.
+//! Settings opens over the workspace without resizing the editor or grid.
 //!
 //! Every row is listed once, as data, in [`setting_rows`]: the categories the
 //! tabs show and the search box narrows are both read off that one list. A
 //! control calls the same `Workspace` method a keystroke or the palette does,
 //! which applies the change and writes it to disk at once; there is no Save.
 
-use std::{collections::HashMap, ops::Range};
+use std::{cell::Cell, collections::HashMap, ops::Range, sync::LazyLock};
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    px, relative,
 };
-use gpui_component::{Disableable, Sizable, input::Input, tooltip::Tooltip};
+use gpui_component::{
+    Disableable, Sizable,
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
+};
 
 use crate::{
     Workspace,
-    actions::LimitTarget,
+    actions::{CheckForUpdates, LimitTarget},
     channel::Channel,
     fuzzy::{Fuzzy, Query},
     i18n::{self, Language},
     icons::icon,
     keybindings::{self, KeybindingSpec},
+    map::tiles::MapTiles,
     palette::Mode as PaletteMode,
-    scroller::{SmoothScrollable, smooth},
+    scroller::{SmoothScrollable, smooth_for},
     session::EditMode,
     sidebar::{Density, ListingScope, ViewMode},
     theme::{
@@ -33,8 +37,8 @@ use crate::{
     },
     ui::{
         Control, Tone, button, button_label, chord_hint, highlighted, icon_button, keycap_text,
-        keycaps, option_row, picker, raised_card, segmented, segmented_choice, stacked_option_row,
-        switch, well,
+        keycaps, option_row, picker, raised_card, segmented, segmented_choice,
+        segmented_icon_choice, stacked_option_row, switch, well, well_part,
     },
     views::row_limit_menu,
     workspace::{FONT_SIZE_STEP, Settings, font_size_range, opacity_percent},
@@ -50,10 +54,19 @@ pub(crate) enum SettingsTab {
     Appearance,
     Fonts,
     Keyboard,
+    AiFeatures,
+    Drivers,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Fonts, Self::Keyboard];
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Appearance,
+        Self::Fonts,
+        Self::Keyboard,
+        Self::AiFeatures,
+        Self::Drivers,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -61,6 +74,8 @@ impl SettingsTab {
             Self::Appearance => i18n::t("settings.tab.appearance"),
             Self::Fonts => i18n::t("settings.tab.fonts"),
             Self::Keyboard => i18n::t("settings.tab.keyboard"),
+            Self::AiFeatures => i18n::t("settings.tab.ai"),
+            Self::Drivers => i18n::t("settings.tab.drivers"),
         }
     }
 
@@ -70,24 +85,20 @@ impl SettingsTab {
             Self::Appearance => icon::THEME,
             Self::Fonts => icon::FONT,
             Self::Keyboard => icon::KEYBOARD,
+            Self::AiFeatures => icon::AGENT_VISIBLE,
+            Self::Drivers => icon::DATABASE,
         }
     }
 
-    fn title(self) -> &'static str {
+    fn notice(self) -> Option<&'static str> {
         match self {
-            Self::General => i18n::t("settings.tab.general.title"),
-            Self::Appearance => i18n::t("settings.tab.appearance.title"),
-            Self::Fonts => i18n::t("settings.tab.fonts.title"),
-            Self::Keyboard => i18n::t("settings.tab.keyboard.title"),
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::General => i18n::t("settings.tab.general.description"),
-            Self::Appearance => i18n::t("settings.tab.appearance.description"),
-            Self::Fonts => i18n::t("settings.tab.fonts.description"),
-            Self::Keyboard => i18n::t("settings.tab.keyboard.description"),
+            Self::AiFeatures => Some(crate::i18n::t(
+                "settings_panel.ai_access_is_off_by_default_agents",
+            )),
+            Self::Drivers => Some(crate::i18n::t(
+                "settings_panel.installed_drivers_update_with_dbdelve_removing_a",
+            )),
+            _ => None,
         }
     }
 
@@ -106,10 +117,14 @@ enum SettingId {
     DefaultSorting,
     DefaultEditMode,
     ShowColumnTypes,
+    StreetMap,
     QualifyCompletions,
     AliasCompletions,
     RunUnreadable,
     CheckForUpdates,
+    Driver(crate::db::Engine),
+    /// This build's, with a check run now.
+    Version,
     VerboseLogging,
     ImportFromStable,
     MatchSystemAppearance,
@@ -122,14 +137,22 @@ enum SettingId {
     SidebarDensity,
     SidebarShowHost,
     SidebarShowSizes,
+    SidebarShowCounts,
+    UseAnimations,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
+    AiFeatures,
+    McpServer,
+    AiConnections,
+    AgentPolicy,
+    ConnectClaudeCode,
 }
 
 /// A row the search found, and the characters of its title it matched.
+#[derive(Clone)]
 pub(crate) struct SettingMatch {
-    id: SettingId,
+    row: &'static SettingRow,
     title: Vec<Range<usize>>,
 }
 
@@ -148,7 +171,17 @@ const FONT_KEYWORDS: &[&str] = &["font", "family", "face", "typeface", "size"];
 
 /// Every row the panel can show, in the order it shows them: by category,
 /// then by group, then as listed.
-fn setting_rows() -> Vec<SettingRow> {
+fn setting_rows() -> &'static [SettingRow] {
+    // Search hits hold references to rows, so keep each language's rows alive.
+    static EN: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
+    static ZH_CN: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
+    match i18n::current_locale() {
+        i18n::Locale::En => &EN,
+        i18n::Locale::ZhCn => &ZH_CN,
+    }
+}
+
+fn build_rows() -> Vec<SettingRow> {
     let row = |id, tab, group, title, description, keywords| SettingRow {
         id,
         tab,
@@ -199,6 +232,25 @@ fn setting_rows() -> Vec<SettingRow> {
             i18n::t("settings.row.show_column_types.title"),
             i18n::t("settings.row.show_column_types.description"),
             &["data type", "header", "grid", "label", "hide"],
+        ),
+        row(
+            SettingId::StreetMap,
+            SettingsTab::General,
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.street_map.title"),
+            crate::i18n::t("settings_panel.shows_a_street_map_under_a_geometry"),
+            &[
+                "map",
+                "tiles",
+                "openstreetmap",
+                "osm",
+                "spatial",
+                "geometry",
+                "geography",
+                "postgis",
+                "privacy",
+                "network",
+            ],
         ),
         row(
             SettingId::QualifyCompletions,
@@ -286,6 +338,14 @@ fn setting_rows() -> Vec<SettingRow> {
             &["sidebar", "tree", "bytes", "disk", "statistics"],
         ),
         row(
+            SettingId::SidebarShowCounts,
+            SettingsTab::General,
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_counts.title"),
+            crate::i18n::t("settings_panel.rows_in_the_connections_tree_show_how"),
+            &["sidebar", "tree", "number", "total", "filter"],
+        ),
+        row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
             i18n::t("settings.group.updates"),
@@ -293,6 +353,15 @@ fn setting_rows() -> Vec<SettingRow> {
             i18n::t("settings.row.check_for_updates.description"),
             &["update", "release", "version", "github"],
         ),
+        // Described by the build it is on, which no `&'static str` can say.
+        SettingRow {
+            id: SettingId::Version,
+            tab: SettingsTab::General,
+            group: i18n::t("settings.group.updates"),
+            title: crate::i18n::t("settings_panel.version"),
+            description: None,
+            keywords: &["update", "release", "about", "check", "build"],
+        },
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
@@ -374,6 +443,22 @@ fn setting_rows() -> Vec<SettingRow> {
             &["colour", "connection", "band", "tint"],
         ),
         row(
+            SettingId::UseAnimations,
+            SettingsTab::Appearance,
+            i18n::t("settings.group.window"),
+            i18n::t("settings.row.use_animations.title"),
+            i18n::t("settings.row.use_animations.description"),
+            &[
+                "motion",
+                "animation",
+                "transition",
+                "sidebar",
+                "charts",
+                "dashboard",
+                "Luau",
+            ],
+        ),
+        row(
             SettingId::Font(FontSlot::Chrome),
             SettingsTab::Fonts,
             i18n::t("settings.tab.fonts.title"),
@@ -416,9 +501,84 @@ fn setting_rows() -> Vec<SettingRow> {
                     id: SettingId::Keybinding(spec.id),
                     tab: SettingsTab::Keyboard,
                     group,
-                    title: spec.label,
+                    title: spec.label(),
                     description: None,
                     keywords: &[],
+                }),
+        );
+    }
+    rows.extend([
+        row(
+            SettingId::AiFeatures,
+            SettingsTab::AiFeatures,
+            "",
+            crate::i18n::t("settings.tab.ai"),
+            crate::i18n::t("settings_panel.off_no_server_runs_and_no_agent"),
+            &["ai", "agent", "mcp", "claude", "features"],
+        ),
+        row(
+            SettingId::McpServer,
+            SettingsTab::AiFeatures,
+            "",
+            crate::i18n::t("settings_panel.mcp_server"),
+            crate::i18n::t("settings_panel.listening_claude_code_can_attach"),
+            &["ai", "agent", "mcp", "server", "bridge", "claude"],
+        ),
+        row(
+            SettingId::AiConnections,
+            SettingsTab::AiFeatures,
+            crate::i18n::t("settings_panel.connections_agents_can_reach"),
+            crate::i18n::t("settings_panel.connections_agents_can_reach"),
+            crate::i18n::t("settings_panel.hidden_until_switched_on_the_connection_s"),
+            &["ai", "agent", "mcp", "connections", "share", "visible"],
+        ),
+        row(
+            SettingId::AgentPolicy,
+            SettingsTab::AiFeatures,
+            crate::i18n::t("settings_panel.what_agents_may_do"),
+            crate::i18n::t("settings_panel.what_agents_may_do"),
+            crate::i18n::t("settings_panel.which_calls_run_which_wait_for_your"),
+            &[
+                "ai", "agent", "mcp", "policy", "approve", "approval", "ask", "deny", "auto",
+            ],
+        ),
+        row(
+            SettingId::ConnectClaudeCode,
+            SettingsTab::AiFeatures,
+            crate::i18n::t("settings_panel.connect_an_agent"),
+            crate::i18n::t("settings_panel.connect_an_agent"),
+            crate::i18n::t("settings_panel.dbdelve_cannot_register_an_agent_for_you"),
+            &[
+                "ai",
+                "agent",
+                "mcp",
+                "claude",
+                "codex",
+                "openai",
+                "antigravity",
+                "agy",
+                "command",
+                "copy",
+                "register",
+            ],
+        ),
+    ]);
+    for bundled in [false, true] {
+        rows.extend(
+            crate::db::Target::tiles(&[])
+                .map(|target| target.engine)
+                .filter(|engine| engine.driver_id().is_none() == bundled)
+                .map(|engine| SettingRow {
+                    id: SettingId::Driver(engine),
+                    tab: SettingsTab::Drivers,
+                    group: if bundled {
+                        crate::i18n::t("settings_panel.included_with_dbdelve")
+                    } else {
+                        crate::i18n::t("connection_form.optional")
+                    },
+                    title: engine.label(),
+                    description: None,
+                    keywords: &["database", "drivers", "install"],
                 }),
         );
     }
@@ -470,22 +630,22 @@ pub(crate) fn filter_settings(
     let mut fuzzy = Fuzzy::new();
     let mut found = Vec::new();
     for row in setting_rows() {
-        let mut fields: Vec<String> = [row.title, row.group, row.tab.name()]
-            .into_iter()
-            .chain(row.keywords.iter().copied())
-            .map(str::to_string)
-            .collect();
+        let mut chords = Vec::new();
         if let SettingId::Keybinding(id) = row.id
             && let Some(spec) = keybinding(id)
         {
             for chord in keybindings::chords_for(spec, overrides) {
-                fields.push(keycap_text(chord));
-                fields.push(chord.replace("secondary", SECONDARY_KEY));
+                chords.push(keycap_text(chord));
+                chords.push(chord.replace("secondary", SECONDARY_KEY));
             }
         }
         // fzf's `!word` excludes: it holds only when no field has the word.
         let matches = words.iter().all(|(word, excludes)| {
-            let mut matched = fields.iter().map(|field| fuzzy.matches(word, field));
+            let mut matched = [row.title, row.group, row.tab.name()]
+                .into_iter()
+                .chain(row.keywords.iter().copied())
+                .chain(chords.iter().map(String::as_str))
+                .map(|field| fuzzy.matches(word, field));
             if *excludes {
                 matched.all(|kept| kept)
             } else {
@@ -501,7 +661,7 @@ pub(crate) fn filter_settings(
             .flat_map(|(word, _)| fuzzy.highlights(word, row.title))
             .collect();
         found.push(SettingMatch {
-            id: row.id,
+            row,
             title: merged(title),
         });
     }
@@ -524,7 +684,12 @@ fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 fn keybinding(id: &str) -> Option<&'static KeybindingSpec> {
-    keybindings::available_registry().find(|spec| spec.id == id)
+    static BINDINGS: LazyLock<HashMap<&str, &KeybindingSpec>> = LazyLock::new(|| {
+        keybindings::available_registry()
+            .map(|spec| (spec.id, spec))
+            .collect()
+    });
+    BINDINGS.get(id).copied()
 }
 
 /// Whether a row is on offer as things are set: the one theme while the
@@ -534,76 +699,162 @@ fn applies(id: SettingId, settings: &Settings) -> bool {
         SettingId::Theme => !settings.match_system_appearance,
         SettingId::SystemTheme(_) => settings.match_system_appearance,
         SettingId::ImportFromStable => Channel::current() == Channel::Nightly,
+        SettingId::McpServer
+        | SettingId::AiConnections
+        | SettingId::AgentPolicy
+        | SettingId::ConnectClaudeCode => settings.ai_features,
         _ => true,
     }
 }
 
-/// A row on screen, with the characters of its title the search matched.
-struct Shown<'a> {
-    row: &'a SettingRow,
-    matched: &'a [Range<usize>],
-}
-
 pub(crate) fn render_settings_panel(
     workspace: &Workspace,
+    window: &gpui::Window,
     cx: &mut Context<Workspace>,
-) -> AnyElement {
+) -> Option<AnyElement> {
+    if !workspace.settings_open {
+        return None;
+    }
     let t = popup_theme(cx);
+    // Keep enough room for the longest segmented controls beside their labels.
+    let wide = window.viewport_size().width >= px(800.);
     let searching = workspace.settings_matches.is_some();
-    let rows: Vec<SettingRow> = setting_rows()
-        .into_iter()
-        .filter(|row| applies(row.id, &workspace.settings))
-        .collect();
-    let shown: Vec<Shown> = match &workspace.settings_matches {
-        Some(found) => rows
+    let shown: Vec<SettingMatch> = match &workspace.settings_matches {
+        Some(found) => found
             .iter()
-            .filter_map(|row| {
-                let found = found.iter().find(|found| found.id == row.id)?;
-                Some(Shown {
-                    row,
-                    matched: &found.title,
-                })
+            .filter(|item| applies(item.row.id, &workspace.settings))
+            .cloned()
+            .collect(),
+        None => setting_rows()
+            .iter()
+            .filter(|row| row.tab == workspace.settings_tab && applies(row.id, &workspace.settings))
+            .map(|row| SettingMatch {
+                row,
+                title: Vec::new(),
             })
             .collect(),
-        None => rows
-            .iter()
-            .filter(|row| row.tab == workspace.settings_tab)
-            .map(|row| Shown { row, matched: &[] })
-            .collect(),
     };
-
+    let matches = searching.then_some(shown.len());
+    let list = &workspace.settings_list;
+    if list.item_count() != shown.len() {
+        // Toggling a setting can add or remove dependent rows. Only a new
+        // search or category asks to go back to the top.
+        let top = list.logical_scroll_top();
+        list.reset_with_uniform_height(
+            shown.len(),
+            px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT)),
+        );
+        list.scroll_to(top);
+    }
+    let inset = if wide {
+        layout::SPACE_LG * 1.5
+    } else {
+        layout::SPACE_LG
+    };
+    let scroll = smooth_for("settings-body", "", list.clone(), list.clone(), cx);
     let body = if shown.is_empty() {
         render_no_match(t).into_any_element()
     } else {
-        let sections: Vec<AnyElement> = shown
-            .chunk_by(|a, b| a.row.tab == b.row.tab)
-            .map(|section| render_section(workspace, section, cx))
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(layout::SPACE_LG * 2.))
-            .children(sections)
-            .into_any_element()
+        // Controls wrap at narrow widths and shortcut capture changes a row's
+        // height. Let GPUI measure just the visible rows and their neighbours.
+        gpui::list(
+            list.clone(),
+            cx.processor(move |workspace, index, window, cx| {
+                render_item(workspace, &shown, index, inset, window, cx)
+            }),
+        )
+        .size_full()
+        .into_any_element()
     };
 
-    // Inset from the window's edges rather than flush with them, so it reads
-    // as a sheet set down beside the workspace rather than a column of it.
-    div()
+    let navigation = div()
+        .flex()
+        .flex_col()
         .flex_shrink_0()
-        .w(px(layout::SETTINGS_PANEL_WIDTH + layout::SPACE_SM))
-        .max_w(relative(layout::SETTINGS_PANEL_MAX_SHARE))
-        .h_full()
-        .pt(px(layout::SPACE_SM))
-        .pr(px(layout::SPACE_SM))
-        .pb(px(layout::SPACE_SM))
+        .when(wide, |nav| {
+            nav.debug_selector(|| "settings-navigation".into())
+                .w(px(layout::SETTINGS_NAV_WIDTH))
+                .border_r_1()
+                .border_color(t.border)
+                .bg(t.element_hover)
+                .child(settings_title(t))
+        })
+        .when(!wide, |nav| {
+            nav.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(layout::SPACE_MD))
+                .pb(px(layout::SPACE_MD))
+                .child(
+                    Input::new(&workspace.settings_search)
+                        .cleanable(true)
+                        .prefix(
+                            icon(icon::SEARCH)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(t.text_muted),
+                        ),
+                ),
+        )
+        .child(render_tabs(workspace, wide, searching, t, cx));
+
+    let content = div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(wide, |pane| {
+            pane.child(render_header(workspace, wide, matches, t, cx))
+        })
+        .child(
+            div()
+                .id("settings-body")
+                .debug_selector(|| "settings-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .smooth_scroll(&scroll)
+                .child(body),
+        );
+
+    let panel = div()
+        .debug_selector(|| "settings-scrim".into())
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(t.scrim())
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|workspace, _, window, cx| {
+                workspace.close_settings(window, cx);
+            }),
+        )
         .child(
             div()
                 .id("settings-panel")
+                .debug_selector(|| "settings-panel".into())
+                .occlude()
                 .track_focus(&workspace.settings_focus)
-                .size_full()
+                .capture_key_up(cx.listener(|workspace, event: &gpui::KeyUpEvent, _, _| {
+                    // XKB translates releases with the modifiers still down.
+                    // A press of ~ can therefore end with a release of grave.
+                    if let Some(capture) = &mut workspace.rebinding
+                        && let Some(held) = capture.held_key.as_deref()
+                        && keybindings::released_prefix_key(held, &event.keystroke.key)
+                    {
+                        capture.held_key = None;
+                    }
+                }))
+                .w(px(layout::SETTINGS_PANEL_WIDTH))
+                .max_w(relative(0.94))
+                .h(relative(if wide { 0.84 } else { 0.92 }))
                 .flex()
-                .flex_col()
+                .when(!wide, |card| card.flex_col())
                 .overflow_hidden()
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .text_color(t.text)
@@ -611,58 +862,24 @@ pub(crate) fn render_settings_panel(
                 .border_color(t.border_strong)
                 .rounded(px(layout::RADIUS_CARD))
                 .map(|card| raised_card(card, t))
-                .child(render_header(workspace, t, cx))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(layout::SPACE_LG))
-                        .pb(px(layout::SPACE_MD))
-                        .child(
-                            Input::new(&workspace.settings_search).prefix(
-                                icon(icon::SEARCH)
-                                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                                    .text_color(t.text_muted),
-                            ),
-                        ),
-                )
-                .child(render_tabs(workspace, searching, t, cx))
-                .child(
-                    div()
-                        .id("settings-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .smooth_scroll(&smooth("settings-body", cx))
-                        .px(px(layout::SPACE_LG))
-                        // On the one child rather than here, so scrolling it
-                        // to the top (`scroll_to`) lands at offset zero.
-                        .child(
-                            div()
-                                .pt(px(layout::SPACE_LG))
-                                .pb(px(layout::SPACE_LG * 2.))
-                                .child(body),
-                        ),
-                ),
+                .child(navigation)
+                .child(content),
         )
-        .into_any_element()
+        .into_any_element();
+    Some(panel)
 }
 
-fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn settings_title(t: Theme) -> gpui::Div {
     let tile = layout::chrome(layout::PALETTE_TILE_SIZE);
-    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
-        hint if hint.is_empty() => i18n::t("dialog.close").to_string(),
-        hint => format!("{} ({hint})", i18n::t("dialog.close")),
-    };
     div()
-        .flex_shrink_0()
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(layout::SPACE_MD))
-        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .gap(px(layout::SPACE_SM))
         .px(px(layout::SPACE_LG))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
         .child(
             div()
-                .flex_shrink_0()
                 .size(px(tile))
                 .flex()
                 .items_center()
@@ -675,12 +892,63 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
                         .text_color(t.on_accent),
                 ),
         )
+        .text_size(px(layout::chrome(layout::TEXT_LG)))
+        .font_weight(FontWeight::MEDIUM)
+        .child(i18n::t("settings.title"))
+}
+
+fn render_header(
+    workspace: &Workspace,
+    wide: bool,
+    matches: Option<usize>,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
+        hint if hint.is_empty() => crate::i18n::t("palette.close").to_string(),
+        hint => crate::i18n::tf("settings_panel.close", &[("hint", &hint)]),
+    };
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(layout::SPACE_MD))
+        .min_h(px(layout::chrome(layout::SETTINGS_HEADER_HEIGHT)))
+        .pr(px(layout::SPACE_LG))
+        .when(!wide, |bar| bar.child(settings_title(t)))
+        .child(div().flex_1().when(wide, |title| {
+            title
+                .pl(px(layout::SPACE_LG * 1.5))
+                .text_size(px(layout::chrome(layout::TEXT_LG + 2.)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if matches.is_some() {
+                    crate::i18n::t("settings_panel.search_results")
+                } else {
+                    workspace.settings_tab.name()
+                })
+        }))
         .child(
             div()
-                .flex_1()
-                .text_size(px(layout::chrome(layout::TEXT_LG)))
-                .font_weight(FontWeight::MEDIUM)
-                .child(i18n::t("settings.title")),
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(if workspace.shortcut_error.is_some() {
+                    t.danger
+                } else {
+                    t.text_muted
+                })
+                .child(
+                    workspace
+                        .shortcut_error
+                        .clone()
+                        .unwrap_or_else(|| match matches {
+                            None => {
+                                crate::i18n::t("settings_panel.saves_automatically").to_string()
+                            }
+                            Some(1) => crate::i18n::t("settings_panel.1_match").to_string(),
+                            Some(count) => {
+                                crate::i18n::tf("settings_panel.matches", &[("count", &count)])
+                            }
+                        }),
+                ),
         )
         .child(
             icon_button(
@@ -690,6 +958,8 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
                 Control::Compact,
                 t,
             )
+            .accessibility_label(i18n::t("settings.close"))
+            .tab_stop(!wide || matches.is_none())
             .tooltip(close)
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
                 workspace.close_settings(window, cx);
@@ -697,58 +967,67 @@ fn render_header(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -
         )
 }
 
-/// The categories as icons, the one in front underlined in the accent. None
-/// is while searching: the results come from all of them.
+/// Search spans categories, so no single tab is active during a search.
 fn render_tabs(
     workspace: &Workspace,
+    wide: bool,
     searching: bool,
     t: Theme,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let size = layout::chrome(layout::SETTINGS_TAB_SIZE);
-    let underline = layout::SETTINGS_TAB_UNDERLINE_WIDTH;
     let tabs = SettingsTab::ALL.into_iter().map(|tab| {
         let active = !searching && tab == workspace.settings_tab;
-        div()
-            .id(("settings-tab", tab as usize))
-            .relative()
-            .size(px(size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(layout::RADIUS_CONTROL))
-            .cursor_pointer()
-            .when(!active, |tab| tab.hover(|style| style.bg(t.element_hover)))
-            .child(
-                icon(tab.icon())
-                    .size(px(layout::chrome(layout::ICON_SIZE)))
-                    .text_color(if active { t.accent } else { t.text_muted }),
-            )
-            .when(active, |tab| {
-                tab.child(
+        let id = ("settings-tab", tab as usize);
+        if wide {
+            crate::ui::control(id, Tone::Quiet, Control::Compact)
+                .p_0()
+                .w_full()
+                .child(
                     div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px((size - underline) / 2.))
-                        .w(px(underline))
-                        .h(px(layout::SETTINGS_TAB_UNDERLINE_HEIGHT))
-                        .rounded_full()
-                        .bg(t.accent),
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .text_size(px(layout::chrome(layout::TEXT_MD)))
+                        .text_color(if active { t.text } else { t.text_muted })
+                        .when(active, |row| {
+                            row.bg(t.element_active).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(
+                            icon(tab.icon())
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(if active { t.accent } else { t.text_muted }),
+                        )
+                        .child(tab.name()),
                 )
-            })
-            .tooltip(move |window, cx| Tooltip::new(tab.name()).build(window, cx))
-            .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-                workspace.set_settings_tab(tab, window, cx);
-            }))
+        } else {
+            segmented_icon_choice(id, tab.icon(), tab.name(), active, true, t)
+        }
+        .flex_shrink_0()
+        .accessibility_label(tab.name())
+        .h(px(size))
+        // A search spans all categories. Tab goes straight to its first result.
+        .tab_stop(!searching)
+        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+            workspace.set_settings_tab(tab, window, cx);
+        }))
     });
     div()
-        .flex_shrink_0()
+        .id("settings-categories")
         .flex()
-        .flex_wrap()
         .gap(px(layout::SPACE_XS))
-        .px(px(layout::SPACE_LG))
-        .border_b_1()
-        .border_color(t.border)
+        .px(px(layout::SPACE_MD))
+        .pb(px(layout::SPACE_SM))
+        .when(wide, |tabs| tabs.flex_col().min_h_0().overflow_y_scroll())
+        .when(!wide, |tabs| {
+            tabs.flex_shrink_0()
+                .flex_wrap()
+                .border_b_1()
+                .border_color(t.border)
+        })
         .children(tabs)
 }
 
@@ -759,83 +1038,186 @@ fn render_no_match(t: Theme) -> impl IntoElement {
         .flex_col()
         .items_center()
         .gap(px(layout::SPACE_XS))
-        .child("No settings match")
+        .child(i18n::t("settings.no_matches"))
         .child(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_muted)
-                .child("Try another word."),
+                .child(i18n::t("settings.search_hint")),
         )
 }
 
-/// One category's heading and its groups of rows, every row of one category.
-fn render_section(
-    workspace: &Workspace,
-    rows: &[Shown],
+/// The button that held focus before a wheel scroll unmounted its row.
+pub(crate) struct ShortcutCursor {
+    pub(crate) index: usize,
+    pub(crate) button: gpui::FocusHandle,
+    reset: bool,
+    pub(crate) resume_backward: Option<bool>,
+}
+
+// GPUI builds the Tab order from painted controls. Leave room for neighbours
+// on both sides, but only when focus enters so a wheel scroll can move away.
+fn focus_row(
+    item: gpui::Div,
+    key: (&'static str, usize),
+    window: &mut gpui::Window,
+    cx: &mut Context<Workspace>,
+) -> (gpui::Div, gpui::FocusHandle) {
+    let state = window.use_keyed_state(key, cx, |_, cx| (cx.focus_handle(), Cell::new(false)));
+    let (focus, had_focus) = state.read(cx);
+    let focused = focus.contains_focused(window, cx);
+    let entered = !had_focus.replace(focused) && focused;
+    let item = item
+        .track_focus(focus)
+        .when(entered && window.last_input_was_keyboard(), |item| {
+            item.on_children_prepainted(|children, window, _| {
+                if let (Some(first), Some(last)) = (children.first(), children.last()) {
+                    let row = first.union(last);
+                    let spare = window.content_mask().bounds.size.height - row.size.height;
+                    // An oversized group leaves scrolling to its individual rows.
+                    if spare >= px(0.) {
+                        let margin =
+                            px(layout::chrome(layout::SETTINGS_ROW_COMPACT_HEIGHT)).min(spare / 2.);
+                        window.request_autoscroll(row.dilate(margin));
+                    }
+                }
+            })
+        });
+    (item, focus.clone())
+}
+
+/// Headings and well edges travel with their rows so filtering and scrolling
+/// through the middle of a group don't require building the whole group.
+fn render_item(
+    workspace: &mut Workspace,
+    shown: &[SettingMatch],
+    index: usize,
+    inset: f32,
+    window: &mut gpui::Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let t = popup_theme(cx);
-    let tab = rows[0].row.tab;
-    let mono = fonts(cx).family(FontSlot::Editor).clone();
-    let groups: Vec<AnyElement> = rows
-        .chunk_by(|a, b| a.row.group == b.row.group)
-        .map(|group| render_group(workspace, group, cx))
-        .collect();
-    div()
-        .flex()
+    let item = &shown[index];
+    let row = item.row;
+    let previous = index.checked_sub(1).map(|i| shown[i].row);
+    let section = previous.is_none_or(|prev| prev.tab != row.tab);
+    let first = section || previous.is_none_or(|prev| prev.group != row.group);
+    let last = shown
+        .get(index + 1)
+        .is_none_or(|next| next.row.tab != row.tab || next.row.group != row.group);
+    let reset = if let SettingId::Keybinding(id) = row.id
+        && workspace.settings.custom_keybindings.contains_key(id)
+    {
+        Some(
+            window
+                .use_keyed_state(("settings-reset", index), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone(),
+        )
+    } else {
+        None
+    };
+    let (container, anchor) = focus_row(div(), ("setting-row", index), window, cx);
+    if matches!(row.id, SettingId::Keybinding(_)) {
+        if anchor.contains_focused(window, cx)
+            && let Some(button) = window.focused(cx)
+        {
+            workspace.shortcut_cursor = Some(ShortcutCursor {
+                index,
+                button,
+                resume_backward: None,
+                reset: reset
+                    .as_ref()
+                    .is_some_and(|h| h.contains_focused(window, cx)),
+            });
+        } else if let Some(cursor) = &workspace.shortcut_cursor
+            && cursor.index == index
+            && let Some(backward) = cursor.resume_backward
+        {
+            // The marker precedes its button in the tab order. Wait until
+            // the row and its neighbours have actually been painted.
+            let marker = reset.clone().filter(|_| cursor.reset).unwrap_or(anchor);
+            workspace.shortcut_cursor = None;
+            cx.defer_in(window, move |workspace, window, cx| {
+                if workspace.settings_focus.is_focused(window)
+                    && workspace.settings_focus.contains(&marker, window)
+                {
+                    marker.focus(window, cx);
+                    window.focus_next(cx);
+                    workspace.step_dialog_focus(backward, window, cx);
+                }
+            });
+        }
+    }
+    let content = match row.id {
+        SettingId::AiConnections => render_ai_connections(workspace, t, window, cx),
+        SettingId::AgentPolicy => render_agent_policy(workspace, t, window, cx),
+        SettingId::ConnectClaudeCode => render_connect_claude_code(workspace, t, cx),
+        _ => well_part(
+            t,
+            [render_row(
+                workspace,
+                row,
+                &item.title,
+                t,
+                reset.as_ref(),
+                cx,
+            )],
+            first,
+            last,
+        )
+        .into_any_element(),
+    };
+    let item = container
+        .w_full()
+        .px(px(inset))
+        .when(index + 1 == shown.len(), |item| {
+            item.pb(px(layout::SPACE_LG * 2.))
+        });
+    if !first {
+        return item.child(content).into_any_element();
+    }
+    item.flex()
         .flex_col()
+        .gap(px(layout::SPACE_MD))
+        .pt(px(if section && index > 0 {
+            layout::SPACE_LG * 2.
+        } else {
+            layout::SPACE_MD
+        }))
+        .when(section && workspace.settings_matches.is_some(), |item| {
+            item.child(
+                div()
+                    .font_family(fonts(cx).family(FontSlot::Editor).clone())
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(t.accent)
+                    .child(row.tab.eyebrow()),
+            )
+        })
+        .when_some(row.tab.notice().filter(|_| section), |item, notice| {
+            item.child(
+                div()
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(notice),
+            )
+        })
         .child(
             div()
-                .font_family(mono)
-                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                .text_color(t.accent)
-                .child(tab.eyebrow()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_LG)))
-                .font_weight(FontWeight::MEDIUM)
-                .child(tab.title()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
-                .child(tab.description()),
-        )
-        .child(
-            div()
-                .mt(px(layout::SPACE_LG))
                 .flex()
                 .flex_col()
-                .gap(px(layout::SPACE_LG))
-                .children(groups),
+                .gap(px(layout::SPACE_SM))
+                .when(!row.group.is_empty(), |group| {
+                    group.child(
+                        div()
+                            .text_size(px(layout::chrome(layout::TEXT_XS)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child(row.group),
+                    )
+                })
+                .child(content),
         )
-        .into_any_element()
-}
-
-/// A group's label over a well of its rows.
-fn render_group(workspace: &Workspace, rows: &[Shown], cx: &mut Context<Workspace>) -> AnyElement {
-    let t = popup_theme(cx);
-    let label = rows[0].row.group;
-    let rows: Vec<AnyElement> = rows
-        .iter()
-        .map(|row| render_row(workspace, row.row, row.matched, cx))
-        .collect();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(layout::SPACE_SM))
-        .child(
-            div()
-                .text_size(px(layout::chrome(layout::TEXT_XS)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_muted)
-                .child(label),
-        )
-        .child(well(t, rows))
         .into_any_element()
 }
 
@@ -843,29 +1225,64 @@ fn render_row(
     workspace: &Workspace,
     row: &SettingRow,
     matched: &[Range<usize>],
+    t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let t = popup_theme(cx);
     let glass_only = row.id == SettingId::Opacity && !t.is_glass;
     let nothing_to_import =
         row.id == SettingId::ImportFromStable && workspace.stable_connections == 0;
-    let description = row.description.map(|description| {
-        if glass_only {
-            SharedString::from(format!(
-                "{description} {}",
-                i18n::t("settings.glass_only_note")
-            ))
-        } else if nothing_to_import {
-            SharedString::from(format!(
-                "{description} DBDelve has no connections on this computer."
-            ))
+    let description = match row.id {
+        SettingId::Driver(engine) => engine
+            .driver_id()
+            .map(|id| workspace.driver_description(id).into()),
+        SettingId::Version => Some(SharedString::from(format!(
+            "{} {}",
+            Channel::current().display_name(),
+            crate::channel::VERSION
+        ))),
+        SettingId::AiFeatures => Some(SharedString::from(if workspace.settings.ai_features {
+            crate::i18n::t("settings_panel.on_agents_can_reach_the_connections_you")
         } else {
-            SharedString::from(description)
-        }
-    });
+            crate::i18n::t("settings_panel.off_no_server_runs_and_no_agent")
+        })),
+        SettingId::McpServer => Some(SharedString::from(if workspace.agent.bridge.is_some() {
+            crate::i18n::t("settings_panel.listening_claude_code_can_attach")
+        } else {
+            crate::i18n::t("settings_panel.off_no_server_is_listening")
+        })),
+        _ => row.description.map(|description| {
+            if glass_only {
+                SharedString::from(crate::i18n::tf(
+                    "settings_panel.glass_themes_only",
+                    &[("description", &description)],
+                ))
+            } else if nothing_to_import {
+                SharedString::from(crate::i18n::tf(
+                    "settings_panel.dbdelve_has_no_connections_on_this_computer",
+                    &[("description", &description)],
+                ))
+            } else {
+                SharedString::from(description)
+            }
+        }),
+    };
     let title = highlighted(row.title, matched, t);
-    let control = render_control(workspace, row.id, t, cx);
-    if matches!(row.id, SettingId::Font(_)) {
+    let control = render_control(workspace, row.id, t, reset, cx);
+    if let SettingId::Driver(engine) = row.id {
+        let brand = crate::theme::engine_brand(engine, t, &t.logo_planes());
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_SM))
+            .child(
+                icon(engine.logo())
+                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                    .text_color(brand),
+            )
+            .child(title);
+        option_row(title, description, control, t).into_any_element()
+    } else if matches!(row.id, SettingId::Font(_)) {
         stacked_option_row(title, description, control, t).into_any_element()
     } else {
         option_row(title, description, control, t).into_any_element()
@@ -876,10 +1293,18 @@ fn render_control(
     workspace: &Workspace,
     id: SettingId,
     t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let settings = &workspace.settings;
     match id {
+        SettingId::Driver(engine) => match engine.driver_id() {
+            Some(id) => workspace.driver_control(id, t, cx),
+            None => icon(icon::CHECK)
+                .size(px(layout::chrome(layout::ICON_SIZE)))
+                .text_color(t.text_muted)
+                .into_any_element(),
+        },
         SettingId::Language => {
             let active = settings.language;
             segmented(t)
@@ -892,8 +1317,8 @@ fn render_control(
                         t,
                     )
                     .on_click(cx.listener(
-                        move |workspace, _: &ClickEvent, _, cx| {
-                            workspace.set_language(language, cx);
+                        move |workspace, _: &ClickEvent, window, cx| {
+                            workspace.set_language(language, window, cx);
                         },
                     ))
                 }))
@@ -977,6 +1402,18 @@ fn render_control(
             workspace.import_from_stable(cx);
         }))
         .into_any_element(),
+        SettingId::Version => button(
+            "check-now",
+            crate::i18n::t("settings_panel.check_now"),
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .disabled(workspace.manual_check.is_some())
+        .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+            workspace.check_now(&CheckForUpdates, window, cx);
+        }))
+        .into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -991,6 +1428,22 @@ fn render_control(
                 workspace.set_show_column_types(show, cx);
             }))
             .into_any_element(),
+        SettingId::StreetMap => switch(
+            "street-map",
+            workspace.tiles.read(cx).consent() == MapTiles::Allowed,
+            t,
+        )
+        .debug_selector(|| "street-map".into())
+        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+            workspace.tiles.update(cx, |tiles, cx| {
+                let choice = match tiles.consent() {
+                    MapTiles::Allowed => MapTiles::Declined,
+                    MapTiles::Unasked | MapTiles::Declined => MapTiles::Allowed,
+                };
+                tiles.set_consent(choice, cx);
+            });
+        }))
+        .into_any_element(),
         SettingId::AliasCompletions => switch("alias-completions", settings.alias_completions, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let alias = !workspace.settings.alias_completions;
@@ -1076,6 +1529,18 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::UseAnimations => switch("use-animations", settings.use_animations, t)
+            .debug_selector(|| "use-animations".into())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                workspace.set_use_animations(!workspace.settings.use_animations, cx);
+            }))
+            .into_any_element(),
+        SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                let show = !workspace.settings.show_counts;
+                workspace.set_show_counts(show, cx);
+            }))
+            .into_any_element(),
         SettingId::MatchSystemAppearance => switch(
             "match-system-appearance",
             settings.match_system_appearance,
@@ -1106,10 +1571,563 @@ fn render_control(
         SettingId::Opacity => render_opacity(workspace, t, cx),
         SettingId::Font(slot) => render_font(workspace, slot, t, cx),
         SettingId::Keybinding(id) => match keybinding(id) {
-            Some(spec) => render_keybinding(workspace, spec, t, cx),
+            Some(spec) => render_keybinding(workspace, spec, t, reset, cx),
             None => div().into_any_element(),
         },
+        SettingId::AiFeatures => div()
+            .debug_selector(|| "settings-ai-features".into())
+            .flex_shrink_0()
+            .child(
+                switch("ai-features", settings.ai_features, t).on_click(cx.listener(
+                    |workspace, _: &ClickEvent, _, cx| {
+                        let on = !workspace.settings.ai_features;
+                        workspace.set_ai_features(on, cx);
+                    },
+                )),
+            )
+            .into_any_element(),
+        SettingId::McpServer => {
+            let listening = workspace.agent.bridge.is_some();
+            segmented(t)
+                .children(
+                    [
+                        (true, "On", "settings-mcp-on"),
+                        (
+                            false,
+                            crate::i18n::t("settings_panel.off"),
+                            "settings-mcp-off",
+                        ),
+                    ]
+                    .map(|(on, label, selector)| {
+                        div().debug_selector(move || selector.into()).child(
+                            segmented_choice(
+                                ("mcp-server", on as usize),
+                                label,
+                                on == listening,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _: &ClickEvent, _, cx| {
+                                    if on {
+                                        workspace.turn_on_agent_access(cx);
+                                    } else {
+                                        workspace.disconnect_agents(cx);
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+                )
+                .into_any_element()
+        }
+        SettingId::AiConnections | SettingId::AgentPolicy | SettingId::ConnectClaudeCode => {
+            div().into_any_element()
+        }
     }
+}
+
+/// The six policy rows, the same ones the titlebar's MCP popover shows: the
+/// catalog tools, `execute_sql` by kind of statement, and the window tools.
+fn render_agent_policy(
+    workspace: &Workspace,
+    t: Theme,
+    window: &mut gpui::Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    use crate::agent::policy::PolicyRow;
+
+    let rows: Vec<AnyElement> = [PolicyRow::Schema]
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(PolicyRow::SQL_CLASSES.into_iter().map(|row| (row, true)))
+        .chain([
+            (PolicyRow::ReadQueryTab, false),
+            (PolicyRow::OpenTabs, false),
+        ])
+        .enumerate()
+        .map(|(index, (row, indented))| {
+            div()
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .child(workspace.render_policy_row(row, indented, "settings-policy", cx))
+                .map(|row| focus_row(row, ("settings-policy-row", index), window, cx).0)
+                .into_any_element()
+        })
+        .collect();
+    well(t, rows).into_any_element()
+}
+
+fn render_ai_connections(
+    workspace: &Workspace,
+    t: Theme,
+    window: &mut gpui::Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, profile) in workspace.profiles.iter().enumerate() {
+        let files = profile.config.lives_with_its_connection();
+        let reconnect = files
+            && profile
+                .session
+                .queries
+                .iter()
+                .any(crate::session::QueryTab::can_reconnect);
+        let checking = if files {
+            profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| matches!(tab.source, crate::session::DataSource::Checking(..)))
+                .count()
+        } else {
+            0
+        };
+        if !reconnect
+            && checking == 0
+            && !profile.agent_visible
+            && !workspace.ai_listed_profiles.contains(&profile.id)
+        {
+            continue;
+        }
+        let id = profile.id.clone();
+        let remove_id = id.clone();
+        let visible = profile.agent_visible;
+        let subtitle = format!(
+            "{} \u{b7} {}",
+            profile.config.engine().label(),
+            workspace.agent_mode(profile).label()
+        );
+        let privileged_warning = workspace.agent_privileged_warning(profile);
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_MD))
+                .px(px(layout::SPACE_MD))
+                .py(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(layout::chrome(layout::CONTROL_HEIGHT)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .bg(t.surface)
+                        .child(
+                            icon(icon::DATABASE)
+                                .size(px(layout::chrome(layout::ICON_SIZE)))
+                                .text_color(t.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                .text_color(t.text)
+                                .truncate()
+                                .child(profile.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .text_color(t.text_muted)
+                                .truncate()
+                                .child(subtitle),
+                        )
+                        .when_some(privileged_warning, |col, warning| {
+                            col.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("settings-ai-conn-warning-{index}")
+                                    })
+                                    .mt(px(2.0))
+                                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                    .text_color(t.danger)
+                                    .child(warning),
+                            )
+                        }),
+                )
+                .when(visible && files, |row| {
+                    row.child(
+                        button(
+                            ("share-open-files", index),
+                            crate::i18n::t("settings_panel.share_open_files"),
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .disabled(
+                            !profile
+                                .session
+                                .queries
+                                .iter()
+                                .any(|tab| tab.data_file().is_some() && !tab.file_shared),
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.open_agent_visibility(index, cx);
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    div()
+                        .debug_selector(move || format!("settings-ai-conn-switch-{index}"))
+                        .flex_shrink_0()
+                        .child(switch(("ai-conn-switch", index), visible, t).on_click(
+                            cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                                if visible {
+                                    workspace.ai_listed_profiles.insert(id.clone());
+                                    workspace.set_agent_visible(&id, false, cx);
+                                } else {
+                                    workspace.open_agent_visibility(index, cx);
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    icon_button(
+                        ("ai-conn-remove", index),
+                        icon::CLOSE,
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .tooltip(crate::i18n::t("settings_panel.remove_from_list"))
+                    .on_click(cx.listener(
+                        move |workspace, _: &ClickEvent, _, cx| {
+                            workspace.ai_listed_profiles.remove(&remove_id);
+                            workspace.set_agent_visible(&remove_id, false, cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .map(|row| focus_row(row, ("settings-ai-row", index), window, cx).0)
+                .into_any_element(),
+        );
+        if files && visible {
+            let mut seen = std::collections::HashSet::new();
+            let paths = profile
+                .attached_files
+                .iter()
+                .map(|f| (f.path(), true))
+                .chain(
+                    profile
+                        .file_grants
+                        .iter()
+                        .filter(|g| g.tab.is_none())
+                        .map(|g| (g.path.as_path(), false)),
+                )
+                .filter(|(path, _)| seen.insert(*path));
+            for (n, (path, ready)) in paths.enumerate() {
+                let path = path.to_owned();
+                let title = crate::ui::display_path(&path);
+                let owner = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(title.clone()),
+                        )
+                        .when(!ready, |row| {
+                            row.child(crate::i18n::t("settings_panel.reattach_in_chat"))
+                        })
+                        .child(
+                            button(
+                                gpui::SharedString::from(format!("unshare-data-file-{index}-{n}")),
+                                crate::i18n::t("palette.verb.remove"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .accessibility_label(crate::i18n::tf(
+                                "settings_panel.remove",
+                                &[("title", &title)],
+                            ))
+                            .tooltip(title)
+                            .debug_selector(move || format!("remove-data-file-{index}-{n}"))
+                            .on_click(cx.listener(
+                                move |w, _, _, cx| w.remove_attached_file(&owner, &path, cx),
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        if checking > 0 {
+            rows.push(
+                div()
+                    .debug_selector(move || format!("settings-verifying-files-{index}"))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_XS))
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(if checking == 1 {
+                        crate::i18n::t("settings_panel.verifying_1_file").to_string()
+                    } else {
+                        crate::i18n::tf(
+                            "settings_panel.verifying_files",
+                            &[("checking", &checking)],
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        if reconnect {
+            let count = profile.reconnectable_files().count();
+            if count > 1 {
+                let owner = profile.session.explorer_filter.entity_id();
+                let id = profile.id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(div().flex_1().min_w_0().child(crate::i18n::tf(
+                            "settings_panel.disconnected_file_tabs",
+                            &[("count", &count)],
+                        )))
+                        .child(
+                            button(
+                                ("reconnect-all", index),
+                                crate::i18n::t("settings_panel.reconnect_all"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("settings-reconnect-all-{index}"))
+                            .on_click(cx.listener(
+                                move |w, _: &ClickEvent, window, cx| {
+                                    w.ai_listed_profiles.insert(id.clone());
+                                    w.reconnect_data_files(owner, window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for tab in profile
+                .session
+                .queries
+                .iter()
+                .filter(|tab| tab.can_reconnect())
+            {
+                let editor = tab.editor.entity_id();
+                let id = profile.id.clone();
+                let number = tab.id + 1;
+                let mut title = crate::i18n::tf("settings_panel.query", &[("number", &number)]);
+                if let Some(path) = tab.data_file_hint() {
+                    title.push_str(" · ");
+                    title.push_str(&crate::ui::visible(&crate::sql_file::file_name(path)).display);
+                }
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .px(px(layout::SPACE_MD))
+                        .py(px(layout::SPACE_XS))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("settings-reconnect-{index}-{number}")
+                                })
+                                .child(
+                                    button(
+                                        ("reconnect", editor),
+                                        crate::i18n::t("settings_panel.reconnect_file"),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |w, _: &ClickEvent, window, cx| {
+                                            w.ai_listed_profiles.insert(id.clone());
+                                            w.reconnect_data_file(editor, window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+    }
+
+    let addable: Vec<(usize, String)> = workspace
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| !profile.agent_visible)
+        .map(|(index, profile)| (index, profile.name.clone()))
+        .collect();
+    let entity = cx.entity().downgrade();
+    let add_button = button(
+        "settings-ai-add-connection",
+        crate::i18n::t("settings_panel.add_connection"),
+        Tone::Quiet,
+        Control::Compact,
+        t,
+    )
+    .disabled(addable.is_empty())
+    .dropdown_menu(move |mut menu, _, _| {
+        for (index, name) in &addable {
+            let entity = entity.clone();
+            let index = *index;
+            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                _ = entity.update(cx, |workspace, cx| {
+                    workspace.open_agent_visibility(index, cx);
+                });
+            }));
+        }
+        menu
+    });
+
+    rows.push(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(layout::SPACE_MD))
+            .px(px(layout::SPACE_MD))
+            .py(px(layout::SPACE_SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(layout::chrome(layout::TEXT_XS)))
+                    .text_color(t.text_muted)
+                    .child(crate::i18n::t(
+                        "settings_panel.hidden_until_switched_on_the_connection_s",
+                    )),
+            )
+            .child(add_button)
+            .map(|row| {
+                focus_row(
+                    row,
+                    ("settings-ai-row", workspace.profiles.len()),
+                    window,
+                    cx,
+                )
+                .0
+            })
+            .into_any_element(),
+    );
+
+    well(t, rows).into_any_element()
+}
+
+fn render_connect_claude_code(
+    workspace: &Workspace,
+    t: Theme,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    use crate::agent::shim::AgentClient;
+
+    let mono = fonts(cx).family(FontSlot::Editor).clone();
+    let client = workspace.agent_client;
+    let command = workspace.agent_registration_command().unwrap_or_else(|| {
+        crate::i18n::t("settings_panel.claude_mcp_add_dbdelve_dbdelve_mcp").to_string()
+    });
+    let row = div()
+        .flex()
+        .flex_col()
+        .gap(px(layout::SPACE_SM))
+        .p(px(layout::SPACE_MD))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(layout::SPACE_XS))
+                .p(px(layout::SEGMENT_INSET))
+                .rounded(px(layout::RADIUS_CONTROL + layout::SEGMENT_INSET))
+                .bg(t.element_hover)
+                .children(AgentClient::ALL.map(|choice| {
+                    let selector = format!("settings-connect-{}", choice.slug());
+                    div().debug_selector(move || selector.clone()).child(
+                        segmented_icon_choice(
+                            ("settings-agent-client", choice as usize),
+                            choice.icon(),
+                            choice.label(),
+                            choice == client,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.set_agent_client(choice, cx);
+                            },
+                        )),
+                    )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(layout::SPACE_SM))
+                        .py(px(layout::SPACE_SM))
+                        .rounded(px(layout::RADIUS_CONTROL))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .font_family(mono)
+                        .text_size(px(layout::chrome(layout::TEXT_XS)))
+                        .text_color(t.text)
+                        .child(command),
+                )
+                .child(
+                    button(
+                        "settings-copy-mcp",
+                        crate::i18n::t("result_grid.copy"),
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        |workspace, _: &ClickEvent, _, cx| {
+                            workspace.copy_agent_registration(cx);
+                        },
+                    )),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                .text_color(t.text_muted)
+                .child(client.note()),
+        )
+        .into_any_element();
+    well(t, vec![row]).into_any_element()
 }
 
 fn render_opacity(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
@@ -1237,7 +2255,10 @@ fn render_font(
         t,
     )
     .disabled(size == default)
-    .tooltip(format!("Reset to {default}"))
+    .tooltip(crate::i18n::tf(
+        "settings_panel.reset_to",
+        &[("default", &default)],
+    ))
     .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
         workspace.set_font_size(slot, default, cx);
     }));
@@ -1267,14 +2288,27 @@ fn render_keybinding(
     workspace: &Workspace,
     spec: &'static KeybindingSpec,
     t: Theme,
+    reset: Option<&gpui::FocusHandle>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let id = spec.id;
-    if workspace.rebinding == Some(id) {
+    if let Some(capture) = workspace
+        .rebinding
+        .as_ref()
+        .filter(|capture| capture.id == id)
+    {
+        let prefix = &capture.prefix;
         return div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
-            .child(i18n::t("settings.keyboard.press_any_key"))
+            .child(if prefix.is_empty() {
+                crate::i18n::t("settings_panel.press_any_key_esc_to_cancel").to_string()
+            } else {
+                crate::i18n::tf(
+                    "settings_panel.next_key_enter_to_save_esc_to",
+                    &[("prefix", &prefix)],
+                )
+            })
             .into_any_element();
     }
     let overrides = &workspace.settings.custom_keybindings;
@@ -1304,21 +2338,25 @@ fn render_keybinding(
                 Control::Compact,
                 t,
             )
+            .debug_selector(move || format!("keybind-edit-{id}"))
             .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
                 workspace.start_rebind(id, window, cx);
             })),
         )
-        .children(overrides.contains_key(id).then(|| {
-            button(
-                SharedString::from(format!("keybind-reset-{id}")),
-                i18n::t("settings.button.reset"),
-                Tone::Quiet,
-                Control::Compact,
-                t,
+        .children(reset.map(|focus| {
+            div().track_focus(focus).child(
+                button(
+                    SharedString::from(format!("keybind-reset-{id}")),
+                    i18n::t("settings.button.reset"),
+                    Tone::Quiet,
+                    Control::Compact,
+                    t,
+                )
+                .debug_selector(move || format!("keybind-reset-{id}"))
+                .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                    workspace.reset_keybinding(id, cx);
+                })),
             )
-            .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
-                workspace.reset_keybinding(id, cx);
-            }))
         }))
         .into_any_element()
 }
@@ -1328,7 +2366,7 @@ mod tests {
     use super::*;
 
     fn ids(found: Vec<SettingMatch>) -> Vec<SettingId> {
-        found.into_iter().map(|found| found.id).collect()
+        found.into_iter().map(|found| found.row.id).collect()
     }
 
     fn found(query: &str) -> Vec<SettingId> {
@@ -1353,6 +2391,14 @@ mod tests {
         assert!(found("density").contains(&SettingId::SidebarDensity));
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
+        assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn animation_search_reaches_the_app_preference() {
+        for word in ["animations", "motion", "sidebar", "dashboard", "Luau"] {
+            assert!(found(word).contains(&SettingId::UseAnimations));
+        }
     }
 
     #[test]
@@ -1379,6 +2425,8 @@ mod tests {
         assert!(found("unparseable").contains(&SettingId::RunUnreadable));
         assert!(found("transparency").contains(&SettingId::Opacity));
         assert!(found("updates").contains(&SettingId::CheckForUpdates));
+        assert!(found("version").contains(&SettingId::Version));
+        assert!(found("about").contains(&SettingId::Version));
         assert!(found("auto").contains(&SettingId::MatchSystemAppearance));
     }
 
@@ -1429,13 +2477,20 @@ mod tests {
             found("sort"),
             [
                 SettingId::DefaultSorting,
+                SettingId::Keybinding("close_other_tabs"),
+                SettingId::Keybinding("close_tabs_right"),
                 SettingId::Keybinding("reset_confirmations"),
                 SettingId::Keybinding("palette_history_filter"),
                 SettingId::Keybinding("palette_history_sort"),
                 SettingId::Keybinding("sort_active_column"),
             ]
         );
-        assert_eq!(found("!keyboard").len(), 25);
+        let non_keyboard = setting_rows()
+            .iter()
+            .filter(|row| row.tab != SettingsTab::Keyboard)
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        assert_eq!(found("!keyboard"), non_keyboard);
     }
 
     #[test]
@@ -1443,7 +2498,7 @@ mod tests {
         let found = filter_settings("color bar", &HashMap::new());
         let titlebar = found
             .iter()
-            .find(|found| found.id == SettingId::ColorTitlebar)
+            .find(|found| found.row.id == SettingId::ColorTitlebar)
             .unwrap();
         assert_eq!(titlebar.title, [0..5, 15..18]);
         assert_eq!(merged(vec![4..6, 0..2, 1..3, 6..7]), [0..3, 4..7]);
@@ -1466,6 +2521,15 @@ mod tests {
     }
 
     #[test]
+    fn drivers_are_searchable_once_per_native_tile() {
+        let found = found("drivers");
+        for target in crate::db::Target::tiles(&[]) {
+            let id = SettingId::Driver(target.engine);
+            assert_eq!(found.iter().filter(|&&row| row == id).count(), 1);
+        }
+    }
+
+    #[test]
     fn nonsense_finds_nothing() {
         assert!(found("qzxv").is_empty());
     }
@@ -1478,7 +2542,7 @@ mod tests {
         };
         let offered = |settings: &Settings| -> Vec<SettingId> {
             setting_rows()
-                .into_iter()
+                .iter()
                 .filter(|row| row.group == "Theme" && applies(row.id, settings))
                 .map(|row| row.id)
                 .collect()
@@ -1518,6 +2582,23 @@ mod tests {
     fn the_eyebrow_numbers_the_category() {
         assert_eq!(SettingsTab::General.eyebrow(), "01 · GENERAL");
         assert_eq!(SettingsTab::Keyboard.eyebrow(), "04 · KEYBOARD");
+    }
+
+    #[test]
+    fn switching_language_refreshes_cached_settings() {
+        let title = || {
+            setting_rows()
+                .iter()
+                .find(|row| row.id == SettingId::Language)
+                .unwrap()
+                .title
+        };
+        assert_eq!(title(), "Display language");
+        i18n::set_language(Language::ZhCn);
+        assert_eq!(title(), i18n::t("settings.row.language.title"));
+        assert_ne!(title(), "Display language");
+        i18n::set_language(Language::En);
+        assert_eq!(title(), "Display language");
     }
 
     #[test]

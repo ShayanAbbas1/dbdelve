@@ -1,11 +1,17 @@
 # Installing DBDelve
 
+[macOS](#macos) · [Linux](#linux) · [Windows](#windows) · [Nix](#nix) · [Nightly](#nightly) · [Updating](#updating)
+
+After installation, [add a connection](connections.md) or [open a local file](connections.md#local-files).
+
 ## macOS
 
 Apple Silicon, macOS 12 or later — that's what it's built and tested on. Intel
 and older macOS aren't blocked by anything in the code, they're just untested.
 
-Homebrew is the recommended way to install it:
+Both casks require Homebrew 6.0.13 or later. Check with `brew --version`.
+Older versions can report `undefined method 'run'` while reading the cask,
+even with `brew info`. Run `brew update` before retrying the install.
 
 ```sh
 brew install --cask ShayanAbbas1/dbdelve/dbdelve
@@ -216,9 +222,49 @@ A Nix install doesn't update itself. Update it with Nix:
 `nix develop` opens a shell with the pinned Rust toolchain and the libraries
 the build needs.
 
+## Database drivers
+
+If a database shows **Install** beside it in the connection picker, choose it
+to download the driver without leaving the list. If it doesn't, you can connect
+right away. You can also install drivers from the welcome screen or
+**Settings → Drivers**, which lists what your copy of DBDelve includes. The
+first installation needs access to GitHub Releases.
+DBDelve downloads the signed metadata for your platform, verifies the executable
+and checks that it starts before making it available. No restart is needed.
+
+GitHub retains the latest 14 nightly releases. If your nightly is older,
+update it before installing or repairing a driver. Installed drivers keep
+working offline.
+
+### Keeping existing connections on upgrade
+
+**Update and restart** updates DBDelve and your installed native drivers
+together, including drivers you have installed without saving a connection.
+If a saved connection uses a driver that moves out of the app, DBDelve
+prepares it for you too. The updater verifies the required drivers before
+replacing the app. If that step fails, the current version stays in place
+and you can retry.
+
+Older versions and external installers can skip this check. In that case
+DBDelve prepares drivers in the background on first launch. Open the
+upgraded app while online before traveling. A driver that was only inside
+the previous app needs its first download before you can connect.
+Your profiles and passwords stay in place. Driver downloads never send
+your connection details to GitHub.
+
+Once installed, a driver works offline. If setup fails you can retry from
+the saved connection or **Settings → Drivers**. Under **Manage**, you can
+repair a damaged installation or remove a driver after disconnecting.
+Removing a driver keeps your saved connections. Open sessions keep their
+current driver until you reconnect.
+
+Source builds with Cargo's default features include all native drivers.
+Use `cargo build --release --no-default-features --features desktop` for the release selection.
+The Nix build keeps the native drivers linked so Nix manages their updates.
+
 ## Other databases through ODBC
 
-Databases without a built-in engine, such as IBM Db2, connect through the ODBC
+Databases DBDelve doesn't support natively, such as IBM Db2, connect through the ODBC
 bridge that ships with DBDelve. You install your database's own ODBC driver;
 DBDelve doesn't bundle any.
 
@@ -241,7 +287,7 @@ separate app: its own name and icon, its own connections, settings and saved
 passwords, and its own logs. It installs beside DBDelve and never replaces it.
 It updates itself to newer nightlies only, never to a release.
 
-macOS, with Homebrew:
+macOS, with [Homebrew 6.0.13 or later](#macos):
 
 ```sh
 brew install --cask shayanabbas1/dbdelve/dbdelve@nightly
@@ -268,6 +314,29 @@ on Linux, and as **DBDelve Nightly** in its own folder on Windows. Its data is
 in a `dbdelve-nightly` folder next to DBDelve's `dbdelve` one. DBDelve Nightly
 can import DBDelve's connections, saved passwords, queries and settings. It
 copies them and never writes to DBDelve's data.
+
+## Charts and dashboards
+
+See [interactive dashboards](visualizations.md) to plot a result, link
+filters across charts and save or refresh a board.
+
+## Agent conversations
+
+The [AI chat guide](ai.md) covers [installed agents](ai.md#use-an-installed-agent),
+[provider commands](ai.md#provider-commands), [chat history](ai.md#find-or-continue-a-chat)
+and [troubleshooting](ai.md#if-a-conversation-stops).
+
+### Custom ACP provider
+
+[Connect a local ACP provider](ai.md#custom-acp-provider) from the agent picker.
+
+## Connecting an agent
+
+See the [MCP server guide](mcp.md) to share connections, configure an
+external client and review the tools agents can use. For local data, you can
+[attach files in chat](ai.md#attach-local-files),
+[let an agent request files](mcp.md#build-a-dashboard-from-local-files) or
+[share open files](mcp.md#share-files-you-already-have-open).
 
 ## Updating
 
@@ -298,10 +367,16 @@ build, or a `dbdelve.exe` anywhere else, links to [the latest
 release][releases] instead: run the next installer over the old install, or
 unzip the next zip.
 
-There is no telemetry. The only requests DBDelve makes on its own are to
-GitHub, to check for a newer release at startup and every six hours after,
-which you can turn off in Settings, and to download the release you asked to
-update to.
+DBDelve checks GitHub for updates at startup and every six hours. You can
+turn off **Check for updates** in Settings. DBDelve collects no telemetry.
+
+## Logs and bug reports
+
+DBDelve keeps diagnostic logs on your machine. Use **Help → Copy Diagnostics**
+or **Help → Open Logs Folder** when [reporting a bug](https://github.com/ShayanAbbas1/dbdelve/issues).
+If needed, enable **Verbose logging** in Settings and reproduce the issue.
+Remove sensitive information before sharing logs, including hostnames,
+database names and driver messages.
 
 [releases]: https://github.com/ShayanAbbas1/dbdelve/releases/latest
 [all-releases]: https://github.com/ShayanAbbas1/dbdelve/releases

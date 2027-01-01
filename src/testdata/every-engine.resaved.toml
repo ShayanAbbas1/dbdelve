@@ -351,3 +351,24 @@ open_objects = []
 [profiles.ssh]
 host = "bastion.internal"
 user = "jump"
+
+[[profiles]]
+id = "proxied"
+name = "Behind a proxy"
+host = "db.internal"
+port = 3306
+database = "app"
+user = "app"
+statement_timeout = 0
+confirmed = []
+open_queries = []
+open_objects = []
+
+[profiles.engine.proxy]
+engine = "mysql"
+
+[profiles.proxy]
+kind = "http"
+host = "proxy.example.test"
+port = 3128
+user = "relay"

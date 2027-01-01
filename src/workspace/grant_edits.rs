@@ -18,8 +18,9 @@ use crate::users_view::Loaded;
 
 /// Said when Run finds the connection opened again or moved to another
 /// database since the review was written.
-const MOVED_SINCE_REVIEW: &str = "Not sent: the connection was opened again or moved to another \
-     database since these changes were reviewed. Close this and review them again.";
+fn moved_since_review() -> &'static str {
+    crate::i18n::t("grant_edits.moved_since_review")
+}
 
 /// Why a grant run stopped at a batch.
 pub(super) struct RunFailure {
@@ -114,17 +115,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Some(view) = self.grants_view_in_front().filter(|view| view.editing) else {
-            return Err("Turn on Edit to change grants.".into());
+            return Err(crate::i18n::t("grant_edits.turn_on_edit_to_change_grants").into());
         };
         if view.staged.is_empty() {
-            return Err("Nothing is staged.".into());
+            return Err(crate::i18n::t("grant_edits.nothing_is_staged").into());
         }
         let (request, changes) = (view.request, view.staged.changes());
         if !self.grants_editable() {
-            return Err("This connection does not write grant changes.".into());
+            return Err(
+                crate::i18n::t("grant_edits.this_connection_does_not_write_grant_changes").into(),
+            );
         }
         let Some(profile) = self.profile() else {
-            return Err("The connection is not open.".into());
+            return Err(crate::i18n::t("session.the_connection_is_not_open").into());
         };
         let own = profile.active_database();
         let generation = profile.generation;
@@ -138,34 +141,26 @@ impl Workspace {
         if batches.is_empty()
             || (batches.iter()).any(|batch| !sql::is_generated_grant_change(engine, &batch.sql))
         {
-            return Err(
-                "dbdelve refused to run a statement it wrote itself: it is not a grant change."
-                    .into(),
-            );
+            return Err(crate::i18n::t("grant_edits.dbdelve_refused_to_run_a_statement_it").into());
         }
         // Over whatever tab is in front, which a Show Grants of a relation
         // opened from the explorer has no Users and roles tab to be.
         if !self.review_slot_free(tab, false, window, cx) {
-            return Err("Run or close the statement up for review first.".into());
+            return Err(crate::i18n::t("grant_edits.run_or_close_the_statement_up_for").into());
         }
         let mut notes = vec![
-            "A grant change needs the Full connection mode. It runs on a session of its own, \
-             never inside a transaction open on the connection."
-                .to_string(),
+            crate::i18n::t("grant_edits.a_grant_change_needs_the_full_connection").to_string(),
         ];
         notes.push(match batches.len() {
-            1 => "Its statements apply together or not at all.".into(),
-            _ => "Each database's statements run on that database's session and apply together \
-                  or not at all. The databases run in the order shown and stop at the first \
-                  that fails; those before it stay applied."
-                .into(),
+            1 => crate::i18n::t("grant_edits.its_statements_apply_together_or_not_at").into(),
+            _ => crate::i18n::t("grant_edits.each_database_s_statements_run_on_that").into(),
         });
         let sql = crate::grants::review_text(&batches, own.as_deref());
         let written_on = (generation, own);
         if let Some(profile) = self.profile_mut() {
             profile.session.apply_review = Some(ApplyReview {
                 tab,
-                title: "Change grants",
+                title: crate::i18n::t("grant_edits.change_grants"),
                 notes,
                 sql,
                 error: None,
@@ -204,7 +199,7 @@ impl Workspace {
         if run.written_on != (profile.generation, profile.active_database()) {
             if let Some(review) = (self.profile_mut()).and_then(|p| p.session.apply_review.as_mut())
             {
-                review.error = Some(MOVED_SINCE_REVIEW.into());
+                review.error = Some(moved_since_review().into());
             }
             cx.notify();
             return;
@@ -212,7 +207,7 @@ impl Workspace {
         let (batches, request) = (run.batches.clone(), run.request);
         let text: Vec<&str> = batches.iter().map(|batch| batch.sql.as_str()).collect();
         let verdict = sql::classify(self.engine(), &text.join("\n"));
-        match sql::gate(&verdict, profile.mode, &profile.confirmed) {
+        match sql::gate(&verdict, profile.effective_mode(), &profile.confirmed) {
             None => {}
             // The prompt offers the mode alone; Run is pressed again after.
             Some(sql::Stop::Upgrade(mode)) => {
@@ -225,7 +220,8 @@ impl Workspace {
                     .and_then(|p| p.session.apply_review.as_mut())
                 {
                     review.error = Some(
-                        "dbdelve could not read the statements it wrote, so none was sent.".into(),
+                        crate::i18n::t("grant_edits.dbdelve_could_not_read_the_statements_it")
+                            .into(),
                     );
                 }
                 cx.notify();
@@ -269,7 +265,10 @@ impl Workspace {
                 let outcome = match task {
                     Some(task) => task.await.unwrap_or_else(ApartOutcome::Failed),
                     None => ApartOutcome::Failed(DbError {
-                        message: "The connection was closed or opened again since Run.".into(),
+                        message: crate::i18n::t(
+                            "grant_edits.the_connection_was_closed_or_opened_again",
+                        )
+                        .into(),
                         position: None,
                     }),
                 };

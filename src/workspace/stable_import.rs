@@ -109,7 +109,9 @@ impl Workspace {
 
     /// For the import this launch put in place, once its window is up: on
     /// macOS each password can raise a Keychain prompt, which then has the
-    /// app behind it. Off this thread, as each read can wait on one.
+    /// app behind it. On the keychain worker, as each read can wait on one,
+    /// and queued from here, so a read asked for after this waits for what it
+    /// copies.
     ///
     /// Then connects `then_connect`, the profile the launch held back from
     /// connecting until its password was here, unless the user has taken it
@@ -128,9 +130,7 @@ impl Workspace {
                 .find(|profile| &profile.id == id)
                 .map(|profile| profile.generation)
         });
-        let failed = spawn_blocking(cx.background_executor(), move || {
-            copy_saved_passwords(secrets)
-        });
+        let failed = copy_saved_passwords(secrets);
         cx.spawn(async move |workspace, cx| {
             let failed = failed.await;
             _ = workspace.update(cx, |workspace, cx| {
@@ -148,15 +148,19 @@ impl Workspace {
                     return;
                 }
                 workspace.note(
-                    format!(
-                        "Saved passwords couldn't be copied for {}. Edit {} to enter them \
-                         again.",
-                        failed.join(", "),
-                        if failed.len() == 1 {
-                            "that connection"
-                        } else {
-                            "those connections"
-                        }
+                    crate::i18n::tf(
+                        "stable_import.saved_passwords_couldn_t_be_copied_for",
+                        &[
+                            ("failed_join", &(failed.join(", "))),
+                            (
+                                "value2",
+                                &(if failed.len() == 1 {
+                                    crate::i18n::t("stable_import.that_connection")
+                                } else {
+                                    crate::i18n::t("stable_import.those_connections")
+                                }),
+                            ),
+                        ],
                     ),
                     cx,
                 );
@@ -168,7 +172,10 @@ impl Workspace {
     fn stable_import_failed(&mut self, message: String, cx: &mut Context<Self>) {
         self.stable_import = None;
         self.note(
-            format!("Could not import from DBDelve, and nothing was changed. {message}"),
+            crate::i18n::tf(
+                "stable_import.could_not_import_from_dbdelve_and_nothing",
+                &[("message", &message)],
+            ),
             cx,
         );
     }
@@ -218,11 +225,13 @@ impl Workspace {
         let buttons = || div().flex().justify_end().gap(px(layout::SPACE_SM));
         let card = match self.stable_import.as_ref()? {
             StableImport::Confirm { backup, .. } => dialog(t)
-                .child(section_label(t, "Import from DBDelve"))
-                .child(text(format!(
-                    "{name}'s connections, queries and settings are replaced with DBDelve's \
-                     when it restarts. The ones here now are moved to {}.",
-                    backup.display()
+                .child(section_label(
+                    t,
+                    crate::i18n::t("settings.row.import_from_stable.title"),
+                ))
+                .child(text(crate::i18n::tf(
+                    "stable_import.s_connections_queries_and_settings_are_replaced",
+                    &[("name", &name), ("backup", &(backup.display()))],
                 )))
                 .child(
                     buttons()
@@ -232,7 +241,7 @@ impl Workspace {
                                 1,
                                 button(
                                     "cancel-stable-import",
-                                    "Cancel",
+                                    crate::i18n::t("menu.cancel"),
                                     Tone::Quiet,
                                     Control::Standard,
                                     t,
@@ -251,7 +260,7 @@ impl Workspace {
                                 0,
                                 button(
                                     "confirm-stable-import",
-                                    "Import",
+                                    crate::i18n::t("settings.button.import"),
                                     Tone::Primary,
                                     Control::Standard,
                                     t,
@@ -266,7 +275,10 @@ impl Workspace {
                         ),
                 ),
             StableImport::Running => dialog(t)
-                .child(section_label(t, "Import from DBDelve"))
+                .child(section_label(
+                    t,
+                    crate::i18n::t("settings.row.import_from_stable.title"),
+                ))
                 .child(
                     div()
                         .flex()
@@ -278,40 +290,69 @@ impl Workspace {
                                 .color(t.text_muted.into())
                                 .small(),
                         )
-                        .child(text("Copying connections, queries and settings…".into())),
+                        .child(text(
+                            crate::i18n::t(
+                                "stable_import.copying_connections_queries_and_settings",
+                            )
+                            .into(),
+                        )),
                 ),
             StableImport::Done(imported) => dialog(t)
-                .child(section_label(t, "Imported from DBDelve"))
-                .child(text(format!(
-                    "{} copied. {}",
-                    match imported.staged.connections.len() {
-                        1 => "1 connection".to_string(),
-                        count => format!("{count} connections"),
-                    },
-                    match imported.relaunch {
-                        Ok(_) => format!("{name} restarts to put them in place."),
-                        Err(_) => format!(
-                            "They are put in place the next time {name} starts. Open it \
-                             again once it has quit."
+                .child(section_label(
+                    t,
+                    crate::i18n::t("stable_import.imported_from_dbdelve"),
+                ))
+                .child(text(crate::i18n::tf(
+                    "stable_import.copied",
+                    &[
+                        (
+                            "value1",
+                            &(match imported.staged.connections.len() {
+                                1 => crate::i18n::t("palette.1_connection").to_string(),
+                                count => {
+                                    crate::i18n::tf("palette.connections", &[("count", &(count))])
+                                }
+                            }),
                         ),
-                    }
+                        (
+                            "value2",
+                            &(match imported.relaunch {
+                                Ok(_) => crate::i18n::tf(
+                                    "stable_import.restarts_to_put_them_in_place",
+                                    &[("name", &(name))],
+                                ),
+                                Err(_) => crate::i18n::tf(
+                                    "stable_import.they_are_put_in_place_the_next",
+                                    &[("name", &(name))],
+                                ),
+                            }),
+                        ),
+                    ],
                 )))
-                .child(text(format!(
-                    "Saved passwords are copied after it {}{}",
-                    match imported.relaunch {
-                        Ok(_) => "restarts",
-                        Err(_) => "starts again",
-                    },
-                    if cfg!(target_os = "macos") {
-                        "; macOS asks before each one is read."
-                    } else {
-                        "."
-                    }
+                .child(text(crate::i18n::tf(
+                    "stable_import.saved_passwords_are_copied_after_it",
+                    &[
+                        (
+                            "value1",
+                            &(match imported.relaunch {
+                                Ok(_) => crate::i18n::t("stable_import.restarts"),
+                                Err(_) => crate::i18n::t("stable_import.starts_again"),
+                            }),
+                        ),
+                        (
+                            "value2",
+                            &(if cfg!(target_os = "macos") {
+                                crate::i18n::t("stable_import.macos_asks_before_each_one_is_read")
+                            } else {
+                                "."
+                            }),
+                        ),
+                    ],
                 )))
                 .children(imported.staged.backup.as_ref().map(|backup| {
-                    text(format!(
-                        "What is here now is moved to {}.",
-                        backup.display()
+                    text(crate::i18n::tf(
+                        "stable_import.what_is_here_now_is_moved_to",
+                        &[("backup", &(backup.display()))],
                     ))
                 }))
                 .child(
@@ -322,8 +363,8 @@ impl Workspace {
                             button(
                                 "restart-after-import",
                                 match imported.relaunch {
-                                    Ok(_) => "Restart",
-                                    Err(_) => "Quit",
+                                    Ok(_) => crate::i18n::t("stable_import.restart"),
+                                    Err(_) => crate::i18n::t("forms.quit"),
                                 },
                                 Tone::Primary,
                                 Control::Standard,
@@ -353,22 +394,31 @@ impl Workspace {
     }
 }
 
-/// The saved passwords the import brought, from stable's services
-/// into this build's. Returns the names of the connections one didn't come
-/// across for: every one, when the services can't even be named, which
-/// leaves them to try again at the next launch.
-fn copy_saved_passwords(secrets: SecretsClaim) -> Vec<String> {
-    match Services::stable().and_then(|stable| Ok((stable, Services::this_build()?))) {
-        Ok((stable, here)) => {
-            stable_import::copy_pending_secrets(secrets, &stable, &here, &SystemKeychain, &VAULTS)
-        }
-        Err(error) => {
+/// The saved passwords the import brought, from stable's services into this
+/// build's, queued on the keychain worker. Resolves to the names of the
+/// connections one didn't come across for: every one, when the services
+/// can't even be named, which leaves them to try again at the next launch.
+fn copy_saved_passwords(secrets: SecretsClaim) -> impl Future<Output = Vec<String>> {
+    let names: Vec<String> = secrets
+        .connections
+        .iter()
+        .map(|connection| connection.name().to_string())
+        .collect();
+    let copied = store::queued(move || {
+        let stable = Services::stable()?;
+        let here = Services::this_build()?;
+        Ok(stable_import::copy_pending_secrets(
+            secrets,
+            &stable,
+            &here,
+            &SystemKeychain,
+            &VAULTS,
+        ))
+    });
+    async move {
+        copied.await.unwrap_or_else(|error| {
             tracing::warn!("saved passwords could not be imported: {error}");
-            secrets
-                .connections
-                .iter()
-                .map(|connection| connection.name().to_string())
-                .collect()
-        }
+            names
+        })
     }
 }

@@ -35,10 +35,11 @@ use tracing::span;
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Cell, Column, DbError, EditTarget, Engine, ExportDdl, Fetch,
-    GraphCancel, QueryResult, Reference, RelationKind, Row, RowMatch, SchemaGraph, Sending,
-    ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog, assemble_databases,
-    assemble_foreign_keys, assemble_references, assemble_schema_graph, assemble_sequences,
-    assemble_structure, create_table, plain_error, required_cell, split_foreign_keys, terminated,
+    GraphCancel, IncomingKey, Index, QueryResult, RelationKind, Row, RowMatch, SchemaGraph,
+    Sending, ServerConfig, SslMode, Stopped, Structure, VerifiedStep, assemble_catalog,
+    assemble_databases, assemble_foreign_keys, assemble_references, assemble_schema_graph,
+    assemble_sequences, assemble_structure, create_table, plain_error, required_cell,
+    schema_literals, split_foreign_keys, terminated,
 };
 
 const DATABASES_SQL: &str = "
@@ -53,7 +54,8 @@ SELECT
     o.name AS relation_name,
     CASE o.type WHEN 'U' THEN 'table' WHEN 'V' THEN 'view' END AS relation_kind,
     CASE WHEN o.type = 'U' THEN sizes.size_bytes END AS size_bytes,
-    CASE WHEN o.type = 'U' THEN counts.row_estimate END AS row_estimate
+    CASE WHEN o.type = 'U' THEN counts.row_estimate END AS row_estimate,
+    CAST(description.value AS nvarchar(max)) AS relation_comment
 FROM sys.objects AS o
 JOIN sys.schemas AS s ON s.schema_id = o.schema_id
 -- The catalog views rather than `sys.dm_db_partition_stats`, which needs
@@ -73,6 +75,11 @@ LEFT JOIN (
     WHERE p.index_id IN (0, 1)
     GROUP BY p.object_id
 ) AS counts ON counts.object_id = o.object_id
+LEFT JOIN sys.extended_properties AS description
+    ON description.class = 1
+    AND description.major_id = o.object_id
+    AND description.minor_id = 0
+    AND description.name = N'MS_Description'
 WHERE o.type IN ('U', 'V')
     AND o.is_ms_shipped = 0
 ORDER BY s.name, o.name
@@ -116,12 +123,13 @@ SELECT
     s.name AS schema_name,
     o.name AS routine_name,
     CASE WHEN o.type IN ('P', 'PC') THEN 'procedure' ELSE 'function' END AS routine_kind,
-    COALESCE((
-        SELECT STRING_AGG(CAST(p.name COLLATE DATABASE_DEFAULT + N' ' + {type} AS nvarchar(max)), N', ')
-            WITHIN GROUP (ORDER BY p.parameter_id)
+    COALESCE(STUFF((
+        SELECT N', ' + CAST(p.name COLLATE DATABASE_DEFAULT + N' ' + {type} AS nvarchar(max))
         FROM sys.parameters AS p
         WHERE p.object_id = o.object_id AND p.parameter_id > 0
-    ), N'') AS identity_arguments,
+        ORDER BY p.parameter_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N''), N'') AS identity_arguments,
     CASE
         WHEN o.type IN ('IF', 'TF', 'FT') THEN N'TABLE'
         ELSE COALESCE((
@@ -214,19 +222,18 @@ SELECT
     -- only the default would report that the user must supply a value the
     -- server generates.
     CASE
-        WHEN p.is_identity = 1 THEN CONCAT(
-            N'IDENTITY(',
-            CAST(identity_column.seed_value AS nvarchar(40)), N',',
-            CAST(identity_column.increment_value AS nvarchar(40)), N')'
-        )
-        -- `computed.definition` is null without `VIEW DEFINITION`, and `CONCAT`
-        -- turns that into a silent `N'AS '`; say the definition is hidden instead.
-        WHEN p.is_computed = 1 THEN CONCAT(
-            N'AS ', COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>'),
-            CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
-        )
+        WHEN p.is_identity = 1 THEN N'IDENTITY('
+            + COALESCE(CAST(identity_column.seed_value AS nvarchar(40)), N'') + N','
+            + COALESCE(CAST(identity_column.increment_value AS nvarchar(40)), N'') + N')'
+        -- The definition is null without VIEW DEFINITION.
+        WHEN p.is_computed = 1 THEN N'AS '
+            + COALESCE(computed.definition COLLATE DATABASE_DEFAULT, N'<hidden>')
+            + CASE WHEN computed.is_persisted = 1 THEN N' PERSISTED' ELSE N'' END
         ELSE COALESCE(default_constraint.definition COLLATE DATABASE_DEFAULT, N'')
-    END AS column_default
+    END AS column_default,
+    -- The comment SSMS and most tools write; any other extended property is
+    -- the user's own and not a comment.
+    COALESCE(CAST(description.value AS nvarchar(max)), N'') AS column_comment
 FROM sys.columns AS p
 LEFT JOIN sys.identity_columns AS identity_column
     ON identity_column.object_id = p.object_id AND identity_column.column_id = p.column_id
@@ -234,6 +241,11 @@ LEFT JOIN sys.computed_columns AS computed
     ON computed.object_id = p.object_id AND computed.column_id = p.column_id
 LEFT JOIN sys.default_constraints AS default_constraint
     ON default_constraint.object_id = p.default_object_id
+LEFT JOIN sys.extended_properties AS description
+    ON description.class = 1
+    AND description.major_id = p.object_id
+    AND description.minor_id = p.column_id
+    AND description.name = N'MS_Description'
 WHERE p.object_id = {object}
 ORDER BY p.column_id
 ";
@@ -243,87 +255,97 @@ ORDER BY p.column_id
 // `OUTER APPLY` rather than one inner join, or a columnstore index would join
 // to nothing and vanish, and a `GROUP BY` over both lists at once would cross
 // every key column with every included one.
+//
+// Every ordered list in these catalog queries is `FOR XML PATH` rather than
+// `STRING_AGG ... WITHIN GROUP`: that needs SQL Server 2017, and even there a
+// database at compatibility level 100 refuses it as a syntax error.
 const STRUCTURE_INDEXES_SQL: &str = "
 SELECT
     i.name AS object_name,
     CASE i.type
         -- A clustered columnstore index has no key: every column is stored,
         -- and none is worth naming.
-        WHEN 5 THEN CONCAT(i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX')
-        -- A nonclustered columnstore index has no key either; what it has is
-        -- the columns it stores, read the same way an INCLUDE list is.
-        WHEN 6 THEN CONCAT(
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', included.list, N')'
-        )
-        ELSE CONCAT(
-            CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END,
-            i.type_desc COLLATE DATABASE_DEFAULT, N' INDEX (', keyed.list, N')',
-            CASE WHEN included.list IS NULL THEN N''
-                ELSE CONCAT(N' INCLUDE (', included.list, N')') END,
-            CASE WHEN i.has_filter = 1
-                THEN CONCAT(N' WHERE ', i.filter_definition COLLATE DATABASE_DEFAULT)
+        WHEN 5 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX'
+        WHEN 6 THEN i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(included.list, N'') + N')'
+        ELSE CASE WHEN i.is_unique = 1 THEN N'UNIQUE ' ELSE N'' END
+            + i.type_desc COLLATE DATABASE_DEFAULT + N' INDEX ('
+            + COALESCE(keyed.list, N'') + N')'
+            + CASE WHEN included.list IS NULL THEN N''
+                ELSE N' INCLUDE (' + included.list + N')' END
+            + CASE WHEN i.has_filter = 1
+                THEN N' WHERE ' + COALESCE(i.filter_definition COLLATE DATABASE_DEFAULT, N'')
                 ELSE N'' END
-        )
     END AS definition,
     CASE
         WHEN i.is_primary_key = 1 THEN N'primary'
         WHEN i.is_unique = 1 THEN N'unique'
         ELSE N'plain'
     END AS index_kind,
-    CASE i.type WHEN 6 THEN included.separated ELSE keyed.separated END AS index_columns,
     i.filter_definition AS index_predicate
 FROM sys.indexes AS i
 OUTER APPLY (
-    SELECT STRING_AGG(
-        CAST({column} COLLATE DATABASE_DEFAULT + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-            AS nvarchar(max)),
-        N', '
-    ) WITHIN GROUP (ORDER BY ic.key_ordinal) AS list,
-    STRING_AGG(
-        CAST({column} COLLATE DATABASE_DEFAULT + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-            AS nvarchar(max)),
-        NCHAR(31)
-    ) WITHIN GROUP (ORDER BY ic.key_ordinal) AS separated
-    FROM sys.index_columns AS ic
-    JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+    SELECT STUFF((
+        SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
+            + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END AS nvarchar(max))
+        FROM sys.index_columns AS ic
+        JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+        ORDER BY ic.key_ordinal
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N'') AS list
 ) AS keyed
 OUTER APPLY (
-    SELECT STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-        WITHIN GROUP (ORDER BY ic.index_column_id) AS list,
-    STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), NCHAR(31))
-        WITHIN GROUP (ORDER BY ic.index_column_id) AS separated
-    FROM sys.index_columns AS ic
-    JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
+    SELECT STUFF((
+        SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
+        FROM sys.index_columns AS ic
+        JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1
+        ORDER BY ic.index_column_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'nvarchar(max)'), 1, 2, N'') AS list
 ) AS included
 WHERE i.object_id = {object} AND i.name IS NOT NULL
 ORDER BY i.name
 ";
 
+// Each index's columns one row apiece, in the order its `index_columns` takes
+// them: the key, or what a nonclustered columnstore index stores. Aggregated
+// in Rust ([`attach_index_columns`]) because the separator the rows split on
+// is a control character, which `FOR XML` refuses to serialize.
+const STRUCTURE_INDEX_COLUMNS_SQL: &str = "
+SELECT
+    i.name AS object_name,
+    {column} COLLATE DATABASE_DEFAULT
+        + CASE WHEN ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END AS column_name
+FROM sys.indexes AS i
+JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+WHERE i.object_id = {object} AND i.name IS NOT NULL
+    AND ic.is_included_column = CASE i.type WHEN 6 THEN 1 ELSE 0 END
+ORDER BY i.name, CASE i.type WHEN 6 THEN ic.index_column_id ELSE ic.key_ordinal END
+";
+
 const STRUCTURE_CONSTRAINTS_SQL: &str = "
 SELECT
     k.name AS object_name,
-    CONCAT(
-        CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END,
-        CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END,
-        N' (',
-        (
-            SELECT STRING_AGG(
-                CAST({column} COLLATE DATABASE_DEFAULT
-                    + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
-                    AS nvarchar(max)),
-                N', '
-            ) WITHIN GROUP (ORDER BY ic.key_ordinal)
+    CASE k.type WHEN 'PK' THEN N'PRIMARY KEY' ELSE N'UNIQUE' END
+        + CASE WHEN {ddl} = 1 THEN N' ' + key_index.type_desc COLLATE DATABASE_DEFAULT ELSE N'' END
+        + N' ('
+        + COALESCE(STUFF((
+            SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT
+                + CASE WHEN {ddl} = 1 AND ic.is_descending_key = 1 THEN N' DESC' ELSE N'' END
+                AS nvarchar(max))
             FROM sys.index_columns AS ic
             JOIN sys.columns AS c
                 ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             WHERE ic.object_id = k.parent_object_id
                 AND ic.index_id = k.unique_index_id
                 AND ic.is_included_column = 0
-        ),
-        N')'
-    ) AS definition
+            ORDER BY ic.key_ordinal
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')' AS definition
 FROM sys.key_constraints AS k
 JOIN sys.indexes AS key_index
     ON key_index.object_id = k.parent_object_id AND key_index.index_id = k.unique_index_id
@@ -331,44 +353,46 @@ WHERE k.parent_object_id = {object}
 UNION ALL
 SELECT
     f.name,
-    CONCAT(
-        N'FOREIGN KEY (',
-        (
-            SELECT STRING_AGG(CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-                WITHIN GROUP (ORDER BY fc.constraint_column_id)
+    N'FOREIGN KEY ('
+        + COALESCE(STUFF((
+            SELECT N', ' + CAST({column} COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
                 ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id
             WHERE fc.constraint_object_id = f.object_id
-        ),
+            ORDER BY fc.constraint_column_id
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
         -- Referenced identifiers are quoted: unlike the source column list
         -- above, they cross a schema boundary the reader has no other way to
         -- see the bounds of.
-        N') REFERENCES ', QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT,
-        N'.', QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N' (',
-        (
-            SELECT STRING_AGG(CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max)), N', ')
-                WITHIN GROUP (ORDER BY fc.constraint_column_id)
+        + N') REFERENCES '
+        + COALESCE(QUOTENAME(OBJECT_SCHEMA_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N'.' + COALESCE(QUOTENAME(OBJECT_NAME(f.referenced_object_id), '\"') COLLATE DATABASE_DEFAULT, N'')
+        + N' ('
+        + COALESCE(STUFF((
+            SELECT N', ' + CAST(QUOTENAME(c.name, '\"') COLLATE DATABASE_DEFAULT AS nvarchar(max))
             FROM sys.foreign_key_columns AS fc
             JOIN sys.columns AS c
                 ON c.object_id = fc.referenced_object_id AND c.column_id = fc.referenced_column_id
             WHERE fc.constraint_object_id = f.object_id
-        ),
-        N')',
-        CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON DELETE ', REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
-            THEN CONCAT(N' ON UPDATE ', REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT)
-            ELSE N'' END,
-        CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END,
-        CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
-    )
+            ORDER BY fc.constraint_column_id
+            FOR XML PATH(''), TYPE
+        ).value('.', 'nvarchar(max)'), 1, 2, N''), N'')
+        + N')'
+        + CASE WHEN f.delete_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON DELETE ' + REPLACE(f.delete_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.update_referential_action_desc <> 'NO_ACTION'
+            THEN N' ON UPDATE ' + REPLACE(f.update_referential_action_desc, '_', ' ') COLLATE DATABASE_DEFAULT
+            ELSE N'' END
+        + CASE WHEN f.is_not_for_replication = 1 THEN N' NOT FOR REPLICATION' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_disabled = 1 THEN N' DISABLED' ELSE N'' END
+        + CASE WHEN {ddl} = 0 AND f.is_not_trusted = 1 THEN N' NOT TRUSTED' ELSE N'' END
 FROM sys.foreign_keys AS f
 WHERE f.parent_object_id = {object}
 UNION ALL
-SELECT c.name, CONCAT(N'CHECK ', c.definition COLLATE DATABASE_DEFAULT)
+SELECT c.name, N'CHECK ' + COALESCE(c.definition COLLATE DATABASE_DEFAULT, N'')
 FROM sys.check_constraints AS c
 WHERE c.parent_object_id = {object}
 ORDER BY object_name
@@ -394,10 +418,11 @@ WHERE fc.parent_object_id = {object}
 ORDER BY f.name, fc.constraint_column_id
 ";
 
-// The ER diagram's three reads, each over a whole schema. A table with no
+// The ER diagram's three reads, each over whole schemas. A table with no
 // columns still comes back, as one row of NULLs, so it is drawn.
 const GRAPH_COLUMNS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     p.name AS column_name,
     {type} AS data_type,
@@ -405,8 +430,8 @@ SELECT
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 LEFT JOIN sys.columns AS p ON p.object_id = t.object_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, p.column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, p.column_id
 ";
 
 // From the indexes rather than `sys.key_constraints`, because a unique index
@@ -414,6 +439,7 @@ ORDER BY t.name, p.column_id
 // does not.
 const GRAPH_UNIQUE_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     i.name AS constraint_name,
     c.name AS column_name,
@@ -424,19 +450,20 @@ JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 JOIN sys.index_columns AS ic
     ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
 JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE s.name = {schema}
+WHERE s.name IN ({schemas})
     AND t.is_ms_shipped = 0
     AND i.is_unique = 1
     AND i.has_filter = 0
     AND i.is_disabled = 0
     AND i.is_hypothetical = 0
-ORDER BY t.name, i.name, ic.key_ordinal
+ORDER BY s.name, t.name, i.name, ic.key_ordinal
 ";
 
 // The referenced table is joined rather than named by `OBJECT_NAME`, which is
 // NULL for an object the login cannot see.
 const GRAPH_FOREIGN_KEYS_SQL: &str = "
 SELECT
+    s.name AS table_schema,
     t.name AS table_name,
     f.name AS constraint_name,
     source_column.name AS column_name,
@@ -455,8 +482,8 @@ JOIN sys.schemas AS referenced_schema ON referenced_schema.schema_id = reference
 JOIN sys.columns AS referenced_column
     ON referenced_column.object_id = fc.referenced_object_id
     AND referenced_column.column_id = fc.referenced_column_id
-WHERE s.name = {schema} AND t.is_ms_shipped = 0
-ORDER BY t.name, f.name, fc.constraint_column_id
+WHERE s.name IN ({schemas}) AND t.is_ms_shipped = 0
+ORDER BY s.name, t.name, f.name, fc.constraint_column_id
 ";
 
 // The same catalog read from the referenced side: who points at this relation.
@@ -539,13 +566,16 @@ pub(super) const DEFAULT_PORT: u16 = 1433;
 /// and `ROWCOUNT` would cut a preview short. `DATEFORMAT` is belt and braces:
 /// `Engine::quote_value` spells `datetime` in the ISO form no `DATEFORMAT` or
 /// `SET LANGUAGE` reorders, since the same literal is appended to a query
-/// tab's buffer and runs there under the user's. See [`scoped`] for why they do
-/// not outlive the batch.
+/// tab's buffer and runs there under the user's. The last three are what the
+/// xml `.value()` the catalog's `FOR XML PATH` lists are read through demands
+/// (Msg 1934 otherwise), so a user's `SET CONCAT_NULL_YIELDS_NULL OFF` cannot
+/// break Structure. See [`scoped`] for why they do not outlive the batch.
 ///
 /// One line: it goes in front of the statement, whose line numbers the
 /// server's errors are counted in.
 const SESSION_OPTIONS: &str = "SET XACT_ABORT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; \
-    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; ";
+    SET ANSI_WARNINGS ON; SET IMPLICIT_TRANSACTIONS OFF; SET ROWCOUNT 0; SET DATEFORMAT ymd; \
+    SET ANSI_PADDING ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; ";
 
 /// What the preflight and describe of a user's statement assert of the
 /// session, and nothing more: they compile the statement, so they do it under
@@ -658,6 +688,8 @@ struct Session {
     /// The user's own `SET ROWCOUNT` is in force, which a capped read's reset
     /// would take with it, so reads are drained instead.
     rowcount: bool,
+    /// Asked once per login, only for a generated page.
+    legacy_paging: Option<bool>,
     /// The last statement failed in transit, not by the server's word: the
     /// socket broke, or the server went away. A verified apply's `COMMIT`
     /// that fails so may have landed.
@@ -680,10 +712,24 @@ enum Lost {
 }
 
 impl Session {
+    fn needs_top(&mut self) -> bool {
+        if let Some(legacy) = self.legacy_paging {
+            return legacy;
+        }
+        // ProductVersion is a sql_variant, which tiberius cannot read.
+        let version = first_value(
+            self,
+            &scoped("SELECT CONVERT(varchar(128), SERVERPROPERTY('ProductVersion'))"),
+        );
+        // FMTONLY can suppress the row. Retry on the next generated page.
+        self.legacy_paging = version.ok().flatten().as_deref().and_then(before_2012);
+        self.legacy_paging.unwrap_or(false)
+    }
+
     /// One round trip, under the statement timeout. `None` once a trip has
     /// lost the session, which `Connection::run` answers by reconnecting.
     fn trip(&mut self, sql: &str) -> Option<Result<Collected, tiberius::error::Error>> {
-        self.fetching(sql, Fetch::default(), false)
+        self.fetching(sql, Fetch::default(), false, 0)
     }
 
     /// [`Self::trip`], keeping what `fetch` asks for of the rows, and with
@@ -705,6 +751,7 @@ impl Session {
         sql: &str,
         fetch: Fetch,
         listening: bool,
+        skip: usize,
     ) -> Option<Result<Collected, tiberius::error::Error>> {
         if self.lost.is_some() {
             return None;
@@ -715,7 +762,7 @@ impl Session {
             runtime.block_on(async {
                 let past_limit = std::cell::Cell::new(false);
                 let collect = async {
-                    let drain = collect(client, sql, fetch, &past_limit);
+                    let drain = collect(client, sql, fetch, &past_limit, skip);
                     match &heard {
                         Some(heard) => drain.with_subscriber(Arc::clone(heard)).await,
                         None => drain.await,
@@ -1011,6 +1058,7 @@ impl Connection {
             timeout: self.server.statement_timeout,
             lost: None,
             rowcount: false,
+            legacy_paging: None,
             in_transit: false,
             repeatable_read: false,
         };
@@ -1309,6 +1357,26 @@ impl Connection {
         self.run(sql, Origin::Internal, Fetch::default(), false)
     }
 
+    /// [`Self::internal_query`] that registers with Cancel and drops unsent if
+    /// `cancel` has already been asked, for agent metadata calls whose deadline
+    /// must stop the server statement.
+    fn internal_query_cancellable(
+        &self,
+        sql: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        let held = || !cancel.is_asked();
+        self.run(
+            sql,
+            Origin::Internal,
+            Fetch {
+                held: Some(&held),
+                ..Fetch::default()
+            },
+            true,
+        )
+    }
+
     /// `cancellable` is apart from `origin` because only the bookkeeping Cancel
     /// reads depends on it: what runs around the statement is the origin's.
     fn run(
@@ -1318,10 +1386,11 @@ impl Connection {
         fetch: Fetch,
         cancellable: bool,
     ) -> Result<QueryResult, DbError> {
+        let skip_edit = fetch.skip_edit_target;
         let mut guard = self.acquire(cancellable)?;
         let (mut result, probed) =
-            self.run_held(&mut guard, sql, origin, fetch, cancellable, true)?;
-        if !probed.is_empty() {
+            self.run_held(&mut guard, sql, origin, fetch, cancellable, !skip_edit)?;
+        if !skip_edit && !probed.is_empty() {
             drop(guard);
             (result.edit, result.read_only_reason) = self.edit_target(sql, &probed);
         }
@@ -1490,6 +1559,11 @@ impl Connection {
             }
         }
 
+        let mut skip = 0;
+        if let Some((page, offset)) = legacy_page(&statement, origin, || session.needs_top()) {
+            statement = page;
+            skip = offset;
+        }
         let submitted = match origin {
             Origin::User => statement.clone(),
             // A transaction opened or closed inside `sp_executesql` changes
@@ -1528,7 +1602,7 @@ impl Connection {
         // not time the server spent on this statement.
         let started = Instant::now();
         session.in_transit = false;
-        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal)?;
+        let outcome = session.fetching(&submitted, fetch, origin != Origin::Internal, skip)?;
         let elapsed = started.elapsed();
         if origin == Origin::User
             && let Some(set) = sets_rowcount(sql)
@@ -1708,8 +1782,23 @@ impl Connection {
         assemble_databases(&listed)
     }
 
+    pub fn databases_cancellable(
+        &self,
+        cancel: &super::CancelToken,
+    ) -> Result<super::Databases, DbError> {
+        let listed = self.internal_query_cancellable(DATABASES_SQL, cancel)?;
+        assemble_databases(&listed)
+    }
+
     pub fn catalog(&self) -> Result<Catalog, DbError> {
         assemble_catalog(self.internal_query(RELATIONS_SQL)?, QueryResult::default())
+    }
+
+    pub fn catalog_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            self.internal_query_cancellable(RELATIONS_SQL, cancel)?,
+            QueryResult::default(),
+        )
     }
 
     pub fn routines(&self) -> Result<Catalog, DbError> {
@@ -1719,8 +1808,22 @@ impl Connection {
         )
     }
 
+    pub fn routines_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_catalog(
+            QueryResult::default(),
+            self.internal_query_cancellable(
+                &ROUTINES_SQL.replace("{type}", &type_sql(false)),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn sequences(&self) -> Result<Catalog, DbError> {
         assemble_sequences(self.internal_query(SEQUENCES_SQL)?)
+    }
+
+    pub fn sequences_cancellable(&self, cancel: &super::CancelToken) -> Result<Catalog, DbError> {
+        assemble_sequences(self.internal_query_cancellable(SEQUENCES_SQL, cancel)?)
     }
 
     /// `CREATE SEQUENCE` for `schema.name`, composed from `sys.sequences`.
@@ -1746,7 +1849,7 @@ impl Connection {
         ))
     }
 
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
         assemble_references(&self.internal_query(&structure_sql(
             REFERENCES_SQL,
             schema,
@@ -1754,21 +1857,44 @@ impl Connection {
         ))?)
     }
 
+    pub fn references_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Vec<IncomingKey>, DbError> {
+        assemble_references(
+            &self.internal_query_cancellable(
+                &structure_sql(REFERENCES_SQL, schema, relation),
+                cancel,
+            )?,
+        )
+    }
+
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
-        self.structure_for(schema, relation, false)
+        self.structure_for(schema, relation, false, None)
+    }
+
+    pub fn structure_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        cancel: &super::CancelToken,
+    ) -> Result<Structure, DbError> {
+        self.structure_for(schema, relation, false, Some(cancel))
     }
 
     /// Cancel stops it only on a connection of its own ([`Self::alongside`]):
     /// there the reset takes no session of the user's with it, while on the
     /// profile's connection it is a catalog load like any other. There it
     /// stops it between its statements too, where nothing is running to stop.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         self.graph.read(|held| {
             let query = |template: &str| {
                 self.run(
                     &template
                         .replace("{type}", &type_sql(false))
-                        .replace("{schema}", &Engine::SqlServer.quote_literal(schema)),
+                        .replace("{schemas}", &schema_literals(Engine::SqlServer, schemas)),
                     Origin::Internal,
                     Fetch {
                         held: Some(held),
@@ -1780,31 +1906,43 @@ impl Connection {
             let columns = query(GRAPH_COLUMNS_SQL)?;
             let unique_keys = query(GRAPH_UNIQUE_KEYS_SQL)?;
             let foreign_keys = query(GRAPH_FOREIGN_KEYS_SQL)?;
-            assemble_schema_graph(schema, &columns, &unique_keys, &foreign_keys)
+            assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)
         })
     }
 
-    fn structure_for(&self, schema: &str, relation: &str, ddl: bool) -> Result<Structure, DbError> {
+    fn structure_for(
+        &self,
+        schema: &str,
+        relation: &str,
+        ddl: bool,
+        cancel: Option<&super::CancelToken>,
+    ) -> Result<Structure, DbError> {
         let types = type_sql(ddl);
         let (column, ddl) = match ddl {
             true => ("QUOTENAME(c.name, '\"')", "1"),
             false => ("c.name", "0"),
         };
         let query = |template: &str| {
-            self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 &template
                     .replace("{type}", &types)
                     .replace("{column}", column)
                     .replace("{ddl}", ddl),
                 schema,
                 relation,
-            ))
+            );
+            match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel),
+                None => self.internal_query(&sql),
+            }
         };
         let columns = query(STRUCTURE_COLUMNS_SQL)?;
         let indexes = query(STRUCTURE_INDEXES_SQL)?;
+        let index_columns = query(STRUCTURE_INDEX_COLUMNS_SQL)?;
         let constraints = query(STRUCTURE_CONSTRAINTS_SQL)?;
         let keys = query(STRUCTURE_FOREIGN_KEYS_SQL)?;
         let mut structure = assemble_structure(columns, indexes, constraints)?;
+        attach_index_columns(&mut structure.indexes, &index_columns)?;
         structure.foreign_keys = assemble_foreign_keys(&keys)?;
         Ok(structure)
     }
@@ -1820,13 +1958,25 @@ impl Connection {
     /// key and reading `sys.xml_indexes` / `sys.spatial_index_tessellations`
     /// are the upgrade paths.
     pub fn ddl(&self, schema: &str, relation: &str, kind: RelationKind) -> Result<String, DbError> {
-        Ok(self.render_ddl(schema, relation, kind, false)?.create)
+        Ok(self.render_ddl(schema, relation, kind, false, None)?.create)
+    }
+
+    pub fn ddl_cancellable(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+        cancel: &super::CancelToken,
+    ) -> Result<String, DbError> {
+        Ok(self
+            .render_ddl(schema, relation, kind, false, Some(cancel))?
+            .create)
     }
 
     /// A table's DDL with its foreign keys left to statements of their own,
     /// each as enforced as it is.
     pub fn export_ddl(&self, schema: &str, relation: &str) -> Result<ExportDdl, DbError> {
-        self.render_ddl(schema, relation, RelationKind::Table, true)
+        self.render_ddl(schema, relation, RelationKind::Table, true, None)
     }
 
     /// `added`, the `ALTER TABLE … ADD CONSTRAINT` of each of the table's
@@ -1886,14 +2036,19 @@ impl Connection {
         relation: &str,
         kind: RelationKind,
         keys_apart: bool,
+        cancel: Option<&super::CancelToken>,
     ) -> Result<ExportDdl, DbError> {
         let name = Engine::SqlServer.qualified(schema, relation);
         if let RelationKind::View | RelationKind::MaterializedView = kind {
-            let result = self.internal_query(&structure_sql(
+            let sql = structure_sql(
                 "SELECT OBJECT_DEFINITION({object}) AS definition",
                 schema,
                 relation,
-            ))?;
+            );
+            let result = match cancel {
+                Some(cancel) => self.internal_query_cancellable(&sql, cancel)?,
+                None => self.internal_query(&sql)?,
+            };
             return result
                 .rows
                 .first()
@@ -1905,7 +2060,7 @@ impl Connection {
                 .ok_or_else(|| plain_error(format!("{name} has no definition to show.")));
         }
 
-        let structure = self.structure_for(schema, relation, true)?;
+        let structure = self.structure_for(schema, relation, true, cancel)?;
         // Every SQL Server table has a column, so none means no such table.
         if structure.columns.is_empty() {
             return Err(plain_error(format!("{schema} has no relation {relation}.")));
@@ -2172,6 +2327,36 @@ fn readable_preview(sql: &str, described: &QueryResult) -> Option<String> {
     })
 }
 
+fn before_2012(version: &str) -> Option<bool> {
+    version
+        .split_once('.')
+        .and_then(|(major, _)| major.parse::<u32>().ok())
+        .map(|major| major < 11)
+}
+
+/// SQL Server 2008 R2 and earlier cannot parse OFFSET. Ask for at most the
+/// ordered prefix through this page and discard earlier rows as they arrive.
+/// This trades wire traffic on deep pages for keeping every column as is,
+/// without introducing a synthetic row number that can clash with a real one.
+/// Like `sql::paged`, only re-spell the limit after the SELECT gate: the
+/// grammar has neither TOP nor FETCH.
+fn legacy_page(
+    sql: &str,
+    origin: Origin,
+    needs_top: impl FnOnce() -> bool,
+) -> Option<(String, usize)> {
+    if origin != Origin::Generated {
+        return None;
+    }
+    let (head, offset, rows) = crate::sql::offset_fetch(sql)?;
+    let rest = head.strip_prefix("SELECT ")?;
+    let end = offset.checked_add(rows)?;
+    if !needs_top() || !crate::sql::is_generated_select(Engine::SqlServer, head) {
+        return None;
+    }
+    Some((format!("SELECT TOP ({end}) {rest}"), offset))
+}
+
 /// Every set of a submission, each kept to the limit and counted past it. The
 /// first set alone is fed, since it is the one the grid shows; the sets behind
 /// it are results of their own, kept here until the batch is done.
@@ -2182,6 +2367,7 @@ async fn collect(
     sql: &str,
     fetch: Fetch<'_>,
     past_limit: &std::cell::Cell<bool>,
+    mut skip: usize,
 ) -> Result<Collected, tiberius::error::Error> {
     let mut stream = client.simple_query(sql).await?;
     let mut collected: Vec<QueryResult> = Vec::new();
@@ -2214,12 +2400,18 @@ async fn collect(
                 open_set(&mut collected, columns);
             }
             QueryItem::Row(row) => {
+                // Earlier rows of a pre-2012 page never reach the grid or
+                // count against its cap, whether fed or collected here.
+                if skip != 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let fed = collected.len() == 1;
                 let Some(result) = collected.last_mut() else {
                     continue;
                 };
                 returned += 1;
-                if fetch.limit.is_some_and(|limit| kept >= limit) {
+                if fetch.full(kept, result.bytes, result.columns.len()) {
                     continue;
                 }
                 kept += 1;
@@ -2791,6 +2983,19 @@ fn resolve_keyless_target(
     (Some(target), None)
 }
 
+/// Names are unique per table, so an index's rows are found by its name.
+fn attach_index_columns(indexes: &mut [Index], rows: &QueryResult) -> Result<(), DbError> {
+    for row in &rows.rows {
+        let name = required_cell(rows, row, "object_name")?;
+        if let Some(index) = indexes.iter_mut().find(|index| index.name == name) {
+            index
+                .columns
+                .push(required_cell(rows, row, "column_name")?.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// A relation name is user data and can contain a quote. `QUOTENAME` brackets
 /// it for `OBJECT_ID`, which reads brackets whatever `QUOTED_IDENTIFIER` says.
 fn structure_sql(template: &str, schema: &str, relation: &str) -> String {
@@ -2939,6 +3144,10 @@ fn connect_error(error: &tiberius::error::Error, server: &ServerConfig) -> DbErr
 }
 
 fn query_error(error: &tiberius::error::Error, sql: &str) -> DbError {
+    // The socket broke before the server answered: the batch may have run.
+    if matches!(error, tiberius::error::Error::Io { .. }) {
+        return super::lost_reply(&describe(error));
+    }
     DbError {
         message: describe(error),
         // SQL Server names a line rather than a character, so the offset is
@@ -3406,6 +3615,90 @@ mod tests {
     use tiberius::numeric::Numeric;
     use tiberius::time::{Date, DateTime, DateTimeOffset, SmallDateTime};
 
+    #[test]
+    fn only_generated_pages_on_pre_2012_servers_need_top() {
+        assert_eq!(before_2012("10.50.6000.34"), Some(true));
+        assert_eq!(before_2012("11.0.2100.60"), Some(false));
+        assert_eq!(before_2012("16.0.1000.6"), Some(false));
+        assert_eq!(before_2012("unknown"), None);
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "sales", "", &[], Some(10), 0);
+        let paged = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        for origin in [Origin::User, Origin::Internal] {
+            assert!(legacy_page(&paged, origin, || unreachable!()).is_none());
+        }
+        assert!(legacy_page(&paged, Origin::Generated, || false).is_none());
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (10) * FROM "dbo"."sales" ORDER BY (SELECT NULL), "id""#.into(),
+                0
+            ))
+        );
+        let probe = crate::explorer::probe_sql(engine, "dbo", "sales", "");
+        let probe = sql::paged(engine, &probe, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&probe, Origin::Generated, || true),
+            Some((
+                r#"SELECT TOP (1) 1 FROM "dbo"."sales" ORDER BY (SELECT NULL)"#.into(),
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn legacy_page_preserves_filter_and_order_and_bounds_the_prefix() {
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(
+            engine,
+            "dbo",
+            "sales",
+            r#""name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY'"#,
+            &[SortKey::new("\"id\"", false)],
+            Some(10),
+            20,
+        );
+        let paged = sql::paged(engine, &raw, &[]).unwrap();
+        assert_eq!(
+            legacy_page(&paged, Origin::Generated, || true),
+            Some((r#"SELECT TOP (30) * FROM "dbo"."sales" WHERE "name" = N' OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY' ORDER BY "id" DESC"#.into(), 20))
+        );
+        for invalid in [
+            "SELECT * FROM t",
+            "SELECT * FROM t; DELETE FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY",
+            "SELECT * FROM t OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY; DELETE FROM t",
+            &format!(
+                "SELECT * FROM t OFFSET {} ROWS FETCH NEXT 1 ROWS ONLY",
+                usize::MAX
+            ),
+        ] {
+            assert!(legacy_page(invalid, Origin::Generated, || true).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_legacy_page_skips_before_counting_the_cap() {
+        let connection = live();
+        // Exercise the older syntax on the current development server too.
+        connection
+            .session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .legacy_paging = Some(true);
+        let engine = Engine::SqlServer;
+        let raw = relation_sql(engine, "dbo", "measurements", "", &[], Some(10), 10);
+        assert!(sql::is_generated_select(engine, &raw));
+        let page = sql::paged(engine, &raw, &["id".into()]).unwrap();
+        let rows = connection.generated(&page, stoppable(2)).unwrap();
+        assert_eq!(rows.capped_from, Some(10));
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0].get(0), Some("11"));
+        assert_eq!(rows.rows[1].get(0), Some("12"));
+    }
+
     /// The server the `live_` tests talk to, from `dbdelve_MSSQL_URL`.
     fn live_config() -> ServerConfig {
         let url = std::env::var("dbdelve_MSSQL_URL").expect("dbdelve_MSSQL_URL is required");
@@ -3626,6 +3919,17 @@ mod tests {
     /// A default-schema lookup that loses its session, as one that times out
     /// does, hands back a new login rather than the lost session, which
     /// would fail its first statement without sending it.
+    #[test]
+    fn a_broken_socket_is_a_lost_reply_and_a_server_error_is_not() {
+        let reset = tiberius::error::Error::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+            message: "connection reset by peer".into(),
+        };
+        assert!(query_error(&reset, "UPDATE t SET a = 1").lost_reply());
+        let conversion = tiberius::error::Error::Conversion("bad value".into());
+        assert!(!query_error(&conversion, "UPDATE t SET a = 1").lost_reply());
+    }
+
     #[test]
     #[ignore = "needs a live SQL Server: set dbdelve_MSSQL_URL"]
     fn live_a_session_the_schema_lookup_lost_is_replaced() {
@@ -4096,6 +4400,48 @@ mod tests {
     }
 
     #[test]
+    fn index_columns_attach_to_their_index_in_row_order() {
+        let index = |name: &str| Index {
+            name: name.into(),
+            kind: IndexKind::Plain,
+            columns: Vec::new(),
+            predicate: None,
+            definition: String::new(),
+        };
+        let mut indexes = vec![index("ix_a"), index("ix_b"), index("ix_none")];
+        let rows = crate::db::result(
+            &["object_name", "column_name"],
+            &[
+                &[Some("ix_a"), Some("x, y")],
+                &[Some("ix_b"), Some("z DESC")],
+                &[Some("ix_a"), Some("w")],
+            ],
+        );
+        attach_index_columns(&mut indexes, &rows).unwrap();
+        assert_eq!(indexes[0].columns, ["x, y", "w"]);
+        assert_eq!(indexes[1].columns, ["z DESC"]);
+        assert!(indexes[2].columns.is_empty());
+    }
+
+    /// The compose server's database is at level 160, where `STRING_AGG`
+    /// works, so no live test would see it come back.
+    #[test]
+    fn catalog_queries_work_before_concat_and_string_agg() {
+        for sql in [
+            ROUTINES_SQL,
+            TYPE_SQL,
+            STRUCTURE_COLUMNS_SQL,
+            STRUCTURE_FOREIGN_KEYS_SQL,
+            STRUCTURE_INDEXES_SQL,
+            STRUCTURE_INDEX_COLUMNS_SQL,
+            STRUCTURE_CONSTRAINTS_SQL,
+        ] {
+            assert!(!sql.contains("STRING_AGG"), "{sql}");
+            assert!(!sql.to_ascii_uppercase().contains("CONCAT("), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_server_line_number_points_at_the_start_of_that_line() {
         let sql = "SELECT 1;\nSELECT nope;\nSELECT 3";
         assert_eq!(line_start(sql, 1), Some(0));
@@ -4156,6 +4502,33 @@ mod tests {
             name: name.into(),
             data_type: None,
         }
+    }
+
+    #[test]
+    fn a_sql_server_batch_reports_sets_that_have_no_grid() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let mut sets = Vec::new();
+        for n in 1..=RESULT_GRID_LIMIT + 2 {
+            open_set(&mut sets, vec![named_column(&format!("set_{n}"))]);
+        }
+        let mut result = collected_sets(sets).result;
+        result.notice = Some("Existing notice.".into());
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.columns[0].name, "set_1");
+        assert_eq!(result.rest.last().unwrap().columns[0].name, "set_16");
+        result.keep_sets_with_grids(0);
+        assert!(result.rest.is_empty());
+        assert_eq!(result.columns[0].name, "set_1");
+        let messages = [
+            "The display limit is 16 result sets. Omitted 2 additional sets.",
+            "Could not display 15 additional result sets because no window was available.",
+        ];
+        assert_eq!(result.messages, messages);
+        assert_eq!(
+            result.notice.unwrap(),
+            ["Existing notice.", messages[0], messages[1]].join("\n\n")
+        );
     }
 
     #[test]
@@ -4551,7 +4924,9 @@ mod tests {
     fn live_a_schema_graph_reads_the_seeds_keys_back() {
         use crate::db::graph::seed;
 
-        let graph = live().schema_graph("dbo").expect("the graph should read");
+        let graph = live()
+            .schema_graph(&["dbo".into()])
+            .expect("the graph should read");
 
         assert!(
             graph
@@ -4567,9 +4942,13 @@ mod tests {
         );
 
         let archive = live()
-            .schema_graph("archive")
+            .schema_graph(&["archive".into()])
             .expect("the graph should read");
         seed::assert_archive_points_at_accounts(&archive, "dbo");
+        let both = live()
+            .schema_graph(&["dbo".into(), "archive".into()])
+            .expect("the graph should read");
+        seed::assert_archive_resolves_to_accounts(&both, "dbo", "archive");
     }
 
     #[test]
@@ -4826,6 +5205,34 @@ mod tests {
         assert!(write.columns.is_empty());
         assert_eq!(write.rows_affected, Some(1));
         assert!(write.rest.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_sql_server_batch_can_return_more_sets_than_the_grid_limit() {
+        use super::super::RESULT_GRID_LIMIT;
+
+        let batch = format!(
+            "DECLARE @n int = 1;
+             WHILE @n <= {} BEGIN
+                 SELECT @n AS item;
+                 SET @n += 1;
+             END",
+            RESULT_GRID_LIMIT + 2
+        );
+        let mut result = live().query(&batch, Fetch::default()).unwrap();
+        assert_eq!(result.rest.len(), RESULT_GRID_LIMIT + 1);
+        assert_eq!(result.limit_result_grids(), RESULT_GRID_LIMIT - 1);
+        assert_eq!(result.rows[0].get(0), Some("1"));
+        let last = RESULT_GRID_LIMIT.to_string();
+        assert_eq!(
+            result.rest.last().unwrap().rows[0].get(0),
+            Some(last.as_str())
+        );
+        assert_eq!(
+            result.notice.as_deref(),
+            Some("The display limit is 16 result sets. Omitted 2 additional sets.")
+        );
     }
 
     #[test]
@@ -5145,11 +5552,13 @@ mod tests {
             .expect("structure should load");
 
         assert!(structure.columns.contains(&ColumnDefinition {
+            choices: Vec::new(),
             name: "id".into(),
             data_type: "bigint".into(),
             nullable: false,
             // The server supplies it, and no default constraint says so.
             default: Some("IDENTITY(1,1)".into()),
+            comment: None,
         }));
         assert!(structure.columns.iter().any(|column| {
             column.name == "email" && column.nullable && column.data_type == "nvarchar(200)"
@@ -5230,6 +5639,48 @@ mod tests {
                 referenced_table: "accounts".into(),
                 referenced_column: "id".into(),
             }]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
+    fn live_a_column_comment_reads_back_and_an_uncommented_column_has_none() {
+        let connection = live();
+        connection
+            .query(
+                "IF OBJECT_ID('dbo.dbdelve_test_comments') IS NOT NULL \
+                     DROP TABLE dbo.dbdelve_test_comments; \
+                 CREATE TABLE dbo.dbdelve_test_comments (id bigint, note nvarchar(20)); \
+                 EXEC sys.sp_addextendedproperty N'MS_Description', N'The row''s key', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'id'; \
+                 EXEC sys.sp_addextendedproperty N'MS_Description', N'What was said', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments'; \
+                 EXEC sys.sp_addextendedproperty N'Owner', N'not a comment', \
+                     N'SCHEMA', N'dbo', N'TABLE', N'dbdelve_test_comments', N'COLUMN', N'note';",
+                Fetch::default(),
+            )
+            .expect("the fixture table should be created");
+        let structure = connection.structure("dbo", "dbdelve_test_comments");
+        let catalog = connection.catalog();
+        connection
+            .query("DROP TABLE dbo.dbdelve_test_comments", Fetch::default())
+            .expect("the fixture table should be cleaned up");
+        let comments: Vec<_> = structure
+            .expect("structure should load")
+            .columns
+            .into_iter()
+            .map(|column| (column.name, column.comment))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("id".to_string(), Some("The row's key".to_string())),
+                ("note".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            crate::db::table_comments(&catalog.expect("catalog should load"), "dbo"),
+            [("dbdelve_test_comments", Some("What was said"))]
         );
     }
 
@@ -6233,17 +6684,32 @@ mod tests {
     #[test]
     #[ignore = "requires the repository development database configured through dbdelve_MSSQL_URL"]
     fn live_a_startup_statement_past_the_timeout_says_so() {
+        // SQL Server can end WAITFOR early under load. Hold an exclusive
+        // lock on another session, with a longer server-side bound in case
+        // the client's timer stops working.
+        let locker = live();
+        let lock = format!(
+            "DECLARE @rc int; \
+             EXEC @rc = sys.sp_getapplock @Resource = N'dbdelve_startup_timeout_{}', \
+                 @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 10000; \
+             IF @rc < 0 THROW 50000, 'Could not acquire the startup test lock', 1;",
+            std::process::id()
+        );
+        locker.query(&lock, Fetch::default()).unwrap();
+
         let connection = Connection::open(&ServerConfig {
             statement_timeout: 1,
             ..live_config()
         })
         .expect("connection should open");
         let error = connection
-            .with_startup(vec!["WAITFOR DELAY '00:00:03'".into()])
+            .with_startup(vec![lock])
             .err()
             .expect("the timeout stops it");
         assert!(
-            error.message.contains("1-second statement timeout"),
+            error
+                .message
+                .contains("A startup statement ran past the 1-second statement timeout"),
             "{}",
             error.message
         );
@@ -6971,7 +7437,7 @@ mod tests {
             )
             .unwrap();
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         while side.session.try_lock().is_ok() && !read.is_finished() {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -6995,15 +7461,18 @@ mod tests {
         side.query("SELECT 1", Fetch::default()).unwrap();
         side.cancel().unwrap();
         let error = side
-            .schema_graph("dbo")
+            .schema_graph(&["dbo".into()])
             .expect_err("the read should be dropped");
         assert_eq!(error.message, "Cancelled before it was sent.");
-        assert!(side.schema_graph("dbo").is_ok(), "kept for one read");
+        assert!(
+            side.schema_graph(&["dbo".into()]).is_ok(),
+            "kept for one read"
+        );
 
         let profile = live();
         profile.cancel().unwrap();
         assert!(
-            profile.schema_graph("dbo").is_ok(),
+            profile.schema_graph(&["dbo".into()]).is_ok(),
             "on the profile's connection it is a catalog load Cancel leaves alone"
         );
     }
@@ -7026,7 +7495,7 @@ mod tests {
             startup: Arc::default(),
         };
         let reader = side.clone();
-        let read = std::thread::spawn(move || reader.schema_graph("dbo"));
+        let read = std::thread::spawn(move || reader.schema_graph(&["dbo".into()]));
         let (socket, _) = listener.accept().unwrap();
         side.cancel().unwrap();
         drop((socket, listener));
@@ -7155,6 +7624,7 @@ mod tests {
         row_limit_drains_an_ineligible_read,
         capped_read_keeps_the_users_transaction,
         read_only_session_refuses_a_write,
+        comment_forms_agree_with_the_server,
         generated_writes_round_trip,
         generated_draft_round_trip,
         verified_draft_round_trip,

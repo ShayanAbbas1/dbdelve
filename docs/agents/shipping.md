@@ -271,12 +271,131 @@ succeed.
 - **The cask says `auto_updates true`**, so `brew upgrade` does not fight the
   app over which copy is current.
 - **`update-test-hooks` is the only way to point an app elsewhere.** Off by
-  default; with it the app reads `DBDELVE_UPDATE_FEED`,
+  default. With it the app reads `DBDELVE_UPDATE_FEED`,
+  `DBDELVE_DRIVER_FEED` (the test feed URL before /v<version>/),
   `DBDELVE_UPDATE_PUBLIC_KEY`, `DBDELVE_UPDATE_AUTO` (install a found
   update without the click) and, on Windows, `DBDELVE_UPDATE_SETUP_LOG`
   (copy the installer's log there), and a variant build may update itself.
   `DBDELVE_FEATURES=update-test-hooks DBDELVE_NO_LAUNCH=1 dev/bundle.sh`
   builds such a dev bundle without opening it.
+
+## First-party driver releases
+
+Use the **release** workflow for the app and all first-party drivers. Leave
+**publish** off to rehearse building, testing and signing without creating
+a tag. Both channels publish one GitHub release at `v<version>` with every
+asset that app needs. Even a change confined to a single driver ships with
+an app version. The daily schedule still skips an unchanged main branch.
+The reusable workflow `.github/workflows/drivers.yml` has no publish step.
+
+The version job checks the previous release on the same channel. It reuses
+a driver only if all four targets have signed manifests matching the previous
+version and the current input fingerprint. It verifies the unpacked size and
+digest of each worker before reuse. The fingerprint includes shared code,
+toolchain files, Cargo manifests and lockfile, release jobs and test inputs.
+A change to an isolated engine's `native.rs` invalidates just that engine.
+Known presentation and documentation changes can reuse every worker. Unknown
+paths invalidate all of them. A Cargo version bump also triggers a rebuild.
+
+The run summary lists rebuilt, reused and linked engines. When disposable
+cloud credentials are unavailable, Snowflake and Databricks each stay linked
+on every platform unless a verified, compatible set is available. This
+applies to both stable and nightly builds. Only main receives cloud fixture
+credentials. Failed tests, invalid signatures and corrupt payloads block
+the release. Every reused worker receives a fresh signed record for this
+version, so pruning an old nightly cannot break the new one.
+
+The app release includes a signed `<channel slug>-<version>-drivers-v1.txt`.
+It lists one separately delivered driver ID per line or `none` on its own.
+**Update and restart** verifies this list and stages the new release's
+drivers for existing installations and saved connections that need them.
+A failed preflight leaves the current app and active drivers usable.
+Matching local bytes need no second download. Older builds without preflight
+and external upgrades rely on automatic setup after launch. The ODBC bridge
+ships in the app and OS-managed ODBC drivers are outside this process.
+
+The workflow builds changed
+workers for Linux x86_64 and aarch64, macOS aarch64 and Windows x86_64.
+Each must identify itself with `--driver-check`. On Linux the workflow also
+drives the packaged executables over stdio and exercises the x86_64 candidates
+through the Rust host before signing. To repeat locally
+with `redis-server` and Python's `msgpack` installed, run from the repository
+root (the build replaces the release binary in `target`):
+
+```sh
+cargo build --release --locked --no-default-features --features driver-worker,native-redis --bin dbdelve
+python3 dev/test-native-drivers.py target/release/dbdelve
+mkdir -p target/workers
+cp target/release/dbdelve "target/workers/redis-linux-$(uname -m)"
+DBDELVE_WORKER_DIR="$PWD/target/workers" cargo test --locked --no-default-features --features desktop host_with_release_workers -- --ignored
+```
+
+The Python smoke tests use disposable data. Ubuntu then runs the release
+comparison in `dev/check-driver-parity.py` before signing. A smoke-test pass
+alone cannot publish a driver. Both Rust test executables come from this
+checkout, one with the default features and one with only `desktop`.
+The two `parity-build` jobs compile alongside the workers, each with a
+separate dependency cache saved only on main. The host downloads both
+test executables from the same run and reuses them for every rebuilt
+driver. Only the host needs fixture credentials. Locally the script builds
+both executables unless given `--binaries DIR` with `bundled` and `desktop`
+from `--build-only`. Both run the same live cases serially against the same
+disposable fixtures. The script checks the case names and execution counts,
+then compares the actual results, capabilities and costs of matched reads. Inspect the
+`driver-parity` artifact, including the worker digests and raw measurements,
+before shipping. Rehearsals and publish runs use the same gates for rebuilt workers.
+
+Oracle, Redis, MongoDB and ClickHouse use the development Compose services, SSH
+bastions and proxy. Turso uses a fresh copy of the SQLite development seed.
+**Use disposable databases only**. The suite edits and deletes fixture rows.
+For Snowflake, provision the dedicated fixture in
+[dev/snowflake](../../dev/snowflake/README.md) in an isolated test database.
+Configure GitHub Actions secrets `DBDELVE_SNOWFLAKE_ACCOUNT`,
+`DBDELVE_SNOWFLAKE_USER`, `DBDELVE_SNOWFLAKE_DATABASE` and
+`DBDELVE_SNOWFLAKE_PRIVATE_KEY` (the PEM contents). Warehouse and role are
+optional via `DBDELVE_SNOWFLAKE_WAREHOUSE` and `DBDELVE_SNOWFLAKE_ROLE`.
+Locally the private key variable takes an absolute file path.
+
+For Databricks configure `DATABRICKS_HOST`, `DATABRICKS_TOKEN`,
+`DATABRICKS_WAREHOUSE_ID`, `DATABRICKS_CATALOG` and `DATABRICKS_TEST_SCHEMA`.
+Use a disposable schema beginning with `dbdelve_qa_`. The Databricks run
+requires all five values. Seed the schema once with
+[conformance.sql](../../dev/databricks/conformance.sql) before running it.
+Use a fresh Oracle fixture that includes the quoted `"conformance"` table. Existing
+Compose volumes keep their previous initialization scripts’ results.
+
+`dev/driver-benchmark.py` measures two pairs of fresh processes in reversed
+order, with twenty warm reads and three timed 100,000-row reads per process.
+If only timings exceed the budgets, it repeats that sequence twice on the
+same runner. It keeps the initial verdict in `initial` and checks all twelve
+processes together, including the original samples. Each mode then has 120
+warm reads and 18 large reads. After each group a result, capability or
+peak memory failure blocks release and stops further sampling.
+The initial guardrails allow the greater of a percentage and a fixed margin.
+Opening allows 20% or 50 ms. Warm median, p95 and time to first row allow
+15% or 1 ms. Total read time allows 15% or 5 ms. Peak aggregate resident
+memory allows 25% or 32 MiB. These are provisional budgets, not measured
+performance claims. Review changes to them separately. Candidate launches
+bypass installation and signature checks. RSS sampling includes the child,
+may count shared pages twice and can miss a brief spike. The timing gate
+runs on Linux x86_64. Other platforms still need native packaging checks.
+
+Each target gets `<driver>-<os>-<arch>-<build>[.exe].gz` and
+`<driver>-<os>-<arch>.signed.json` containing the original JSON and its
+minisign signature. The app checks the same key as its self-updater.
+The signed data binds the app version without the leading `v` (`release`),
+driver, target, protocol, workflow run number (`version`), unpacked length,
+SHA-256 and input fingerprint (`inputs`). The release job checks the
+presence of all pairs and signed app assets before publishing. Seven drivers
+on four platforms give 72 assets including the app, driver list and
+signatures. To fix a faulty driver, publish a corrected app version.
+
+Installed workers live in the variant's `drivers/v1-<os>-<arch>/<driver>`
+under the app data directory (LocalAppData on Windows). An install checks
+the signature and unpacked bytes and probes the new worker. App updates stage
+a `pending.json` visible only to the intended release. See
+[release and activation](native-drivers.md#release-and-activation) for
+promotion to `active.json` and cleanup.
 
 ## The ODBC bridge in each artifact
 
@@ -319,7 +438,34 @@ entry's basename without `.desktop`, so Wayland associates the window with
 the entry and its icon. For `dbdelve_dbdelve.desktop`, set
 `DBDELVE_APP_ID=dbdelve_dbdelve`. Unset or empty keeps the default `dbdelve`.
 
+## Database files from the desktop
+
+Each platform offers DBDelve for the files `Engine::from_extension` knows, and
+none takes the double-click from whatever already has it:
+
+- **Linux**: `assets/linux/dbdelve.desktop` declares SQLite's MIME types and
+  `Exec=dbdelve %F`, so one launch gets every selected file; `%f` would start a
+  process per file, each handing its one over (`crate::instance`). DuckDB is not declared, since it has no registered MIME
+  type, though a `.duckdb` path on the command line opens. A unit test checks
+  the `%F`, and `dev/linux-channel.sh` checks Nightly's copy keeps it.
+- **Windows**: the installer writes a ProgID per channel and lists it in each
+  extension's `OpenWithProgids` under `HKA`, the user's classes or the
+  machine's as the install mode picked. Its `"%1"` starts a process per
+  selected file, and each hands its file to the first (`crate::instance`). The extension's default is never
+  written. Open With lists the app by the name `build.rs` gives the exe
+  per channel, never by anything the installer writes.
+- **macOS**: `assets/macos/document-types.plist`, spliced into the Info.plist by
+  both `dev/bundle.sh` and `nix/package.nix`, imports a type for each format
+  and lists DBDelve at `Alternate` rank.
+
+Dev and Nightly builds that are installed this way are offered too.
+
 ## Releasing
+
+For handwritten stable release notes, include `docs/releases/v<version>.md`
+in the version bump. The workflow uses the file as the complete release body.
+Check GitHub's generated notes for first-time contributors and the commits for
+co-authors. With no notes file, or on Nightly, GitHub generates the notes.
 
 A release is cut from the Actions tab: run `.github/workflows/release.yml` with
 **publish** ticked. The version comes from `Cargo.toml`, so bump it first: a

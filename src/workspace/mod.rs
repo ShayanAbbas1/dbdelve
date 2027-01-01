@@ -4,30 +4,58 @@
 //! grouped by concern in the sibling modules, which are parts of this same
 //! inherent impl rather than types of their own.
 
+mod about;
+mod agent;
+mod agent_read;
+mod agent_workspace;
+mod agent_write;
+mod cleanup;
 mod commands;
+mod database_tools;
 mod diagrams;
+mod driver_manager;
+pub(crate) use database_tools::{DatabaseTool, database_tools};
+mod duplicate_database;
 #[cfg(test)]
 mod e2e;
 mod editing;
 mod exports;
-use exports::ExportMenu;
+use exports::{ExportFormatMenu, ExportMenu, export_label};
 use transactions::Leaving;
 pub(crate) use transactions::answer_quit_from_app;
+mod comparison;
 mod files;
 mod filter_picker;
 mod filters;
 mod folders;
+pub(crate) use folders::DragLabel;
+mod acp;
+mod board_data;
+mod boards;
+mod chart_motion;
+mod preview;
+pub(crate) use boards::Studio;
+mod chat;
+mod chat_result;
+mod dashboard_agent;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
 mod import_dialog;
 mod import_rows;
+mod launch;
 mod modes;
 mod objects;
+mod open_files;
 mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_chart;
+mod result_map;
+mod visual;
+pub(crate) use result_chart::{Chart, render_chart};
+pub(crate) mod panel_slide;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -42,23 +70,36 @@ use std::collections::{HashMap, HashSet};
 /// rather than watched: reading a few small files a second costs nothing measurable, and
 /// a watcher would add a dependency and per-platform event quirks (an atomic
 /// replace arrives as create, rename and remove) for no gain at this size.
-const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-use crate::export::ClipboardFormat;
+use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
+use gpui_component::Selectable as _;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
+pub(crate) use comparison::{Comparison, render_comparison};
 pub(crate) use diagrams::{SideRead, drawn_in_diagrams};
-pub(crate) use exports::SchemaExportDialog;
+pub(crate) use exports::{CsvOptionsDialog, SchemaExportDialog};
 pub(crate) use import_dialog::PreviewGrid;
+pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
+#[cfg(test)]
+pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
-pub(crate) use projects::project_name_refusal;
+pub(crate) use projects::{
+    depth_of, parent_of, placed as project_placed, project_name_refusal,
+    short_name as project_short_name, within as project_within,
+};
 pub(crate) use queries::error_in_buffer;
+pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
 pub(crate) use users::{GrantsOf, GrantsView, RoleForm};
 
+use crate::actions::{CloseRelative, DisconnectAgents, ShowAgentActivity};
 use crate::channel::Channel;
-use crate::connection_form::{Origin, passphrase_to_persist, password_to_persist};
-use crate::session::{catalog_relation, write_buffer, write_grids};
+use crate::connection_form::{
+    Origin, drops_saved_proxy_password, drops_saved_ssh_password, passphrase_to_persist,
+    password_to_persist, proxy_password_to_persist, ssh_password_to_persist,
+};
+use crate::session::{ResultView, catalog_relation, write_buffer, write_grids};
 use crate::settings_panel::{SettingMatch, SettingsTab, filter_settings, render_settings_panel};
 use crate::sidebar::{
     Density, ListingScope, ViewMode, effective_listing_scope, effective_view_mode,
@@ -88,9 +129,10 @@ pub(crate) struct Settings {
     pub(crate) match_system_appearance: bool,
     pub(crate) light_theme: String,
     pub(crate) dark_theme: String,
-    /// One request to GitHub at launch. Off switch because local-first users
-    /// get to say no to the only request DBDelve makes on its own.
+    /// Whether to look for new app releases. Installed drivers follow the
+    /// current release even when the app was upgraded outside DBDelve.
     pub(crate) check_for_updates: bool,
+    pub(crate) driver_setup_dismissed: bool,
     /// Some people want the connection colour on the switcher only, not a
     /// painted band across the window.
     pub(crate) color_titlebar: bool,
@@ -118,8 +160,7 @@ pub(crate) struct Settings {
     /// Whether the offer to move the saved queries to a folder was turned
     /// down or taken, so it is not made again.
     pub(crate) queries_move_dismissed: bool,
-    /// Keybinding overrides, keyed by action id. Applied to the keymap on
-    /// the next launch -- see `src/keybindings.rs`.
+    /// Keybinding overrides, keyed by action id.
     pub(crate) custom_keybindings: HashMap<String, String>,
     /// Which sidebar is drawn: the tree of the connection in front, or every
     /// connection under its project.
@@ -133,9 +174,19 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    /// Whether the connections tree's rows show how many items they hold.
+    pub(crate) show_counts: bool,
+    pub(crate) use_animations: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
+    /// The CSV Options every CSV or TSV file export is written with.
+    pub(crate) csv_export: Delimited,
+    /// Master switch for AI Features (MCP server, titlebar mark, policy).
+    /// Off by default; `agent_access` alone never turns it on.
+    pub(crate) ai_features: bool,
+    /// Per-tool and per-class policy for agent calls.
+    pub(crate) agent_policy: crate::agent::policy::AgentPolicy,
     pub(crate) language: crate::i18n::Language,
 }
 
@@ -166,6 +217,7 @@ impl Default for Settings {
                 .name
                 .to_string(),
             check_for_updates: true,
+            driver_setup_dismissed: false,
             color_titlebar: true,
             client_sort: false,
             edit_mode: EditMode::Classic,
@@ -181,8 +233,13 @@ impl Default for Settings {
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            show_counts: true,
+            use_animations: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
+            csv_export: Delimited::default(),
+            ai_features: false,
+            agent_policy: crate::agent::policy::AgentPolicy::default(),
             language: crate::i18n::Language::default(),
         }
     }
@@ -289,6 +346,14 @@ pub(crate) struct PendingImport {
     pub(crate) project: Option<String>,
 }
 
+pub(crate) struct Rebinding {
+    pub(crate) id: &'static str,
+    pub(crate) prefix: String,
+    // GPUI's keystroke interceptor omits the repeat flag. The panel sees
+    // key-up, so two presses of the same key still count as two strokes.
+    pub(crate) held_key: Option<String>,
+}
+
 pub(crate) struct Workspace {
     pub(crate) profiles: Vec<Profile>,
     /// How many connections each mode change's read-only hold was handed to,
@@ -320,8 +385,12 @@ pub(crate) struct Workspace {
     /// Profiles on an engine this build cannot open, held as they were read
     /// and written back by `remember_profiles`; never restored.
     pub(crate) unavailable: Vec<store::UnavailableProfile>,
+    /// Counts the grid's copies as they are asked for, so a copy that waits
+    /// for its table's fills does not overwrite one asked for after it.
+    pub(crate) copies: u64,
     /// Discovered once in `main`, before the profiles that name them load.
     pub(crate) plugins: Vec<&'static crate::db::Plugin>,
+    driver_manager: driver_manager::DriverManager,
     pub(crate) settings: Settings,
     /// The profile in front, by index; `None` is the welcome surface, which
     /// Disconnect leads back to with connections still listed on it.
@@ -355,24 +424,25 @@ pub(crate) struct Workspace {
     /// Which category the settings panel is showing. Not persisted -- see
     /// [`SettingsTab`].
     pub(crate) settings_tab: SettingsTab,
+    pub(crate) settings_list: gpui::ListState,
+    pub(crate) shortcut_cursor: Option<crate::settings_panel::ShortcutCursor>,
+    pub(crate) shortcut_error: Option<String>,
     pub(crate) settings_search: Entity<InputState>,
     /// What the settings search finds, worked out as it is typed into rather
     /// than every frame. `None` while it is empty.
     pub(crate) settings_matches: Option<Vec<SettingMatch>>,
-    /// The panel's own focus, so zoom can tell the panel being read from the
-    /// pane beside it.
+    /// Shortcut capture is active only while focus stays inside Settings.
     pub(crate) settings_focus: FocusHandle,
     pub(crate) settings_search_needs_focus: bool,
     /// Whether the palette was opened from inside the settings panel -- a
     /// theme or a font being picked -- and so hands the keyboard back there.
     pub(crate) palette_from_settings: bool,
-    /// The action id currently listening for its next keystroke, if a
-    /// keyboard row has one mid-capture. Not persisted: a capture in progress
-    /// does not survive the panel closing, let alone a relaunch.
-    pub(crate) rebinding: Option<&'static str>,
+    /// Action and unfinished chord. Closing the panel discards both.
+    pub(crate) rebinding: Option<Rebinding>,
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
+    sidebar_slide: Option<panel_slide::PanelSlide>,
     /// Zoom over each font size, as a percentage. Not persisted: the sizes in
     /// Settings are the preference, and a zoom is for the next screen share
     /// or the one wide cell, with ⌘0 the way back.
@@ -380,6 +450,10 @@ pub(crate) struct Workspace {
     pub(crate) editor_zoom: u32,
     pub(crate) grid_zoom: u32,
     pub(crate) shell_split: Entity<ResizableState>,
+    right_split: Entity<ResizableState>,
+    pub(crate) split: Option<crate::session::TabSplit>,
+    pub(crate) active_pane: usize,
+    pub(crate) next_pane: usize,
     pub(crate) tab_strip: crate::tab_drag::TabStrip,
     /// The sidebar row a dragged shortcut would land beside, and whether
     /// after it: what draws the insertion line, and what a drop on that row
@@ -397,6 +471,9 @@ pub(crate) struct Workspace {
     /// hold it. Comparing against this rather than against `sidebar_width`
     /// itself is what tells a real drag from that squeeze settling back out.
     pub(crate) sidebar_last_size: std::cell::Cell<gpui::Pixels>,
+    /// Where the window is, kept as it moves so that quitting, which has no
+    /// window to ask, can save it for the next launch.
+    pub(crate) window_place: store::window::StoredWindow,
     /// The list a reference arrow opens, and which lookup it is waiting on.
     pub(crate) reference_popup: Option<ReferencePopup>,
     pub(crate) reference_checks: u64,
@@ -405,6 +482,8 @@ pub(crate) struct Workspace {
     /// tick the way `row_panel.copied` does. One flag rather than a keyed
     /// slot: only one plan pane is ever on screen at a time.
     pub(crate) plan_copied: bool,
+    /// The app's street map tiles, which own whether they may load.
+    pub(crate) tiles: Entity<crate::map::tiles::Tiles>,
     /// An import's read is still out, so a second click doesn't start another
     /// round of Keychain prompts whose summary would say all were duplicates.
     pub(crate) importing: bool,
@@ -419,7 +498,8 @@ pub(crate) struct Workspace {
     /// What `note` says while there is no connection and no form to say it
     /// on: the welcome surface's line.
     pub(crate) welcome_notice: Option<String>,
-    pub(crate) cleanup_notices: Vec<crate::db::ssm::CleanupResult>,
+    pub(crate) cleanup: crate::db::ssm::cleanup::Manager,
+    _cleanup_updates: gpui::Task<()>,
     pub(crate) queries_notice: Option<query_move::QueriesNotice>,
     /// Statements written for data files opened before their profile had
     /// connected: profile id, query tab, statement. Run once it has.
@@ -453,11 +533,10 @@ pub(crate) struct Workspace {
     /// one that overwrites it, whatever it has made since.
     pub(crate) store_unreadable: bool,
     pub(crate) next_generation: u64,
-    /// The palette, built from scratch every time it opens. Its rows are a
-    /// snapshot of what the catalog held and which tab was in front, and both
-    /// can move underneath it — so it is thrown away on the way out rather
-    /// than kept and refreshed.
+    /// Each search snapshots the catalog and tab in front. A connection form
+    /// can suspend the search that opened it until the user cancels.
     pub(crate) palette: Option<Entity<Palette>>,
+    pub(crate) crumb_picker: Option<crate::palette::CrumbPicker>,
     /// The rows last confirmed in the palette, by scope and label, newest
     /// first, for its Recent group. Kept for the session only.
     pub(crate) palette_recents: Vec<(Scope, String)>,
@@ -481,11 +560,49 @@ pub(crate) struct Workspace {
     /// Numbers each picker open, so a listing that lands after the dialog
     /// closed, or after another went up, is not applied.
     pub(crate) last_filter_request: u64,
-    /// The New User, New Role, Edit or Reset Password dialog.
+    /// The New User, New Role, Edit or Change Password dialog.
     pub(crate) role_form: Option<RoleForm>,
+    /// The CSV Options dialog. The workspace's, not a connection's: the
+    /// options are app-wide.
+    pub(crate) csv_options: Option<CsvOptionsDialog>,
+    /// The CSV options as this window applied them, while no save has written
+    /// them yet. Every read of the file takes on the file's options and then
+    /// these, as with [`agent::AgentState::ai_features_choice`], so a save
+    /// here never writes back options another window has since applied.
+    pub(crate) csv_export_choice: Option<Delimited>,
     /// The Show Grants dialog.
     pub(crate) grants_view: Option<GrantsView>,
     pub(crate) last_grants_request: u64,
+    /// The id of the profile whose agent-visibility dialog is open. Only that
+    /// dialog sets it, and `set_agent_visible` grants visibility only to the
+    /// profile it names.
+    pub(crate) agent_visibility_prompt: Option<String>,
+    /// Whether an agent's read of the profile in [`Self::agent_visibility_prompt`]
+    /// can make the owner's commit wait, for a SQLite file
+    /// ([`db::ConnectionConfig::commit_wait_on_file`]). Read from the file once,
+    /// when the dialog opens, so drawing it never touches the disk; a file in
+    /// WAL is still told what a rollback journal would bring.
+    pub(crate) agent_visibility_blocks_commits: Option<bool>,
+    /// The agent bridge: the socket, and the calls waiting on this window.
+    pub(crate) agent: agent::AgentState,
+    /// Whether the `Agent activity` dialog is up. Only the popover's item
+    /// opens it and only its own close and `escape` end it.
+    pub(crate) agent_audit_open: bool,
+    dashboard: Option<result_chart::Dashboard>,
+    chat: Option<chat::Chat>,
+    chat_open: bool,
+    /// Whether the titlebar MCP popover is open.
+    pub(crate) agent_popover_open: bool,
+    /// Whether the confirmation dialog for setting `execute_sql` writes to Auto
+    /// is open.
+    pub(crate) agent_writes_auto_prompt: bool,
+    /// Profiles kept listed in Settings -> AI Features after being switched
+    /// off during this session, so the user can toggle them back on or remove
+    /// them with `×`.
+    pub(crate) ai_listed_profiles: HashSet<String>,
+    /// Which agent client's registration snippet is shown in Settings and the
+    /// MCP popover.
+    pub(crate) agent_client: crate::agent::shim::AgentClient,
     /// The opacity field in the settings panel. Kept here rather than built
     /// with the card, because an input is state the user is part-way through
     /// typing into and a fresh one every frame would swallow the keystroke.
@@ -493,6 +610,10 @@ pub(crate) struct Workspace {
     /// The window's own focus, for the moments when nothing inside it can hold
     /// any. See [`Focus::Window`].
     pub(crate) focus: FocusHandle,
+    /// Handle to the workspace's single window, so queued agent UI actions can
+    /// obtain `&mut Window` even when the window is occluded.
+    pub(crate) window_handle: gpui::AnyWindowHandle,
+    sidebar_focus: FocusHandle,
     /// Around the sidebar's tree, whose own handle the library keeps to
     /// itself: what tells an `escape` in the tree from one anywhere else.
     pub(crate) explorer_focus: FocusHandle,
@@ -501,6 +622,9 @@ pub(crate) struct Workspace {
     /// The dialogs' own, so `enter` answers the one in front instead of
     /// editing the buffer or the grid it covers.
     pub(crate) dialog_focus: FocusHandle,
+    /// The cleanup notice's, which a dialog's Tab steps through as its own:
+    /// the notice stays usable above the dialogs that cover the database.
+    pub(crate) cleanup_focus: FocusHandle,
     /// Which dialog was in front last frame, so a change of it moves the
     /// keyboard to the one now there.
     pub(crate) dialog_in_front: std::cell::Cell<Option<&'static str>>,
@@ -512,18 +636,36 @@ pub(crate) struct Workspace {
     /// last looked at: a tab reaching the front by any path is looked at
     /// once, not every frame.
     pub(crate) file_looked_at: Option<(String, u64)>,
+    /// The source statement the approval dialog was last drawn from, by call,
+    /// so Approve can refuse a call that was never drawn or whose statement is
+    /// not the one drawn (GATE-10). Written by the render through `&self`.
+    pub(crate) approval_shown: std::cell::RefCell<Option<(crate::agent::CallId, String)>>,
+    /// Where the approval's statement block is scrolled, by call, so the next
+    /// call opens at its first line and the scrollbar reads the same offset.
+    pub(crate) approval_scroll:
+        std::cell::RefCell<Option<(crate::agent::CallId, gpui::ScrollHandle)>>,
     /// See [`Workspace::welcome_project_focus`].
     pub(crate) welcome_project_focus: std::cell::RefCell<Vec<FocusHandle>>,
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// A Check for Updates still out.
+    pub(crate) manual_check: Option<gpui::Task<()>>,
+    pub(crate) about: Option<about::AboutDialog>,
     /// [`Self::reload_themes`]; dropped with the window, it stops.
     theme_reloads: Option<gpui::Task<()>>,
+    system_color_watch: Option<gpui::Task<()>>,
+    /// The desktop accent last read, while [`Self::system_color_watch`] runs.
+    system_accent: Option<theme::color::Srgb>,
+    /// The chosen theme while it wears the desktop accent, `None` while it
+    /// does not.
+    system_color_base: Option<Theme>,
     /// The [`theme::user::revision`] this window last wore.
     themes_revision: u64,
     /// Something `profiles.toml` holds changed and is waiting on
     /// [`Self::remember_profiles_soon`]'s timer, so quitting writes it.
     pub(crate) profiles_unsaved: bool,
+    board_leave: Option<boards::Leave>,
     /// Whether Quit is asking first, a transaction being open that quitting
     /// would roll back.
     pub(crate) quit_prompt: bool,
@@ -534,8 +676,11 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    /// `opened` is the database files DBDelve was launched with, the last of
+    /// which is the profile it starts in front.
     pub(crate) fn new(
         plugins: Vec<&'static crate::db::Plugin>,
+        opened: Vec<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -566,6 +711,16 @@ impl Workspace {
                 workspace.search_settings(cx);
             }
         })
+        .detach();
+        // A map or Settings answers; this is where the answer is kept.
+        let tiles = crate::map::tiles::shared(cx);
+        cx.subscribe(
+            &tiles,
+            |workspace, _, _: &crate::map::tiles::Answered, cx| {
+                workspace.remember_profiles(cx);
+                cx.notify();
+            },
+        )
         .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
@@ -607,10 +762,26 @@ impl Workspace {
             .observe_button_layout_changed(|window, _| window.refresh())
             .detach();
 
+        let cleanup = cx.default_global::<cleanup::SharedCleanup>().0.clone();
+        let mut updates = cleanup.subscribe();
+        let cleanup_updates = cx.spawn_in(window, async move |workspace, cx| {
+            while updates.changed().await.is_ok() {
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.redraw_cleanup(window, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut workspace = Self {
             profiles: Vec::new(),
             unavailable: Vec::new(),
+            copies: 0,
             plugins,
+            driver_manager: driver_manager::DriverManager::discover(),
             settings: Settings::default(),
             active: None,
             form: None,
@@ -626,6 +797,13 @@ impl Workspace {
             pending_project_deletion: None,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            shortcut_cursor: None,
+            shortcut_error: None,
+            settings_list: gpui::ListState::new(
+                0,
+                gpui::ListAlignment::Top,
+                px(layout::SETTINGS_ROW_COMPACT_HEIGHT * 6.),
+            ),
             settings_search,
             settings_matches: None,
             settings_focus: cx.focus_handle(),
@@ -633,18 +811,25 @@ impl Workspace {
             palette_from_settings: false,
             rebinding: None,
             sidebar_hidden: false,
+            sidebar_slide: None,
             chrome_zoom: 100,
             editor_zoom: 100,
             grid_zoom: 100,
             shell_split: cx.new(|_| ResizableState::default()),
+            right_split: cx.new(|_| ResizableState::default()),
+            split: None,
+            active_pane: 0,
+            next_pane: 1,
             tab_strip: crate::tab_drag::TabStrip::default(),
             explorer_drop: None,
             sidebar_width: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
             sidebar_container: std::cell::Cell::new(px(0.)),
             sidebar_last_size: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
+            window_place: window_place(window, cx),
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
+                reveal: Default::default(),
                 on_screen: Default::default(),
                 copied: None,
                 search: row_panel_search,
@@ -653,8 +838,11 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                revealed_at: Default::default(),
+                maps: None,
             },
             plan_copied: false,
+            tiles,
             importing: false,
             pending_import: None,
             importable: crate::import::Source::ALL
@@ -664,7 +852,8 @@ impl Workspace {
             stable_connections: stable_import::stable_connections(),
             stable_import: None,
             welcome_notice: None,
-            cleanup_notices: Vec::new(),
+            cleanup,
+            _cleanup_updates: cleanup_updates,
             queries_notice: None,
             runs_on_connect: Vec::new(),
             sql_directory: None,
@@ -677,6 +866,7 @@ impl Workspace {
             store_unreadable: false,
             next_generation: 0,
             palette: None,
+            crumb_picker: None,
             palette_recents: Vec::new(),
             collapsed_projects: HashSet::new(),
             theme_before_preview: None,
@@ -685,8 +875,21 @@ impl Workspace {
             filter_picker: None,
             last_filter_request: 0,
             role_form: None,
+            csv_options: None,
+            csv_export_choice: None,
             grants_view: None,
             last_grants_request: 0,
+            agent_visibility_prompt: None,
+            agent_visibility_blocks_commits: None,
+            agent_audit_open: false,
+            dashboard: None,
+            chat: None,
+            chat_open: false,
+            agent_popover_open: false,
+            agent_writes_auto_prompt: false,
+            ai_listed_profiles: HashSet::new(),
+            agent_client: crate::agent::shim::AgentClient::default(),
+            agent: agent::AgentState::default(),
             opacity_input,
             #[cfg(test)]
             held: Vec::new(),
@@ -703,25 +906,43 @@ impl Workspace {
             #[cfg(test)]
             pings: 0,
             focus: cx.focus_handle(),
+            window_handle: window.window_handle(),
+            sidebar_focus: cx.focus_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
+            cleanup_focus: cx.focus_handle(),
             dialog_in_front: std::cell::Cell::default(),
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),
             file_looked_at: None,
+            approval_shown: std::cell::RefCell::default(),
+            approval_scroll: std::cell::RefCell::default(),
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            manual_check: None,
+            about: None,
             theme_reloads: None,
+            system_color_watch: None,
+            system_accent: None,
+            system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,
+            board_leave: None,
             quit_prompt: false,
             leaving: Leaving::Quit,
             profiles_save: None,
         };
 
         let mut load_failure = None;
+        let imported_secrets = store::stable_import::take_secrets_to_copy();
+        let manage_drivers = !cfg!(test) && (!cfg!(debug_assertions) || !store::is_shipped_build());
+        let mut driver_restore = None;
+        // Read once, here, to decide whether to listen. The window keeps no
+        // copy: a saved one is what would write `true` back over another
+        // window's kill switch (see `agent_access_to_save`).
+        let mut listen_at_launch = false;
         match store::load_profiles(&workspace.plugins) {
             Ok(store::ProfileList {
                 profiles,
@@ -734,6 +955,12 @@ impl Workspace {
                 // Before the first frame, so the window is drawn in the faces
                 // the user picked rather than repainted into them.
                 let stored_settings = stored_settings.unwrap_or_default();
+                workspace.settings.ai_features = stored_settings.ai_features.unwrap_or(false);
+                workspace.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
+                    stored_settings.agent_policy.as_ref(),
+                );
+                listen_at_launch =
+                    workspace.settings.ai_features && stored_settings.agent_access.unwrap_or(false);
                 // Ahead of the fonts and the theme, which size gpui-component's
                 // widgets off the chrome size as they install.
                 let chrome_font_size =
@@ -773,6 +1000,10 @@ impl Workspace {
                     .settings
                     .system_theme(system)
                     .unwrap_or_else(|| restored_theme(stored_settings.theme.as_deref(), system));
+                workspace.system_color_base = stored_settings
+                    .match_system_colors
+                    .unwrap_or(false)
+                    .then_some(restored);
                 install_theme(
                     restored.with_opacity(workspace.settings.opacity_for(&restored)),
                     window,
@@ -795,6 +1026,8 @@ impl Workspace {
                 workspace.settings.row_limit = stored_settings.row_limit();
                 workspace.settings.check_for_updates =
                     stored_settings.check_for_updates.unwrap_or(true);
+                workspace.settings.driver_setup_dismissed =
+                    stored_settings.driver_setup_dismissed.unwrap_or(false);
                 workspace.settings.color_titlebar = stored_settings.color_titlebar.unwrap_or(true);
                 workspace.settings.client_sort = stored_settings.client_sort.unwrap_or(false);
                 workspace.settings.edit_mode =
@@ -825,6 +1058,10 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.show_counts =
+                    stored_settings.sidebar_show_counts.unwrap_or(true);
+                workspace.settings.use_animations = stored_settings.use_animations.unwrap_or(true);
+                cx.set_animations_enabled(workspace.settings.use_animations);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
                 cx.set_global(result_grid::ShowColumnTypes(
@@ -832,15 +1069,20 @@ impl Workspace {
                 ));
                 workspace.settings.files_order =
                     crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
+                workspace.settings.csv_export =
+                    restored_csv_export(stored_settings.csv_export.as_ref());
+                let consent =
+                    crate::map::tiles::MapTiles::from_slug(stored_settings.map_tiles.as_deref());
+                workspace
+                    .tiles
+                    .update(cx, |tiles, _| tiles.restore(consent));
                 workspace.settings.language =
                     crate::i18n::Language::from_slug(stored_settings.language.as_deref());
                 crate::i18n::set_language(workspace.settings.language);
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
-                for stored in profiles {
-                    workspace.restore_profile(stored, window, cx);
-                }
+                workspace.restore_profiles(profiles, window, cx);
                 // Where the last session was left. With no `active` it was
                 // left on the welcome surface, and starts there connecting
                 // nothing.
@@ -857,6 +1099,19 @@ impl Workspace {
                     .chain(workspace.unavailable.iter().map(|gone| gone.id.as_str()))
                     .collect::<Vec<_>>();
                 workspace.projects = projects::normalized_projects(projects, &live);
+                // Snapshot only restored profiles, before environment connections,
+                // file opens or imports can add anything to the workspace.
+                if manage_drivers {
+                    driver_restore = Some(workspace.saved_drivers(imported_secrets.is_some()));
+                }
+                // Only a restore that hid a profile read as Postgres leaves a
+                // choice at launch. Saving after the loop and the projects
+                // writes the whole file, and clears the choice so another
+                // window's later grant is adopted, not overwritten. A launch
+                // that narrowed nothing writes nothing.
+                if !workspace.agent.visibility_choices.is_empty() {
+                    workspace.remember_profiles(cx);
+                }
             }
             Err(failure) => {
                 workspace.store_unreadable = !failure.moved_aside;
@@ -900,6 +1155,20 @@ impl Workspace {
             }
         }
 
+        // After the environment, since a file is what this launch was asked to
+        // open, and before the connect below, which then connects it. Read
+        // here rather than off the window's thread, since nothing is on
+        // screen yet for a stalled mount to hold.
+        let opened = launch::resolve(opened, workspace.saved_files());
+        let (front, refused) = workspace.take_database_files(opened, window, cx);
+        if let Some(index) = front {
+            workspace.active = Some(index);
+            // It replaces the environment's profile, and its form too.
+            workspace.form = None;
+            workspace.remember_profiles(cx);
+        }
+        workspace.note_refused(refused, cx);
+
         // A connection nothing connects at launch gets no other rebuild, and
         // the tree would sit empty over profiles that are all there.
         workspace.rebuild_connections(cx);
@@ -915,11 +1184,22 @@ impl Workspace {
         if let Some(message) = load_failure {
             workspace.note(message, cx);
         }
+        // A refusal is shown and nothing saved changes: the choice is the
+        // user's, and a window that found another one serving can be asked
+        // again from the palette.
+        if listen_at_launch && let Err(text) = workspace.listen_for_agents_at_launch(cx) {
+            workspace.note(text, cx);
+        }
 
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
+        workspace.refresh_driver_setup();
+        if manage_drivers {
+            workspace.reconcile_installed_drivers(cx);
+        }
         workspace.theme_reloads = Some(Self::reload_themes(window, cx));
+        workspace.refresh_system_color_watch(window, cx);
 
         // A rebind capture takes the next keystroke whatever it is, and an
         // interceptor is the only place that can give it one: GPUI matches a
@@ -936,7 +1216,7 @@ impl Workspace {
             this.update(cx, |workspace, cx| {
                 // The palette opens over the panel and holds the keyboard
                 // while it does, as the connection form does in its place.
-                let Some(id) = workspace.rebinding.filter(|_| {
+                let Some(capture) = workspace.rebinding.as_mut().filter(|_| {
                     workspace.settings_open
                         && workspace.palette.is_none()
                         && workspace.form.is_none()
@@ -958,14 +1238,31 @@ impl Workspace {
                 if keybindings::is_modifier(&keystroke.key) {
                     return;
                 }
+                cx.stop_propagation();
+                if capture.held_key.as_ref() == Some(&keystroke.key) {
+                    return;
+                }
+                let id = capture.id;
+                let mut chord = capture.prefix.clone();
                 if keystroke.key == "escape" {
                     workspace.cancel_rebind(cx);
+                } else if !chord.is_empty() && keystroke.unparse() == "enter" {
+                    workspace.apply_rebind(id, chord, cx);
                 } else {
                     // `unparse`, not `to_string` -- the latter is the glyphs
                     // a menu draws, and nothing reads those back.
-                    workspace.apply_rebind(id, keystroke.unparse(), cx);
+                    if !chord.is_empty() {
+                        chord.push(' ');
+                    }
+                    chord.push_str(&keystroke.unparse());
+                    if keybindings::is_prefix(&chord, &workspace.settings.custom_keybindings) {
+                        capture.prefix = chord;
+                        capture.held_key = Some(keystroke.key);
+                        cx.notify();
+                    } else {
+                        workspace.apply_rebind(id, chord, cx);
+                    }
                 }
-                cx.stop_propagation();
             })
             .ok();
         })
@@ -978,17 +1275,22 @@ impl Workspace {
         // so the panel takes the keyboard back for it.
         cx.on_focus_lost(window, |workspace, window, cx| {
             if workspace.settings_open
-                && window.focus_lost_restore_target(cx).as_ref() == Some(&workspace.settings_focus)
+                && let Some(target) = window.focus_lost_restore_target(cx)
+                && workspace.settings_focus.contains(&target, window)
             {
+                if target != workspace.settings_focus
+                    || !workspace
+                        .shortcut_cursor
+                        .as_ref()
+                        .is_some_and(|cursor| cursor.button.is_focused(window))
+                {
+                    workspace.shortcut_cursor = None;
+                }
                 workspace.settings_focus.focus(window, cx);
             }
         })
         .detach();
 
-        // Finish writes synchronously: the process is going, and nothing
-        // would wait for background work to finish. The profiles only when a
-        // write is pending: written unasked, they would put this session's
-        // copy over one another instance saved since.
         // Closing the one window quits, so it asks as Quit does.
         let closing = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -996,33 +1298,55 @@ impl Workspace {
                 .update(cx, |workspace, cx| workspace.may_quit(cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_bounds(window, |workspace, window, cx| {
+            workspace.window_place = window_place(window, cx);
+        })
+        .detach();
+        // Finish the buffers and profiles synchronously: the process is going,
+        // and only keychain and chat history writes register quit handlers
+        // for their background queues. The profiles only when a
+        // write is pending: written unasked, they would put this session's
+        // copy over one another instance saved since.
+        //
+        // The agent socket file goes with the window; the user's choice stays
+        // saved, so the next launch listens again only if access was on.
         cx.on_app_quit(|workspace: &mut Self, cx: &mut Context<Self>| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
+            workspace.drop_bridge();
             async {}
         })
         .detach();
         // Another editor may have written the front tab's file while the
         // window was behind it.
         cx.observe_window_activation(window, |workspace, window, cx| {
+            views::cancel_json_copy_on_deactivation(window, cx);
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+                workspace.look_for_missing_shared_files(cx);
+                workspace.refresh_installed_drivers(cx);
+            } else if let Some(capture) = &mut workspace.rebinding {
+                // A release in another window never reaches this one.
+                capture.held_key = None;
             }
         })
         .detach();
         // Window release also persists when the window closes without Quit.
         cx.on_release(|workspace, cx| {
+            let _ = store::window::save(&workspace.window_place);
             workspace.persist_buffers(cx);
             if workspace.profiles_unsaved {
                 let _ = workspace.save_profiles(cx);
             }
+            workspace.drop_bridge();
         })
         .detach();
 
-        match store::stable_import::take_secrets_to_copy() {
+        match imported_secrets {
             // The connect reads its password from the keychain, which the
             // copy is about to write, so it waits for the copy.
             Some(secrets) => {
@@ -1032,6 +1356,9 @@ impl Workspace {
                 });
             }
             None => workspace.connect_active(cx),
+        }
+        if let Some(restore) = driver_restore {
+            workspace.migrate_saved_drivers(restore, crate::drivers::ensure, cx);
         }
         workspace
     }
@@ -1090,7 +1417,9 @@ impl Workspace {
     /// Said over restored rows while their refresh is in flight, and taken
     /// down by that refresh landing -- only if it is still what the status bar
     /// says.
-    pub(crate) const REFRESHING: &str = "These rows are being refreshed.";
+    pub(crate) fn refreshing() -> &'static str {
+        crate::i18n::t("mod.refreshing")
+    }
 
     /// Hands focus back to what is in front once whatever held it has gone:
     /// the tab, or the welcome surface when there is no connection. A field
@@ -1101,6 +1430,39 @@ impl Workspace {
             Some(profile) => profile.session.editor_needs_focus = true,
             None => self.welcome_needs_focus = true,
         }
+    }
+
+    fn disconnect_agents_action(
+        &mut self,
+        _: &DisconnectAgents,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect_agents(cx);
+    }
+
+    fn show_agent_activity_action(
+        &mut self,
+        _: &ShowAgentActivity,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_agent_activity(cx);
+    }
+
+    /// A note that may come long after it was asked for, about profile `id`
+    /// or about none. On a form only when the form edits that profile: on
+    /// another it would read as that one's error.
+    pub(crate) fn note_later(&mut self, id: Option<&str>, message: String, cx: &mut Context<Self>) {
+        if self.profile().is_none()
+            && let Some(form) = &self.form
+            && (id.is_none() || form.editing.as_deref() != id)
+        {
+            self.welcome_notice = Some(message);
+            cx.notify();
+            return;
+        }
+        self.note(message, cx);
     }
 
     pub(crate) fn note(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1185,6 +1547,7 @@ impl Workspace {
 
     fn apply_chrome_size(&self, cx: &mut App) {
         layout::set_chrome_font_size(zoomed(self.settings.chrome_font_size, self.chrome_zoom));
+        self.settings_list.remeasure();
         let theme = *theme(cx);
         theme.apply_to_components(cx);
     }
@@ -1209,12 +1572,7 @@ impl Workspace {
     /// one holds focus, a cell being edited included, and the chrome
     /// everywhere else.
     fn zoom_target(&self, window: &Window, cx: &App) -> FontSlot {
-        // The palette floats over the panes, and what is being read then is
-        // it, whichever pane kept focus underneath. The settings panel sits
-        // beside them, and counts only while it holds the keyboard.
-        if self.palette.is_some()
-            || (self.settings_open && self.settings_focus.contains_focused(window, cx))
-        {
+        if self.palette.is_some() || self.settings_open {
             return FontSlot::Chrome;
         }
         let Some(session) = self.profile().map(|profile| &profile.session) else {
@@ -1312,20 +1670,10 @@ impl Workspace {
     fn check_for_updates(cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             loop {
-                let found = spawn_blocking(cx.background_executor(), update::newer_release).await;
+                let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
                 let open = workspace.update(cx, |workspace, cx| {
-                    // A check that comes back while an update is being
-                    // installed must not take its progress away.
-                    let running = workspace
-                        .update
-                        .as_ref()
-                        .is_some_and(|update| matches!(update.state, update::State::Running(_)));
-                    if let Some(found) = found.filter(|_| !running) {
-                        workspace.update = Some(found);
-                        cx.notify();
-                        if update::installs_unattended() {
-                            workspace.install_update(cx);
-                        }
+                    if let update::Check::Newer(found) = check {
+                        workspace.offer_update(found, cx);
                     }
                 });
                 if open.is_err() {
@@ -1336,13 +1684,35 @@ impl Workspace {
         })
     }
 
+    /// A newer release a check found, for the titlebar's pill.
+    pub(crate) fn offer_update(&mut self, found: update::Update, cx: &mut Context<Self>) {
+        // A check that comes back while an update is being installed must not
+        // take its progress away, and one after another DBDelve has replaced
+        // this install must not trade the restart into it for an install that
+        // can only fail the same way.
+        let settled = self.update.as_ref().is_some_and(|update| {
+            matches!(
+                update.state,
+                update::State::Running(_) | update::State::Superseded(_)
+            )
+        });
+        if settled {
+            return;
+        }
+        self.update = Some(found);
+        cx.notify();
+        if update::installs_unattended() {
+            self.install_update(cx);
+        }
+    }
+
     /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
     /// shows without a restart.
     fn reload_themes(window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn_in(window, async move |workspace, cx| {
             loop {
                 cx.background_executor().timer(THEME_RECHECK).await;
-                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                spawn_blocking(cx.background_executor(), theme::user::poll).await;
                 if workspace
                     .update_in(cx, |workspace, window, cx| {
                         workspace.wear_reloaded_themes(window, cx)
@@ -1377,6 +1747,10 @@ impl Workspace {
             update.state = state;
             return;
         };
+        let driver_list = update.driver_list.clone();
+        let release = update.release.version.clone();
+        let linked =
+            update::linked_drivers(self.profiles.iter().map(|profile| profile.config.target()));
         cx.notify();
 
         // The pill's percentage moves on this tick alone: the download goes to
@@ -1408,7 +1782,10 @@ impl Workspace {
 
         let install = spawn_blocking(cx.background_executor(), {
             let installer = installer.clone();
-            move || update::install(&installer, &progress)
+            move || {
+                update::prepare_drivers(&linked, &release, driver_list.as_ref(), &progress)?;
+                update::install(&installer, &progress)
+            }
         });
         cx.spawn(async move |workspace, cx| {
             let installed = install.await;
@@ -1437,92 +1814,86 @@ impl Workspace {
         let version = update.release.version.clone();
         let channel = Channel::current();
         let name = channel.display_name();
-        // A nightly's version is mostly a date stamp, too long for the
-        // titlebar beside the name, which already says nightly.
-        let available = match channel {
-            Channel::Stable => format!("{name} {version} available"),
-            Channel::Nightly => "New nightly available".to_string(),
-        };
+        let label = update_label(update);
         let url = update.release.url.clone();
-        let (label, menu): (String, Rc<dyn Fn(PopupMenu) -> PopupMenu>) = match &update.state {
-            update::State::Link => (
-                available,
-                Rc::new(move |menu| {
-                    menu.label("Update it with your package manager,")
-                        .label("or download it from GitHub.")
-                        .separator()
-                        .link(format!("Download {version}"), url.clone())
-                }),
-            ),
+        let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
+            update::State::Link => Rc::new(move |menu| {
+                menu.label(crate::i18n::t(
+                    "workspace.update_it_with_your_package_manager",
+                ))
+                .label(crate::i18n::t("workspace.or_download_it_from_github"))
+                .separator()
+                .link(
+                    crate::i18n::tf("workspace.download", &[("version", &version)]),
+                    url.clone(),
+                )
+            }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.item(PopupMenuItem::new("Update and restart").on_click(
-                            move |_, _, cx| {
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.item(
+                        PopupMenuItem::new(crate::i18n::t("workspace.update_and_restart"))
+                            .on_click(move |_, _, cx| {
                                 _ = workspace
                                     .update(cx, |workspace, cx| workspace.install_update(cx));
-                            },
-                        ))
-                        .separator()
-                        .link("Release notes", url.clone())
-                    }),
-                )
+                            }),
+                    )
+                    .separator()
+                    .link(crate::i18n::t("about.release_notes"), url.clone())
+                })
             }
-            update::State::Running(progress) => {
-                let status = match channel {
-                    Channel::Stable => {
-                        format!("{name} {version} opens once it is installed.")
-                    }
-                    Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
-                };
-                (
-                    progress.label(),
-                    Rc::new(move |menu| {
-                        menu.label(status.clone())
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+            update::State::Running(_) => {
+                let status = installing_note(&version);
+                Rc::new(move |menu| {
+                    menu.label(status.clone())
+                        .separator()
+                        .link(crate::i18n::t("about.release_notes"), url.clone())
+                })
             }
             &update::State::Failed(reason, _) => {
                 let workspace = cx.weak_entity();
-                (
-                    available,
-                    Rc::new(move |menu| {
-                        let workspace = workspace.clone();
-                        menu.label(reason)
-                            .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.install_update(cx));
-                            }))
-                            .separator()
-                            .link(format!("Download {version}"), url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let workspace = workspace.clone();
+                    menu.label(reason)
+                        .item(
+                            PopupMenuItem::new(crate::i18n::t("workspace.try_again")).on_click(
+                                move |_, _, cx| {
+                                    _ = workspace
+                                        .update(cx, |workspace, cx| workspace.install_update(cx));
+                                },
+                            ),
+                        )
+                        .separator()
+                        .link(
+                            crate::i18n::tf("workspace.download", &[("version", &version)]),
+                            url.clone(),
+                        )
+                })
             }
             update::State::Superseded(installed) => {
                 let installed = installed.clone();
                 let workspace = cx.weak_entity();
-                (
-                    "Restart to update".into(),
-                    Rc::new(move |menu| {
-                        let installed = installed.clone();
-                        let workspace = workspace.clone();
-                        menu.label(format!("{name} was updated since it started."))
-                            .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                                move |_, _, cx| {
-                                    let leaving = Leaving::Restart(Some(installed.clone()));
-                                    _ = workspace
-                                        .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                                },
-                            ))
-                            .separator()
-                            .link("Release notes", url.clone())
-                    }),
-                )
+                Rc::new(move |menu| {
+                    let installed = installed.clone();
+                    let workspace = workspace.clone();
+                    menu.label(crate::i18n::tf(
+                        "workspace.was_updated_since_it_started",
+                        &[("name", &name)],
+                    ))
+                    .item(
+                        PopupMenuItem::new(crate::i18n::tf(
+                            "workspace.restart",
+                            &[("name", &name)],
+                        ))
+                        .on_click(move |_, _, cx| {
+                            let leaving = Leaving::Restart(Some(installed.clone()));
+                            _ = workspace.update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                        }),
+                    )
+                    .separator()
+                    .link(crate::i18n::t("about.release_notes"), url.clone())
+                })
             }
         };
         // On a wrapper: `dropdown_menu` wraps the button, so a margin on the
@@ -1565,21 +1936,44 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+    pub(crate) fn set_language(
+        &mut self,
+        language: crate::i18n::Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings.language == language {
             return;
         }
         self.settings.language = language;
         crate::i18n::set_language(language);
-        cx.set_menus(crate::app_menus(self.menu_imports_rows));
-        let ids: Vec<String> = self
-            .profiles
-            .iter()
-            .map(|profile| profile.id.clone())
-            .collect();
-        for id in ids {
-            self.rebuild_explorer(&id, true, cx);
+        for (input, text) in [
+            (
+                &self.settings_search,
+                crate::i18n::t("settings.search_input_placeholder"),
+            ),
+            (&self.welcome_url, crate::i18n::t("form.url_placeholder")),
+            (
+                &self.row_panel.search,
+                crate::i18n::t("row_panel.filter_placeholder"),
+            ),
+        ] {
+            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
+        for profile in &self.profiles {
+            profile.session.explorer_filter.update(cx, |input, cx| {
+                input.set_placeholder(crate::i18n::t("session.filter"), window, cx);
+            });
+            let syntax = profile.config.engine().syntax();
+            for tab in &profile.session.queries {
+                tab.editor.update(cx, |editor, cx| {
+                    editor.set_placeholder(syntax.placeholder(), window, cx);
+                });
+            }
+        }
+        self.search_settings(cx);
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        self.refresh_explorer_labels(cx);
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -1638,7 +2032,7 @@ impl Workspace {
             if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
                 // Columns cached while this was off were fetched without the
                 // reverse foreign keys the join conditions need.
-                profile.session.completion_columns = completion::ColumnCache::default();
+                profile.session.completion_columns = completion::ColumnCaches::default();
             }
             self.install_completions(&id, cx);
         }
@@ -1676,6 +2070,14 @@ enum SidebarSettle {
 /// was too narrow to hold `target` in full -- that squeeze must resolve
 /// through `Resize`, never `Adopt`, or widening the window again could never
 /// recover the width the user actually asked for.
+fn window_place(window: &Window, cx: &App) -> store::window::StoredWindow {
+    let display = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    store::window::StoredWindow::new(window.window_bounds(), display)
+}
+
 fn sidebar_settle(
     container: gpui::Pixels,
     last_container: gpui::Pixels,
@@ -1692,6 +2094,37 @@ fn sidebar_settle(
 }
 
 impl Workspace {
+    pub(crate) fn set_use_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.use_animations = enabled;
+        cx.set_animations_enabled(enabled);
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    fn set_sidebar_hidden(&mut self, hidden: bool, cx: &App) {
+        if self.sidebar_hidden != hidden {
+            self.sidebar_hidden = hidden;
+            self.sidebar_slide = cx.animations_enabled().then(|| {
+                panel_slide::PanelSlide::begin(
+                    self.sidebar_slide,
+                    hidden,
+                    std::time::Instant::now(),
+                )
+            });
+        }
+    }
+
+    fn sidebar_fraction(&mut self, cx: &App) -> Option<f32> {
+        // Recheck the preference during exit so switching motion off settles immediately.
+        let slide = self.sidebar_slide.take()?;
+        if !cx.animations_enabled() {
+            return None;
+        }
+        let fraction = slide.sample(std::time::Instant::now())?;
+        self.sidebar_slide = Some(slide);
+        Some(fraction)
+    }
+
     /// Puts the sidebar back at its width after a window resize, and takes the
     /// width a drag has left it at.
     fn settle_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1725,168 +2158,221 @@ impl Workspace {
         });
     }
 
-    /// The surface under the titlebar, with the settings panel docked beside
-    /// it while open. Beside rather than over: the surface narrows, so a
-    /// setting is changed with what it changes still in view. The sidebar
-    /// keeps its width through that: its panel is `flex_none`, so the content
-    /// beside it is what gives way, and `settle_sidebar` puts it back at
-    /// `sidebar_width` if a squeeze ever moved it, and on a window too narrow
-    /// for both what does not fit is cut off rather than drawn under the
-    /// panel's frost.
-    fn beside_settings(&self, surface: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(surface),
-            )
-            .children(self.settings_open.then(|| render_settings_panel(self, cx)))
-            .into_any_element()
+    /// The agent mark for a titlebar, or nothing while AI Features is off or no
+    /// bridge runs. Hover shows a compact status preview; click toggles the
+    /// full MCP popover.
+    fn render_agent_mark(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *theme(cx);
+        let mark = self.agent_mark_state()?;
+        let shared = self.agent_reachable_profiles().count();
+        let tools = self.settings.agent_policy.listed_tool_count();
+        let summary = self.settings.agent_policy.summary();
+        let status = match mark {
+            ui::AgentMark::Listening => crate::i18n::t("forms.mcp_server_listening").to_string(),
+            ui::AgentMark::Connected { waiting: 0 } => {
+                crate::i18n::t("workspace.agent_attached").to_string()
+            }
+            ui::AgentMark::Connected { waiting: 1 } => {
+                crate::i18n::t("workspace.agent_attached_1_call_waiting").to_string()
+            }
+            ui::AgentMark::Connected { waiting } => crate::i18n::tf(
+                "workspace.agent_attached_calls_waiting",
+                &[("waiting", &(waiting))],
+            ),
+        };
+        let shared_label = if shared == 1 {
+            crate::i18n::t("workspace.1_connection_shared").to_string()
+        } else {
+            crate::i18n::tf("workspace.connections_shared", &[("shared", &shared)])
+        };
+        let preview = crate::i18n::tf(
+            "workspace.tools_click_to_change",
+            &[
+                ("status", &(status)),
+                ("shared_label", &(shared_label)),
+                ("tools", &(tools)),
+                ("summary", &(summary)),
+            ],
+        );
+        // Deferred, so it paints above the blocker a dialog puts over the
+        // titlebar: the mark is the way to cut an agent off, and an agent's
+        // approval is the dialog that is open when that is wanted.
+        Some(
+            div()
+                .child(gpui::deferred(
+                    ui::agent_mark(t, mark)
+                        .tooltip(preview)
+                        .on_click(cx.listener(|workspace, _, _, cx| {
+                            workspace.toggle_agent_popover(cx);
+                        })),
+                ))
+                .into_any_element(),
+        )
     }
 }
 
-impl Workspace {
-    fn dismiss_cleanup_notice(
-        &mut self,
-        _: &gpui::ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.cleanup_notices.is_empty() {
-            return;
-        }
-        self.cleanup_notices.remove(0);
-        // A mouse click too: a button never takes focus on mouse-down, so one
-        // tabbed to earlier still holds it as the notice unmounts.
-        if self.cleanup_notices.is_empty() {
-            self.focus.focus(window, cx);
-            self.refocus_front();
-        }
-        cx.notify();
+/// One line of the agent call log, newest at the top of the menu: how long ago,
+/// the tool, the connection, how the call ended in plain words, and what it
+/// came to: the rows sent, or the start of the error. A name the agent gave
+/// that resolved nothing is quoted as asked for, so its words never read as a
+/// connection of DBDelve's.
+fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
+    let age = ui::relative_age(now.saturating_sub(entry.at) / 1000);
+    let mut line = crate::i18n::tf(
+        "workspace.ago",
+        &[("age", &(age)), ("entry_tool_title", &(entry.tool.title()))],
+    );
+    match (&entry.resolved, &entry.asked) {
+        (Some(name), _) => line.push_str(&format!(" \u{b7} {name}")),
+        (None, Some(asked)) => line.push_str(&crate::i18n::tf(
+            "workspace.asked_for",
+            &[("asked", &(asked))],
+        )),
+        (None, None) => {}
     }
+    if entry.decision == Some(agent::Decision::Approved) {
+        line.push_str(crate::i18n::t("workspace.you_approved"));
+    }
+    line.push_str(&format!(" \u{b7} {}", entry.status.label()));
+    match (entry.status, entry.shown, &entry.error) {
+        (crate::agent::Status::Executed, Some(1), _) => {
+            line.push_str(crate::i18n::t("workspace.1_row"))
+        }
+        (crate::agent::Status::Executed, Some(shown), _) => {
+            line.push_str(&crate::i18n::tf("workspace.rows", &[("shown", &shown)]))
+        }
+        (crate::agent::Status::Failed, _, Some(error)) => {
+            const SHOWN: usize = 60;
+            let first = error.lines().next().unwrap_or_default();
+            let cut: String = first.chars().take(SHOWN).collect();
+            let more = if first.chars().count() > SHOWN {
+                "…"
+            } else {
+                ""
+            };
+            line.push_str(&format!(": {cut}{more}"));
+        }
+        _ => {}
+    }
+    if entry.requester_gone {
+        line.push_str(crate::i18n::t("workspace.the_agent_had_left"));
+    }
+    line
+}
 
-    fn render_cleanup_notice(&self, t: Theme, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let result = self.cleanup_notices.first()?;
-        let profile = result.profile.as_deref().map_or_else(
-            || "Profile: AWS CLI configuration".to_string(),
-            |profile| format!("Configured profile: {profile}"),
-        );
-        let profile_selector = format!("cleanup-profile: {profile}");
-        let region = result.region.as_deref().unwrap_or("AWS CLI configuration");
-        let session = result.session.clone();
-        let remaining = self.cleanup_notices.len().saturating_sub(1);
-        Some(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .px(px(layout::SPACE_MD))
-                .py(px(layout::SPACE_SM))
-                .border_b_1()
-                .border_color(t.border)
-                .flex()
-                .flex_col()
-                .gap(px(layout::SPACE_XS))
-                .text_size(px(layout::chrome(layout::TEXT_SM)))
-                .text_color(t.text_muted)
-                .child("AWS session termination could not be confirmed. Check the session in AWS.")
+impl Workspace {
+    fn chat_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *theme(cx);
+        self.settings.ai_features.then(|| {
+            let pending = self.hidden_chat_permission();
+            let label = if pending {
+                crate::i18n::t("workspace.review_agent_permission_request")
+            } else {
+                crate::i18n::t("menu.toggle_agent_panel")
+            };
+            icon_button(
+                "agent-chat",
+                icon::AGENT_VISIBLE,
+                if pending { Tone::Primary } else { Tone::Quiet },
+                Control::Compact,
+                t,
+            )
+            .debug_selector(move || {
+                if pending {
+                    "agent-chat-pending"
+                } else {
+                    "agent-chat"
+                }
+                .into()
+            })
+            .accessibility_label(label)
+            .selected(self.chat_open)
+            .toggled(self.chat_open)
+            .tooltip_with_action(label, &ToggleAgentPanel, None)
+            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(&ToggleAgentPanel, window, cx)))
+            .into_any_element()
+        })
+    }
+    fn with_side_panel(
+        &self,
+        main_pane: AnyElement,
+        right: Option<AnyElement>,
+        window: &Window,
+    ) -> AnyElement {
+        if let Some(panel) = right {
+            let max = window.viewport_size().width / 2.;
+            let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
+            h_resizable("workspace-right-split")
+                .with_state(&self.right_split)
                 .child(
-                    div()
-                        .debug_selector(move || profile_selector.clone())
-                        .child(format!(
-                            "{profile} · Region: {region} (account and effective region unverified)"
-                        )),
+                    resizable_panel()
+                        .size_range(max..gpui::Pixels::MAX)
+                        .child(div().size_full().overflow_hidden().child(main_pane)),
                 )
-                .child(session.as_ref().map_or_else(
-                    || "Session ID unavailable".to_string(),
-                    |id| format!("Session ID: {id}"),
-                ))
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(layout::SPACE_SM))
-                        .children(session.map(|id| {
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-copy", 0usize),
-                                        "Copy session ID",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-copy-0".to_string())
-                                    .on_click(cx.listener(
-                                        move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                id.clone(),
-                                            ))
-                                        },
-                                    )),
-                                )
-                        }))
-                        .child(
-                            div()
-                                .rounded(px(layout::RADIUS_CONTROL))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.element_active)
-                                .child(
-                                    ui::button(
-                                        ("cleanup-dismiss", 0usize),
-                                        "Dismiss",
-                                        Tone::Primary,
-                                        Control::Compact,
-                                        t,
-                                    )
-                                    .debug_selector(|| "cleanup-dismiss-0".to_string())
-                                    .on_click(cx.listener(Self::dismiss_cleanup_notice)),
-                                ),
-                        )
-                        .when(remaining > 0, |row| row.child(format!("{remaining} more"))),
-                ),
-        )
+                    resizable_panel()
+                        .size(px(layout::AGENT_PANEL_WIDTH))
+                        .fixed()
+                        .size_range(min..max)
+                        .child(panel),
+                )
+                .into_any_element()
+        } else {
+            main_pane
+        }
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
-        let imports_rows = self.profile().is_some_and(|profile| {
-            profile
-                .session
-                .active_object()
-                .is_some_and(|tab| tab.takes_imports(profile.config.target()))
-        });
+        let slide = self.sidebar_fraction(cx);
+        if slide.is_none() {
+            self.settle_sidebar(window, cx);
+        }
+        // Tab can return to a filter while the closing tree is still mounted.
+        // Hand focus back before the last frame removes its dispatch path.
+        if self.sidebar_hidden && self.sidebar_focus.contains_focused(window, cx) {
+            self.refocus_front();
+        }
+        let folded = self.sidebar_hidden && slide.is_none();
+        let window_radii = gpui_component::window_corner_radii(window);
+        // The content's bottom-left is a window corner only while the sidebar
+        // is folded; otherwise the sidebar owns it and this plane ends against
+        // the sidebar, not the frame.
+        let edge_corners = gpui::Corners {
+            top_left: gpui::px(0.),
+            top_right: gpui::px(0.),
+            bottom_left: if folded {
+                window_radii.bottom_left
+            } else {
+                gpui::px(0.)
+            },
+            bottom_right: window_radii.bottom_right,
+        };
+        let imports_rows = self.importable_object(cx).is_some();
         if imports_rows != self.menu_imports_rows {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
         }
-        let edited = self
-            .profiles
-            .iter()
-            .any(|profile| profile.session.queries.iter().any(|tab| tab.dirty));
+        let edited = self.profiles.iter().any(|profile| {
+            profile.session.queries.iter().any(|tab| tab.dirty)
+                || profile
+                    .session
+                    .objects
+                    .iter()
+                    .any(|tab| matches!(&tab.body, ObjectBody::Board(s) if s.unsaved(cx)))
+        });
         if edited != self.window_edited {
             self.window_edited = edited;
             window.set_window_edited(edited);
         }
         self.track_shown_diagram(cx);
-        self.settle_sidebar(window, cx);
         self.reveal_landed_column(window, cx);
         if !self.row_panel.on_screen.get() {
             self.row_panel.revealed.take();
         }
+        self.row_panel.reveal.begin_frame();
         self.row_panel.on_screen.set(false);
         self.row_panel.searched.set(false);
         // The name field is the welcome surface's, and whatever replaces that
@@ -1902,17 +2388,30 @@ impl Render for Workspace {
         if self.form.is_some() && self.settings_open {
             self.drop_settings(window, cx);
         }
-        // All three deferred to render for the `&mut Window` a background task
+        // The CSV options are not drawn over the form either, and would come
+        // back with a stale draft the same way.
+        if self.form.is_some() {
+            self.csv_options = None;
+        }
+        // All four deferred to render for the `&mut Window` a background task
         // does not have: a connect finds the picked database gone, the
         // catalog that names these tabs resolves, off-thread, and neither a
-        // tab can be closed nor a grid built without a window, and a row send
-        // that landed releases the action it was sent for.
+        // tab can be closed nor a grid built without a window, a row send that
+        // landed releases the action it was sent for, and one that did not puts
+        // the filter bars back.
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
+        self.reopen_front_board(cx);
         self.resume_released(window, cx);
+        self.settle_put_back_bars(window, cx);
+        self.drain_agent_ui_actions(window, cx);
         self.sync_page_input(window, cx);
         self.sync_row_panel_filter(window, cx);
         self.sync_row_panel_inputs(window, cx);
+        self.sync_row_panel_maps(cx);
+        self.sync_insert_choices(window, cx);
+        self.sync_result_map(cx);
+        self.sync_comparison(window, cx);
         self.sync_import_sql(window, cx);
         // Where a query tab that reached the front without `activate_tab` gets
         // its snapshot read. `session.active` is written in three places --
@@ -1961,19 +2460,38 @@ impl Render for Workspace {
             if form_open {
                 return None;
             }
-            if !profile.session.editor_needs_focus {
+            // A run can remove the switch, which holds the keyboard for the
+            // map, and a new result hides the JSON pane, even where it lands
+            // before a frame could see either go.
+            let session = &profile.session;
+            let view_unmounted = (session.view_focus.contains_focused(window, cx)
+                && !session.offers_result_views(cx))
+                || (session.comparison_focus.contains_focused(window, cx)
+                    && session.shown_view(cx) != ResultView::Compare)
+                || (session
+                    .json_results()
+                    .is_some_and(|json| json.pane.contains_focused(window, cx))
+                    && session.shown_view(cx) != ResultView::Json
+                    // Picking Table hands the grid the keyboard; nothing
+                    // else leaves it on the handle with the pane gone.
+                    && !(session.offers_result_views(cx)
+                        && session
+                            .active_results()
+                            .is_some_and(|results| results.focus_handle(cx).is_focused(window))));
+            if !profile.session.editor_needs_focus && !view_unmounted {
                 return None;
             }
             // The chip for whatever just took focus glides into view beside
             // it, one-shot the same way: a tab just opened or activated off
             // screen is a tab the strip should show, not one it leaves the
             // user to go scroll for.
-            if let Some(index) = front_chip {
-                crate::scroller::scroll_to("tab-strip", "", index, cx);
+            if let Some((scope, index)) = front_chip {
+                crate::scroller::scroll_to("tab-strip", scope, index, cx);
             }
             // Whatever the surface in front is: a keystroke reaches the
             // workspace along the focused element's dispatch path, so a
             // surface with nothing focused makes every keybinding dead.
+            let engine = profile.config.engine();
             let focus = match profile.session.active {
                 // Under the import dialog, which only stops the mouse: a
                 // buffer or grid holding focus there would take keys for a
@@ -1985,6 +2503,7 @@ impl Render for Workspace {
                     Some(tab) => Focus::Buffer(tab.editor.clone()),
                     None => Focus::Window,
                 },
+                Tab::Object(_) if let Some(focus) = profile.session.view_focus_target(cx) => focus,
                 Tab::Object(id) => match profile
                     .session
                     .objects
@@ -1992,6 +2511,15 @@ impl Render for Workspace {
                     .find(|tab| tab.id == id)
                     .map(|tab| &tab.body)
                 {
+                    // Tree mode draws the list in the grid's place, so the
+                    // list, not the grid nobody sees, is what takes the keys.
+                    Some(ObjectBody::Relation {
+                        key_tree,
+                        key_tree_focus,
+                        ..
+                    }) if engine.groups_keys_as_tree() && key_tree.enabled => {
+                        Focus::KeyTree(key_tree_focus.clone())
+                    }
                     Some(ObjectBody::Relation { results, .. }) => Focus::Grid(results.clone()),
                     Some(ObjectBody::Structure { grid, .. }) => Focus::Structure(grid.clone()),
                     Some(ObjectBody::Diagram { view, .. }) => {
@@ -2004,6 +2532,7 @@ impl Render for Workspace {
                     Some(ObjectBody::Users { view, .. }) => {
                         Focus::Users(view.read(cx).focus_handle().clone())
                     }
+                    Some(ObjectBody::Board(board)) => board.focus_target(cx),
                     Some(ObjectBody::Routine(_)) | None => Focus::Window,
                 },
             };
@@ -2013,7 +2542,18 @@ impl Render for Workspace {
         // Before the tab's own focus, and separately: the form is a surface of
         // its own, and a field it just unmounted took the window's only
         // dispatch path with it.
-        if let Some(input) = self.form.as_mut().and_then(|form| form.needs_focus.take()) {
+        if let Some(form) = &mut self.form
+            && let Some(mut input) = form.needs_focus.take()
+        {
+            // Password is disabled while a command supplies it, and a
+            // disabled field takes no typing.
+            if input == form.password && form.typed_password_command(cx).is_some() {
+                input = form.password_command.clone();
+            }
+            // And is not drawn at all under AWS IAM.
+            if input == form.password && form.uses_aws_iam(cx) {
+                input = form.aws_profile.clone();
+            }
             input.focus_handle(cx).focus(window, cx);
         }
         // Asked for by name rather than read off what holds focus: that is
@@ -2037,10 +2577,18 @@ impl Render for Workspace {
         }
 
         match take_focus {
-            Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
+            Some(Focus::Buffer(editor) | Focus::Json(editor)) => {
+                editor.focus_handle(cx).focus(window, cx)
+            }
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
-            Some(Focus::Diagram(handle) | Focus::Users(handle)) => handle.focus(window, cx),
+            Some(
+                Focus::KeyTree(handle)
+                | Focus::Diagram(handle)
+                | Focus::BoardEditor(handle)
+                | Focus::Users(handle)
+                | Focus::ViewSwitch(handle),
+            ) => handle.focus(window, cx),
             Some(Focus::Window) => self.focus.focus(window, cx),
             None => {}
         }
@@ -2095,6 +2643,8 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::submit_connection))
+                .on_action(cx.listener(Self::disconnect_agents_action))
+                .on_action(cx.listener(Self::show_agent_activity_action))
                 .on_action(cx.listener(Self::next_profile))
                 .on_action(cx.listener(Self::zoom_editor_in))
                 .on_action(cx.listener(Self::zoom_editor_out))
@@ -2102,12 +2652,20 @@ impl Render for Workspace {
                 .on_action(cx.listener(Self::previous_profile))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 // Every surface, or Quit reaches the app's own and quits
                 // unasked over an open transaction.
                 .on_action(cx.listener(Self::quit))
                 // Without a titlebar of its own the form has no drag handle at
                 // all, since the platform's is transparent.
-                .child(titlebar(t, None, Vec::new(), Vec::new(), Vec::new()))
+                .child(titlebar(
+                    t,
+                    None,
+                    self.render_agent_mark(cx).into_iter().collect(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
                 .children(self.render_cleanup_notice(t, cx))
                 .child(
                     div()
@@ -2117,14 +2675,23 @@ impl Render for Workspace {
                 )
                 .children(self.dialog_layer(
                     [
+                        // First, so it is drawn behind every other dialog: an
+                        // agent's unsolicited approval never covers one the user
+                        // is already answering.
+                        ("agent-approval", self.render_agent_approval(cx)),
+                        ("agent-audit", self.render_agent_audit(cx)),
+                        ("agent-writes-auto", self.render_agent_writes_auto(cx)),
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
                 ))
+                .children(self.render_agent_popover(cx))
                 .children(self.palette.clone());
         }
         let Some(profile) = self.profile() else {
@@ -2138,14 +2705,21 @@ impl Render for Workspace {
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .flex()
                 .flex_col()
+                .when(self.settings.ai_features, |root| {
+                    root.on_action(cx.listener(Self::toggle_chat))
+                })
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::open_connection_form))
+                .on_action(cx.listener(Self::disconnect_agents_action))
+                .on_action(cx.listener(Self::show_agent_activity_action))
                 .on_action(cx.listener(Self::new_project))
                 .on_action(cx.listener(Self::import_from))
                 .on_action(cx.listener(Self::open_settings))
                 .on_action(cx.listener(Self::open_logs_folder))
                 .on_action(cx.listener(Self::copy_diagnostics))
+                .on_action(cx.listener(Self::check_now))
+                .on_action(cx.listener(Self::show_about))
                 .on_action(cx.listener(Self::fuzzy_open))
                 .on_action(cx.listener(Self::command_palette))
                 .on_action(cx.listener(Self::search_everything))
@@ -2159,32 +2733,83 @@ impl Render for Workspace {
                 .child(titlebar(
                     t,
                     None,
-                    self.render_update_pill(cx).into_iter().collect(),
+                    self.chat_button(cx)
+                        .into_iter()
+                        .chain(self.render_agent_mark(cx))
+                        .chain(self.render_update_pill(cx))
+                        .collect(),
                     Vec::new(),
                     Vec::new(),
                 ))
                 .children(self.render_cleanup_notice(t, cx))
                 .children(self.render_queries_notice(t, cx))
-                .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
+                .child(div().flex_1().min_h_0().overflow_hidden().child({
+                    let right = self.render_chat(window, cx);
+                    if window.viewport_size().width
+                        < px(2. * (layout::WELCOME_WIDTH + 2. * layout::SPACE_LG))
+                        && let Some(chat) = right
+                    {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .children(self.welcome_notice.clone().map(|message| {
+                                div()
+                                    .debug_selector(|| "welcome-chat-notice".into())
+                                    .flex_shrink_0()
+                                    .px(px(layout::SPACE_LG))
+                                    .py(px(layout::SPACE_SM))
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(t.text_muted)
+                                    .child(message)
+                            }))
+                            .child(div().flex_1().min_h_0().child(chat))
+                            .into_any_element()
+                    } else {
+                        self.with_side_panel(
+                            self.render_welcome(window, cx).into_any_element(),
+                            right,
+                            window,
+                        )
+                    }
+                }))
                 .children(self.dialog_layer(
                     [
+                        // Home lists the connections, so an agent's call on a
+                        // visible one and the visibility dialog its row opens
+                        // both arrive here as well as in front of a profile.
+                        ("agent-approval", self.render_agent_approval(cx)),
+                        ("settings", render_settings_panel(self, window, cx)),
+                        ("agent-audit", self.render_agent_audit(cx)),
+                        // App-wide options, set with no connection open too;
+                        // stacked as in front of a profile.
+                        ("csv-options", self.render_csv_options(cx)),
+                        ("agent-visibility", self.render_agent_visibility(cx)),
+                        ("agent-writes-auto", self.render_agent_writes_auto(cx)),
+                        ("about", self.render_about(cx)),
                         ("import-choice", self.render_import_choice(cx)),
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
                 ))
+                .children(self.render_agent_popover(cx))
                 .children(self.palette.clone());
         };
         let failed = matches!(profile.state, ProfileState::Failed(_));
         let idle = matches!(profile.state, ProfileState::Idle);
+        let needs_driver =
+            (idle || failed) && self.missing_driver(profile.config.target()).is_some();
         let status = match &profile.state {
-            ProfileState::Idle => "Connection is idle.".to_string(),
-            ProfileState::Connecting { .. } => {
-                format!("Connecting to {}…", profile.config.endpoint())
-            }
+            _ if needs_driver => crate::i18n::t("workspace.driver_required").to_string(),
+            ProfileState::Idle => crate::i18n::t("workspace.connection_is_idle").to_string(),
+            ProfileState::Connecting { .. } => crate::i18n::tf(
+                "workspace.connecting_to",
+                &[("profile_config_endpoint", &(profile.config.endpoint()))],
+            ),
             // Connected is the one state worth spending on decoration: every
             // other one is news, and news beats where the connection points.
             // Its name is already on the switcher in the titlebar.
@@ -2221,16 +2846,12 @@ impl Render for Workspace {
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)));
         let stale_buffer =
             snapshot_age.is_some() && matches!(profile.session.active, Tab::Query(_));
-        // Only with the statement to show: a snapshot older than `last_query`
-        // would have the prompt's Refresh run whatever the cursor is on. And
-        // only a read, since a write restored from the last session would
-        // write again.
+        // Only when the result in front has a read of its own to run again.
         let refreshable_snapshot = stale_buffer
-            && profile.session.active_query_tab().is_some_and(|tab| {
-                tab.last_query
-                    .as_deref()
-                    .is_some_and(|sql| sql::rerunnable(profile.config.engine(), sql))
-            });
+            && profile
+                .session
+                .active_query_tab()
+                .is_some_and(|tab| tab.snapshot_refresh(profile.config.engine(), cx).is_some());
         // A query tab's own slot rather than the result in front: a queue run
         // in turn can be showing a statement that finished while the next one
         // runs. Run at once, the slot only holds the run open, and each
@@ -2308,17 +2929,23 @@ impl Render for Workspace {
                             .gap(px(layout::SPACE_SM))
                             .child(div().whitespace_nowrap().text_color(t.text_faint).child(
                                 match cancelling {
-                                    true => "Cancelling count…",
-                                    false => "Counting rows…",
+                                    true => crate::i18n::t("workspace.cancelling_count"),
+                                    false => crate::i18n::t("workspace.counting_rows"),
                                 },
                             ))
                             .children((!cancelling).then(|| {
-                                button("cancel-count", "Cancel", Tone::Quiet, Control::Compact, t)
-                                    .on_click(move |_, _, cx| {
-                                        _ = workspace.update(cx, |workspace, cx| {
-                                            workspace.cancel_count(id, cx);
-                                        });
-                                    })
+                                button(
+                                    "cancel-count",
+                                    crate::i18n::t("menu.cancel"),
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.cancel_count(id, cx);
+                                    });
+                                })
                             }))
                             .into_any_element(),
                     ),
@@ -2326,55 +2953,71 @@ impl Render for Workspace {
                     _ => {
                         let sql = explorer::count_sql(engine, &tab.schema, &tab.name, filter);
                         Some(
-                            button("count-rows", "Count", Tone::Quiet, Control::Compact, t)
-                                .tooltip(sql)
-                                .on_click(move |_, _, cx| {
-                                    _ = workspace.update(cx, |workspace, cx| {
-                                        workspace.count_rows(id, cx);
-                                    });
-                                })
-                                .into_any_element(),
+                            button(
+                                "count-rows",
+                                crate::i18n::t("workspace.count"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip(sql)
+                            .on_click(move |_, _, cx| {
+                                _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.count_rows(id, cx);
+                                });
+                            })
+                            .into_any_element(),
                         )
                     }
                 }
             });
         // Read off the writer's counter, on the half-second tick its start set
         // going: the rows go to the file, never through anything that redraws.
-        let export_status =
-            profile.session.exporting.as_ref().map(|exporting| {
-                let cancelling = exporting
-                    .progress
-                    .cancelled
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let rows = exporting
-                    .progress
-                    .rows
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let workspace = cx.entity().downgrade();
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(div().whitespace_nowrap().text_color(t.text_faint).child(
-                        match cancelling {
-                            true => format!("Cancelling the export to {}…", exporting.file),
-                            false => format!(
-                                "Exporting to {}… {} {}",
-                                exporting.file,
-                                group_thousands(rows as u64),
-                                if rows == 1 { "row" } else { "rows" }
-                            ),
-                        },
-                    ))
-                    .children((!cancelling).then(|| {
-                        button("cancel-export", "Cancel", Tone::Quiet, Control::Compact, t)
-                            .on_click(move |_, _, cx| {
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.cancel_export(cx));
-                            })
-                    }))
-            });
+        // One button, so a click anywhere on the label cancels. It stands on
+        // the notice line, where the export's outcome replaces it, at the
+        // right end above the Export buttons that started it.
+        let export_status = profile.session.exporting.as_ref().map(|exporting| {
+            let cancelling = exporting
+                .progress
+                .cancelled
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let rows = exporting
+                .progress
+                .rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let workspace = cx.entity().downgrade();
+            let label = export_status_label(exporting.format, rows, cancelling);
+            div()
+                .debug_selector(|| "export-status".to_string())
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(
+                    button("cancel-export", label, Tone::Primary, Control::Compact, t)
+                        .debug_selector(|| "cancel-export".to_string())
+                        .tooltip(crate::i18n::t("workspace.click_to_cancel"))
+                        .disabled(cancelling)
+                        .on_click(move |_, _, cx| {
+                            _ = workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
+                        }),
+                )
+        });
+        let native_status = profile.session.native_job.as_ref().map(|job| {
+            let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if cancelling {
+                crate::i18n::t("views.cancelling")
+            } else if job.tool == db::NativeTool::Restore {
+                crate::i18n::t("workspace.restoring_cancel")
+            } else {
+                crate::i18n::t("workspace.backing_up_cancel")
+            };
+            let cancel = job.cancel.clone();
+            button("cancel-native", label, Tone::Primary, Control::Compact, t)
+                .disabled(cancelling)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                }))
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2387,8 +3030,12 @@ impl Render for Workspace {
                 let count = relation_rows.is_none().then(|| {
                     let count = row_readout(showing.unwrap_or(*rows), *rows);
                     match stopped {
-                        Some(db::Stopped::Cancelled) => format!("{count}, cancelled"),
-                        Some(db::Stopped::AtLimit) => format!("{count}, stopped at limit"),
+                        Some(db::Stopped::Cancelled) => {
+                            crate::i18n::tf("workspace.cancelled", &[("count", &count)])
+                        }
+                        Some(db::Stopped::AtLimit) => {
+                            crate::i18n::tf("workspace.stopped_at_limit", &[("count", &count)])
+                        }
                         None => count,
                     }
                 });
@@ -2403,8 +3050,13 @@ impl Render for Workspace {
                 // buffer's statement is the user's to run again, and nothing
                 // else would tell them the rows are waiting on it.
                 Some(match snapshot_age {
-                    Some(age) if stale_buffer => joined(format!("from {age} ago")),
-                    Some(age) => joined(format!("snapshot from {age} ago")),
+                    Some(age) if stale_buffer => {
+                        joined(crate::i18n::tf("workspace.from_ago", &[("age", &age)]))
+                    }
+                    Some(age) => joined(crate::i18n::tf(
+                        "workspace.snapshot_from_ago",
+                        &[("age", &age)],
+                    )),
                     None => joined(format!(
                         "{} \u{b7} {elapsed:.1?}",
                         human_bytes(*bytes as u64)
@@ -2425,7 +3077,11 @@ impl Render for Workspace {
             column_count.filter(|columns| *columns > 0).map(|columns| {
                 format!(
                     "{columns} {}",
-                    if columns == 1 { "column" } else { "columns" }
+                    if columns == 1 {
+                        crate::i18n::t("views.column_2")
+                    } else {
+                        crate::i18n::t("views.columns")
+                    }
                 )
             }),
         ]
@@ -2437,13 +3093,22 @@ impl Render for Workspace {
         // status line in green shouts about being connected, which is the
         // least interesting thing dbdelve can tell you.
         let status_group = div()
+            .id("status-connection")
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
             .min_w_0()
+            // On the dot too, which is all that is left of it in a narrow bar.
+            .tooltip({
+                let full = status.clone();
+                move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                }
+            })
             .child(ui::status_dot(t, &profile.state))
             .child(
                 div()
+                    .debug_selector(|| "status-connection".into())
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
@@ -2451,7 +3116,7 @@ impl Render for Workspace {
                     .text_color(if failed { t.danger } else { t.text_muted })
                     .child(status),
             )
-            .when(failed || idle, |group| {
+            .when((failed || idle) && !needs_driver, |group| {
                 group.child(
                     div()
                         .flex_shrink_0()
@@ -2459,8 +3124,21 @@ impl Render for Workspace {
                         .child(ui::reconnect_button("reconnect", t)),
                 )
             });
-        let (sidebar_status, inline_status) = if self.sidebar_hidden {
-            (None, Some(status_group))
+        let (sidebar_status, inline_status) = if folded {
+            // Connected, it only says where the connection points, so it gives
+            // way before the controls do, down to its dot: the ratio is large
+            // because flex shrinks everything at once, by weight. Any other
+            // state is news, and has Reconnect to keep in reach.
+            let connected = matches!(profile.state, ProfileState::Connected(_));
+            (
+                None,
+                Some(
+                    status_group
+                        .min_w(px(layout::SPACE_SM))
+                        .overflow_hidden()
+                        .when(connected, |group| group.flex_shrink(1000.)),
+                ),
+            )
         } else {
             (Some(status_group), None)
         };
@@ -2468,19 +3146,32 @@ impl Render for Workspace {
         let update_pill = self.render_update_pill(cx);
         let pending_count = self.pending_edit_count(cx);
         let pending_noun = match (self.draft_holds_rows(cx), pending_count) {
-            (false, 1) => "edit",
-            (false, _) => "edits",
-            (true, 1) => "change",
-            (true, _) => "changes",
+            (false, 1) => crate::i18n::t("units.edit"),
+            (false, _) => crate::i18n::t("units.edits"),
+            (true, 1) => crate::i18n::t("units.change"),
+            (true, _) => crate::i18n::t("units.changes"),
         };
         let has_pending = pending_count > 0;
         let has_results = self.has_results(cx);
         let show_result_actions = has_results && !has_pending;
+        // What the selector beside Export offers of this result, and which of
+        // its formats the tab writes it in. Read only where the buttons show:
+        // the target copies every column name of the result.
+        let export_selector = show_result_actions.then(|| {
+            let target = self.insert_target(cx);
+            let offered: Vec<(ExportFormat, bool)> = ExportFormat::ALL
+                .into_iter()
+                .map(|format| (format, format.offered_on(engine, &target)))
+                .collect();
+            (
+                offered,
+                profile.session.export_format().effective(engine, &target),
+            )
+        });
         // Its menu dispatches into the grid, the context `cmd-v` is bound in.
-        let import_menu = profile
-            .session
-            .active_object()
-            .filter(|tab| !has_pending && tab.takes_imports(profile.config.target()))
+        let import_menu = self
+            .importable_object(cx)
+            .filter(|_| !has_pending)
             .and_then(|tab| match &tab.body {
                 ObjectBody::Relation { results, .. } => Some(results.focus_handle(cx)),
                 _ => None,
@@ -2508,6 +3199,7 @@ impl Render for Workspace {
         let previous_workspace = apply_workspace.clone();
         let next_workspace = apply_workspace.clone();
         let copy_menu_workspace = apply_workspace.clone();
+        let format_workspace = apply_workspace.clone();
         let refresh_workspace = apply_workspace.clone();
         let ddl_workspace = apply_workspace.clone();
         let insert_workspace = apply_workspace.clone();
@@ -2518,7 +3210,6 @@ impl Render for Workspace {
         let bar_has_content = inline_status.is_some()
             || left_stats.is_some()
             || count_control.is_some()
-            || export_status.is_some()
             || paging.is_some()
             || view_sorting.is_some()
             || edit_mode.is_some()
@@ -2530,9 +3221,29 @@ impl Render for Workspace {
             || structure_copies.is_some()
             || has_pending;
 
+        // The status bar owns the content's bottom edge when it is there; a
+        // notice line below the body does too. Only when nothing sits below
+        // the body do its corners meet the frame.
+        let has_strip = native_status.is_some() || export_status.is_some() || notice.is_some();
+        let content_corners = if bar_has_content || has_strip {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+        // The notice takes the body's place as the bottom surface when the bar
+        // is absent; it rounds where the body would have.
+        let notice_corners = if bar_has_content {
+            gpui::Corners::default()
+        } else {
+            edge_corners
+        };
+
         // On a line of its own above the bar, free to wrap, so no width cuts it
-        // and the bar keeps its room for what a keystroke will do.
-        let notice_line = notice.map(|notice| {
+        // and the bar keeps its room for what a keystroke will do. A running
+        // export's status sits at its right end beside any notice, so neither
+        // hides the other: a refusal or a confirmation made while the export
+        // runs is read at once, not after it.
+        let notice_strip = || {
             div()
                 .id("status-notice")
                 .debug_selector(|| "status-notice".into())
@@ -2544,10 +3255,35 @@ impl Render for Workspace {
                 .px(px(layout::SPACE_MD))
                 .py(px(layout::SPACE_XS))
                 .bg(t.data_glass())
+                .rounded_bl(notice_corners.bottom_left)
+                .rounded_br(notice_corners.bottom_right)
                 .text_color(t.text_muted)
-                .child(one_line(&notice))
+        };
+        let notice_line = has_strip.then(|| {
+            notice_strip()
+                .flex()
+                .items_center()
+                .gap(px(layout::SPACE_SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .children(notice.as_deref().map(one_line)),
+                )
+                .children(native_status)
+                .children(export_status)
         });
 
+        // What each side of the paging controls keeps while the connection's
+        // path has width left to give: room for Tx and Sort on the left, and for
+        // Import, the format and Export on the right. The same for both, so the
+        // paging stays centred between them, and nothing while neither side has
+        // more than Tx to show.
+        let side = if has_results || paging.is_some() || structure_copies.is_some() {
+            px(layout::chrome(300.))
+        } else {
+            px(0.)
+        };
         let status_bar = bar_has_content.then(|| {
             div()
                 .debug_selector(|| "status-bar".into())
@@ -2562,6 +3298,8 @@ impl Render for Workspace {
                 .gap(px(layout::SPACE_SM))
                 .px(px(layout::SPACE_MD))
                 .bg(t.data_glass())
+                .rounded_bl(edge_corners.bottom_left)
+                .rounded_br(edge_corners.bottom_right)
                 .children(inline_status)
                 // What a keystroke will do to the database, kept whole outside
                 // the side that gives way, so the bar cuts the Sort menu first.
@@ -2572,6 +3310,7 @@ impl Render for Workspace {
                     div()
                         .debug_selector(|| "status-left".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
@@ -2580,35 +3319,53 @@ impl Render for Workspace {
                         .children(transaction)
                         .children(view_sorting)
                         .children(hidden_columns)
+                        .children(count_control)
                         .children(left_stats.map(|stats| {
                             div()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_color(t.text_faint)
                                 .child(stats)
-                        }))
-                        .children(count_control)
-                        .children(export_status),
+                        })),
                 )
                 // Between two sides that share the free space equally, so
                 // it sits at the middle of the bar whatever either holds.
                 .children(paging)
                 // One right-hand cluster taking the other half of that
-                // space, so the readout stays against the edge.
+                // space, so the readout stays against the edge. It clips from
+                // its left, so Export is the last to go.
                 //
                 // Each control appears only when it does something. A pair
                 // of buttons that do nothing is a pair to read past --
                 // see `apply_edits` for its `cmd+s` binding.
                 .child(
                     div()
+                        .debug_selector(|| "status-right".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
+                        .overflow_hidden()
                         .justify_end()
                         .flex()
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .children(query_status.map(|query_status| {
                             div()
+                                .id("query-stats")
+                                .debug_selector(|| "query-stats".into())
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .tooltip({
+                                    let full = query_status.clone();
+                                    move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(full.clone())
+                                            .build(window, cx)
+                                    }
+                                })
                                 .text_color(match stale_buffer {
                                     true => t.text_muted,
                                     false => t.text_faint,
@@ -2621,7 +3378,7 @@ impl Render for Workspace {
                         .children(refreshable_snapshot.then(|| {
                             button(
                                 "refresh-snapshot",
-                                "Refresh…",
+                                crate::i18n::t("workspace.refresh"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -2633,37 +3390,82 @@ impl Render for Workspace {
                             })
                         }))
                         .children(import_menu.map(|grid| {
-                            button("import-rows", "Import", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "import-rows".into())
-                                .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
-                                )
-                                .dropdown_menu(move |menu, _, _| {
-                                    menu.action_context(grid.clone())
-                                        .menu("From Clipboard", Box::new(ImportRowsFromClipboard))
-                                        .menu("From File…", Box::new(ImportRows))
-                                })
+                            button(
+                                "import-rows",
+                                crate::i18n::t("settings.button.import"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "import-rows".into())
+                            .child(
+                                icon(icon::CHEVRON_DOWN)
+                                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                                    .text_color(t.text_faint),
+                            )
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.action_context(grid.clone())
+                                    .menu(
+                                        crate::i18n::t("workspace.from_clipboard"),
+                                        Box::new(ImportRowsFromClipboard),
+                                    )
+                                    .menu(
+                                        crate::i18n::t("workspace.from_file"),
+                                        Box::new(ImportRows),
+                                    )
+                            })
                         }))
                         // Not beside pending edits: these write the rows as
                         // fetched, not the values on screen, and the review
                         // controls need the room.
-                        .children(show_result_actions.then(|| {
+                        .children(export_selector.map(|(export_offered, export_shown_as)| {
                             let export = ExportMenu {
                                 workspace: copy_menu_workspace.clone(),
-                                sql: engine.syntax() == db::Syntax::Sql,
                             };
-                            button("export-results", "Export", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "export-results".into())
+                            let formats = ExportFormatMenu {
+                                workspace: format_workspace.clone(),
+                                offered: export_offered,
+                                shown: export_shown_as,
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(layout::SPACE_SM))
                                 .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
+                                    button(
+                                        "export-format",
+                                        export_label(export_shown_as, &self.settings.csv_export),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .tooltip(crate::i18n::t("workspace.export_format"))
+                                    .debug_selector(|| "export-format".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(move |menu, _, _| formats.build(menu)),
                                 )
-                                .dropdown_menu(move |menu, window, cx| {
-                                    export.build(menu, window, cx)
-                                })
+                                .child(
+                                    button(
+                                        "export-results",
+                                        crate::i18n::t("diagram_view.export"),
+                                        Tone::Quiet,
+                                        Control::Compact,
+                                        t,
+                                    )
+                                    .debug_selector(|| "export-results".into())
+                                    .child(
+                                        icon(icon::CHEVRON_DOWN)
+                                            .size(px(layout::chrome(layout::ICON_SIZE)))
+                                            .text_color(t.text_faint),
+                                    )
+                                    .dropdown_menu(
+                                        move |menu, window, cx| export.build(menu, window, cx),
+                                    ),
+                                )
                         }))
                         .children(structure_copies.map(|(ddl, insert)| {
                             div()
@@ -2673,7 +3475,7 @@ impl Render for Workspace {
                                 .children(ddl.map(|(schema, relation, kind, database)| {
                                     button(
                                         "copy-create",
-                                        "Copy CREATE",
+                                        crate::i18n::t("workspace.copy_create"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -2695,7 +3497,7 @@ impl Render for Workspace {
                                 .children(insert.then(|| {
                                     button(
                                         "copy-insert",
-                                        "Copy INSERT",
+                                        crate::i18n::t("workspace.copy_insert"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -2718,7 +3520,13 @@ impl Render for Workspace {
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .text_color(t.text_muted)
-                                .child(format!("{pending_count} pending {pending_noun}"));
+                                .child(crate::i18n::tf(
+                                    "workspace.pending",
+                                    &[
+                                        ("pending_count", &pending_count),
+                                        ("pending_noun", &pending_noun),
+                                    ],
+                                ));
                             div()
                                 .min_w_0()
                                 .flex()
@@ -2731,7 +3539,7 @@ impl Render for Workspace {
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Previous edit")
+                                    .tooltip(crate::i18n::t("palette.previous_edit"))
                                     .on_click(
                                         move |_, window, cx| {
                                             _ = previous_workspace.update(cx, |workspace, cx| {
@@ -2749,7 +3557,7 @@ impl Render for Workspace {
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Next edit")
+                                    .tooltip(crate::i18n::t("palette.next_edit"))
                                     .on_click(
                                         move |_, window, cx| {
                                             _ = next_workspace.update(cx, |workspace, cx| {
@@ -2821,9 +3629,13 @@ impl Render for Workspace {
             .min_w_0()
             .flex()
             .flex_col()
+            .children(self.driver_setup(t, cx))
             .child(div().flex_1().min_h_0().child(views::render_main_content(
                 profile,
                 &self.profiles,
+                self.board().is_some() && self.dashboard_access_allowed(),
+                self.split.as_ref(),
+                self.active_pane,
                 self.view_mode(),
                 self.settings.color_titlebar,
                 self.editor_size(),
@@ -2833,6 +3645,8 @@ impl Render for Workspace {
                 &self.tab_strip,
                 self.custom_limit.as_ref(),
                 &self.settings.custom_keybindings,
+                content_corners,
+                window,
                 cx,
             )))
             .children(results_status);
@@ -2853,48 +3667,70 @@ impl Render for Workspace {
         self.tab_strip.shift.drive(window);
         // With the sidebar folded there is nothing to split, and a split with
         // one panel still paints the handle it no longer divides anything with.
-        let main_pane = if self.sidebar_hidden {
+        let main_pane = if folded {
             content.into_any_element()
         } else {
-            h_resizable("workspace-shell-split")
-                .with_state(&self.shell_split)
+            let sidebar = div()
+                .track_focus(&self.sidebar_focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(match self.view_mode() {
+                    ViewMode::Complex => self.render_connections(cx).into_any_element(),
+                    ViewMode::Simple => self.render_explorer(profile, cx).into_any_element(),
+                }))
                 .child(
-                    resizable_panel()
-                        .size(px(layout::SIDEBAR_DEFAULT_WIDTH))
-                        .flex_none()
-                        .size_range(px(layout::SIDEBAR_MIN_WIDTH)..px(layout::SIDEBAR_MAX_WIDTH))
-                        .child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .child(div().flex_1().min_h_0().child(match self.view_mode() {
-                                    ViewMode::Complex => {
-                                        self.render_connections(cx).into_any_element()
-                                    }
-                                    ViewMode::Simple => {
-                                        self.render_explorer(profile, cx).into_any_element()
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .h(px(layout::chrome(layout::STATUS_HEIGHT)))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .px(px(layout::SPACE_MD))
-                                        .border_t_1()
-                                        .border_color(t.border)
-                                        .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                        .overflow_hidden()
-                                        .children(sidebar_status),
-                                ),
-                        ),
-                )
-                .child(resizable_panel().child(content))
-                .into_any_element()
+                    div()
+                        .h(px(layout::chrome(layout::STATUS_HEIGHT)))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .px(px(layout::SPACE_MD))
+                        .border_t_1()
+                        .border_color(t.border)
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .overflow_hidden()
+                        .children(sidebar_status),
+                );
+            if let Some(fraction) = slide {
+                window.request_animation_frame();
+                let width = self.sidebar_last_size.get();
+                div()
+                    .size_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(panel_slide::clipped_panel(
+                        sidebar,
+                        width,
+                        fraction,
+                        self.sidebar_hidden,
+                    ))
+                    .child(content.flex_1())
+                    .into_any_element()
+            } else {
+                h_resizable("workspace-shell-split")
+                    .with_state(&self.shell_split)
+                    .child(
+                        resizable_panel()
+                            .size(px(layout::SIDEBAR_DEFAULT_WIDTH))
+                            .flex_none()
+                            .size_range(
+                                px(layout::SIDEBAR_MIN_WIDTH)..px(layout::SIDEBAR_MAX_WIDTH),
+                            )
+                            .child(sidebar),
+                    )
+                    .child(resizable_panel().child(content))
+                    .into_any_element()
+            }
         };
 
+        // Snapshot cards and chat share the same edge. Keep the split's state
+        // while hidden so a user's drag survives switching or reopening either.
+        let right = self
+            .render_chat(window, cx)
+            .or_else(|| self.render_dashboard(window, cx));
+        let main_pane = self.with_side_panel(main_pane, right, window);
+        let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -2919,14 +3755,26 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::show_editor))
             .on_action(cx.listener(Self::select_theme))
-            .on_action(cx.listener(Self::select_database))
-            .on_action(cx.listener(Self::new_query))
-            .on_action(cx.listener(Self::next_profile))
-            .on_action(cx.listener(Self::previous_profile))
-            .on_action(cx.listener(Self::next_tab))
-            .on_action(cx.listener(Self::previous_tab))
-            .on_action(cx.listener(Self::move_tab_left))
-            .on_action(cx.listener(Self::move_tab_right))
+            .when(!self.settings_open, |root| {
+                root.on_action(cx.listener(Self::select_database))
+                    .on_action(cx.listener(Self::new_query))
+                    .on_action(cx.listener(Self::next_profile))
+                    .on_action(cx.listener(Self::previous_profile))
+                    .on_action(cx.listener(Self::next_tab))
+                    .on_action(cx.listener(Self::previous_tab))
+                    .on_action(cx.listener(Self::move_tab_left))
+                    .on_action(cx.listener(Self::move_tab_right))
+                    .on_action(cx.listener(Self::cycle_mode))
+                    .on_action(cx.listener(Self::toggle_auto_commit))
+                    .on_action(cx.listener(Self::commit_transaction))
+                    .on_action(cx.listener(Self::rollback_transaction))
+                    .on_action(cx.listener(Self::switch_connection))
+                    .on_action(cx.listener(Self::disconnect))
+                    .on_action(cx.listener(Self::toggle_sidebar))
+            })
+            .when(tab_exposed && self.settings.ai_features, |root| {
+                root.on_action(cx.listener(Self::toggle_chat))
+            })
             .on_action(cx.listener(Self::open_connection_form))
             .on_action(cx.listener(Self::new_project))
             .on_action(cx.listener(Self::import_from))
@@ -2936,25 +3784,25 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::fuzzy_open))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::search_everything))
-            .on_action(cx.listener(Self::cycle_mode))
-            .on_action(cx.listener(Self::toggle_auto_commit))
             .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::commit_transaction))
-            .on_action(cx.listener(Self::rollback_transaction))
-            .on_action(cx.listener(Self::switch_connection))
-            .on_action(cx.listener(Self::disconnect))
-            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::disconnect_agents_action))
+            .on_action(cx.listener(Self::show_agent_activity_action))
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::collapse_all_schemas))
             .on_action(cx.listener(Self::expand_all_schemas))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::check_now))
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::open_sql_files_action))
-            // Unregistered under the import dialog, which stops only the
-            // mouse: these act on the tab it covers, out of sight, and their
-            // menu items grey out with them.
+            // Settings uses this same action for the default row limit.
             .when(profile.session.import_rows.is_none(), |root| {
+                root.on_action(cx.listener(Self::custom_row_limit))
+            })
+            // An unscoped shortcut still reaches the workspace under a modal.
+            // Disable actions on the covered tab and grey their menu items.
+            .when(tab_exposed, |root| {
                 root.on_action(cx.listener(Self::run_query))
                     .on_action(cx.listener(Self::explain_query))
                     .on_action(cx.listener(Self::format_query))
@@ -2971,9 +3819,10 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_messages))
                     .on_action(cx.listener(Self::copy_plan_action))
                     .on_action(cx.listener(Self::set_row_limit))
+                    .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
+                    .on_action(cx.listener(Self::set_board_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
-                    .on_action(cx.listener(Self::custom_row_limit))
                     .on_action(cx.listener(Self::refresh_active_relation))
                     .on_action(cx.listener(Self::next_page))
                     .on_action(cx.listener(Self::previous_page))
@@ -2989,10 +3838,39 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::save_query))
                     .on_action(cx.listener(Self::save_query_as))
                     .on_action(cx.listener(Self::close_tab))
+                    .on_action(cx.listener(Self::close_relative))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
+                    .on_action(cx.listener(Self::toggle_split))
+                    .on_action(cx.listener(Self::split_right))
+                    .on_action(cx.listener(Self::split_left))
+                    .on_action(cx.listener(Self::split_up))
+                    .on_action(cx.listener(Self::split_down))
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneLeft, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Left, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneRight, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Right, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneUp, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Up, window, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|w, _: &crate::actions::FocusPaneDown, window, cx| {
+                            w.focus_direction(crate::tab_drag::Side::Down, window, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(Self::hide_pane))
                     .on_action(cx.listener(Self::toggle_results))
                     .on_action(cx.listener(Self::toggle_row_panel))
+                    .on_action(cx.listener(Self::toggle_json_results))
+                    .on_action(cx.listener(Self::toggle_map_results))
                     .on_action(cx.listener(Self::toggle_row_edit))
                     .on_action(cx.listener(Self::toggle_structure))
                     .on_action(cx.listener(Self::toggle_results_focus))
@@ -3006,108 +3884,172 @@ impl Render for Workspace {
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .flex()
             .flex_col()
-            .child(titlebar(
-                t,
-                profile.color.filter(|_| self.settings.color_titlebar),
-                std::iter::once({
-                    let mode = profile.mode;
-                    let silenced = profile
-                        .confirmed
-                        .iter()
-                        .map(|kind| kind.label())
-                        .chain(profile.confirmed_stale.then_some("stale rows"))
-                        .collect::<Vec<_>>();
-                    ui::mode_pill(t, mode)
-                        .dropdown_menu(move |menu, _, _| {
-                            let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
-                                menu.menu_with_check(
-                                    option.label(),
-                                    option == mode,
-                                    Box::new(SetMode { mode: option }),
+            // Dialogs cover only the database surface below, so the cleanup
+            // notice above it stays usable; the titlebar's controls wait on
+            // the dialog like the surface does.
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(titlebar(
+                        t,
+                        profile.color.filter(|_| self.settings.color_titlebar),
+                        std::iter::once({
+                            let mode = profile.mode;
+                            let silenced = profile
+                                .confirmed
+                                .iter()
+                                .map(|kind| kind.label())
+                                .chain(
+                                    profile
+                                        .confirmed_stale
+                                        .then_some(crate::i18n::t("palette.stale_rows")),
                                 )
-                            });
-                            // Absent unless this connection has actually
-                            // silenced something: suppression is per
-                            // connection, so the way back out belongs on the
-                            // connection, and one it never asked to reset is
-                            // one entry with nothing to do.
-                            if silenced.is_empty() {
-                                menu
-                            } else {
-                                menu.separator().menu(
-                                    format!(
-                                        "Reset silenced confirmations ({})",
-                                        silenced.join(", ")
-                                    ),
-                                    Box::new(ResetConfirmations),
-                                )
-                            }
+                                .collect::<Vec<_>>();
+                            let failed = profile.mode_hold_failed();
+                            ui::mode_pill(t, (!failed).then_some(mode))
+                                .dropdown_menu(move |menu, _, _| {
+                                    let menu = Mode::ALL.into_iter().fold(menu, |menu, option| {
+                                        menu.menu_with_check(
+                                            option.label(),
+                                            !failed && option == mode,
+                                            Box::new(SetMode { mode: option }),
+                                        )
+                                    });
+                                    // Absent unless this connection has actually
+                                    // silenced something: suppression is per
+                                    // connection, so the way back out belongs on the
+                                    // connection, and one it never asked to reset is
+                                    // one entry with nothing to do.
+                                    if silenced.is_empty() {
+                                        menu
+                                    } else {
+                                        menu.separator().menu(
+                                            crate::i18n::tf(
+                                                "palette.reset_silenced_confirmations",
+                                                &[("silenced_join", &(silenced.join(", ")))],
+                                            ),
+                                            Box::new(ResetConfirmations),
+                                        )
+                                    }
+                                })
+                                .into_any_element()
                         })
-                        .into_any_element()
-                })
-                .chain(update_pill)
-                .collect(),
-                [
-                    icon_button(
-                        "toggle-sidebar",
-                        icon::SIDEBAR,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .on_click(cx.listener(|workspace, _, window, cx| {
-                        workspace.toggle_sidebar(&ToggleSidebar, window, cx);
-                    }))
-                    .into_any_element(),
-                    self.render_connection_name(cx),
-                ]
-                .into_iter()
-                .chain(self.render_breadcrumb(cx))
-                .collect(),
-                vec![
-                    icon_button(
-                        "open-settings",
-                        icon::SETTINGS,
-                        Tone::Quiet,
-                        Control::Compact,
-                        t,
-                    )
-                    .tooltip(crate::i18n::t("settings.title"))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenSettings), cx);
-                    })
-                    .into_any_element(),
-                ],
-            ))
+                        .chain(Some(
+                            icon_button("dashboard", icon::CHART, Tone::Quiet, Control::Compact, t)
+                                .tooltip(crate::i18n::t("chat.answer.dashboard"))
+                                .debug_selector(|| "dashboard".into())
+                                .on_click(
+                                    cx.listener(|w, _, window, cx| w.dashboard(None, window, cx)),
+                                )
+                                .into_any_element(),
+                        ))
+                        .chain(self.chat_button(cx))
+                        .chain(self.render_agent_mark(cx))
+                        .chain(update_pill)
+                        .collect(),
+                        [
+                            icon_button(
+                                "toggle-sidebar",
+                                icon::SIDEBAR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.toggle_sidebar(&ToggleSidebar, window, cx);
+                            }))
+                            .into_any_element(),
+                            icon_button(
+                                "all-connections",
+                                icon::DATABASE,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "all-connections".into())
+                            .accessibility_label(crate::i18n::t("workspace.all_connections"))
+                            .tooltip(crate::i18n::t("workspace.all_connections"))
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.open_connections(window, cx)
+                            }))
+                            .into_any_element(),
+                            self.render_connection_name(cx),
+                        ]
+                        .into_iter()
+                        .chain(self.render_breadcrumb(cx))
+                        .collect(),
+                        vec![
+                            icon_button(
+                                "open-settings",
+                                icon::SETTINGS,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip(crate::i18n::t("welcome.settings"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenSettings), cx);
+                            })
+                            .into_any_element(),
+                        ],
+                    ))
+                    .when(self.dialog_in_front.get().is_some(), |bar| {
+                        bar.child(div().absolute().inset_0().occlude())
+                    }),
+            )
             .children(self.render_cleanup_notice(t, cx))
             .children(self.render_queries_notice(t, cx))
-            .child(self.beside_settings(main_pane, cx))
-            .children(self.dialog_layer(
-                [
-                    ("show-ddl", self.render_show_ddl(cx)),
-                    ("filter-picker", self.render_filter_picker(window, cx)),
-                    ("show-grants", self.render_show_grants(cx)),
-                    ("role-form", self.render_role_form(cx)),
-                    ("apply-review", self.render_apply_review(cx)),
-                    ("import-rows", self.render_import_rows(window, cx)),
-                    ("delete", self.render_delete_confirmation(cx)),
-                    ("discard", self.render_discard_confirmation(cx)),
-                    ("forget-file", self.render_forget_file(cx)),
-                    ("schema-export", self.render_schema_export(cx)),
-                    ("end-transaction", self.render_end_transaction(cx)),
-                    ("import-choice", self.render_import_choice(cx)),
-                    // Below the quit question, which its Restart can raise:
-                    // the question has to be the dialog in front then.
-                    ("stable-import", self.render_stable_import(cx)),
-                    ("quit", self.render_quit(cx)),
-                    ("pending-export", self.render_pending_export(cx)),
-                    ("pending-run", self.render_pending_run(cx)),
-                    ("queue-failure", self.render_queue_failure(cx)),
-                    ("stale-edit", self.render_stale_edit(cx)),
-                ],
-                window,
-                cx,
-            ))
+            // Dialogs cover the database surface, leaving app-wide cleanup actions usable.
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(main_pane))
+                    .children(self.dialog_layer(
+                        [
+                            // Below other prompts, so an
+                            // agent's unsolicited approval never covers one the user is
+                            // already answering, and `escape` reaches it last.
+                            ("agent-approval", self.render_agent_approval(cx)),
+                            ("settings", render_settings_panel(self, window, cx)),
+                            ("agent-audit", self.render_agent_audit(cx)),
+                            ("show-ddl", self.render_show_ddl(cx)),
+                            ("filter-picker", self.render_filter_picker(window, cx)),
+                            ("show-grants", self.render_show_grants(window, cx)),
+                            ("role-form", self.render_role_form(cx)),
+                            ("apply-review", self.render_apply_review(cx)),
+                            ("import-rows", self.render_import_rows(window, cx)),
+                            ("delete", self.render_delete_confirmation(cx)),
+                            ("discard", self.render_discard_confirmation(cx)),
+                            ("forget-file", self.render_forget_file(cx)),
+                            ("schema-export", self.render_schema_export(cx)),
+                            ("csv-options", self.render_csv_options(cx)),
+                            ("end-transaction", self.render_end_transaction(cx)),
+                            ("about", self.render_about(cx)),
+                            ("import-choice", self.render_import_choice(cx)),
+                            // Below the quit question, which its Restart can raise:
+                            // the question has to be the dialog in front then.
+                            ("stable-import", self.render_stable_import(cx)),
+                            ("quit", self.render_quit(cx)),
+                            ("agent-visibility", self.render_agent_visibility(cx)),
+                            ("agent-writes-auto", self.render_agent_writes_auto(cx)),
+                            ("pending-export", self.render_pending_export(cx)),
+                            ("extension-mismatch", self.render_extension_warning(cx)),
+                            ("pending-run", self.render_pending_run(cx)),
+                            ("queue-failure", self.render_queue_failure(cx)),
+                            ("stale-edit", self.render_stale_edit(cx)),
+                            ("board-leave", self.render_board_leave(cx)),
+                        ],
+                        window,
+                        cx,
+                    )),
+            )
+            .children(self.render_agent_popover(cx))
             .children(self.palette.clone())
             .children(self.render_reference_popup(cx))
     }
@@ -3130,7 +4072,10 @@ impl DdlView {
     pub(crate) fn heading(&self) -> String {
         match self.sections.as_slice() {
             [only] => only.title.clone(),
-            sections => format!("{} definitions", sections.len()),
+            sections => crate::i18n::tf(
+                "workspace.definitions",
+                &[("sections_len", &(sections.len()))],
+            ),
         }
     }
 }
@@ -3188,6 +4133,46 @@ pub(crate) const EDITOR_FONT_SIZE_MAX: f32 = 24.0;
 
 pub(crate) const FONT_SIZE_STEP: f32 = 1.0;
 
+/// What the titlebar's pill says of `update`, and the About dialog under the
+/// version.
+pub(crate) fn update_label(update: &update::Update) -> String {
+    let channel = Channel::current();
+    let name = channel.display_name();
+    // A nightly's version is mostly a date stamp, too long for the titlebar
+    // beside the name, which already says nightly.
+    let available = || match channel {
+        Channel::Stable => crate::i18n::tf(
+            "workspace.available",
+            &[
+                ("name", &name),
+                ("update_release_version", &update.release.version),
+            ],
+        ),
+        Channel::Nightly => crate::i18n::t("workspace.new_nightly_available").to_string(),
+    };
+    match &update.state {
+        update::State::Running(progress) => progress.label(),
+        update::State::Superseded(_) => crate::i18n::t("workspace.restart_to_update").into(),
+        update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
+    }
+}
+
+/// What the pill's menu says while the update to `version` installs.
+pub(crate) fn installing_note(version: &str) -> String {
+    match Channel::current() {
+        Channel::Stable => crate::i18n::tf(
+            "workspace.opens_once_it_is_installed",
+            &[
+                ("value1", &(Channel::current().display_name())),
+                ("version", &version),
+            ],
+        ),
+        Channel::Nightly => {
+            crate::i18n::t("workspace.the_new_nightly_opens_once_it_is").to_string()
+        }
+    }
+}
+
 /// Blocking work -- anything that talks to a connection, the network, the
 /// disk or the Keychain -- on `blocking`'s pool, for the background executor
 /// to await. It never runs on the executor's own threads: there are only as
@@ -3207,6 +4192,10 @@ pub(crate) fn spawn_blocking<T: Send + 'static>(
     // thread and fails a test woken from any other, so the end-to-end tests
     // get the work inline, as one blocking task at a time.
     if executor.is_test() {
+        #[cfg(test)]
+        if e2e::THREADED_BLOCKING.get() {
+            return e2e::threaded_work(executor, work);
+        }
         return executor.spawn(async move { work() });
     }
     executor.spawn(blocking::unblock(work))
@@ -3367,6 +4356,105 @@ pub(crate) fn restored_opacity(stored: Option<f32>) -> f32 {
         .unwrap_or(theme::OPACITY_DEFAULT)
 }
 
+/// CSV Options read back from disk, each field on its own, so one this build
+/// cannot read costs that option alone. A set whose fields each read but that
+/// together would write a file Import Rows cannot read back is dropped whole:
+/// which field is the wrong one is a guess.
+pub(crate) fn restored_csv_export(stored: Option<&store::StoredCsvExport>) -> Delimited {
+    let (restored, lost) = read_csv_export(stored);
+    // One line per load, whichever way the options were lost.
+    if let Some(lost) = lost {
+        tracing::warn!("{lost}");
+    }
+    restored
+}
+
+/// [`restored_csv_export`] and what there is to log of it, for a read made
+/// again while the app runs, which says nothing: the load already did.
+pub(crate) fn read_csv_export(
+    stored: Option<&store::StoredCsvExport>,
+) -> (Delimited, Option<&'static str>) {
+    let Some(stored) = stored else {
+        return (Delimited::default(), None);
+    };
+    let default = Delimited::default();
+    let delimiter = stored
+        .delimiter
+        .as_deref()
+        .and_then(|text| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        })
+        .filter(|&delimiter| {
+            Delimited {
+                delimiter,
+                ..Delimited::default()
+            }
+            .check()
+            .is_ok()
+        });
+    // Checked against a tab, which the NULL text may never hold anyway, so
+    // only its own rules decide here and the delimiter's are left to the
+    // whole set below.
+    let null = stored.null.clone().filter(|null| {
+        Delimited {
+            delimiter: '\t',
+            null: null.clone(),
+            ..Delimited::default()
+        }
+        .check()
+        .is_ok()
+    });
+    let quote = [Quoting::AsNeeded, Quoting::All]
+        .into_iter()
+        .find(|quote| stored.quote.as_deref() == Some(quote.slug()));
+    let line_end = [LineEnd::Lf, LineEnd::CrLf]
+        .into_iter()
+        .find(|line_end| stored.line_end.as_deref() == Some(line_end.slug()));
+    // One this build cannot read or use costs that option alone.
+    let dropped = stored.unread
+        || (stored.delimiter.is_some() && delimiter.is_none())
+        || (stored.null.is_some() && null.is_none())
+        || (stored.quote.is_some() && quote.is_none())
+        || (stored.line_end.is_some() && line_end.is_none());
+    let restored = Delimited {
+        delimiter: delimiter.unwrap_or(default.delimiter),
+        header: stored.header.unwrap_or(default.header),
+        null: null.unwrap_or_default(),
+        quote: quote.unwrap_or(default.quote),
+        line_end: line_end.unwrap_or(default.line_end),
+    };
+    if restored.check().is_err() {
+        return (
+            default,
+            Some(crate::i18n::t(
+                "workspace.csv_export_options_in_profiles_toml_were",
+            )),
+        );
+    }
+    let lost = dropped.then_some(crate::i18n::t(
+        "workspace.a_csv_export_option_in_profiles_toml",
+    ));
+    (restored, lost)
+}
+
+/// The CSV Options as `profiles.toml` holds them: only those that differ from
+/// the default, and nothing at all while none does.
+pub(crate) fn stored_csv_export(options: &Delimited) -> Option<store::StoredCsvExport> {
+    if options.is_default() {
+        return None;
+    }
+    let default = Delimited::default();
+    Some(store::StoredCsvExport {
+        delimiter: (options.delimiter != default.delimiter).then(|| options.delimiter.to_string()),
+        header: (options.header != default.header).then_some(options.header),
+        null: (options.null != default.null).then(|| options.null.clone()),
+        quote: (options.quote != default.quote).then(|| options.quote.slug().into()),
+        line_end: (options.line_end != default.line_end).then(|| options.line_end.slug().into()),
+        unread: false,
+    })
+}
+
 pub(crate) fn opacity_percent(opacity: f32) -> u32 {
     (opacity * 100.0).round() as u32
 }
@@ -3433,6 +4521,7 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(2, |cores| cores.get().max(2));
         let pool = BLOCKING_POOL_CAP + cores;
         let connection = db::Connection::open(db::ConnectionConfig::External(db::ExternalConfig {
+            options: Default::default(),
             plugin: db::echo::plugin(),
             speaks: db::Engine::Postgres,
             connection: "DSN=echo".to_owned(),
@@ -3440,6 +4529,8 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
             ssh: None,
         }))
         .unwrap();
@@ -3673,5 +4764,260 @@ mod tests {
             zoom = stepped_zoom(zoom, true);
             assert_eq!(zoom, level);
         }
+    }
+}
+
+/// What the notice line says while an export of every row runs.
+fn export_status_label(format: ExportFormat, rows: usize, cancelling: bool) -> String {
+    match cancelling {
+        true => crate::i18n::tf(
+            "workspace.cancelling_the_export_as",
+            &[("format_label", &(format.label()))],
+        ),
+        false => crate::i18n::tf(
+            "workspace.exporting_as",
+            &[
+                ("format_label", &(format.label())),
+                ("value2", &(group_thousands(rows as u64))),
+                (
+                    "if_rows_1_row_else_rows",
+                    &(if rows == 1 {
+                        crate::i18n::t("palette.row")
+                    } else {
+                        crate::i18n::t("palette.rows_2")
+                    }),
+                ),
+            ],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod export_status_tests {
+    use super::*;
+
+    #[test]
+    fn the_status_names_the_format_and_counts_rows() {
+        assert_eq!(
+            export_status_label(ExportFormat::Json, 12_345, false),
+            "Exporting as JSON\u{2026} 12,345 rows"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 1, false),
+            "Exporting as CSV\u{2026} 1 row"
+        );
+        assert_eq!(
+            export_status_label(ExportFormat::Csv, 9, true),
+            "Cancelling the export as CSV\u{2026}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod csv_export_tests {
+    use super::*;
+
+    /// Every combination the export tests write, as `profiles.toml` holds it.
+    fn grid() -> Vec<Delimited> {
+        let mut grid = Vec::new();
+        for delimiter in [',', ';', '\t', '|', '^', '§'] {
+            for header in [true, false] {
+                for null in ["", "NULL", "\\N"] {
+                    for quote in [Quoting::AsNeeded, Quoting::All] {
+                        for line_end in [LineEnd::Lf, LineEnd::CrLf] {
+                            grid.push(Delimited {
+                                delimiter,
+                                header,
+                                null: null.into(),
+                                quote,
+                                line_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// `options` saved to TOML text and read back, as a save and the next
+    /// launch would.
+    fn through_the_file(options: &Delimited) -> Delimited {
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(options),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        let read: store::StoredSettings = toml::from_str(&text).expect("settings must decode");
+        restored_csv_export(read.csv_export.as_ref())
+    }
+
+    #[test]
+    fn every_option_combination_reads_back_as_it_was_saved() {
+        let grid = grid();
+        assert_eq!(grid.len(), 144);
+        for options in grid {
+            assert_eq!(
+                restored_csv_export(stored_csv_export(&options).as_ref()),
+                options
+            );
+            assert_eq!(through_the_file(&options), options);
+        }
+    }
+
+    #[test]
+    fn default_options_write_no_table() {
+        assert_eq!(stored_csv_export(&Delimited::default()), None);
+        let text = toml::to_string(&store::StoredSettings {
+            csv_export: stored_csv_export(&Delimited::default()),
+            ..store::StoredSettings::default()
+        })
+        .expect("settings must encode");
+        assert!(!text.contains("csv_export"), "{text}");
+        assert_eq!(restored_csv_export(None), Delimited::default());
+    }
+
+    #[test]
+    fn only_the_options_that_differ_are_written() {
+        let stored = stored_csv_export(&Delimited {
+            delimiter: ';',
+            line_end: LineEnd::CrLf,
+            ..Delimited::default()
+        });
+        assert_eq!(
+            stored,
+            Some(store::StoredCsvExport {
+                delimiter: Some(";".into()),
+                line_end: Some("crlf".into()),
+                ..store::StoredCsvExport::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_costs_only_its_own_option() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            line_end: Some("crlf".into()),
+            unread: true,
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(
+            restored_csv_export(Some(&stored)),
+            Delimited {
+                delimiter: ';',
+                line_end: LineEnd::CrLf,
+                ..Delimited::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_field_that_does_not_read_falls_back_to_its_own_default() {
+        let good = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("NULL".into()),
+            quote: Some("all".into()),
+            line_end: Some("crlf".into()),
+            unread: false,
+        };
+        let expected = restored_csv_export(Some(&good));
+        assert_eq!(
+            expected,
+            Delimited {
+                delimiter: ';',
+                header: false,
+                null: "NULL".into(),
+                quote: Quoting::All,
+                line_end: LineEnd::CrLf,
+            }
+        );
+        let cases: [(store::StoredCsvExport, Delimited); 7] = [
+            (
+                store::StoredCsvExport {
+                    delimiter: Some(String::new()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("ab".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    delimiter: Some("\"".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    delimiter: ',',
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    quote: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    quote: Quoting::AsNeeded,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    line_end: Some("bogus".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    line_end: LineEnd::Lf,
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some("a\"b".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+            (
+                store::StoredCsvExport {
+                    null: Some(" NULL".into()),
+                    ..good.clone()
+                },
+                Delimited {
+                    null: String::new(),
+                    ..expected.clone()
+                },
+            ),
+        ];
+        for (stored, restored) in cases {
+            assert_eq!(restored_csv_export(Some(&stored)), restored, "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn options_that_each_read_but_clash_fall_back_whole() {
+        let stored = store::StoredCsvExport {
+            delimiter: Some(";".into()),
+            header: Some(false),
+            null: Some("a;b".into()),
+            ..store::StoredCsvExport::default()
+        };
+        assert_eq!(restored_csv_export(Some(&stored)), Delimited::default());
     }
 }

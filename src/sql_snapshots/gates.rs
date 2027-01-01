@@ -400,7 +400,7 @@ fn draft_gate_corpus_per_engine() {
                 (format!("{case}, bracketed"), bracket(&body)),
             ] {
                 corpus_with(&mut out, engine, &case, &text, &draft_more(engine, &text));
-                if Target::built_in(engine).row_edits() {
+                if Target::built_in(engine).row_edits() || engine == Engine::Generic {
                     let verdict = sql::classify(engine, &text);
                     assert!(
                         sql::is_generated_write_on(engine, &text),
@@ -435,7 +435,7 @@ fn draft_gate_corpus_per_engine() {
         }
         for (case, text) in &key_level {
             corpus_with(&mut out, engine, case, text, &draft_more(engine, text));
-            if Target::built_in(engine).row_edits() {
+            if Target::built_in(engine).row_edits() || engine == Engine::Generic {
                 for keys in [&["id"][..], &["id", "Region"]] {
                     assert_eq!(
                         sql::draft_deletes_match(engine, text, keys, "public", "accounts"),
@@ -969,6 +969,12 @@ fn mongo_and_redis_gate_corpus() {
         "db.runCommand({drop: \"accounts\"})",
         "{c}.bulkWrite([])",
         "{c}.findOneAndDelete({})",
+        "{c}.aggregate([{\"$group\": {\"_id\": 1, \"x\": {\"$accumulator\": {\"init\": \"f\", \"accumulate\": \"g\", \"accumulateArgs\": [], \"merge\": \"h\", \"lang\": \"js\"}}}}])",
+        "{c}.find({\"$and\": [{\"a\": {\"$or\": [{\"$where\": \"1\"}]}}]})",
+        "{c}.aggregate([{\"$lookup\": {\"from\": \"o\", \"pipeline\": [{\"$match\": {\"$where\": \"1\"}}], \"as\": \"z\"}}])",
+        "db.runCommand({find: \"accounts\", filter: {\"$where\": \"sleep(1000)\"}})",
+        "db.runCommand({aggregate: \"accounts\", pipeline: [{\"$match\": {\"$where\": \"1\"}}], cursor: {}})",
+        "{c}.find({\"$or\": \"x\"})",
     ]
     .iter()
     .map(|text| text.replace("{c}", c))
@@ -1036,6 +1042,23 @@ fn mongo_and_redis_gate_corpus() {
         "SET k v NX EX 30; DEL k",
         "UNLINK k j",
         "HDEL h f g",
+        "CONFIG GET maxmemory",
+        "config get requirepass",
+        "CONFIG HELP",
+        "CONFIG SET maxmemory 1",
+        "CONFIG",
+        "CLIENT LIST",
+        "CLIENT LIST TYPE normal",
+        "CLIENT ID",
+        "CLIENT INFO",
+        "CLIENT GETNAME",
+        "CLIENT GETREDIR",
+        "CLIENT TRACKINGINFO",
+        "CLIENT HELP",
+        "CLIENT SETNAME app",
+        "CLIENT PAUSE 100",
+        "CLIENT",
+        "GET k\nCLIENT LIST",
     ];
     let mut out = String::new();
     for text in &mongo {

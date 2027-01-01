@@ -6,10 +6,10 @@
 use super::*;
 
 use super::sidebar::new_query_binding;
-use crate::db::{ColumnDefinition, Structure};
+use crate::db::{ColumnDefinition, RoutineKind, Structure};
 use crate::explorer::Pin;
 use crate::session::{
-    AfterEdits, Binding, BoundSession, Explained, Finished, Queue, Routed, TabKey,
+    AfterEdits, Binding, BoundSession, Explained, Finished, OpenRoutine, Queue, Routed, TabKey,
 };
 use crate::sidebar::{
     NodeAction, NodeKind, SelectedNode, SelectionAction, schema_row_is_a_database,
@@ -72,6 +72,55 @@ impl Workspace {
         }
     }
 
+    /// A bound query must never preview a namesake in the connection's
+    /// database. If its own catalog has not loaded yet, offer no link.
+    pub(crate) fn linked_catalog(&self, id: &str) -> Option<(&Catalog, Option<&Binding>)> {
+        let profile = self.profile().filter(|profile| profile.id == id)?;
+        let binding = profile.session.active_query_tab()?.binding.as_ref();
+        let database = binding.map(|binding| binding.database.as_str());
+        Some((catalog_in(profile, database)?, binding))
+    }
+
+    /// Recheck the catalog and the front tab after the deferred click.
+    pub(crate) fn open_relation_named(
+        &mut self,
+        profile: &str,
+        query: u64,
+        schema: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile().map(|front| front.session.active) != Some(Tab::Query(query)) {
+            return;
+        }
+        let Some((catalog, binding)) = self.linked_catalog(profile) else {
+            return;
+        };
+        let target = || {
+            let schema_index = catalog
+                .schemas
+                .iter()
+                .position(|listed| listed.name == schema)?;
+            let relation_index = catalog.schemas[schema_index]
+                .relations
+                .iter()
+                .position(|found| found.name == name)?;
+            Some(ExplorerTarget::Relation {
+                schema_index,
+                relation_index,
+            })
+        };
+        if let Some(target) = target() {
+            match binding {
+                Some(binding) => {
+                    self.open_object_on(profile, binding.database.clone(), target, window, cx)
+                }
+                None => self.open_explorer_target(target, window, cx),
+            }
+        }
+    }
+
     /// Open the object `target` names in the catalog read for `database`,
     /// another database of `profile`'s server, as a tab bound to it: the
     /// profile comes to the front first, and a database whose catalog has not
@@ -89,8 +138,8 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == profile) else {
             return;
         };
-        if self.active != Some(index) {
-            self.activate(index, cx);
+        if !self.ensure_front(index, cx) {
+            return;
         }
         let found = &self.profiles[index];
         if found.active_database().as_deref() == Some(database.as_str()) {
@@ -153,7 +202,10 @@ impl Workspace {
 
         let id = profile.session.next_object_id;
         profile.session.next_object_id += 1;
-        let completions = profile.session.filter_completions(engine, &schema, &name);
+        let completions =
+            profile
+                .session
+                .filter_completions(engine, database.as_deref(), &schema, &name);
         // A data tab for the relation has already read this definition, and
         // reading it again is several statements -- on Snowflake, a warehouse
         // woken -- for the same answer. Recorded as asked, so `load_relation`
@@ -183,7 +235,17 @@ impl Workspace {
             profile.session.structure_requests.insert(id, 0);
         }
         let body = match opened {
-            OpenedObject::Routine { routine, .. } => ObjectBody::Routine(routine),
+            OpenedObject::Routine { routine, .. } => {
+                let definition = if target.reads_routine_ddl() {
+                    DdlText::Loading
+                } else {
+                    DdlText::Ready(routine.definition.clone())
+                };
+                ObjectBody::Routine(OpenRoutine {
+                    routine,
+                    definition,
+                })
+            }
             OpenedObject::Structure { origin, .. } => {
                 let grid = structure_grid::new_grid(engine.syntax(), window, cx);
                 if let Some(loaded) = &known {
@@ -203,10 +265,31 @@ impl Workspace {
                     .into_iter()
                     .map(|bar| filter_row(engine, id, bar, completions.clone(), window, cx))
                     .collect();
+                let delimiter = crate::key_tree::DEFAULT_DELIMITER.to_string();
+                let key_delimiter_input = engine.groups_keys_as_tree().then(|| {
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx);
+                        state.set_value(&delimiter, window, cx);
+                        state
+                    });
+                    cx.subscribe_in(
+                        &input,
+                        window,
+                        move |workspace, entity, event: &InputEvent, _window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let value = entity.read(cx).value().to_string();
+                                workspace.set_key_tree_delimiter(id, value, cx);
+                            }
+                        },
+                    )
+                    .detach();
+                    input
+                });
                 ObjectBody::Relation {
                     structure: StructureState::Loading,
                     results: result_grid::new_grid(window, cx),
                     query: QueryState::Idle,
+                    result_views: Default::default(),
                     sort: Vec::new(),
                     sorting,
                     edit_mode,
@@ -223,6 +306,9 @@ impl Workspace {
                     row_panel_split: cx.new(|_| ResizableState::default()),
                     count: RowCount::Unasked,
                     sent_from: None,
+                    key_tree: crate::key_tree::KeyTreeState::new(delimiter),
+                    key_tree_focus: cx.focus_handle(),
+                    key_delimiter_input,
                 }
             }
         };
@@ -234,11 +320,13 @@ impl Workspace {
             kind: Some(kind),
             database,
             body,
+            export_format: Default::default(),
         });
         // See `new_query`'s own `place_last`. A session restored at launch
         // comes through here too, one object at a time and in its stored
         // order, so its objects still follow its queries.
         profile.session.place_last(TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
         Some(id)
     }
 
@@ -253,6 +341,10 @@ impl Workspace {
         else {
             return;
         };
+        // Returning to a snapshot must never reconnect an idle profile.
+        if matches!(tab.body, ObjectBody::Board(_)) {
+            return;
+        }
         // The connect's completion runs the tab in front, and switching back to
         // the profile runs it if the connect landed behind another one. Run
         // now, it would only fail on the connection still opening -- over the
@@ -274,7 +366,6 @@ impl Workspace {
             self.begin_connect(index, cx);
             return;
         }
-        let (schema, relation) = (tab.schema.clone(), tab.name.clone());
         let (query, stale, sent) = match &tab.body {
             ObjectBody::Relation {
                 query,
@@ -288,10 +379,11 @@ impl Workspace {
                     .profile()
                     .is_some_and(|profile| profile.session.structure_requests.contains_key(&id));
                 if !asked || matches!(structure, StructureState::Failed(_)) {
-                    self.load_structure(id, schema, relation, cx);
+                    self.load_structure(id, cx);
                 }
                 return;
             }
+            ObjectBody::Board(_) => return,
             ObjectBody::Diagram { .. } => {
                 self.load_diagram(id, cx);
                 return;
@@ -300,7 +392,19 @@ impl Workspace {
                 self.show_users(cx);
                 return;
             }
-            ObjectBody::Routine(_) => return,
+            // As a structure is, where the catalog did not bring it.
+            ObjectBody::Routine(open) => {
+                let asked = self
+                    .profile()
+                    .is_some_and(|profile| profile.session.structure_requests.contains_key(&id));
+                if self.target().reads_routine_ddl()
+                    && (!asked || matches!(open.definition, DdlText::Failed(_)))
+                {
+                    let (name, kind) = (open.routine.name.clone(), open.routine.kind);
+                    self.load_routine(id, tab.schema.clone(), name, kind, cx);
+                }
+                return;
+            }
         };
         // A tab restored from a snapshot is `Complete` over rows nothing has
         // checked against the server, so it gets exactly one run -- and its
@@ -321,8 +425,21 @@ impl Workspace {
             return;
         }
 
-        self.load_structure(id, schema, relation, cx);
+        let defer = self
+            .profile()
+            .is_some_and(|p| p.structure_after_preview(id));
+        if !defer {
+            self.load_structure(id, cx);
+        }
         self.requery_relation(id, |_, _, _, _| true, cx);
+        // A refused preview has no completion to start the read.
+        if defer
+            && self
+                .profile()
+                .is_some_and(|p| !p.session.running(Tab::Object(id)))
+        {
+            self.load_structure(id, cx);
+        }
     }
 
     /// Run a relation tab's statement again, after `change` has had its say
@@ -356,6 +473,7 @@ impl Workspace {
                     } => Some((filter.clone(), sort.clone(), *limit, *offset)),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. }
                     | ObjectBody::Users { .. } => None,
                 }
@@ -405,6 +523,41 @@ impl Workspace {
         else {
             return;
         };
+        // Keep the displayed page and controls together when metadata failed.
+        // An unknown key is different from a successfully read keyless table.
+        if connected
+            && page_needs_structure(profile.config.target(), structure, new_offset, &new_sort)
+        {
+            // The snapshot still shows the old page. A page turn cannot
+            // commit an offset until the pending metadata request succeeds.
+            // A refresh of the current page resumes on metadata arrival.
+            if matches!(structure, StructureState::Loading) {
+                if *offset != new_offset {
+                    self.note(
+                        crate::i18n::t("objects.wait_for_the_table_structure_before_changing")
+                            .into(),
+                        cx,
+                    );
+                }
+                return;
+            }
+            *stale = false;
+            let message = crate::i18n::t("objects.could_not_load_the_table_key_refresh");
+            match refuse(query, message) {
+                Some(note) => self.note(note, cx),
+                None => cx.notify(),
+            }
+            return;
+        }
+        // A deferred refresh may restore its rows on Cancel only while they
+        // still describe this request. A page turn can arrive before the key.
+        if *filter != new_filter
+            || *sort != new_sort
+            || *limit != new_limit
+            || *offset != new_offset
+        {
+            *stale = false;
+        }
         *filter = new_filter;
         *sort = new_sort;
         *limit = new_limit;
@@ -436,7 +589,15 @@ impl Workspace {
             // connection is not open. A reconnect reloads the tab in front,
             // and any other on its next visit. `stale` is left for the run the
             // structure's arrival makes, which is this one, deferred.
-            StructureState::Loading if engine.pages_by_key() && connected => return,
+            StructureState::Loading if engine.pages_by_key() && connected => {
+                // When the profile is in the background at completion,
+                // load_relation must still see a request to run on return.
+                // Only an unchanged refresh can retain a completed snapshot.
+                if !*stale && matches!(query, QueryState::Complete { .. }) {
+                    *query = QueryState::Idle;
+                }
+                return;
+            }
             _ => Vec::new(),
         };
 
@@ -454,8 +615,8 @@ impl Workspace {
             // a filter refused every time.
             *stale = false;
             let refusal = match filter.is_empty() {
-                true => "dbdelve cannot read its own query for this table, so it will not run it.",
-                false => "dbdelve will not run a filter it cannot read as one query.",
+                true => crate::i18n::t("objects.dbdelve_cannot_read_its_own_query_for"),
+                false => crate::i18n::t("objects.dbdelve_will_not_run_a_filter_it"),
             };
             match refuse(query, refusal) {
                 Some(note) => self.note(note, cx),
@@ -516,7 +677,10 @@ impl Workspace {
         };
         let routed = profile.connection_for(Tab::Object(id));
         if !routed.is_available() {
-            self.note("The connection is not open.".into(), cx);
+            self.note(
+                crate::i18n::t("session.the_connection_is_not_open").into(),
+                cx,
+            );
             return;
         }
         let (profile_id, generation, mode) = (profile.id.clone(), profile.generation, profile.mode);
@@ -534,9 +698,7 @@ impl Workspace {
         let sql = explorer::count_sql(engine, &schema, &relation, filter);
         if sql.is_empty() {
             self.note(
-                "The server has no count for this filter: only reading every row it matches \
-                 would give one."
-                    .into(),
+                crate::i18n::t("objects.the_server_has_no_count_for_this").into(),
                 cx,
             );
             return;
@@ -545,7 +707,7 @@ impl Workspace {
             || sql::gate(&sql::classify(engine, &sql), mode, &confirmed).is_some()
         {
             self.note(
-                "dbdelve will not count rows under a filter it cannot run unprompted.".into(),
+                crate::i18n::t("objects.dbdelve_will_not_count_rows_under_a").into(),
                 cx,
             );
             return;
@@ -623,12 +785,16 @@ impl Workspace {
                     match rows {
                         Ok(Some(_)) => {}
                         Ok(None) => {
-                            profile.session.notice =
-                                Some("The count came back without a number.".into());
+                            profile.session.notice = Some(
+                                crate::i18n::t("objects.the_count_came_back_without_a_number")
+                                    .into(),
+                            );
                         }
                         Err(error) => {
-                            profile.session.notice =
-                                Some(format!("The count failed: {}", error.message));
+                            profile.session.notice = Some(crate::i18n::tf(
+                                "objects.the_count_failed",
+                                &[("error_message", &error.message)],
+                            ));
                         }
                     }
                 }
@@ -744,6 +910,132 @@ impl Workspace {
         }
     }
 
+    /// The comment of the relation `target` names, `None` where it has none or
+    /// `target` names no relation.
+    pub(crate) fn relation_comment(
+        &self,
+        profile: &str,
+        database: Option<&str>,
+        target: ExplorerTarget,
+    ) -> Option<&str> {
+        let ExplorerTarget::Relation {
+            schema_index,
+            relation_index,
+        } = target
+        else {
+            return None;
+        };
+        let profile = self.profiles.iter().find(|found| found.id == profile)?;
+        let schema = catalog_in(profile, database)?.schemas.get(schema_index)?;
+        schema.relations.get(relation_index)?.comment.as_deref()
+    }
+
+    /// The argument types of the routine `target` names, `None` where it names
+    /// no routine.
+    pub(crate) fn routine_arguments(
+        &self,
+        profile: &str,
+        database: Option<&str>,
+        target: ExplorerTarget,
+    ) -> Option<String> {
+        let ExplorerTarget::Routine {
+            schema_index,
+            routine_index,
+        } = target
+        else {
+            return None;
+        };
+        let profile = self.profiles.iter().find(|found| found.id == profile)?;
+        let schema = catalog_in(profile, database)?.schemas.get(schema_index)?;
+        let routine = schema.routines.get(routine_index)?;
+        Some(routine.identity_arguments.clone())
+    }
+
+    pub(crate) fn table_maintenance(&self, node: &SelectedNode) -> Vec<NodeAction> {
+        let (NodeKind::Relation(kind), Some(schema)) = (node.kind, node.schema.as_deref()) else {
+            return Vec::new();
+        };
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == node.profile)
+        else {
+            return Vec::new();
+        };
+        let target = profile.config.target();
+        // Simple mode has no database in its row ids. Capture the database
+        // now, before a switch could put an identically named table in front.
+        let database = if target.catalog_lists_databases() {
+            Some(schema.to_owned())
+        } else {
+            node.database.clone().or_else(|| profile.listed_database())
+        };
+        if target.switches_database() && database.as_deref().is_none_or(str::is_empty) {
+            return Vec::new();
+        }
+        target
+            .table_maintenance(kind, profile.effective_mode() == crate::sql::Mode::Full)
+            .iter()
+            .map(|&action| NodeAction::Maintenance {
+                action,
+                database: database.clone(),
+                generation: profile.generation,
+            })
+            .collect()
+    }
+
+    fn review_table_maintenance(
+        &mut self,
+        node: &SelectedNode,
+        request: &NodeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let NodeAction::Maintenance {
+            action, database, ..
+        } = request
+        else {
+            return;
+        };
+        let (NodeKind::Relation(kind), Some(schema), Some(leaf)) =
+            (node.kind, node.schema.as_deref(), node.leaf)
+        else {
+            return;
+        };
+        if !self.table_maintenance(node).contains(request)
+            || !matches!(self.object_in(&node.profile, node.database.as_deref(), leaf.target),
+                Some((listed, name, kind)) if listed == schema && name == node.name && kind == node.kind)
+        {
+            self.note(
+                crate::i18n::t("objects.the_table_connection_or_access_mode_changed").into(),
+                cx,
+            );
+            return;
+        }
+        if !self.focus_for_draft(&node.profile, cx) {
+            return;
+        }
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let target = profile.config.target();
+        let binding = Binding::for_target(target, database.as_deref(), None);
+        let sql = match target.maintenance_sql(
+            kind,
+            profile.effective_mode() == crate::sql::Mode::Full,
+            *action,
+            schema,
+            &node.name,
+        ) {
+            Ok(sql) => sql,
+            Err(message) => return self.note(message.into(), cx),
+        };
+        if let Some(tab) = self.create_query_tab(binding, sql, window, cx) {
+            self.activate_tab(tab, window, cx);
+            self.note(action.advice(target).into(), cx);
+        }
+    }
+
     /// What `action` does to `node`, from a menu or the palette alike. The
     /// node's connection comes to the front first, so the gate, the mode and
     /// the engine anything it sends meets are that connection's. Nothing here
@@ -757,7 +1049,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match action {
-            NodeAction::CopyName(name) => cx.write_to_clipboard(ClipboardItem::new_string(name)),
+            NodeAction::CopyName(name) => {
+                views::copy_to_clipboard(ClipboardItem::new_string(name), cx)
+            }
+            // The connection stays where it is: bringing it to the front can
+            // connect it and run its tab, and a copy sends nothing.
+            NodeAction::CopyDdl => self.copy_routine(node, cx),
+            NodeAction::DuplicateTable | NodeAction::CopyTableTo => {
+                self.open_table_copy(node, action == NodeAction::DuplicateTable, window, cx);
+            }
             NodeAction::ShowDdl => {
                 if !self.make_front(&node.profile, cx) {
                     return;
@@ -781,10 +1081,13 @@ impl Workspace {
                     _ => {}
                 }
             }
+            NodeAction::Maintenance { .. } => {
+                self.review_table_maintenance(node, &action, window, cx)
+            }
             NodeAction::ShowGrants => {
                 let kind = match node.kind {
                     NodeKind::Relation(kind) => relation_kind_label(kind),
-                    NodeKind::Sequence => "sequence",
+                    NodeKind::Sequence => crate::i18n::t("noun.sequence"),
                     _ => return,
                 };
                 self.show_object_grants(node, kind, window, cx);
@@ -827,6 +1130,9 @@ impl Workspace {
                     None => self.refresh_schema(cx),
                 }
             }
+            NodeAction::ServerReport(report) => {
+                self.open_server_report(&node.profile, report, window, cx);
+            }
             NodeAction::FilterDatabases => {
                 if self.make_front(&node.profile, cx) {
                     self.open_filter_picker(&node.profile, window, cx);
@@ -864,7 +1170,7 @@ impl Workspace {
             }
             SelectionAction::CopyNames => {
                 let names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
-                cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+                views::copy_to_clipboard(ClipboardItem::new_string(names.join("\n")), cx);
             }
             SelectionAction::CopyDdl => self.copy_definitions(nodes, cx),
             SelectionAction::ShowDdl => match nodes.as_slice() {
@@ -978,10 +1284,15 @@ impl Workspace {
         let Some(index) = self.profiles.iter().position(|found| found.id == id) else {
             return false;
         };
+        self.ensure_front(index, cx)
+    }
+
+    /// A refused Row edit must also stop the command that requested the switch.
+    pub(super) fn ensure_front(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         if self.active != Some(index) {
             self.activate(index, cx);
         }
-        true
+        self.active == Some(index)
     }
 
     /// `database` as an object's own database says it: `None` for the
@@ -1050,7 +1361,7 @@ impl Workspace {
                 // A routine's definition is its tab, which `run_node_action`
                 // opens; nothing asks for one here.
                 ObjectKind::Routine(_) => Err(DbError {
-                    message: "A routine's definition is shown in its own tab.".into(),
+                    message: crate::i18n::t("objects.a_routine_s_definition_is_shown_in").into(),
                     position: None,
                 }),
             },
@@ -1100,15 +1411,18 @@ impl Workspace {
                             })
                             .unwrap_or(false);
                         match answer {
-                            _ if !current => {
-                                Err("The connection was closed before the definition arrived."
-                                    .to_string())
-                            }
+                            _ if !current => Err(crate::i18n::t(
+                                "objects.the_connection_was_closed_before_the_definition",
+                            )
+                            .to_string()),
                             Ok(ddl) => Ok(ddl),
-                            Err(error) => Err(format!("Could not read the definition: {error}")),
+                            Err(error) => Err(crate::i18n::tf(
+                                "objects.could_not_read_the_definition",
+                                &[("error", &error)],
+                            )),
                         }
                     }
-                    None => Err("The connection is not open.".to_string()),
+                    None => Err(crate::i18n::t("session.the_connection_is_not_open").to_string()),
                 };
                 match workspace.update(cx, |workspace, cx| each(workspace, index, &result, cx)) {
                     Ok(true) => results.push(result),
@@ -1124,6 +1438,7 @@ impl Workspace {
     /// them. A definition that could not be read is said so and left out.
     fn copy_definitions(&mut self, nodes: Vec<SelectedNode>, cx: &mut Context<Self>) {
         self.clear_notice();
+        let copy = views::copy_when_ready(cx);
         let names: Vec<String> = nodes.iter().map(|node| node.name.clone()).collect();
         self.read_definitions(
             nodes,
@@ -1139,18 +1454,17 @@ impl Workspace {
                     }
                 }
                 let copied = texts.len();
-                if copied > 0 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n\n")));
-                }
-                match (refusals.is_empty(), copied) {
-                    (true, _) => workspace.confirm(
+                let superseded = copied > 0 && !copy(texts.join("\n\n"), cx);
+                if !refusals.is_empty() {
+                    workspace.note(refusals.join(" "), cx);
+                } else if !superseded {
+                    workspace.confirm(
                         match copied {
-                            1 => "Copied the CREATE statement.".to_string(),
-                            n => format!("Copied {n} CREATE statements."),
+                            1 => crate::i18n::t("objects.copied_the_create_statement").to_string(),
+                            n => crate::i18n::tf("objects.copied_create_statements", &[("n", &n)]),
                         },
                         cx,
-                    ),
-                    (false, _) => workspace.note(refusals.join(" "), cx),
+                    );
                 }
             },
             cx,
@@ -1252,6 +1566,7 @@ impl Workspace {
             return;
         };
 
+        let copy = views::copy_when_ready(cx);
         cx.spawn(async move |workspace, cx| {
             let result = task.await;
             workspace
@@ -1261,17 +1576,86 @@ impl Workspace {
                     }
                     match result {
                         Ok(ddl) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(ddl));
-                            workspace.confirm("Copied the CREATE statement.".into(), cx);
+                            if copy(ddl, cx) {
+                                workspace.confirm(
+                                    crate::i18n::t("objects.copied_the_create_statement").into(),
+                                    cx,
+                                );
+                            }
                         }
-                        Err(error) => {
-                            workspace.note(format!("Could not read the DDL: {error}"), cx)
-                        }
+                        Err(error) => workspace.note(
+                            crate::i18n::tf("objects.could_not_read_the_ddl", &[("error", &error)]),
+                            cx,
+                        ),
                     }
                 })
                 .ok();
         })
         .detach();
+    }
+
+    /// Copy the definition of the routine `node` names. The catalog already
+    /// holds it, so nothing is read. Found by what it is and not by where
+    /// `leaf` points: a catalog read since the menu opened can have moved it.
+    fn copy_routine(&mut self, node: &SelectedNode, cx: &mut Context<Self>) {
+        let Some(ObjectKind::Routine(kind)) = node.leaf.map(|leaf| leaf.kind) else {
+            return;
+        };
+        let definition = self
+            .profiles
+            .iter()
+            .find(|found| found.id == node.profile)
+            .and_then(|profile| catalog_in(profile, node.database.as_deref()))
+            .and_then(|catalog| {
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|schema| Some(&schema.name) == node.schema.as_ref())
+            })
+            .and_then(|schema| {
+                schema.routines.iter().find(|routine| {
+                    routine.kind == kind
+                        && routine.name == node.name
+                        && Some(&routine.identity_arguments) == node.arguments.as_ref()
+                })
+            })
+            .map(|routine| routine.definition.clone());
+        match definition {
+            Some(definition) => self.copy_routine_definition(&node.name, definition, cx),
+            None => {
+                self.clear_notice();
+                self.note(
+                    crate::i18n::tf(
+                        "objects.is_no_longer_in_the_catalog",
+                        &[("node_name", &node.name)],
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Put a routine's definition on the clipboard, or say the server gave
+    /// none, as it does for an encrypted one or a user who may not read it.
+    pub(crate) fn copy_routine_definition(
+        &mut self,
+        name: &str,
+        definition: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_notice();
+        if definition.is_empty() {
+            self.note(
+                crate::i18n::tf(
+                    "forms.the_server_returned_no_definition_for",
+                    &[("name", &name)],
+                ),
+                cx,
+            );
+            return;
+        }
+        views::copy_to_clipboard(ClipboardItem::new_string(definition), cx);
+        self.confirm(crate::i18n::t("objects.copied_the_definition").into(), cx);
     }
 
     /// Open the `Show DDL` dialog over `schema.relation` of `database` (`None`
@@ -1327,9 +1711,10 @@ impl Workspace {
                     };
                     view.sections[0].text = match result {
                         Ok(ddl) => DdlText::Ready(ddl),
-                        Err(error) => {
-                            DdlText::Failed(format!("Could not read the definition: {error}"))
-                        }
+                        Err(error) => DdlText::Failed(crate::i18n::tf(
+                            "objects.could_not_read_the_definition",
+                            &[("error", &error)],
+                        )),
                     };
                     cx.notify();
                 })
@@ -1378,8 +1763,11 @@ impl Workspace {
         if ready.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(ready.join("\n\n")));
-        self.confirm("Copied the CREATE statement.".into(), cx);
+        views::copy_to_clipboard(ClipboardItem::new_string(ready.join("\n\n")), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_create_statement").into(),
+            cx,
+        );
     }
 
     /// Put one of the listed definitions on the clipboard.
@@ -1394,15 +1782,22 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.confirm("Copied the CREATE statement.".into(), cx);
+        views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_create_statement").into(),
+            cx,
+        );
     }
 
-    pub(crate) fn load_structure(
+    /// Read the whole statement of the routine the tab `id` shows. Asked for
+    /// and answered as [`Self::load_structure`] is, sharing its numbering: a
+    /// tab is one or the other.
+    fn load_routine(
         &mut self,
         id: u64,
         schema: String,
-        relation: String,
+        name: String,
+        kind: RoutineKind,
         cx: &mut Context<Self>,
     ) {
         let Some(profile) = self.profile_mut() else {
@@ -1414,6 +1809,82 @@ impl Workspace {
         }
         let profile_id = profile.id.clone();
         let generation = profile.generation;
+        profile.session.last_structure_request += 1;
+        let request = profile.session.last_structure_request;
+        profile.session.structure_requests.insert(id, request);
+        // A retry clears the error it answers, or a visit before it lands
+        // would read the tab as failed and ask again.
+        let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+        if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+            open.definition = DdlText::Loading;
+            cx.notify();
+        }
+        let task = self.run_routed(
+            &profile_id,
+            generation,
+            routed,
+            move |connection| connection.routine_ddl(&schema, &name, kind),
+            cx,
+        );
+        cx.spawn(async move |workspace, cx| {
+            let result = task.await;
+            workspace
+                .update(cx, |workspace, cx| {
+                    let Some(profile) = workspace.issued_to(&profile_id, generation) else {
+                        return;
+                    };
+                    if profile.session.structure_requests.get(&id) != Some(&request) {
+                        return;
+                    }
+                    let tab = profile.session.objects.iter_mut().find(|tab| tab.id == id);
+                    if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
+                        open.definition = match result {
+                            Ok(ddl) => DdlText::Ready(ddl),
+                            Err(error) => DdlText::Failed(crate::i18n::tf(
+                                "objects.could_not_read_the_definition",
+                                &[("error", &error)],
+                            )),
+                        };
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_structure(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(index) = self.active {
+            self.load_structure_on(index, id, cx);
+        }
+    }
+
+    pub(super) fn load_structure_on(&mut self, index: usize, id: u64, cx: &mut Context<Self>) {
+        let Some(profile) = self.profiles.get_mut(index) else {
+            return;
+        };
+        let routed = profile.connection_for(Tab::Object(id));
+        if !routed.is_available() {
+            return;
+        }
+        // On a retry, defer the current page exactly as on its first load.
+        // The completion handler will resume it once, even after a failure.
+        let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let (schema, relation) = (tab.schema.clone(), tab.name.clone());
+        if let ObjectBody::Relation {
+            structure,
+            offset,
+            sort,
+            ..
+        } = &mut tab.body
+            && page_needs_structure(profile.config.target(), structure, *offset, sort)
+        {
+            *structure = StructureState::Loading;
+        }
+        let profile_id = profile.id.clone();
+        let generation = profile.generation;
         // Numbered across tabs and refreshes: a refresh forgets what was asked
         // on a connection it keeps, and a number used again would let an answer
         // from before it pass for the one after.
@@ -1421,6 +1892,12 @@ impl Workspace {
         let request = profile.session.last_structure_request;
         profile.session.structure_requests.insert(id, request);
         let key = (schema.clone(), relation.clone());
+        // Taken before the read, so an answer from before a refresh lands in
+        // the cache that refresh left behind.
+        let columns = profile
+            .session
+            .completion_columns
+            .of(tab.database.as_deref());
         let structure_task = self.run_routed(
             &profile_id,
             generation,
@@ -1450,18 +1927,9 @@ impl Workspace {
                         return;
                     }
                     // The same call completion makes, so completion should not
-                    // make it again for this relation. Not for another
-                    // database's: the cache is keyed by schema and name alone,
-                    // and this would answer for the profile's own `main.t`.
-                    let own = !profile
-                        .session
-                        .objects
-                        .iter()
-                        .any(|tab| tab.id == id && tab.database.is_some());
-                    if own && let Ok(structure) = &result {
-                        profile
-                            .session
-                            .completion_columns
+                    // make it again for this relation.
+                    if let Ok(structure) = &result {
+                        columns
                             .borrow_mut()
                             .insert(key, completion::ColumnState::Loaded(structure.into()));
                     }
@@ -1472,9 +1940,16 @@ impl Workspace {
                         return;
                     };
                     let mut waited = false;
+                    // The grid of a structure not known until now: nothing it
+                    // shows was fitted to what this one marks.
+                    let mut unmarked = None;
                     match &mut tab.body {
-                        ObjectBody::Relation { structure, .. } => {
+                        ObjectBody::Relation {
+                            structure, results, ..
+                        } => {
                             waited = matches!(structure, StructureState::Loading);
+                            unmarked = (!matches!(structure, StructureState::Loaded(_)))
+                                .then(|| results.clone());
                             *structure = loaded(result);
                         }
                         ObjectBody::Structure {
@@ -1487,13 +1962,20 @@ impl Workspace {
                             *structure = loaded(result);
                         }
                         ObjectBody::Routine(_)
+                        | ObjectBody::Board(_)
                         | ObjectBody::Diagram { .. }
                         | ObjectBody::Users { .. } => {}
                     }
                     let pages_by_key = profile.config.engine().pages_by_key();
                     cx.notify();
-                    // Both act on the profile in front, whose tab ids count
-                    // from zero like every other's: after a switch they would
+                    // The rows and the structure are two requests and either can
+                    // land last, so both sides mark.
+                    workspace.mark_columns(&profile_id, generation, id, cx);
+                    if let Some(results) = unmarked {
+                        results.update(cx, |table, _| table.delegate_mut().refit_enums());
+                    }
+                    // The rest acts on the profile in front, whose tab ids count
+                    // from zero like every other's: after a switch it would
                     // reach another connection's tab of the same id. The page
                     // held back is still `Idle`, which a visit to the tab runs.
                     let in_front = workspace.profile().is_some_and(|profile| {
@@ -1502,9 +1984,6 @@ impl Workspace {
                     if !in_front {
                         return;
                     }
-                    // The rows and the structure are two requests and either can
-                    // land last, so both sides mark.
-                    workspace.mark_columns(id, cx);
                     // The page `requery_relation` held back for this key.
                     if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
                     {
@@ -1556,11 +2035,11 @@ impl Workspace {
                             workspace.keep_session(&id, generation, database, held, connection, cx)
                         })
                         .map_err(|_| DbError {
-                            message: "The window is closing.".into(),
+                            message: crate::i18n::t("objects.the_window_is_closing").into(),
                             position: None,
                         })?
                         .ok_or_else(|| DbError {
-                            message: Self::SESSION_OUTLIVED.into(),
+                            message: Self::session_outlived().into(),
                             position: None,
                         })?;
                     (session.connection.clone(), Some(session))
@@ -1590,17 +2069,25 @@ impl Workspace {
     }
 
     /// Tell a relation tab's grid what its structure says about its columns:
-    /// which carry a foreign key, which the server declared `NOT NULL`, and
-    /// which have a default.
+    /// which carry a foreign key, which the server declared `NOT NULL`, which
+    /// have a default, the values an enum one takes, and their comments.
     ///
     /// Called from both the structure's arrival and the rows', because they are
     /// two requests and either can land last. A completed run replaces the whole
-    /// delegate, so the marks are not meant to survive a re-query.
-    pub(crate) fn mark_columns(&mut self, id: u64, cx: &mut Context<Self>) {
-        let engine = self.engine();
-        let Some(profile) = self.profile() else {
+    /// delegate, so the marks are not meant to survive a re-query. Either can
+    /// also land with another connection in front, so the tab is looked up on
+    /// the one that asked: nothing marks it on the way back.
+    pub(crate) fn mark_columns(
+        &mut self,
+        profile_id: &str,
+        generation: u64,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.issued_to(profile_id, generation) else {
             return;
         };
+        let engine = profile.config.engine();
         let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == id) else {
             return;
         };
@@ -1610,7 +2097,7 @@ impl Workspace {
         else {
             return;
         };
-        let takes_imports = tab.takes_imports(self.target());
+        let takes_imports = tab.takes_imports(profile.config.target());
         results.update(cx, |table, _| {
             table.delegate_mut().mark_takes_imports(takes_imports)
         });
@@ -1631,6 +2118,12 @@ impl Workspace {
         let not_nullable = columns_not_nullable(&structure.columns);
         let has_default = columns_with_defaults(engine, &structure.columns);
         let generated = columns_generated(engine, &structure.columns);
+        let choices: Vec<(String, Vec<String>)> = structure
+            .columns
+            .iter()
+            .filter(|column| !column.choices.is_empty())
+            .map(|column| (column.name.clone(), column.choices.clone()))
+            .collect();
         let results = results.clone();
         results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
@@ -1640,6 +2133,10 @@ impl Workspace {
             grid.mark_opened(engine.opened_column());
             grid.mark_columns(&not_nullable, &has_default);
             grid.mark_generated(&generated);
+            grid.mark_choices(&choices);
+            grid.mark_booleans(&structure.columns);
+            grid.mark_enums(&structure.columns);
+            grid.mark_tooltips(&structure.columns);
             cx.notify();
         });
     }
@@ -1706,7 +2203,10 @@ impl Workspace {
             });
             match opened {
                 Some(statement) => self.run_in_new_query(statement, binding, rows, window, cx),
-                None => self.note("There is no read for this row's type.".into(), cx),
+                None => self.note(
+                    crate::i18n::t("objects.there_is_no_read_for_this_row").into(),
+                    cx,
+                ),
             }
             return;
         };
@@ -1745,6 +2245,419 @@ impl Workspace {
         if let Some(id) = self.open_object(opened, database, window, cx) {
             self.activate_tab(Tab::Object(id), window, cx);
             self.remember_profiles(cx);
+        }
+    }
+
+    pub(crate) fn toggle_key_tree(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.engine().groups_keys_as_tree() {
+            return;
+        }
+        let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
+            return;
+        };
+        let mut focus = None;
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile.session.objects.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if let ObjectBody::Relation {
+            key_tree,
+            key_tree_focus,
+            results,
+            ..
+        } = &mut tab.body
+        {
+            key_tree.enabled = enabled;
+            // Back in Tree, the ring follows the grid's current selection
+            // rather than a row position left over from the last visit, which
+            // the selection may have moved past while Flat was showing.
+            if enabled {
+                key_tree.cursor = None;
+            }
+            // Each view hands the keyboard to the surface it just mounted:
+            // Tree unmounts the grid, so leaving focus on the grid's handle
+            // would leave every binding dead until something was clicked.
+            focus = Some(match enabled {
+                true => key_tree_focus.clone(),
+                false => results.focus_handle(cx),
+            });
+        }
+        if enabled {
+            self.sync_key_tree(id, cx);
+        }
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_key_tree_delimiter(
+        &mut self,
+        tab_id: u64,
+        delimiter: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if let ObjectBody::Relation { key_tree, .. } = &mut tab.body {
+            key_tree.set_delimiter(delimiter);
+        }
+        self.sync_key_tree(tab_id, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_key_tree(&mut self, tab_id: u64, cx: &App) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let (id, generation) = (profile.id.clone(), profile.generation);
+        self.sync_key_tree_on(&id, generation, tab_id, cx);
+    }
+
+    /// Rebuild `tab_id`'s folder tree from the rows its grid now holds, on the
+    /// profile the tab belongs to: a result can land on a connection that is
+    /// not in front, and a filter, a clear or a refresh must not leave the
+    /// previous rows' folders on screen.
+    pub(crate) fn sync_key_tree_on(
+        &mut self,
+        profile_id: &str,
+        generation: u64,
+        tab_id: u64,
+        cx: &App,
+    ) {
+        let Some(profile) = self.issued_to(profile_id, generation) else {
+            return;
+        };
+        let Some(key_col_name) = profile.config.engine().opened_column() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        let ObjectBody::Relation {
+            key_tree, results, ..
+        } = &mut tab.body
+        else {
+            return;
+        };
+        if !key_tree.enabled {
+            return;
+        }
+        let grid = results.read(cx).delegate();
+        let rows_id = grid.rows_id();
+        // No key column is no keys: an empty result still clears the folders
+        // the previous one drew. The type (when the result carries one) lets
+        // an unbranched chain of folders fold into a single node.
+        let type_col = grid.column_named("type");
+        let keys: Vec<(usize, &str, Option<&str>)> = grid
+            .column_named(key_col_name)
+            .map(|key_col| {
+                (0..grid.fetched_rows())
+                    .filter_map(|row| {
+                        let key = grid.cell(row, key_col)?;
+                        let type_name = type_col.and_then(|col| grid.cell(row, col));
+                        Some((row, key, type_name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        key_tree.sync(rows_id, || keys);
+    }
+
+    pub(crate) fn toggle_key_tree_folder(
+        &mut self,
+        tab_id: u64,
+        prefix: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        if let ObjectBody::Relation {
+            results, key_tree, ..
+        } = &mut tab.body
+        {
+            key_tree.toggle_folder(&prefix);
+            // The ring stays on the folder that was opened or closed, rather
+            // than on whichever row its old position now names.
+            key_tree.cursor = key_tree.visible.iter().position(|row| {
+                matches!(
+                    key_tree
+                        .tree
+                        .as_ref()
+                        .and_then(|tree| tree.node(row.node_index)),
+                    Some(crate::key_tree::KeyNode::Folder { prefix: at, .. }) if *at == prefix
+                )
+            });
+            // The ring is on a folder, which names no row: a key left selected
+            // would put the inspector on one the ring is not on -- and, folded
+            // away, one that is no longer even drawn.
+            results.update(cx, |table, cx| table.clear_selection(cx));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_key_tree_row(
+        &mut self,
+        tab_id: u64,
+        rows_id: u64,
+        row_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        let ObjectBody::Relation {
+            results, key_tree, ..
+        } = &mut tab.body
+        else {
+            return;
+        };
+        // The tree the click came from may be a result the grid has since
+        // replaced, and the same index then names another row.
+        let current = results.read(cx).delegate();
+        if current.rows_id() != rows_id || row_index >= current.fetched_rows() {
+            return;
+        }
+        key_tree.cursor = key_tree.visible.iter().position(|row| {
+            matches!(
+                key_tree.tree.as_ref().and_then(|tree| tree.node(row.node_index)),
+                Some(crate::key_tree::KeyNode::Key { row_index: at, .. }) if *at == row_index
+            )
+        });
+        results.update(cx, |table, cx| {
+            table.set_selected_row(row_index, cx);
+        });
+        cx.notify();
+    }
+
+    /// Move the tree's ring by `delta` rows, over folders and keys alike, and
+    /// select the key under it. `rows_id` is the result the ring was drawn
+    /// from: a landing that replaced the grid makes the move a no-op.
+    pub(crate) fn step_key_tree(
+        &mut self,
+        tab_id: u64,
+        rows_id: u64,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profile_mut() else {
+            return;
+        };
+        let Some(tab) = profile
+            .session
+            .objects
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        else {
+            return;
+        };
+        let ObjectBody::Relation {
+            results, key_tree, ..
+        } = &mut tab.body
+        else {
+            return;
+        };
+        let grid = results.read(cx).delegate();
+        if grid.rows_id() != rows_id || key_tree.visible.is_empty() {
+            return;
+        }
+        let len = key_tree.visible.len();
+        // Where the ring is: the tree's own, else the key the grid shows, so a
+        // first arrow press starts from what a click left selected.
+        let current = key_tree.ring(grid.current_row());
+        let next = match current {
+            Some(at) => (at as isize + delta).clamp(0, len as isize - 1) as usize,
+            // No ring yet: the top for a step down, the bottom for a step up.
+            None if delta > 0 => 0,
+            None => len - 1,
+        };
+        key_tree.cursor = Some(next);
+        // The row the ring landed on is not necessarily the one on screen:
+        // a tree taller than the pane would otherwise step past its edge.
+        key_tree
+            .scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        let selected = key_tree
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.node(key_tree.visible[next].node_index))
+            .and_then(|node| match node {
+                crate::key_tree::KeyNode::Key { row_index, .. } => Some(*row_index),
+                crate::key_tree::KeyNode::Folder { .. } => None,
+            });
+        let selected = selected.filter(|row| *row < grid.fetched_rows());
+        match selected {
+            Some(row) => results.update(cx, |table, cx| {
+                table.set_selected_row(row, cx);
+            }),
+            // A folder names no row, so no row stays selected: the inspector
+            // and the tree must not disagree about where the ring is.
+            None => results.update(cx, |table, cx| table.clear_selection(cx)),
+        }
+        cx.notify();
+    }
+
+    /// Act on the tree's ring: Enter opens a key or toggles a folder, Right
+    /// expands a folder and Left collapses one. `open` says which, and a key
+    /// has nothing to expand or collapse.
+    pub(crate) fn activate_key_tree(
+        &mut self,
+        tab_id: u64,
+        rows_id: u64,
+        open: Option<bool>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        enum Act {
+            Key(usize),
+            Folder { prefix: String, toggle: bool },
+            Nothing,
+        }
+        let act = {
+            let Some(profile) = self.profile() else {
+                return;
+            };
+            let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == tab_id) else {
+                return;
+            };
+            let ObjectBody::Relation {
+                results, key_tree, ..
+            } = &tab.body
+            else {
+                return;
+            };
+            let grid = results.read(cx).delegate();
+            if grid.rows_id() != rows_id {
+                return;
+            }
+            let at = key_tree.ring(grid.current_row());
+            let Some(visible) = at.and_then(|at| key_tree.visible.get(at)).copied() else {
+                return;
+            };
+            match key_tree
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.node(visible.node_index))
+            {
+                Some(crate::key_tree::KeyNode::Key { row_index, .. }) => match open {
+                    // Left and Right have nothing to fold on a key; Enter
+                    // opens it.
+                    None => Act::Key(*row_index),
+                    Some(_) => Act::Nothing,
+                },
+                Some(crate::key_tree::KeyNode::Folder { prefix, .. }) => {
+                    // Enter toggles; Right opens a collapsed folder and Left
+                    // closes an open one, and neither does anything otherwise.
+                    let toggle = match open {
+                        None => true,
+                        Some(true) => !visible.is_expanded,
+                        Some(false) => visible.is_expanded,
+                    };
+                    Act::Folder {
+                        prefix: prefix.clone(),
+                        toggle,
+                    }
+                }
+                None => Act::Nothing,
+            }
+        };
+        match act {
+            Act::Key(row) => {
+                if let Some(window) = window {
+                    self.open_key_tree_row(tab_id, rows_id, row, window, cx);
+                }
+            }
+            Act::Folder {
+                prefix,
+                toggle: true,
+            } => {
+                self.toggle_key_tree_folder(tab_id, prefix, cx);
+            }
+            Act::Folder { .. } | Act::Nothing => {}
+        }
+    }
+
+    pub(crate) fn open_key_tree_row(
+        &mut self,
+        tab_id: u64,
+        rows_id: u64,
+        row_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.engine();
+        if engine.opened_column().is_none() {
+            return;
+        }
+        let rows = self
+            .settings
+            .row_limit
+            .unwrap_or(explorer::PREVIEW_ROW_LIMIT);
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let Some(tab) = profile.session.objects.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let ObjectBody::Relation { results, .. } = &tab.body else {
+            return;
+        };
+        let binding = profile.binding_of(profile.session.active);
+        let opened = {
+            let grid = results.read(cx).delegate();
+            // Replaced since the click: the index is not the row that was
+            // drawn.
+            if grid.rows_id() != rows_id {
+                return;
+            }
+            explorer::open_row_sql(engine, rows, |column| {
+                grid.cell(row_index, grid.column_named(column)?)
+            })
+        };
+        match opened {
+            Some(statement) => self.run_in_new_query(statement, binding, rows, window, cx),
+            None => self.note(
+                crate::i18n::t("objects.there_is_no_read_for_this_row").into(),
+                cx,
+            ),
         }
     }
 
@@ -1789,7 +2702,7 @@ impl Workspace {
     ) {
         if self.reference_source(cx).as_ref() != Some(source) {
             self.note(
-                "The key these references were listed for is no longer in front.".into(),
+                crate::i18n::t("objects.the_key_these_references_were_listed_for").into(),
                 cx,
             );
             return;
@@ -1890,9 +2803,10 @@ impl Workspace {
                                     .generated(&sql, &CancelToken::default(), None, None)
                                     .map(|result| !result.rows.is_empty())
                                     .map_err(|error| error.message),
-                                None => Err("dbdelve will not run a check it cannot read as a \
-                                     single read."
-                                    .into()),
+                                None => {
+                                    Err(crate::i18n::t("objects.dbdelve_will_not_run_a_check_it")
+                                        .into())
+                                }
                             };
                             (index, label, answer)
                         })
@@ -1945,7 +2859,10 @@ impl Workspace {
                 if listed && workspace.palette.is_none() {
                     workspace.open_palette(PaletteMode::References, window, cx);
                 } else if !listed {
-                    workspace.note("No rows reference this key.".into(), cx);
+                    workspace.note(
+                        crate::i18n::t("forms.no_rows_reference_this_key").into(),
+                        cx,
+                    );
                 }
                 workspace.reference_popup = None;
             });
@@ -2235,12 +3152,18 @@ impl Workspace {
                 .iter()
                 .any(|column| engine.generates(column))
             {
-                self.note("The server fills every column here.".into(), cx);
+                self.note(
+                    crate::i18n::t("objects.the_server_fills_every_column_here").into(),
+                    cx,
+                );
             }
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(sql));
-        self.confirm("Copied the INSERT template.".into(), cx);
+        views::copy_to_clipboard(ClipboardItem::new_string(sql), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_insert_template").into(),
+            cx,
+        );
     }
 
     pub(crate) fn show_structure_section(
@@ -2320,14 +3243,14 @@ impl Workspace {
             }
         };
 
-        // Before the tab's own snapshot, and not behind it: a queue whose last
-        // statement returned no columns -- a `DELETE`, an `ALTER` -- wrote no
-        // `q-{id}` for its results to hang off.
+        let snapshot = store::read_grid(&profile_id, &key);
+        // A queue whose last statement returned no data or messages may have
+        // no primary snapshot, but its earlier results still come back.
         if let Tab::Query(id) = tab {
-            self.restore_queue(id, queued_results, window, cx);
+            self.restore_queue(id, queued_results, snapshot.as_ref(), window, cx);
         }
 
-        let Some(snapshot) = store::read_grid(&profile_id, &key) else {
+        let Some(snapshot) = snapshot else {
             return;
         };
         let Some((results, mode, row_washes, deletes)) = self.profile().and_then(|profile| {
@@ -2370,16 +3293,20 @@ impl Workspace {
             Tab::Query(id) => {
                 if let Some(query_tab) = profile.session.query_tab_mut(id) {
                     query_tab.query = restored_state(&snapshot);
-                    if let Some((plan, showing)) = Explained::restored(&snapshot) {
+                    if let Some((plan, showing)) = Explained::restored(&snapshot, engine) {
                         query_tab.plan = Some(plan);
                         query_tab.showing_plan = showing;
-                        // A restored queue's results are copies, none of them
-                        // the slot the plan was asked of.
                         if showing {
                             query_tab.show_slot();
                         }
                     }
-                    query_tab.last_query = snapshot.last_query;
+                    // An older command snapshot can carry its preceding read's
+                    // statement beside the plan or messages.
+                    query_tab.last_query = snapshot.last_query.filter(|_| {
+                        !snapshot.columns.is_empty()
+                            || !snapshot.rows.is_empty()
+                            || snapshot.empty_document_rows
+                    });
                 }
             }
             Tab::Object(id) => {
@@ -2438,27 +3365,64 @@ impl Workspace {
         &mut self,
         id: u64,
         count: usize,
+        primary: Option<&store::StoredGrid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((profile_id, mode)) = self
-            .profile()
-            .map(|profile| (profile.id.clone(), profile.mode))
-        else {
+        let Some(profile) = self.profile() else {
             return;
         };
+        let Some(tab) = profile.session.query_tab(id) else {
+            return;
+        };
+        let (profile_id, mode) = (profile.id.clone(), profile.mode);
+        let slot = tab.results.clone();
         let target = self.target();
         let mut done = Vec::new();
         for index in 0..count {
             let key = store::queued_grid_key(id, index);
-            // A result that wrote no snapshot -- no columns, so nothing to keep
-            // -- leaves a gap rather than ending the strip: the results after
+            // A statement with no data or messages can leave a gap in the
+            // snapshots rather than ending the strip: the results after
             // it are still on disk and still worth showing.
             let Some(snapshot) = store::read_grid(&profile_id, &key) else {
                 continue;
             };
-            let grid = crate::result_grid::new_grid(window, cx);
-            show_snapshot(&grid, &snapshot, mode, target, cx);
+            let grid = if primary.is_some_and(|primary| {
+                let same_slot = match primary.queued_slot {
+                    Some(slot) => {
+                        index == slot
+                            && primary.batch_save.is_some()
+                            && snapshot.batch_save == primary.batch_save
+                            && primary
+                                .last_query
+                                .as_ref()
+                                .is_none_or(|sql| snapshot.last_query.as_ref() == Some(sql))
+                    }
+                    // Old files only identify the final chip by its source,
+                    // age and data. A newly saved chip cannot be its match.
+                    None => {
+                        index + 1 == count
+                            && snapshot.batch_save.is_none()
+                            && primary.last_query.is_some()
+                            && snapshot.last_query == primary.last_query
+                            && snapshot.captured.abs_diff(primary.captured) <= 1
+                    }
+                };
+                same_slot
+                    && snapshot.columns == primary.columns
+                    && snapshot.data_types == primary.data_types
+                    && snapshot.total_rows == primary.total_rows
+                    && snapshot.stopped == primary.stopped
+                    && snapshot.empty_document_rows == primary.empty_document_rows
+                    && snapshot.rows == primary.rows
+                    && snapshot.cell_types == primary.cell_types
+            }) {
+                slot.clone()
+            } else {
+                let grid = crate::result_grid::new_grid(window, cx);
+                show_snapshot(&grid, &snapshot, mode, target, cx);
+                grid
+            };
             done.push(Finished {
                 // ponytail: a restored result has no buffer offset to point
                 // at, and `start` only feeds the line number in the failure
@@ -2493,22 +3457,116 @@ impl Workspace {
     }
 
     pub(crate) fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let view = crate::session::PaneTab::new(profile, tab);
+        self.switch_view(self.destination(&view), view, false, window, cx);
+    }
+
+    pub(super) fn switch_view(
+        &mut self,
+        pane: usize,
+        view: crate::session::PaneTab,
+        hide_current: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = view.tab;
+        let Some(index) = self.profiles.iter().position(|p| p.id == view.profile) else {
+            return;
+        };
+        let session = &self.profiles[index].session;
+        let open = session.is_open(tab);
+        // A connection whose last tab was closed can still be chosen in
+        // the picker. Its empty surface takes focus without reviving a tab.
+        let empty_surface = !open
+            && session.active == tab
+            && session.queries.is_empty()
+            && session.objects.is_empty()
+            && self
+                .split
+                .as_ref()
+                .and_then(|t| t.get(pane))
+                .is_some_and(|p| p.selected == view);
+        if !open && !empty_surface {
+            return;
+        }
+        // The row inspector is shared. Stage while the outgoing grid
+        // still owns it, including text that has never received a blur.
+        let changing_view = self.active != Some(index)
+            || self.active_pane != pane
+            || self.profiles[index].session.active != tab;
+        if self.split.is_some() && changing_view && self.stage_row_inputs(cx).1 {
+            self.refocus_front();
+            return;
+        }
         // Before anything is written: a Row view's edited row is saved and the
         // tab comes forward once it has landed (`AfterEdits::Activate`). A
         // Draft view is not asked, its draft stays with its tab. A tab just
         // closed holds no edits and mode, so `front_after_close` passes.
-        let front = self.profile().map(|profile| profile.session.active);
-        if let Some(front) = front
-            && front != tab
-            && self
-                .profile()
-                .is_some_and(|profile| profile.session.edit_mode(front) == EditMode::Row)
-            && self.held_for_edits(front, AfterEdits::Activate(tab), cx)
+        // A Row save can finish after the requested pane has closed.
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let front = profile.session.active;
+        // Leaving a board must not recreate a connection removed in another
+        // window. A close picks its neighbour after removing the object.
+        // Across connections the old pane may already show its fallback,
+        // leaving no sign of the board that just closed.
+        let closing_object = matches!(front, Tab::Object(_)) && !profile.session.is_open(front);
+        let board_owner = (self.board().is_some() || closing_object || self.active != Some(index))
+            .then(|| board_data::Owner::new(&profile.id, &profile.config));
+        let current = self.active_pane;
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|tree| tree.get(pane).is_none())
         {
             return;
         }
-        if let Some(profile) = self.profile_mut() {
-            profile.session.active = tab;
+        if (front != tab || pane != current || self.active != Some(index))
+            && profile.session.edit_mode(front) == EditMode::Row
+        {
+            let then = if let Some(handles) = self
+                .split
+                .as_ref()
+                .and_then(|tree| tree.handles(current, pane))
+            {
+                AfterEdits::FocusPane {
+                    pane,
+                    handles,
+                    next: view.clone(),
+                    hide_current,
+                }
+            } else {
+                AfterEdits::Activate(tab)
+            };
+            if self.held_for_edits(front, then, cx) {
+                return;
+            }
+        }
+        let merging = if hide_current {
+            self.pane().map(|p| p.tabs.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(group) = self.split.as_mut().and_then(|tree| tree.group_mut(pane)) {
+            self.active_pane = pane;
+            for t in merging.into_iter().chain(open.then(|| view.clone())) {
+                if !group.tabs.contains(&t) {
+                    group.tabs.push(t)
+                }
+            }
+            group.selected = view;
+        }
+        if hide_current {
+            self.detach_views(Some(current), |_| true, cx);
+        }
+        self.profiles[index].session.active = tab;
+        if self.active != Some(index) {
+            self.activate_profile(index, false, board_owner.as_ref(), cx);
+        } else if let Some(profile) = self.profile_mut() {
             profile.session.clear_prompts();
             profile.session.editor_needs_focus = true;
         }
@@ -2520,7 +3578,14 @@ impl Workspace {
             self.load_relation(id, cx);
         }
         self.select_front_row(cx);
-        self.remember_profiles(cx);
+        // A board never saved is transient. A new query opened from one still
+        // needs to be restored when this connection is saved.
+        if self
+            .board()
+            .is_none_or(|board| board.saved_name().is_some())
+        {
+            self.remember_after_switch(board_owner.as_ref(), cx);
+        }
         cx.notify();
     }
 
@@ -2553,6 +3618,8 @@ impl Workspace {
         self.cancel_count(id, cx);
         self.cancel_diagram(id, cx);
         let mut in_front = None;
+        let mut dashboard = false;
+        let mut saved_board = None;
         if let Some(profile) = self.profile_mut() {
             if profile.session.active == Tab::Object(id) {
                 in_front = Some(profile.session.fallback(Tab::Object(id)));
@@ -2562,11 +3629,13 @@ impl Workspace {
             // afterwards. Only a relation tab writes a snapshot: a structure
             // tab's key, filterless, is its unfiltered data tab's, whose rows
             // are not this tab's to throw away.
-            let snapshot = profile
-                .session
-                .objects
-                .iter()
-                .find(|tab| tab.id == id && matches!(tab.body, ObjectBody::Relation { .. }))
+            let closing = profile.session.objects.iter().find(|tab| tab.id == id);
+            dashboard = closing.is_some_and(|tab| matches!(tab.body, ObjectBody::Board(_)));
+            saved_board = closing
+                .filter(|tab| matches!(&tab.body, ObjectBody::Board(b) if b.saved_name().is_some()))
+                .map(|_| profile.id.clone());
+            let snapshot = closing
+                .filter(|tab| matches!(tab.body, ObjectBody::Relation { .. }))
                 .map(|tab| {
                     store::object_grid_key_in(
                         tab.database.as_deref(),
@@ -2583,10 +3652,12 @@ impl Workspace {
                 let _ = store::remove_grid(&profile_id, &key);
             }
         }
-        if let Some(fallback) = in_front {
-            self.front_after_close(fallback, window, cx);
+        self.retire_tab(Tab::Object(id), in_front, window, cx);
+        if !dashboard {
+            self.remember_profiles(cx);
+        } else if let Some(owner) = saved_board {
+            self.remember_boards(&owner, cx);
         }
-        self.remember_profiles(cx);
         cx.notify();
     }
 
@@ -2649,7 +3720,9 @@ impl Workspace {
             Some(id) => self.activate_tab(Tab::Object(id), window, cx),
             // Nothing to activate, but the pending list was drained, so what is
             // on disk has to be rewritten from the tabs that actually resolved.
-            None => self.remember_profiles(cx),
+            None => {
+                self.remember_profiles(cx);
+            }
         }
     }
 
@@ -2889,12 +3962,29 @@ fn loaded(result: Result<Structure, DbError>) -> StructureState {
 /// What Show Grants calls a relation of `kind` under its title.
 fn relation_kind_label(kind: RelationKind) -> &'static str {
     match kind {
-        RelationKind::Table | RelationKind::PartitionedTable => "table",
-        RelationKind::View => "view",
-        RelationKind::MaterializedView => "materialized view",
-        RelationKind::ForeignTable => "foreign table",
-        RelationKind::Dictionary => "dictionary",
+        RelationKind::Table | RelationKind::PartitionedTable => crate::i18n::t("noun.table"),
+        RelationKind::View => crate::i18n::t("noun.view"),
+        RelationKind::MaterializedView => crate::i18n::t("palette.materialized_view"),
+        RelationKind::ForeignTable => crate::i18n::t("palette.foreign_table"),
+        RelationKind::Dictionary => crate::i18n::t("noun.dictionary"),
     }
+}
+
+/// A failed metadata read must not turn an unsorted page turn into a
+/// different arbitrary prefix. Keep the first preview available for diagnosis.
+fn page_needs_structure(
+    target: crate::db::Target,
+    structure: &StructureState,
+    offset: usize,
+    sort: &[SortKey],
+) -> bool {
+    target == crate::db::Target::built_in(crate::db::Engine::SqlServer)
+        && offset > 0
+        && sort.is_empty()
+        && matches!(
+            structure,
+            StructureState::Loading | StructureState::Failed(_)
+        )
 }
 
 #[cfg(test)]
@@ -2902,6 +3992,40 @@ mod tests {
     use super::*;
 
     use crate::db::{Routine, RoutineKind, Schema};
+
+    #[test]
+    fn a_failed_sql_server_key_lookup_cannot_silently_page_an_arbitrary_prefix() {
+        use crate::db::{Engine, Target};
+        let server = Target::built_in(Engine::SqlServer);
+        let failed = StructureState::Failed("permission denied".into());
+        assert!(page_needs_structure(server, &failed, 10, &[]));
+        assert!(page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &[]
+        ));
+        let sort = [SortKey {
+            expression: "id".into(),
+            ascending: true,
+        }];
+        assert!(!page_needs_structure(server, &failed, 10, &sort));
+        assert!(!page_needs_structure(
+            server,
+            &StructureState::Loading,
+            10,
+            &sort
+        ));
+        assert!(!page_needs_structure(server, &failed, 0, &[]));
+        let keyless = StructureState::Loaded(Structure::default());
+        assert!(!page_needs_structure(server, &keyless, 10, &[]));
+        assert!(!page_needs_structure(
+            Target::built_in(Engine::Postgres),
+            &failed,
+            10,
+            &[]
+        ));
+    }
 
     fn stored(name: &str, routine: bool) -> store::StoredObject {
         store::StoredObject {
@@ -3168,6 +4292,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                     crate::db::Relation {
                         name: "other".into(),
@@ -3175,6 +4300,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                 ],
                 routines: Vec::new(),
@@ -3241,10 +4367,12 @@ mod tests {
 
     fn definition(name: &str, nullable: bool, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.to_string(),
             data_type: "text".to_string(),
             nullable,
             default: default.map(str::to_string),
+            comment: None,
         }
     }
 

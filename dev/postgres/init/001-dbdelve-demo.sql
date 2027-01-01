@@ -163,6 +163,114 @@ INSERT INTO locations VALUES
         NULL
     );
 
+-- Every shape the row panel's map draws, and the two it must leave alone: a
+-- NULL and an EMPTY. `shape` is untyped geometry in degrees, `geo` is
+-- geography, and `projected` is metres on Web Mercator, which has no street
+-- map under it.
+CREATE TABLE map_shapes (
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    shape geometry,
+    geo geography,
+    projected geometry(Geometry, 3857)
+);
+
+INSERT INTO map_shapes (id, name, shape, geo, projected) VALUES
+    (
+        1,
+        'Point',
+        ST_SetSRID(ST_MakePoint(2.2945, 48.8584), 4326),
+        ST_SetSRID(ST_MakePoint(2.2945, 48.8584), 4326)::geography,
+        ST_Transform(ST_SetSRID(ST_MakePoint(2.2945, 48.8584), 4326), 3857)
+    ),
+    (
+        2,
+        'Line',
+        ST_GeomFromText('LINESTRING(-122.4194 37.7749, -121.8863 37.3382, -120.6596 35.2828, -118.2437 34.0522)', 4326),
+        ST_GeogFromText('LINESTRING(-3.7038 40.4168, 2.1734 41.3851, 4.8357 45.7640)'),
+        ST_Transform(ST_GeomFromText('LINESTRING(-0.1276 51.5072, -1.2577 51.7520, -1.8904 52.4862)', 4326), 3857)
+    ),
+    (
+        3,
+        'Polygon with a hole',
+        ST_GeomFromText(
+            'POLYGON((-73.9819 40.7681,-73.9580 40.8006,-73.9498 40.7968,-73.9730 40.7644,-73.9819 40.7681),
+                     (-73.9747 40.7795,-73.9696 40.7860,-73.9650 40.7830,-73.9700 40.7770,-73.9747 40.7795))',
+            4326
+        ),
+        ST_GeogFromText('POLYGON((-105 41,-102 41,-102 37,-109 37,-109 41,-105 41))'),
+        ST_Transform(
+            ST_GeomFromText('POLYGON((-0.14 51.50,-0.10 51.50,-0.10 51.52,-0.14 51.52,-0.14 51.50))', 4326),
+            3857
+        )
+    ),
+    (
+        4,
+        'Multipolygon',
+        ST_GeomFromText(
+            'MULTIPOLYGON(((-156.06 19.73,-155.00 19.73,-155.00 18.91,-156.06 18.91,-156.06 19.73)),
+                          ((-156.70 21.00,-156.00 20.90,-156.30 20.60,-156.70 21.00)),
+                          ((-158.30 21.60,-157.65 21.60,-157.65 21.25,-158.30 21.25,-158.30 21.60)))',
+            4326
+        ),
+        NULL,
+        NULL
+    ),
+    (
+        5,
+        'Geometry collection',
+        ST_GeomFromText(
+            'GEOMETRYCOLLECTION(POINT(139.6917 35.6895), LINESTRING(139.60 35.60,139.80 35.70),
+                                POLYGON((139.70 35.62,139.78 35.62,139.78 35.66,139.70 35.66,139.70 35.62)))',
+            4326
+        ),
+        NULL,
+        NULL
+    ),
+    (
+        6,
+        'Multipoint and multiline',
+        ST_GeomFromText('MULTIPOINT((151.2093 -33.8688),(144.9631 -37.8136),(153.0251 -27.4698))', 4326),
+        ST_GeogFromText('MULTILINESTRING((-0.1 51.5,0.0 51.6),(0.1 51.4,0.2 51.5))'),
+        NULL
+    ),
+    (7, 'Null', NULL, NULL, NULL),
+    (
+        8,
+        'Empty',
+        ST_GeomFromText('POLYGON EMPTY', 4326),
+        ST_GeogFromText('POINT EMPTY'),
+        ST_GeomFromText('GEOMETRYCOLLECTION EMPTY', 3857)
+    );
+
+-- Enough rows to map a whole result: four thousand sightings scattered
+-- across Paris, and a block of the city's grid on every tenth, so `block`
+-- draws only some of the rows. Seeded, so every container draws the same.
+CREATE TABLE city_sightings (
+    id integer PRIMARY KEY,
+    species text NOT NULL,
+    spot geometry(Point, 4326) NOT NULL,
+    block geometry(Polygon, 4326)
+);
+
+SELECT setseed(0.42);
+
+INSERT INTO city_sightings (id, species, spot, block)
+SELECT
+    n,
+    (ARRAY['pigeon', 'sparrow', 'magpie', 'crow', 'blackbird', 'robin'])[1 + n % 6],
+    ST_SetSRID(ST_MakePoint(2.25 + random() * 0.17, 48.815 + random() * 0.085), 4326),
+    CASE WHEN n % 10 = 0 THEN
+        ST_MakeEnvelope(
+            2.25 + ((n / 10 - 1) % 20) * 0.0085 + 0.0006,
+            48.815 + ((n / 10 - 1) / 20) * 0.00425 + 0.0003,
+            2.25 + ((n / 10 - 1) % 20 + 1) * 0.0085 - 0.0006,
+            48.815 + ((n / 10 - 1) / 20 + 1) * 0.00425 - 0.0003,
+            4326
+        )
+    END
+FROM generate_series(1, 4000) AS g(n);
+
 -- Keys worth following. `orders` is both ends of the problem at once: a
 -- composite primary key, and a single-column foreign key into `accounts`, so
 -- the simple case and the parent of the hard case are one table.

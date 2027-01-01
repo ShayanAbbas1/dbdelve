@@ -20,6 +20,8 @@
 //! The window is vibrant, so every plane is also a glass: see [`Theme::frost`].
 
 pub mod color;
+mod palette;
+pub(crate) mod system;
 pub mod user;
 mod vscode;
 mod zed;
@@ -100,9 +102,17 @@ pub mod layout {
     /// reads as something that overflowed rather than something placed.
     pub const STATUS_HEIGHT: f32 = 32.0;
     pub const TAB_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT + 2.0 * SPACE_SM;
-    /// A tab is a chip inside the strip, so it gets a chip height rather than
-    /// the full bar.
-    pub const TAB_CHIP_HEIGHT: f32 = CONTROL_HEIGHT_COMPACT;
+    /// A tab's width bounds: the name ellipsizes in between, so a strip of
+    /// short and long names keeps its chips from jumping as tabs come and go.
+    pub const TAB_MIN_WIDTH: f32 = 96.0;
+    pub const TAB_MAX_WIDTH: f32 = 250.0;
+    /// Where a tab's name ellipsizes, leaving the rest of the widest chip to
+    /// its icon, its close button and a little of what follows the name.
+    pub const TAB_NAME_MAX_WIDTH: f32 = 170.0;
+    /// Where the connection after a tab's name ellipsizes, and never squeezed
+    /// below it. A long filter on the same chip still shares what is left with
+    /// the name, so there the name can show only a few characters.
+    pub const TAB_CONTEXT_MAX_WIDTH: f32 = 100.0;
     pub const EDITOR_EMPTY_HEIGHT: f32 = 680.0;
     pub const EDITOR_DEFAULT_HEIGHT: f32 = 420.0;
     pub const EDITOR_MIN_HEIGHT: f32 = 120.0;
@@ -118,7 +128,11 @@ pub mod layout {
     pub const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
     pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
     pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+    pub const AGENT_PANEL_WIDTH: f32 = 380.0;
+    pub const AGENT_PANEL_MIN_WIDTH: f32 = 280.0;
     pub const DIALOG_WIDTH: f32 = 420.0;
+    /// The export dialog's, wide enough for its three buttons in a row.
+    pub const EXPORT_CHOICE_DIALOG_WIDTH: f32 = 560.0;
     /// The least the Show Grants dialog can be dragged down to: wide enough
     /// for its title, filter and Close beside each other, tall enough for the
     /// head, a few rows and the legend.
@@ -133,6 +147,13 @@ pub mod layout {
     /// A statement or an error shown on a modal, capped so a long one scrolls
     /// inside the card instead of pushing its buttons off the window.
     pub const DIALOG_TEXT_MAX_HEIGHT: f32 = 220.0;
+    /// The approval card: wide enough for a typical statement line at the
+    /// dialog's text size, and its statement block tall enough for about twenty
+    /// lines. On a shorter window the card is held to the window's height and
+    /// the block gives up its own first, so the buttons never leave it; the
+    /// block's scrollbar, always drawn, says there is more below the fold.
+    pub const APPROVAL_DIALOG_WIDTH: f32 = 640.0;
+    pub const APPROVAL_TEXT_MAX_HEIGHT: f32 = 360.0;
     /// Import Rows lays its options, mapping and preview side by side.
     pub const IMPORT_DIALOG_WIDTH: f32 = 960.0;
     pub const IMPORT_DIALOG_HEIGHT: f32 = 640.0;
@@ -154,8 +175,6 @@ pub mod layout {
     pub const PALETTE_TILE_SIZE: f32 = 26.0;
     pub const PALETTE_ACCENT_BAR_WIDTH: f32 = 3.0;
     pub const PALETTE_ACCENT_BAR_HEIGHT: f32 = 16.0;
-    /// The settings panel, docked at the window's right edge. Not scaled with
-    /// the chrome: a row too narrow for its control puts it under the text.
     /// The welcome surface. Its card is narrower than the palette's: it holds
     /// a grid of short engine names, not long labels.
     pub const WELCOME_WIDTH: f32 = 520.0;
@@ -209,14 +228,10 @@ pub mod layout {
     /// A keycap on the accent: its ink, faint.
     pub const KEYCAP_ON_ACCENT: f32 = 0.16;
 
-    pub const SETTINGS_PANEL_WIDTH: f32 = 440.0;
-    /// The most of a narrow window's width the panel takes, so the window's
-    /// own edge never cuts it off.
-    pub const SETTINGS_PANEL_MAX_SHARE: f32 = 0.6;
-    pub const SETTINGS_HEADER_HEIGHT: f32 = 52.0;
+    pub const SETTINGS_PANEL_WIDTH: f32 = 840.0;
+    pub const SETTINGS_NAV_WIDTH: f32 = 202.0;
+    pub const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
     pub const SETTINGS_TAB_SIZE: f32 = 32.0;
-    pub const SETTINGS_TAB_UNDERLINE_WIDTH: f32 = 16.0;
-    pub const SETTINGS_TAB_UNDERLINE_HEIGHT: f32 = 2.0;
     pub const SETTINGS_ROW_HEIGHT: f32 = 56.0;
     /// Between a settings row's title and the description under it.
     pub const SETTINGS_DESCRIPTION_GAP: f32 = 2.0;
@@ -309,8 +324,8 @@ impl Appearance {
 
     pub fn theme_label(self) -> &'static str {
         match self {
-            Self::Dark => "Dark theme",
-            Self::Light => "Light theme",
+            Self::Dark => crate::i18n::t("settings.row.dark_theme.title"),
+            Self::Light => crate::i18n::t("settings.row.light_theme.title"),
         }
     }
 }
@@ -576,13 +591,13 @@ impl ConnectionColor {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Gray => "Gray",
-            Self::Red => "Red",
-            Self::Orange => "Orange",
-            Self::Yellow => "Yellow",
-            Self::Green => "Green",
-            Self::Blue => "Blue",
-            Self::Purple => "Purple",
+            Self::Gray => crate::i18n::t("theme.gray"),
+            Self::Red => crate::i18n::t("theme.red"),
+            Self::Orange => crate::i18n::t("theme.orange"),
+            Self::Yellow => crate::i18n::t("theme.yellow"),
+            Self::Green => crate::i18n::t("theme.green"),
+            Self::Blue => crate::i18n::t("theme.blue"),
+            Self::Purple => crate::i18n::t("theme.purple"),
         }
     }
 
@@ -894,6 +909,17 @@ impl Theme {
         self
     }
 
+    /// The rail under the tab in front, the one mark of it. The accent, unless
+    /// a palette's accent sits too close to its chrome to be seen there (One
+    /// Light's, Tokyo Night Day's), and then the ink the tab's name is in.
+    pub fn tab_rail(self) -> Srgb {
+        if contrast_ratio(self.accent, self.surface) >= 3.0 {
+            self.accent
+        } else {
+            self.text
+        }
+    }
+
     /// The window frost: the chrome tone over the blurred desktop, and the
     /// plane every other surface is layered on. Chrome — sidebar, titlebar, tab
     /// strip, status bar — paints nothing of its own and is this.
@@ -1164,6 +1190,10 @@ impl Theme {
             component.colors.foreground = self.text.into();
             component.colors.input = self.border.into();
             component.colors.border = self.border.into();
+            // Only the patched `window_border.rs` reads this. Flattened because
+            // that frame is drawn outside every plane, where a translucent
+            // hairline shows the desktop instead.
+            component.colors.window_border = self.border.flatten(self.surface).into();
             component.colors.caret = self.cursor.into();
             component.colors.selection = self.selection.into();
             component.colors.ring = self.accent.into();
@@ -1229,9 +1259,11 @@ impl Theme {
             component.colors.list_hover = self.element_hover.into();
             component.colors.list_active = self.selection.into();
             component.colors.list_active_border = self.accent.into();
-            component.colors.scrollbar = self.panel.into();
-            component.colors.scrollbar_thumb = self.border_strong.into();
-            component.colors.scrollbar_thumb_hover = self.element_active.into();
+            // The editor lays its track over text. An opaque track also
+            // cuts a solid strip through the glass in the table gutters.
+            component.colors.scrollbar = TRANSPARENT.into();
+            component.colors.scrollbar_thumb = self.scrollbar_thumb().into();
+            component.colors.scrollbar_thumb_hover = self.text.alpha(0.8).into();
             // The results pane already paints `data_glass` behind the grid, and a
             // second tint over it would only stack toward opaque.
             component.colors.table = TRANSPARENT.into();
@@ -1247,6 +1279,25 @@ impl Theme {
             component.colors.table_row_border = self.border.into();
             component.highlight_theme = self.highlight_theme();
         });
+
+        // Theme::update rebuilds Base's styles. Slim the paint after that
+        // projection, leaving the full track for picking and dragging.
+        let bar = &mut gpui_base::Theme::global_mut(cx).scrollbar;
+        let styles = bar
+            .styles()
+            .clone()
+            .track_active(|track| track.border_color(TRANSPARENT.into()))
+            .thumb(|thumb| thumb.width(gpui::px(layout::SPACE_XS)))
+            .thumb_hover(|thumb| thumb.width(gpui::px(layout::SPACE_SM)))
+            .thumb_active(|thumb| thumb.width(gpui::px(layout::SPACE_SM)));
+        *bar = bar.clone().with_styles(styles);
+    }
+
+    fn scrollbar_thumb(self) -> Rgba {
+        self.text.alpha(match self.appearance {
+            Appearance::Dark => 0.50,
+            Appearance::Light => 0.62,
+        })
     }
 
     /// Built through serde because `ThemeStyle`'s fields are private and it has
@@ -1276,7 +1327,7 @@ impl Theme {
             "preproc": style(self.syntax_keyword),
             "primary": style(self.text),
             "property": style(self.syntax_variable),
-            "punctuation": style(self.syntax_operator),
+            "punctuation": style(self.text_muted),
             "punctuation.bracket": style(self.syntax_operator),
             "punctuation.delimiter": style(self.syntax_operator),
             "punctuation.list_marker": style(self.syntax_operator),
@@ -2194,6 +2245,21 @@ pub(crate) fn restored_fonts(stored: Option<store::StoredFonts>, available: &[St
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn installing_a_theme_sets_the_window_border(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Fonts::default());
+
+            for theme in [Theme::black(), Theme::light()] {
+                theme.apply_to_components(cx);
+                let frame = gpui_component::Theme::global(cx).window_border;
+                assert_eq!(frame.a, 1.0, "{} frame is see-through", theme.name);
+                assert_eq!(frame, theme.border.flatten(theme.surface).into());
+            }
+        });
+    }
+
     /// WCAG AA: 4.5 for body text, 3.0 for large text and UI components.
     /// AAA: 7.0. dbdelve holds body text to AAA because a result grid is dense.
     const AAA_TEXT: f32 = 7.0;
@@ -2246,6 +2312,81 @@ mod tests {
                 missing.is_empty(),
                 "highlighter categories fell back to the component theme: {missing:?}"
             );
+        }
+    }
+
+    #[test]
+    fn luau_examples_follow_the_editor_palette_in_every_theme() {
+        let text =
+            "local n: number = 12 -- count\nreturn dashboard {title = \"π\", animate = true}";
+        let grammar = crate::ui::dashboard_grammar(text.chars());
+        for theme in Theme::built_in() {
+            let highlight = theme.highlight_theme();
+            let lines = crate::ui::example_lines(text, grammar, &highlight, Default::default());
+            for (line, token, role) in [
+                (0, "local", "keyword"),
+                (0, "number", "type"),
+                (0, "12", "number"),
+                (0, "-- count", "comment"),
+                (1, "return", "keyword"),
+                (1, "dashboard", "function"),
+                (1, "title", "property"),
+                (1, "π", "string"),
+                (1, "true", "boolean"),
+            ] {
+                let (source, styles) = &lines[line];
+                let offset = source.find(token).unwrap();
+                assert_eq!(
+                    styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .and_then(|(_, style)| style.color),
+                    highlight.style.syntax.style(role).unwrap().color,
+                    "{}: {token}",
+                    theme.name,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_tokens_use_distinct_roles_in_light_and_dark_themes() {
+        use gpui_component::{highlighter::SyntaxHighlighter, input::Rope};
+
+        let text = r#"{"text":"value","number":12,"true":true,"false":false,"null":null}"#;
+        let mut highlighter = SyntaxHighlighter::new("json");
+        highlighter.update(None, &Rope::from_str(text), None);
+
+        for theme in Theme::built_in() {
+            let highlight = theme.highlight_theme();
+            let styles = highlighter.styles(&(0..text.len()), &*highlight);
+            let color = |role| highlight.style.syntax.style(role).unwrap().color.unwrap();
+            let roles = ["property", "string", "number", "variant", "keyword"];
+            for (index, role) in roles.into_iter().enumerate() {
+                for previous in &roles[..index] {
+                    assert_ne!(color(role), color(previous), "{}: {role}", theme.name);
+                }
+            }
+            for (token, role) in [
+                (r#""text""#, "property"),
+                (r#""value""#, "string"),
+                ("12", "number"),
+                (":true", "variant"),
+                (":false", "variant"),
+                (":null", "keyword"),
+                ("{", "punctuation"),
+            ] {
+                let offset = text.find(token).unwrap() + usize::from(token.starts_with(':'));
+                assert_eq!(
+                    styles
+                        .iter()
+                        .find(|(range, _)| range.contains(&offset))
+                        .and_then(|(_, style)| style.color),
+                    Some(color(role)),
+                    "{}: {token}",
+                    theme.name
+                );
+            }
         }
     }
 
@@ -2303,6 +2444,21 @@ mod tests {
                 engine.label(),
                 worst(logo)
             );
+        }
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_reads_on_every_plane() {
+        for t in Theme::all() {
+            for plane in [t.bg, t.panel, t.surface, t.overlay] {
+                check(
+                    t,
+                    "scrollbar thumb",
+                    t.scrollbar_thumb().flatten(plane),
+                    plane,
+                    AA_LARGE,
+                );
+            }
         }
     }
 
@@ -2519,24 +2675,29 @@ mod tests {
     }
 
     #[test]
-    fn a_tinted_tab_chip_reads_in_every_theme() {
+    fn a_tab_rail_reads_in_every_theme() {
+        // No tab has a fill, so everything a tab says sits on the chrome
+        // under the strip: its name, and the rail that marks it in front.
         for t in Theme::all() {
+            check(t, "the front tab's name", t.text, t.surface, AA_TEXT);
+            // An object tab's filter is in this ink too: it is what tells
+            // two tabs of one relation apart.
+            check(t, "a tab behind it", t.text_muted, t.surface, AA_TEXT);
             for color in ConnectionColor::ALL {
-                // The chip in front of a coloured connection sits on the band,
-                // over the panel the editor is on, under the tab's name.
-                let ground = color.band(t).flatten(t.panel);
-                check(t, "a tinted chip's label", t.text, ground, AA_TEXT);
+                // A coloured connection's rail, and the icon on each of its
+                // chips, are its ink.
+                check(t, "a tinted tab's rail", color.ink(t), t.surface, AA_LARGE);
             }
-            // A chip behind the front one sits on the chrome, its name and
-            // its connection's in the muted ink.
-            check(
-                t,
-                "a chip behind the front one",
-                t.text_muted,
-                t.surface,
-                AA_TEXT,
-            );
         }
+        // `tab_rail` keeps the rail visible by construction, so what can
+        // drift is how often that costs the accent. A palette change that
+        // greys the rail out in another theme should be a decision.
+        let plain: Vec<&str> = Theme::built_in()
+            .iter()
+            .filter(|t| t.tab_rail() != t.accent)
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(plain, ["Tokyo Night Day", "One Light"]);
     }
 
     #[test]

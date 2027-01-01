@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use encoding_rs::{DecoderResult, UTF_16BE, UTF_16LE, WINDOWS_1252};
@@ -206,7 +206,12 @@ pub(crate) fn decode(bytes: &[u8], encoding: Encoding) -> Result<String, String>
     };
     let body = bytes.strip_prefix(bom).unwrap_or(bytes);
     let stripped = bytes.len() - body.len();
-    let invalid = |at: usize| format!("The file is not valid {label} at byte {}.", stripped + at);
+    let invalid = |at: usize| {
+        crate::i18n::tf(
+            "import_rows.read.the_file_is_not_valid_at_byte",
+            &[("label", &label), ("stripped_at", &(stripped + at))],
+        )
+    };
 
     let text = match decoder {
         None => std::str::from_utf8(body)
@@ -222,9 +227,9 @@ pub(crate) fn decode(bytes: &[u8], encoding: Encoding) -> Result<String, String>
             Encoding::Utf16Le | Encoding::Utf16Be => before.encode_utf16().count() * 2,
             Encoding::Windows1252 => before.chars().count(),
         };
-        return Err(format!(
-            "The file holds a NUL character at byte {}.",
-            stripped + width
+        return Err(crate::i18n::tf(
+            "import_rows.read.the_file_holds_a_nul_character_at",
+            &[("stripped_width", &(stripped + width))],
         ));
     }
     Ok(text)
@@ -303,8 +308,9 @@ fn parse(
                 loop {
                     match chars.next() {
                         None => {
-                            return Err(format!(
-                                "A quoted field opened on line {opened} is never closed."
+                            return Err(crate::i18n::tf(
+                                "import_rows.read.a_quoted_field_opened_on_line_is",
+                                &[("opened", &opened)],
                             ));
                         }
                         Some(c) if c == quote => {
@@ -331,7 +337,10 @@ fn parse(
                 if !matches!(chars.peek(), None | Some('\n' | '\r'))
                     && chars.peek() != Some(&delimiter)
                 {
-                    return Err(format!("Line {line} has text after a closing quote."));
+                    return Err(crate::i18n::tf(
+                        "import_rows.read.line_has_text_after_a_closing_quote",
+                        &[("line", &line)],
+                    ));
                 }
             } else {
                 while let Some(&c) = chars.peek() {
@@ -431,14 +440,33 @@ impl<'de> Deserialize<'de> for Fields {
         impl<'de> Visitor<'de> for Entries {
             type Value = Fields;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a JSON object")
+                f.write_str(crate::i18n::t("import_rows.read.a_json_object"))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
                 let mut fields: Vec<(String, Json)> = Vec::new();
+                // Most objects have only a few fields. Index the first
+                // position of each key only when a scan becomes costly.
+                let mut positions = None;
                 while let Some((key, value)) = map.next_entry::<String, Json>()? {
-                    match fields.iter_mut().find(|(k, _)| *k == key) {
-                        Some(field) => field.1 = value,
-                        None => fields.push((key, value)),
+                    if fields.len() < 32 {
+                        match fields.iter_mut().find(|(k, _)| *k == key) {
+                            Some(field) => field.1 = value,
+                            None => fields.push((key, value)),
+                        }
+                        continue;
+                    }
+                    let positions = positions.get_or_insert_with(|| {
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(at, (name, _))| (name.clone(), at))
+                            .collect::<HashMap<_, _>>()
+                    });
+                    let at = *positions.entry(key.clone()).or_insert(fields.len());
+                    if at == fields.len() {
+                        fields.push((key, value));
+                    } else {
+                        fields[at].1 = value;
                     }
                 }
                 Ok(Fields(fields))
@@ -534,7 +562,14 @@ fn after_lines(text: &str, count: usize) -> &str {
 }
 
 fn plural(count: usize) -> String {
-    format!("{count} field{}", if count == 1 { "" } else { "s" })
+    crate::i18n::tf(
+        if count == 1 {
+            "import_rows.one_field"
+        } else {
+            "import_rows.fields"
+        },
+        &[("count", &count)],
+    )
 }
 
 fn read_delimited(text: &str, options: &Options) -> Result<Table, String> {
@@ -552,7 +587,7 @@ fn read_delimited(text: &str, options: &Options) -> Result<Table, String> {
         .into_iter()
         .peekable();
     let Some(first) = records.peek() else {
-        return Err("The file is empty.".into());
+        return Err(crate::i18n::t("import_rows.read.the_file_is_empty").into());
     };
     let width = first.fields.len();
     let columns = if options.header {
@@ -563,19 +598,21 @@ fn read_delimited(text: &str, options: &Options) -> Result<Table, String> {
             .enumerate()
             .map(|(i, f)| {
                 if f.text.is_empty() {
-                    format!("Column {}", i + 1)
+                    crate::i18n::tf("import_rows.read.column", &[("i_1", &(i + 1))])
                 } else {
                     f.text
                 }
             })
             .collect()
     } else {
-        (1..=width).map(|i| format!("Column {i}")).collect()
+        (1..=width)
+            .map(|i| crate::i18n::tf("import_rows.read.column_2", &[("i", &i)]))
+            .collect()
     };
     let anchor = if options.header {
         "header"
     } else {
-        "first row"
+        crate::i18n::t("import_rows.read.first_row")
     };
 
     let mut table = Table {
@@ -596,10 +633,14 @@ fn read_delimited(text: &str, options: &Options) -> Result<Table, String> {
                 row: Some(table.rows.len()),
                 line: Some(record.line),
                 column: None,
-                message: format!(
-                    "Line {} has {} where the {anchor} has {width}.",
-                    record.line,
-                    plural(found)
+                message: crate::i18n::tf(
+                    "import_rows.read.line_has_where_the_has",
+                    &[
+                        ("record_line", &record.line),
+                        ("plural_found", &(plural(found))),
+                        ("anchor", &anchor),
+                        ("width", &width),
+                    ],
                 ),
             });
         }
@@ -621,8 +662,12 @@ fn read_delimited(text: &str, options: &Options) -> Result<Table, String> {
 }
 
 fn read_json(text: &str) -> Result<Table, String> {
-    let bad =
-        |line: usize, column: usize| format!("Line {line}, column {column} is not valid JSON.");
+    let bad = |line: usize, column: usize| {
+        crate::i18n::tf(
+            "import_rows.read.line_column_is_not_valid_json",
+            &[("line", &line), ("column", &column)],
+        )
+    };
     let records: Vec<(usize, Json)> = match text.trim_start().chars().next() {
         Some('[') => {
             let values: Vec<Json> =
@@ -645,14 +690,16 @@ fn read_json(text: &str) -> Result<Table, String> {
             }
             out
         }
-        _ => return Err("The file is not a JSON array or JSON Lines.".into()),
+        _ => return Err(crate::i18n::t("import_rows.read.the_file_is_not_a_json_array").into()),
     };
 
     let mut columns: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for (_, value) in &records {
         if let Json::Object(fields) = value {
-            for (key, _) in fields {
-                if !columns.contains(key) {
+            // Records usually repeat their keys in the same order.
+            for (at, (key, _)) in fields.iter().enumerate() {
+                if columns.get(at) != Some(key) && seen.insert(key.as_str()) {
                     columns.push(key.clone());
                 }
             }
@@ -667,6 +714,10 @@ fn read_json(text: &str) -> Result<Table, String> {
     };
     for (n, (line, value)) in records.into_iter().enumerate() {
         let cells = match value {
+            Json::Object(fields) if fields.iter().map(|(key, _)| key).eq(&table.columns) => fields
+                .into_iter()
+                .map(|(_, value)| Cell::Json(value))
+                .collect(),
             Json::Object(fields) => {
                 let mut fields: HashMap<String, Json> = fields.into_iter().collect();
                 table
@@ -680,7 +731,10 @@ fn read_json(text: &str) -> Result<Table, String> {
                     row: Some(table.rows.len()),
                     line: Some(line),
                     column: None,
-                    message: format!("Record {} is not an object.", n + 1),
+                    message: crate::i18n::tf(
+                        "import_rows.read.record_is_not_an_object",
+                        &[("n_1", &(n + 1))],
+                    ),
                 });
                 vec![Cell::Missing; table.columns.len()]
             }
@@ -996,6 +1050,35 @@ mod tests {
             lines.rows.iter().map(|r| r.line).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn equally_wide_json_rows_follow_the_first_rows_key_order() {
+        let table = read_json(r#"[{"a":1,"b":2},{"b":2,"a":1}]"#).unwrap();
+        assert_eq!(table.columns, ["a", "b"]);
+        assert_eq!(table.rows[0].cells, table.rows[1].cells);
+    }
+
+    #[test]
+    fn wide_json_keys_keep_their_first_column_and_last_value() {
+        let fields = (0..64)
+            .map(|i| format!(r#""f{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let table = read_json(&format!(
+            r#"[{{{fields},"f0":99,"f63":null}},{{"later":1}}]"#
+        ))
+        .unwrap();
+        assert_eq!(table.columns.len(), 65);
+        assert_eq!(table.columns[0], "f0");
+        assert_eq!(table.columns[63], "f63");
+        assert_eq!(table.columns[64], "later");
+        assert_eq!(
+            table.rows[0].cells[0],
+            Cell::Json(Json::Number("99".into()))
+        );
+        assert_eq!(table.rows[0].cells[63], Cell::Json(Json::Null));
+        assert_eq!(table.rows[0].cells[64], Cell::Missing);
     }
 
     #[test]

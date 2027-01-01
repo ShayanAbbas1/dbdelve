@@ -10,6 +10,9 @@
 //! A SQL file is the other kind: it opens in a query tab bound to it on the
 //! connection in front, as the user's buffer, runs only when they run it, and
 //! is written only when they save it.
+//!
+//! A database file dropped on the window is neither: it connects, as one the
+//! desktop hands over does (`launch.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -17,9 +20,11 @@ use gpui::{ExternalPaths, PathPromptOptions, PromptButton, PromptLevel};
 
 use super::*;
 
+use super::launch;
 use crate::actions::{OpenSqlFiles, SaveQueryAs};
 use crate::connection_form::starting_mode;
-use crate::db::DUCKDB_IN_MEMORY;
+use crate::db::{DUCKDB_IN_MEMORY, data_file::PickedFile};
+use crate::session::DataSource;
 use crate::session::{Conflict, FileBinding, PendingOverwrite, Settle};
 use crate::sql_file::{self, SqlText, file_name};
 
@@ -29,7 +34,7 @@ impl Workspace {
         self.pick_files(Self::open_data_files, window, cx);
     }
 
-    /// The native file picker, then [`Workspace::open_sql_files`]. The picker
+    /// The native file picker, then [`Workspace::open_sorted`]. The picker
     /// cannot filter by extension, so anything but a `.sql` file is refused
     /// after it is picked.
     pub(crate) fn pick_sql_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -37,7 +42,9 @@ impl Workspace {
             return;
         }
         self.pick_files(
-            |workspace, paths, window, cx| workspace.open_sql_files(paths, Vec::new(), window, cx),
+            |workspace, paths, window, cx| {
+                workspace.open_sorted(Vec::new(), paths, Vec::new(), window, cx)
+            },
             window,
             cx,
         );
@@ -53,7 +60,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Open".into()),
+            prompt: Some(crate::i18n::t("palette.verb.open").into()),
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let picked = picked.await;
@@ -90,31 +97,84 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (sql, data) = paths.into_iter().partition(|path| is_sql_file(path));
-        self.open_sql_files(sql, data, window, cx);
+        let (databases, files): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| launch::named_as_database(path));
+        let (sql, data) = files.into_iter().partition(|path| is_sql_file(path));
+        self.open_sorted(databases, sql, data, window, cx);
     }
 
-    /// `sql` read on the background executor, since a file on a stalled
-    /// mount or a link to a pipe would hold the window for as long as it
-    /// waits. Then each opens in a file tab, and only after them `data`,
-    /// since opening a data file brings the DuckDB profile to the front.
-    fn open_sql_files(
+    /// `databases` and `sql` read on the background executor, since a file
+    /// on a stalled mount or a link to a pipe would hold the window for as
+    /// long as it waits, and apart, so a SQL file that stalls holds no
+    /// database back. Each database connects, the last in front, so each SQL
+    /// file opens in a file tab on it rather than behind it, and only after
+    /// them `data`, since opening a data file brings the DuckDB profile to
+    /// the front. What was refused is said once all have opened.
+    pub(super) fn open_sorted(
         &mut self,
+        databases: Vec<PathBuf>,
         sql: Vec<PathBuf>,
         data: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let front = self.profile().map(|profile| profile.id.clone());
+        let saved = self.saved_files();
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            launch::resolve(databases, saved)
+        });
         let read = spawn_blocking(cx.background_executor(), move || {
             sql.iter()
                 .map(|path| (sql_file::canonical(path), read_sql_file(path)))
-                .collect()
+                .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |workspace, cx| {
-            let read: Vec<_> = read.await;
+            let resolved = resolved.await;
+            let Ok(target) = workspace.update_in(cx, |workspace, window, cx| {
+                // Check after resolution, before registering even the first
+                // database. Its scripts belong to this same open request.
+                if workspace.split.is_some()
+                    && workspace.would_switch_database_file(&resolved)
+                    && workspace.pane_switch_blocked(cx)
+                {
+                    return None;
+                }
+                let (database, refused) = workspace.take_database_files(resolved, window, cx);
+                let front = match database {
+                    Some(index) => {
+                        if workspace.active == Some(index) && workspace.form.is_none() {
+                            // Retry a disconnected file without clearing prompts or
+                            // resuming a parked batch on the current connection.
+                            workspace.connect_active(cx);
+                        } else {
+                            workspace.activate(index, cx);
+                        }
+                        workspace
+                            .profiles
+                            .get(index)
+                            .map(|profile| profile.id.clone())
+                    }
+                    None => front,
+                };
+                Some((front, refused))
+            }) else {
+                return;
+            };
+            let scripts = match target {
+                Some((front, refused)) => Some((front, refused, read.await)),
+                None => None,
+            };
             _ = workspace.update_in(cx, |workspace, window, cx| {
-                let mut refused = workspace.open_sql_tabs(front, read, window, cx);
+                let mut refused = match scripts {
+                    Some((front, mut refused, read)) => {
+                        refused.extend(workspace.open_sql_tabs(front, read, window, cx));
+                        refused
+                    }
+                    None => vec![
+                        crate::i18n::t("files.finish_editing_the_row_then_reopen_the").to_string(),
+                    ],
+                };
                 if !data.is_empty() {
                     refused.extend(workspace.open_data_tabs(data, window, cx));
                 }
@@ -165,18 +225,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<String> {
         let Some(front) = front else {
-            return vec!["Open a connection to open a SQL file in.".to_string()];
+            return vec![crate::i18n::t("files.open_a_connection_to_open_a_sql").to_string()];
         };
         // Only while the user was waiting on a stalled read could another
         // connection have come to the front, and the files are not theirs.
         if self.profile().map(|profile| &profile.id) != Some(&front) {
-            return vec![
-                "The SQL files were not opened: another connection came to the front while they were read."
-                    .to_string(),
-            ];
+            return vec![crate::i18n::t("files.the_sql_files_were_not_opened_another").to_string()];
         }
         if self.engine().syntax() != db::Syntax::Sql {
-            return vec!["A SQL file opens only on a connection that runs SQL.".to_string()];
+            return vec![crate::i18n::t("files.a_sql_file_opens_only_on_a").to_string()];
         }
         let mut refused = Vec::new();
         for (path, read) in read {
@@ -268,6 +325,7 @@ impl Workspace {
         let profile = self.profile_mut()?;
         profile.session.queries.push(tab);
         profile.session.place_last(TabKey::File(path.clone()));
+        self.register_pane_tab(Tab::Query(id));
         self.install_completions(&profile_id, cx);
         self.activate_tab(Tab::Query(id), window, cx);
         self.remember_file(&profile_id, &path, cx);
@@ -562,14 +620,19 @@ impl Workspace {
         };
         let message = match pending.tabs.as_slice() {
             [id] => match self.file_name_of(*id) {
-                Some(name) => format!("{name} changed on disk. Overwrite it?"),
+                Some(name) => {
+                    crate::i18n::tf("files.changed_on_disk_overwrite_it", &[("name", &name)])
+                }
                 None => return,
             },
-            tabs => format!("{} files changed on disk. Overwrite them?", tabs.len()),
+            tabs => crate::i18n::tf(
+                "files.files_changed_on_disk_overwrite_them",
+                &[("tabs_len", &(tabs.len()))],
+            ),
         };
         let answers = [
-            PromptButton::ok("Overwrite"),
-            PromptButton::cancel("Cancel"),
+            PromptButton::ok(crate::i18n::t("files.overwrite")),
+            PromptButton::cancel(crate::i18n::t("menu.cancel")),
         ];
         self.ask(
             &message,
@@ -594,15 +657,18 @@ impl Workspace {
         };
         let message = match discard.tabs().collect::<Vec<_>>().as_slice() {
             [Tab::Query(id)] => match self.file_name_of(*id) {
-                Some(name) => format!("Save changes to {name}?"),
+                Some(name) => crate::i18n::tf("files.save_changes_to", &[("name", &name)]),
                 None => return,
             },
-            tabs => format!("Save changes to {} files?", tabs.len()),
+            tabs => crate::i18n::tf(
+                "files.save_changes_to_files",
+                &[("tabs_len", &(tabs.len()))],
+            ),
         };
         let answers = [
-            PromptButton::ok("Save"),
-            PromptButton::new("Don't Save"),
-            PromptButton::cancel("Cancel"),
+            PromptButton::ok(crate::i18n::t("toolbar.save")),
+            PromptButton::new(crate::i18n::t("files.don_t_save")),
+            PromptButton::cancel(crate::i18n::t("menu.cancel")),
         ];
         self.ask(
             &message,
@@ -620,7 +686,7 @@ impl Workspace {
     /// The platform's own dialog where it has one (macOS, Windows), and
     /// `crate::prompt`'s where it does not; in either, the `PromptButton::Ok`
     /// takes Return and the `PromptButton::Cancel` Escape.
-    fn ask(
+    pub(super) fn ask(
         &mut self,
         message: &str,
         answers: &[PromptButton],
@@ -833,7 +899,13 @@ impl Workspace {
                     let path = sql_file::canonical(&sql_file::with_sql_extension(path));
                     // The panel asked about replacing the name typed, not this one.
                     if !typed_extension && path.exists() {
-                        workspace.note(format!("{} already exists.", file_name(&path)), cx);
+                        workspace.note(
+                            crate::i18n::tf(
+                                "files.already_exists",
+                                &[("file_name_path", &(file_name(&path)))],
+                            ),
+                            cx,
+                        );
                         return;
                     }
                     if let Err(message) = workspace.save_tab(&profile_id, id, path, cx) {
@@ -889,9 +961,17 @@ impl Workspace {
             .tab_on_file(&path)
             .is_some_and(|(index, other)| other != id || self.profiles[index].id != profile_id)
         {
-            return Err(format!("{} is open in another tab.", file_name(&path)));
+            return Err(crate::i18n::tf(
+                "files.is_open_in_another_tab",
+                &[("file_name_path", &(file_name(&path)))],
+            ));
         }
-        let gone = || format!("{} is not open any more.", file_name(&path));
+        let gone = || {
+            crate::i18n::tf(
+                "files.is_not_open_any_more",
+                &[("file_name_path", &(file_name(&path)))],
+            )
+        };
         let Some(profile) = self
             .profiles
             .iter_mut()
@@ -902,7 +982,7 @@ impl Workspace {
         let Some(tab) = profile.session.query_tab(id) else {
             return Err(gone());
         };
-        let text = tab.editor.read(cx).value().to_string();
+        let text = tab.editor.read(cx).text().to_string();
         let bom = tab.file.as_ref().is_some_and(|file| file.bom);
         let scratch_unread = tab.scratch_unread;
         let from = match &tab.file {
@@ -930,7 +1010,7 @@ impl Workspace {
             false => crate::store::delete_scratch(profile_id, id),
         };
         let note = match deleted {
-            Ok(()) => format!("Saved {}.", file_name(&path)),
+            Ok(()) => crate::i18n::tf("files.saved", &[("file_name_path", &(file_name(&path)))]),
             Err(message) => message,
         };
         if new_saved_query {
@@ -957,7 +1037,7 @@ impl Workspace {
         }
     }
 
-    fn note_refused(&mut self, refused: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn note_refused(&mut self, refused: Vec<String>, cx: &mut Context<Self>) {
         if !refused.is_empty() {
             self.note(refused.join(" "), cx);
         }
@@ -985,10 +1065,10 @@ impl Workspace {
         let mut refused = Vec::new();
         for path in &paths {
             match reading(path) {
-                Some(sql) => statements.push(sql),
-                None => refused.push(format!(
-                    "{} is not a CSV, TSV, Parquet, JSON or Excel file.",
-                    file_name(path)
+                Some(sql) => statements.push((path, sql)),
+                None => refused.push(crate::i18n::tf(
+                    "files.is_not_a_csv_tsv_parquet_json",
+                    &[("file_name_path", &(file_name(path)))],
                 )),
             }
         }
@@ -1000,8 +1080,12 @@ impl Workspace {
             matches!(&profile.config, ConnectionConfig::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY)
         }) {
             Some(index) => index,
+            None if self.split.is_some() && self.pane_switch_blocked(cx) => {
+                refused.push(crate::i18n::t("files.finish_editing_the_row_then_reopen_the_2").into());
+                return refused;
+            }
             None => self.create_profile(
-                "Files".to_string(),
+                crate::i18n::t("sidebar.files").to_string(),
                 ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0),
                 None,
                 starting_mode(None),
@@ -1014,14 +1098,26 @@ impl Workspace {
         // file ever opened is index 0, in front behind the New connection
         // form, which would cover the tabs this opens.
         self.activate(index, cx);
+        if self.active != Some(index) {
+            refused.push(crate::i18n::t("files.could_not_switch_to_the_files_connection").into());
+            return refused;
+        }
         let Some(profile_id) = self.profile().map(|profile| profile.id.clone()) else {
             return refused;
         };
 
-        for sql in statements {
+        for (path, sql) in statements {
             let Some(id) = self.new_query_holding(sql.clone(), window, cx) else {
-                return Vec::new();
+                return refused;
             };
+            if let Some(tab) = self.profile_mut().and_then(|p| p.session.query_tab_mut(id)) {
+                let editor = tab.editor.entity_id();
+                if let Some(picked) = PickedFile::resolve(path) {
+                    self.record_data_file(editor, picked, cx);
+                } else {
+                    tab.source = DataSource::Unavailable(path.clone(), None);
+                }
+            }
             self.runs_on_connect.push((profile_id.clone(), id, sql));
         }
         // Otherwise its connect is on its way, and lands in `run_waiting_files`.
@@ -1032,6 +1128,378 @@ impl Workspace {
             self.run_waiting_files(&profile_id, cx);
         }
         refused
+    }
+
+    // Query IDs can repeat across profiles and a prompt can outlive a tab.
+    // The editor entity belongs to just this opening of the tab.
+    fn data_tab(&mut self, editor: gpui::EntityId) -> Option<&mut QueryTab> {
+        self.profiles
+            .iter_mut()
+            .filter(|p| p.config.lives_with_its_connection())
+            .flat_map(|p| &mut p.session.queries)
+            .find(|tab| tab.editor.entity_id() == editor)
+    }
+
+    /// The picker, a drop and a confirmed reconnect all enter here. The
+    /// editor and any restored results are independent of this association.
+    fn record_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        picked: PickedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor) else {
+            return;
+        };
+        if !matches!(tab.source, DataSource::None) && !tab.can_reconnect() {
+            return;
+        }
+        let path = picked.path().to_owned();
+        tab.source = DataSource::Checking(path.clone(), None);
+        tab.file_shared = false;
+        let checked = spawn_blocking(cx.background_executor(), move || picked.prepare());
+        cx.spawn(async move |workspace, cx| {
+            let file = checked.await;
+            _ = workspace.update(cx, |w, cx| {
+                let Some(tab) = w.data_tab(editor) else {
+                    return;
+                };
+                if !matches!(&tab.source, DataSource::Checking(p, None) if *p == path) {
+                    return;
+                }
+                match file {
+                    Some(file) => tab.source = DataSource::Ready(file),
+                    None => {
+                        tab.source = DataSource::Unavailable(path, None);
+                        w.note(
+                            crate::i18n::t("files.could_not_verify_the_data_file_reconnect").into(),
+                            cx,
+                        );
+                    }
+                }
+                w.remember_profiles_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Verify saved identities on a worker, without replaying editor SQL.
+    /// An editor is an opening of a tab. Its numeric id can be reused.
+    /// Look again for shared files that were missing: a drive plugged in while
+    /// the user was away needs no restart. Says nothing if they still are.
+    pub(super) fn look_for_missing_shared_files(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.profiles.len() {
+            if self.profiles[index].absent_files().next().is_some() {
+                self.find_data_files(index, true, cx);
+            }
+        }
+    }
+
+    pub(super) fn restore_data_files(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.find_data_files(index, false, cx);
+    }
+
+    fn find_data_files(&mut self, index: usize, again: bool, cx: &mut Context<Self>) {
+        let profile = &self.profiles[index];
+        if !profile.config.lives_with_its_connection() {
+            return;
+        }
+        let id = profile.id.clone();
+        let mut candidates = Vec::new();
+        for tab in &profile.session.queries {
+            if let DataSource::Checking(path, Some(stamp)) = &tab.source {
+                candidates.push((
+                    Some(tab.editor.entity_id()),
+                    store::FileGrant {
+                        path: path.clone(),
+                        stamp: stamp.clone(),
+                        tab: Some(tab.id),
+                    },
+                ));
+            }
+        }
+        candidates.extend(
+            profile
+                .file_grants
+                .iter()
+                .filter(|grant| grant.tab.is_none())
+                .filter(|grant| !profile.agent_files().any(|file| file.path() == grant.path))
+                .cloned()
+                .map(|g| (None, g)),
+        );
+        if candidates.is_empty() || self.sole_profile(&id).is_none() {
+            return;
+        }
+        let owner = profile.session.explorer_filter.clone();
+        let restore = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, grant)| {
+                    let file = crate::db::data_file::DataFile::restore(&grant.path, &grant.stamp);
+                    (editor, grant, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |workspace, cx| {
+            let results = restore.await;
+            _ = workspace.update(cx, |w, cx| {
+                let verified=if let Ok(choices)=w.read_saved_choices(){
+                    w.apply_visibility_changes(choices.hidden,cx);
+                    true
+                } else {false};
+                let Some(profile) = w.profiles.iter_mut().find(|p| p.id == id &&
+                    p.session.explorer_filter == owner && p.config.lives_with_its_connection()) else { return };
+                let mut failed = false;
+                let mut changed = false;
+                for (editor, grant, file) in results {
+                    let shared = verified && profile.agent_visible && profile.file_grants.contains(&grant);
+                    if let Some(editor) = editor {
+                        let Some(tab) = profile.session.queries.iter_mut().find(|t| t.editor.entity_id() == editor) else { continue };
+                        if !matches!(&tab.source, DataSource::Checking(path, Some(stamp)) if *path == grant.path && *stamp == grant.stamp) {
+                            continue;
+                        }
+                        tab.file_shared = shared && file.is_some();
+                        changed |= tab.file_shared;
+                        tab.source = match file {
+                            Some(file) => DataSource::Ready(file),
+                            None => {
+                                failed = true;
+                                DataSource::Unavailable(grant.path.clone(), Some(grant.stamp.clone()))
+                            }
+                        };
+                    } else if shared && !profile.attached_files.iter().any(|f| f.path() == grant.path) {
+                        if let Some(file) = file {
+                            profile.attached_files.push(file);
+                            changed = true;
+                        } else {
+                            failed = true;
+                        }
+                    }
+                }
+                if changed {
+                    w.reject_calls_for(&id, cx);
+                }
+                if failed && !again {
+                    w.note(crate::i18n::t("files.some_shared_files_are_missing_they_come").into(), cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Review only paths saved on this opening of the Files connection.
+    /// Capture the file metadata before asking, just like a single reconnect.
+    pub(crate) fn reconnect_data_files(
+        &mut self,
+        owner: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.iter().find(|p| {
+            p.session.explorer_filter.entity_id() == owner && p.config.lives_with_its_connection()
+        }) else {
+            return;
+        };
+        let candidates = profile
+            .reconnectable_files()
+            .map(|(tab, path)| (tab.editor.entity_id(), tab.id + 1, path.to_owned()))
+            .collect::<Vec<_>>();
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, number, path)| {
+                    // Leave redirected paths for an explicit individual selection.
+                    let file = PickedFile::resolve(&path).filter(|f| f.path() == path);
+                    (editor, number, path, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let files = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let mut ready = Vec::new();
+                let mut paths = Vec::new();
+                let mut skipped = 0;
+                for (editor, number, path, file) in files {
+                    if !w.data_tab(editor).is_some_and(|tab| {
+                        tab.can_reconnect() && tab.data_file_hint() == Some(path.as_path())
+                    }) {
+                        continue;
+                    }
+                    if let Some(file) = file {
+                        paths.push(crate::i18n::tf(
+                            "files.query",
+                            &[
+                                ("number", &number),
+                                (
+                                    "crate_ui_display_path_path",
+                                    &(crate::ui::display_path(&path)),
+                                ),
+                            ],
+                        ));
+                        ready.push((editor, file));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if ready.is_empty() {
+                    if skipped > 0 {
+                        w.ask(
+                            crate::i18n::t("files.no_saved_files_are_available_use_reconnect"),
+                            &[PromptButton::new("OK")],
+                            window,
+                            cx,
+                            |_, _, _, _| {},
+                        );
+                    }
+                    return;
+                }
+                let mut message = crate::i18n::tf(
+                    "files.reconnect_dbdelve_will_reconnect_them_on_future",
+                    &[
+                        (
+                            "value1",
+                            &(if ready.len() == 1 {
+                                crate::i18n::t("files.this_file").to_string()
+                            } else {
+                                crate::i18n::tf("files.files", &[("ready_len", &(ready.len()))])
+                            }),
+                        ),
+                        ("paths_join_n", &(paths.join("\n"))),
+                    ],
+                );
+                if skipped > 0 {
+                    message.push_str(&crate::i18n::tf(
+                        "files.skipped_unavailable_use_reconnect_file_to_choose",
+                        &[("skipped", &skipped)],
+                    ));
+                }
+                w.ask(
+                    &message,
+                    &[
+                        PromptButton::new(crate::i18n::t("palette.reconnect")),
+                        PromptButton::cancel(crate::i18n::t("menu.cancel")),
+                    ],
+                    window,
+                    cx,
+                    move |w, answer, _, cx| {
+                        if answer != 0 {
+                            return;
+                        }
+                        for (editor, file) in ready {
+                            if w.data_tab(editor).is_some_and(|tab| {
+                                tab.can_reconnect() && tab.data_file_hint() == Some(file.path())
+                            }) {
+                                w.record_data_file(editor, file, cx);
+                            }
+                        }
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reconnect_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor).filter(|tab| tab.can_reconnect()) else {
+            return;
+        };
+        if let Some(path) = tab.data_file_hint().map(Path::to_owned) {
+            self.review_data_file(editor, path, window, cx);
+        } else {
+            self.pick_replacement(editor, window, cx);
+        }
+    }
+
+    fn pick_replacement(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::i18n::t("files.choose_file").into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = picked.await;
+            _ = workspace.update_in(cx, |w, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let [path] = paths.as_slice() {
+                        w.review_data_file(editor, path.clone(), window, cx);
+                    }
+                }
+                Ok(Err(error)) => w.note(error.to_string(), cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn review_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            let picked = PickedFile::resolve(&path);
+            (path, picked)
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let (path, picked) = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let Some(tab) = w.data_tab(editor).filter(|tab| tab.can_reconnect()) else {
+                    return;
+                };
+                let target = picked.as_ref().map_or(path.as_path(), PickedFile::path);
+                let display = crate::ui::visible(&target.display().to_string()).display;
+                let message = if picked.is_some() {
+                    crate::i18n::tf(
+                        "files.reconnect_this_file_to_query_sql_and",
+                        &[("tab_id_1", &(tab.id + 1)), ("display", &display)],
+                    )
+                } else {
+                    crate::i18n::tf(
+                        "files.this_file_is_missing_unreadable_or_unsupported",
+                        &[("display", &display), ("tab_id_1", &(tab.id + 1))],
+                    )
+                };
+                let mut buttons = Vec::new();
+                if picked.is_some() {
+                    buttons.push(PromptButton::new(crate::i18n::t("palette.reconnect")));
+                }
+                buttons.push(PromptButton::new(crate::i18n::t("files.choose_file_2")));
+                buttons.push(PromptButton::cancel(crate::i18n::t("menu.cancel")));
+                w.ask(
+                    &message,
+                    &buttons,
+                    window,
+                    cx,
+                    move |w, answer, window, cx| {
+                        if !w.data_tab(editor).is_some_and(|tab| tab.can_reconnect()) {
+                            return;
+                        }
+                        match (answer, picked) {
+                            (0, Some(file)) => w.record_data_file(editor, file, cx),
+                            (0, None) | (1, Some(_)) => w.pick_replacement(editor, window, cx),
+                            _ => {}
+                        }
+                    },
+                );
+            });
+        })
+        .detach();
     }
 
     /// A new query tab in front holding `text`, by its id, or `None` when none
@@ -1092,22 +1560,19 @@ fn is_sql_file(path: &Path) -> bool {
 fn read_sql_file(path: &Path) -> Result<SqlText, String> {
     let name = file_name(path);
     if !is_sql_file(path) {
-        return Err(format!("{name} is not a .sql file."));
+        return Err(crate::i18n::tf(
+            "files.is_not_a_sql_file",
+            &[("name", &name)],
+        ));
     }
-    sql_file::read(path)?.ok_or_else(|| format!("{name} is not there any more."))
+    sql_file::read(path)?
+        .ok_or_else(|| crate::i18n::tf("files.is_not_there_any_more", &[("name", &name)]))
 }
 
 /// The statement that reads a file, by its extension, or `None` for a file
 /// this does not know how to read.
 fn reading(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    let function = match extension.as_str() {
-        "csv" | "tsv" | "txt" => "read_csv",
-        "parquet" => "read_parquet",
-        "json" | "jsonl" | "ndjson" => "read_json",
-        "xlsx" | "xlsm" | "xls" | "ods" => "read_xlsx",
-        _ => return None,
-    };
+    let function = crate::db::data_file::reader(path)?;
     let path = path.to_string_lossy();
     let path = match function {
         "read_xlsx" => path.into_owned(),

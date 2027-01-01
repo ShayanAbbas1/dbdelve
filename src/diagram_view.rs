@@ -7,17 +7,19 @@
 //! when a gesture or a load notifies the view, and the view is mounted cached,
 //! so a redraw elsewhere in the window reuses its last frame.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, BorderStyle, Bounds, BoxShadow, ContentMask, Context, CursorStyle, DispatchPhase,
-    Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hitbox, HitboxBehavior, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Path, PathBuilder, PathStyle, PathVertex, PinchEvent, Pixels, Render,
-    ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StrokeOptions, Styled,
-    Subscription, TextAlign, TextRun, TransformationMatrix, WeakEntity, Window, canvas, div, point,
-    prelude::FluentBuilder, px, quad, size,
+    AppContext, BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hitbox,
+    HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Path, PathBuilder, PathStyle, PathVertex,
+    PinchEvent, Pixels, Render, ScrollWheelEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, StrokeOptions, Styled, Subscription, TextAlign, TextRun,
+    TransformationMatrix, WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, quad,
+    size,
 };
 
 use gpui_component::{
@@ -32,11 +34,12 @@ use crate::actions::{
 };
 use crate::db::{KeyTarget, SchemaGraph};
 use crate::diagram::geometry::{
-    self, CARD_WIDTH, Detail, Direction, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
+    self, CARD_WIDTH, Detail, Direction, FRAME_TITLE, Fit, HEADER_HEIGHT, Handle, MAX_CARD_WIDTH,
     MIN_CARD_WIDTH, Point, Rect, Segment, Stroke, Transform, WORLD_LIMIT,
 };
 use crate::diagram::index::{Placement, Scene};
 use crate::diagram::layout::{Layout, Subject};
+use crate::diagram::schema_color::{self, SchemaColors};
 use crate::diagram::{mermaid, svg};
 use crate::fuzzy::{Fuzzy, Query};
 use crate::icons::icon;
@@ -153,6 +156,10 @@ pub struct Ready {
     nullable_types: Vec<SharedString>,
     /// A stub's schema-qualified name, by the key into it, for the same reason.
     stub_names: HashMap<u32, SharedString>,
+    /// Each table's name as its card shows it ([`svg::card_name`]): qualified
+    /// in a graph of more than one schema, so two `users` tell apart.
+    table_names: Vec<SharedString>,
+    schema_colors: SchemaColors,
     /// Where the user dragged cards in the schema view and the sizes they
     /// gave them, by table, so a layout made again (keys only, or a new read)
     /// puts them back.
@@ -174,7 +181,16 @@ impl Ready {
                 KeyTarget::Table { .. } => None,
             })
             .collect();
+        let table_names = (0..graph.tables.len() as u32)
+            .map(
+                |table| match svg::card_name(&graph, Subject::Table(table)) {
+                    Cow::Borrowed(_) => graph.tables[table as usize].name.clone(),
+                    Cow::Owned(qualified) => qualified.into(),
+                },
+            )
+            .collect();
         Self {
+            schema_colors: SchemaColors::new(&graph),
             graph: Arc::new(graph),
             bounds: scene.layout().bounds(),
             scene,
@@ -182,6 +198,7 @@ impl Ready {
             stash: None,
             nullable_types,
             stub_names,
+            table_names,
             placed: HashMap::new(),
         }
     }
@@ -214,6 +231,9 @@ impl Ready {
             if let Some(placement) = self.placed.get(&self.table(card)) {
                 self.scene.place(card, placement);
             }
+        }
+        for group in 0..self.scene.layout().groups.len() {
+            self.scene.refit_group(group);
         }
     }
 
@@ -251,19 +271,26 @@ impl Ready {
             }
         }
         let edges = self.scene.resize_card(card, width, height).to_vec();
-        let sized = self.scene.layout().card_rect(card, Detail::Columns, 1.0);
-        self.bounds = self.bounds.union(&sized);
+        self.grow_bounds(card);
         edges
+    }
+
+    /// Takes in where a card was just moved or sized to, and its frame.
+    fn grow_bounds(&mut self, card: u32) {
+        let layout = self.scene.layout();
+        let frame = (layout.group_of(card)).map(|group| layout.groups[group].rect);
+        let changed = layout.card_rect(card, Detail::Columns, 1.0);
+        self.bounds = (frame.into_iter()).fold(self.bounds.union(&changed), |bounds, frame| {
+            bounds.union(&frame)
+        });
     }
 
     /// The schema and name of the table a card stands for, a stub's in its
     /// own schema.
     fn table(&self, card: u32) -> TableKey {
         let table = |table: u32| {
-            (
-                self.graph.schema.clone(),
-                self.graph.tables[table as usize].name.clone(),
-            )
+            let table = &self.graph.tables[table as usize];
+            (table.schema.clone(), table.name.clone())
         };
         match self.scene.layout().cards[card as usize].subject {
             Subject::Table(index) => table(index),
@@ -276,10 +303,10 @@ impl Ready {
 
     fn name(&self, card: u32) -> SharedString {
         match self.scene.layout().cards[card as usize].subject {
-            Subject::Table(table) => self.graph.tables[table as usize].name.clone(),
+            Subject::Table(table) => self.table_names[table as usize].clone(),
             Subject::Stub(key) => match &self.graph.keys[key as usize].referenced {
                 KeyTarget::Elsewhere { .. } => self.stub_names[&key].clone(),
-                KeyTarget::Table { table, .. } => self.graph.tables[*table as usize].name.clone(),
+                KeyTarget::Table { table, .. } => self.table_names[*table as usize].clone(),
             },
         }
     }
@@ -366,16 +393,41 @@ pub struct Drawing {
     /// What the file is named after: the schema, and the table in the middle
     /// of a neighbourhood.
     pub stem: String,
+    /// The database the schemas are in, which titles and names a drawing
+    /// with frames ([`Self::titled`]).
+    pub database: Option<String>,
 }
 
 impl Drawing {
+    /// Titled with `database`, and named after it where the drawing has
+    /// frames: the schemas it holds are its database's, not one schema's.
+    pub fn titled(mut self, database: Option<String>) -> Self {
+        if let Some(database) = &database
+            && !self.layout.groups.is_empty()
+        {
+            self.stem = file_stem(database);
+        }
+        self.database = database;
+        self
+    }
+
     pub fn svg(&self) -> String {
-        svg::svg(&self.graph, &self.layout, &self.style)
+        svg::svg(
+            &self.graph,
+            &self.layout,
+            &self.style,
+            self.database.as_deref(),
+        )
     }
 
     pub fn mermaid(&self) -> String {
         mermaid::mermaid(&self.graph, &self.layout)
     }
+}
+
+/// A name as a file name's stem, with no separator in it.
+fn file_stem(name: &str) -> String {
+    name.replace(['/', '\\', ':'], "_")
 }
 
 /// A press in progress, and what it moves.
@@ -588,6 +640,10 @@ pub struct DiagramView {
     /// Behind another tab or profile since it was last painted, so holding
     /// none of what only drawing needs ([`Self::hide`]).
     hidden: bool,
+    /// The window corners this view paints against. Zero unless its tab is
+    /// the last surface in the window: a status bar below it owns the bottom
+    /// corners instead.
+    window_corners: Corners<Pixels>,
 }
 
 impl EventEmitter<DiagramEvent> for DiagramView {}
@@ -615,7 +671,16 @@ impl DiagramView {
             layouts: 0,
             restore: None,
             hidden: false,
+            window_corners: Corners::default(),
         }
+    }
+
+    /// Record the window corners the tab ends against. Returns whether they
+    /// moved, so the caller can repaint a cached view only when they did.
+    pub(crate) fn set_window_corners(&mut self, corners: Corners<Pixels>) -> bool {
+        let changed = self.window_corners != corners;
+        self.window_corners = corners;
+        changed
     }
 
     /// A diagram coming back from disk, looked at as it was once read.
@@ -833,9 +898,10 @@ impl DiagramView {
         let ready = self.ready()?;
         let graph = &ready.graph;
         let stem = match ready.view {
-            View::Schema => graph.schema.to_string(),
+            View::Schema => graph.schemas.join("-"),
             View::Neighbourhood(table) => {
-                format!("{}-{}", graph.schema, graph.tables[table as usize].name)
+                let table = &graph.tables[table as usize];
+                format!("{}-{}", table.schema, table.name)
             }
         };
         let fonts = fonts(cx);
@@ -849,7 +915,8 @@ impl DiagramView {
                 name_size: geometry::text_size(1.0, layout::chrome(layout::TEXT_MD)),
                 type_size: geometry::text_size(1.0, layout::grid(layout::TEXT_SM)),
             },
-            stem: stem.replace(['/', '\\', ':'], "_"),
+            stem: file_stem(&stem),
+            database: None,
         })
     }
 
@@ -1184,8 +1251,7 @@ impl DiagramView {
                         ready.placed.entry(table).or_default().origin = Some(origin);
                     }
                     let edges = ready.scene.move_card(card, origin).to_vec();
-                    let moved = ready.scene.layout().card_rect(card, Detail::Columns, 1.0);
-                    ready.bounds = ready.bounds.union(&moved);
+                    ready.grow_bounds(card);
                     self.paths.retain(|(edge, _), _| !edges.contains(edge));
                 }
                 self.gesture = Some(Gesture::Card {
@@ -1298,12 +1364,14 @@ impl DiagramView {
             Some(Gesture::Card {
                 card, moved: false, ..
             }) => self.set_focus(Some(card), cx),
-            Some(Gesture::Card { moved: true, .. }) => self.arranged_now(cx),
-            Some(Gesture::Resize { resized, .. }) => {
+            Some(Gesture::Card {
+                card, moved: true, ..
+            }) => self.arranged_now(card, cx),
+            Some(Gesture::Resize { card, resized, .. }) => {
                 // The cursor it held goes back.
                 cx.notify();
                 if resized {
-                    self.arranged_now(cx);
+                    self.arranged_now(card, cx);
                 }
             }
             None => {}
@@ -1312,8 +1380,14 @@ impl DiagramView {
 
     /// Says the schema view's cards were moved or sized; a neighbourhood's
     /// are not kept.
-    fn arranged_now(&self, cx: &mut Context<Self>) {
-        if self.ready().is_some_and(|ready| ready.view == View::Schema) {
+    fn arranged_now(&mut self, card: u32, cx: &mut Context<Self>) {
+        if let Load::Ready(ready) = &mut self.load
+            && ready.view == View::Schema
+        {
+            if let Some(group) = ready.scene.layout().group_of(card) {
+                ready.scene.refit_group(group);
+                cx.notify();
+            }
             cx.emit(DiagramEvent::Arranged);
         }
     }
@@ -1338,7 +1412,7 @@ impl DiagramView {
         }
         let edges = ready.resize(card, width, height);
         self.paths.retain(|(edge, _), _| !edges.contains(edge));
-        self.arranged_now(cx);
+        self.arranged_now(card, cx);
         cx.notify();
     }
 
@@ -1405,7 +1479,7 @@ impl DiagramView {
                         .child(
                             ui::segmented_choice(
                                 "diagram-schema",
-                                "Schema",
+                                crate::i18n::t("diagram_view.schema"),
                                 !neighbourhood,
                                 true,
                                 inks,
@@ -1415,15 +1489,21 @@ impl DiagramView {
                         .child(
                             ui::segmented_choice(
                                 "diagram-neighbourhood",
-                                "Neighbourhood",
+                                crate::i18n::t("diagram_view.neighbourhood"),
                                 neighbourhood,
                                 centrable,
                                 inks,
                             )
                             .tooltip(match (centrable, neighbourhood) {
-                                (false, _) => "Focus a table to see its neighbourhood",
-                                (true, false) => "The focused table, its parents and children",
-                                (true, true) => "Centre on the focused table",
+                                (false, _) => crate::i18n::t(
+                                    "diagram_view.focus_a_table_to_see_its_neighbourhood",
+                                ),
+                                (true, false) => crate::i18n::t(
+                                    "diagram_view.the_focused_table_its_parents_and_children",
+                                ),
+                                (true, true) => {
+                                    crate::i18n::t("diagram_view.centre_on_the_focused_table")
+                                }
                             })
                             .on_click(cx.listener(|view, _, _, cx| view.show(true, cx))),
                         ),
@@ -1438,7 +1518,7 @@ impl DiagramView {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(inks.text_muted)
                         .whitespace_nowrap()
-                        .child("Keys only")
+                        .child(crate::i18n::t("diagram_view.keys_only"))
                         .child(
                             ui::switch("diagram-keys-only", self.keys_only, inks).on_click(
                                 cx.listener(|view, _, _, cx| {
@@ -1450,7 +1530,11 @@ impl DiagramView {
                 .child(rule(inks))
                 .child(
                     tool("diagram-zoom-out", icon::MINIMIZE)
-                        .tooltip_with_action("Zoom out", &ZoomEditorOut, Some("Diagram"))
+                        .tooltip_with_action(
+                            crate::i18n::t("diagram_view.zoom_out"),
+                            &ZoomEditorOut,
+                            Some(crate::i18n::t("diagram_view.diagram")),
+                        )
                         .on_click(cx.listener(|view, _, _, cx| view.step_zoom(false, cx))),
                 )
                 .child(
@@ -1462,30 +1546,42 @@ impl DiagramView {
                         inks,
                     )
                     .w(px(layout::chrome(ZOOM_READOUT_WIDTH)))
-                    .tooltip("Zoom to 100%")
+                    .tooltip(crate::i18n::t("diagram_view.zoom_to_100"))
                     .on_click(cx.listener(|view, _, _, cx| view.zoom_to(1.0, cx))),
                 )
                 .child(
                     tool("diagram-zoom-in", icon::PLUS)
-                        .tooltip_with_action("Zoom in", &ZoomEditorIn, Some("Diagram"))
+                        .tooltip_with_action(
+                            crate::i18n::t("diagram_view.zoom_in"),
+                            &ZoomEditorIn,
+                            Some(crate::i18n::t("diagram_view.diagram")),
+                        )
                         .on_click(cx.listener(|view, _, _, cx| view.step_zoom(true, cx))),
                 )
                 .child(
                     tool("diagram-fit", icon::FIT)
-                        .tooltip_with_action("Fit", &ResetEditorZoom, Some("Diagram"))
+                        .tooltip_with_action(
+                            crate::i18n::t("diagram_view.fit"),
+                            &ResetEditorZoom,
+                            Some(crate::i18n::t("diagram_view.diagram")),
+                        )
                         .on_click(cx.listener(|view, _, _, cx| view.fit(cx))),
                 )
                 .child(rule(inks))
                 .child(
                     tool("diagram-find", icon::SEARCH)
-                        .tooltip_with_action("Find table", &FindInDiagram, Some("Diagram"))
+                        .tooltip_with_action(
+                            crate::i18n::t("diagram_view.find_table"),
+                            &FindInDiagram,
+                            Some(crate::i18n::t("diagram_view.diagram")),
+                        )
                         .on_click(cx.listener(|view, _, window, cx| view.find(window, cx))),
                 )
                 .child({
                     let view = cx.entity().downgrade();
                     tool("diagram-export", icon::EXPORT)
                         .debug_selector(|| "diagram-export".into())
-                        .tooltip("Export")
+                        .tooltip(crate::i18n::t("diagram_view.export"))
                         .dropdown_menu(move |menu, _, _| export_menu(menu, &view))
                 }),
         )
@@ -1617,10 +1713,10 @@ impl DiagramView {
         let (schema, _) = ready.table(card);
         let detail: SharedString = match ready.scene.layout().cards[card as usize].subject {
             Subject::Table(table) => match ready.graph.tables[table as usize].columns.len() {
-                1 => "1 column".into(),
-                columns => format!("{columns} columns").into(),
+                1 => crate::i18n::t("diagram_view.1_column").into(),
+                columns => crate::i18n::tf("diagram_view.columns", &[("columns", &columns)]).into(),
             },
-            Subject::Stub(_) => format!("in {schema}").into(),
+            Subject::Stub(_) => crate::i18n::tf("diagram_view.in", &[("schema", &schema)]).into(),
         };
         let action = |id: &'static str, path, label: &'static str, structure: bool| {
             let binding: &dyn gpui::Action = match structure {
@@ -1628,7 +1724,7 @@ impl DiagramView {
                 false => &OpenDiagramTable,
             };
             ui::icon_label_button(id, path, label, Tone::Quiet, Control::Compact, inks)
-                .tooltip_with_action(label, binding, Some("Diagram"))
+                .tooltip_with_action(label, binding, Some(crate::i18n::t("diagram_view.diagram")))
                 .on_click(cx.listener(move |view, _, _, cx| view.open(structure, cx)))
         };
         Some(
@@ -1677,11 +1773,16 @@ impl DiagramView {
                         .flex_none()
                         .flex()
                         .gap(px(layout::SPACE_XS))
-                        .child(action("diagram-open-data", icon::TABLE, "Open data", false))
+                        .child(action(
+                            "diagram-open-data",
+                            icon::TABLE,
+                            crate::i18n::t("diagram_view.open_data"),
+                            false,
+                        ))
                         .child(action(
                             "diagram-structure",
                             icon::STRUCTURE,
-                            "Structure",
+                            crate::i18n::t("toolbar.structure"),
                             true,
                         )),
                 ),
@@ -1696,7 +1797,10 @@ impl DiagramView {
         let find = match &mut self.find {
             Some(find) => find,
             None => {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find a table…"));
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(crate::i18n::t("diagram_view.find_a_table"))
+                });
                 let changes = cx.subscribe_in(&input, window, Self::find_event);
                 self.find.insert(Find {
                     input,
@@ -1892,7 +1996,7 @@ impl DiagramView {
         };
         let count: SharedString = match (find.query.is_empty(), find.results.len()) {
             (true, _) => "".into(),
-            (false, 0) => "None".into(),
+            (false, 0) => crate::i18n::t("connection_form.none").into(),
             (false, matches) => matches.to_string().into(),
         };
         let rows = find
@@ -2202,7 +2306,8 @@ impl DiagramView {
             width: f32::from(bounds.size.width),
             height: f32::from(bounds.size.height),
         };
-        let visible = ready.scene.visible(transform.world_rect(screen), zoom);
+        let world = transform.world_rect(screen);
+        let visible = ready.scene.visible(world, zoom);
         let origin = bounds.origin;
         let to_screen = |world: Point| {
             let at = transform.to_screen(world);
@@ -2213,6 +2318,55 @@ impl DiagramView {
             if !t.is_glass {
                 // The dots never overlap, so they share one draw order.
                 window.paint_layer(bounds, |window| paint_dots(bounds, transform, t, window));
+            }
+
+            // Schema frames, under the edges and cards. There are few, so
+            // they are not filed in the scene.
+            let frame_size = geometry::text_size(zoom, layout::chrome(layout::TEXT_MD));
+            for group in (layout.groups.iter()).filter(|group| group.rect.intersects(&world)) {
+                let rect = group.rect;
+                let frame = Bounds {
+                    origin: to_screen(Point::new(rect.x, rect.y)),
+                    size: size(px(rect.width * zoom), px(rect.height * zoom)),
+                };
+                window.paint_layer(frame, |window| {
+                    window.paint_quad(quad(
+                        frame,
+                        px(14.0 * zoom),
+                        Hsla::from(t.element_hover).opacity(0.35),
+                        px(1.0),
+                        ready
+                            .schema_colors
+                            .for_frame(group)
+                            .map_or(t.border, |accent| accent.alpha(schema_color::FRAME_OPACITY)),
+                        BorderStyle::Solid,
+                    ));
+                    // Under its band's height the title would spill onto the
+                    // cards; zoomed that far out, the cards' names are blocks.
+                    let band = FRAME_TITLE * zoom;
+                    if band < frame_size {
+                        return;
+                    }
+                    let (title, ellipsis) = label(
+                        lines,
+                        stamp,
+                        &inks,
+                        group.label.clone().into(),
+                        Pen::new(Face::Title, frame_size, false),
+                        window,
+                    );
+                    let pad = px(2.0 * CARD_PAD * zoom);
+                    let title_fit = fit(&title, &ellipsis, frame.size.width - pad * 2.0);
+                    paint_label(
+                        &title,
+                        &ellipsis,
+                        title_fit,
+                        point(frame.origin.x + pad, frame.origin.y),
+                        px(band),
+                        window,
+                        cx,
+                    );
+                });
             }
 
             let canvas_tone: Hsla = t.panel_glass().into();
@@ -2317,6 +2471,28 @@ impl DiagramView {
                         BorderStyle::Solid,
                     ));
 
+                    let subject = layout.cards[card as usize].subject;
+                    if let Some(accent) = ready.schema_colors.for_card(&ready.graph, subject) {
+                        let height = px(schema_color::HEADER_ACCENT_HEIGHT * zoom);
+                        let width = header.size.width - radius * 2.0;
+                        if width > px(0.0) {
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(
+                                        header.origin.x + radius,
+                                        header.origin.y + header.size.height - height,
+                                    ),
+                                    size: size(width, height),
+                                },
+                                px(0.0),
+                                Hsla::from(accent.alpha(schema_color::HEADER_OPACITY)),
+                                px(0.0),
+                                Hsla::from(t.border),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+
                     let pad = CARD_PAD * zoom;
                     let name_size = geometry::text_size(zoom, layout::chrome(layout::TEXT_MD));
                     let (title, title_ellipsis) = label(
@@ -2347,7 +2523,7 @@ impl DiagramView {
                         unnamed = Some((card, card_bounds));
                     }
 
-                    let Subject::Table(table) = layout.cards[card as usize].subject else {
+                    let Subject::Table(table) = subject else {
                         return;
                     };
                     let columns = &ready.graph.tables[table as usize].columns;
@@ -2468,7 +2644,13 @@ impl DiagramView {
                         }
                         let text = more_labels
                             .entry(more.hidden)
-                            .or_insert_with(|| format!("+{} more", more.hidden).into())
+                            .or_insert_with(|| {
+                                crate::i18n::tf(
+                                    "diagram_view.more",
+                                    &[("more_hidden", &more.hidden)],
+                                )
+                                .into()
+                            })
                             .clone();
                         let (line, ellipsis) = label(
                             lines,
@@ -2618,7 +2800,13 @@ impl Render for DiagramView {
                 }))
                 .size_full()
                 .overflow_hidden()
-                .bg(t.panel_glass());
+                .bg(t.panel_glass())
+                // ponytail: gpui-pre 0.3.9 clips canvas paint to a rectangle,
+                // so a card panned into a window corner can paint over the arc.
+                // Rounded content masks (or `set_client_corner_radii` on a
+                // newer gpui-pre) would let the canvas clip itself.
+                .rounded_bl(self.window_corners.bottom_left)
+                .rounded_br(self.window_corners.bottom_right);
         let note = |text: SharedString, colour: Hsla| {
             div()
                 .size_full()
@@ -2631,7 +2819,10 @@ impl Render for DiagramView {
                 .child(text)
         };
         match &self.load {
-            Load::Loading => surface.child(note("Reading the schema…".into(), t.text_muted.into())),
+            Load::Loading => surface.child(note(
+                crate::i18n::t("diagram_view.reading_the_schema").into(),
+                t.text_muted.into(),
+            )),
             Load::Failed(message) => surface.child(note(message.clone(), t.danger.into())),
             Load::Ready(_) => {
                 let minimap = self.minimap(cx);
@@ -2676,19 +2867,23 @@ fn export_menu(menu: PopupMenu, view: &WeakEntity<DiagramView>) -> PopupMenu {
     let copy = view.clone();
     let menu = menu
         .item(
-            PopupMenuItem::new("Copy as Mermaid").on_click(move |_, _, cx| {
-                _ = copy.update(cx, |_, cx| cx.emit(DiagramEvent::CopyMermaid));
-            }),
+            PopupMenuItem::new(crate::i18n::t("diagram_view.copy_as_mermaid")).on_click(
+                move |_, _, cx| {
+                    _ = copy.update(cx, |_, cx| cx.emit(DiagramEvent::CopyMermaid));
+                },
+            ),
         )
         .separator();
     DiagramFile::ALL.into_iter().fold(menu, |menu, file| {
         let view = view.clone();
         menu.item(
-            PopupMenuItem::new(format!("Export {}\u{2026}", file.label())).on_click(
-                move |_, _, cx| {
-                    _ = view.update(cx, |_, cx| cx.emit(DiagramEvent::Export(file)));
-                },
-            ),
+            PopupMenuItem::new(crate::i18n::tf(
+                "diagram_view.export_2",
+                &[("file_label", &(file.label()))],
+            ))
+            .on_click(move |_, _, cx| {
+                _ = view.update(cx, |_, cx| cx.emit(DiagramEvent::Export(file)));
+            }),
         )
     })
 }
@@ -3214,6 +3409,7 @@ fn dot_grid(world: Rect, step: f32) -> impl Iterator<Item = Point> {
 mod tests {
     use super::*;
     use crate::diagram::layout;
+    use crate::diagram::tests::three_schemas;
     use crate::theme::color::contrast_ratio;
 
     /// A file has no glass, so its tones are the theme's opaque ones, and
@@ -3579,5 +3775,43 @@ mod tests {
         let mut focused = vec![(t0, 0), (t1, 1)];
         focused.sort();
         assert_eq!(rows(Some(t1), Some(Hover::Edge(edge))), focused);
+    }
+
+    /// Cards of a graph of several schemas are named, and found, by their
+    /// qualified names; a stub's was always qualified.
+    #[test]
+    fn several_schemas_name_each_card_with_its_schema() {
+        let graph = three_schemas();
+        let ready = Ready::new(graph.clone(), Scene::new(layout::schema(&graph, false)));
+        assert_eq!(ready.name(0), "a.users");
+        assert_eq!(ready.name(4), "b.users");
+        assert_eq!(ready.name(11), "billing.accounts");
+        let one = crate::diagram::tests::graph(2, &[(1, 0)]);
+        let ready = Ready::new(one.clone(), Scene::new(layout::schema(&one, false)));
+        assert_eq!(ready.name(0), "t0");
+    }
+
+    /// A drawing with frames is titled and named after its database; one of
+    /// a single schema keeps its schema's name and its file is unchanged.
+    #[test]
+    fn a_drawing_with_frames_takes_its_databases_name() {
+        let drawing = |graph: SchemaGraph, stem: &str| Drawing {
+            layout: layout::schema(&graph, false),
+            graph: Arc::new(graph),
+            style: svg::tests::style(),
+            stem: stem.to_string(),
+            database: None,
+        };
+        let framed = drawing(three_schemas(), "a-b-c").titled(Some("my/shop".into()));
+        assert_eq!(framed.stem, "my_shop");
+        assert!(framed.svg().contains("<title>my/shop</title>"));
+        let unknown = drawing(three_schemas(), "a-b-c").titled(None);
+        assert_eq!(unknown.stem, "a-b-c");
+
+        let single = drawing(crate::diagram::tests::graph(2, &[(1, 0)]), "public");
+        let file = single.svg();
+        let titled = single.titled(Some("shop".into()));
+        assert_eq!(titled.stem, "public");
+        assert_eq!(titled.svg(), file);
     }
 }

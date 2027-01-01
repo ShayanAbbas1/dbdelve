@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     use crate::diagram::layout::schema;
     use crate::diagram::svg::{self, frame, tests::style};
-    use crate::diagram::tests::graph;
+    use crate::diagram::tests::{graph, three_schemas};
 
     fn bundled_only() -> Arc<fontdb::Database> {
         let mut db = fontdb::Database::new();
@@ -120,7 +120,7 @@ mod tests {
     fn a_small_diagram_renders_at_twice_its_size_with_its_labels_set() {
         let graph = graph(3, &[(1, 0), (2, 1)]);
         let layout = schema(&graph, false);
-        let document = svg::svg(&graph, &layout, &style());
+        let document = svg::svg(&graph, &layout, &style(), None);
         let png = render_with(&document, bundled_only()).unwrap();
         let frame = frame(&layout);
         assert_eq!(png.scale, SCALE);
@@ -188,5 +188,19 @@ mod tests {
         assert!(png.shrunk());
         assert_eq!(png.width, MAX_SIDE);
         assert!(png.height >= 1);
+    }
+
+    #[test]
+    fn a_drawing_of_several_schemas_renders_with_its_heading() {
+        let graph = three_schemas();
+        let layout = schema(&graph, false);
+        let document = svg::svg(&graph, &layout, &style(), Some("shop"));
+        let png = render_with(&document, bundled_only()).unwrap();
+        let frame = frame(&layout);
+        assert!(png.width.abs_diff((frame.width * SCALE).ceil() as u32) <= 1);
+        assert!(
+            png.height > (frame.height * SCALE) as u32,
+            "the heading has room"
+        );
     }
 }

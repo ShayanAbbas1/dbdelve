@@ -1,12 +1,14 @@
 # Connecting through ODBC
 
-DBDelve has built-in engines for Postgres, MySQL, MariaDB, SQLite, Turso,
-DuckDB, Snowflake, SQL Server, MongoDB, Redis and ClickHouse. Any other
-database with an ODBC driver (IBM Db2, Oracle, Informix, Teradata, Firebird and
+DBDelve natively supports Postgres, MySQL, MariaDB, SQLite, Turso,
+DuckDB, Snowflake, Databricks, SQL Server, Oracle, MongoDB, Redis and ClickHouse.
+Any other database with an ODBC driver (IBM Db2, Informix, Teradata, Firebird and
 so on) can be reached through the ODBC bridge that ships inside DBDelve.
 
 DBDelve brings the bridge. **You bring the database's ODBC driver**, the same
 one any other ODBC tool would use.
+
+For [Databricks SQL](databricks.md), use the native connection instead.
 
 ## 1. Install the driver
 
@@ -82,45 +84,60 @@ A DSN can't be used with an SSH tunnel, because it hides the host and port.
 
 ## What works
 
-- Browsing schemas, tables, views and their structure.
-- Running queries, with Cancel and the row limit.
-- Paging, sorting by column header, filters, row counts and previews.
-- Exporting results and whole tables.
-- Editing cells, New Row and Delete Row, when the SQL dialect is Generic SQL
-  or PostgreSQL (see below).
+- Browse schemas, tables, views, columns, keys, indexes and diagrams. Copy DDL
+  reconstructs a table from driver metadata when the database has no dedicated
+  catalog reader. Check types and defaults before using it. Only the primary
+  key is included among the constraints.
+- Run queries in parallel on separate connections, cancel individual runs,
+  and page, sort, filter and export results. A query can return up to 16
+  grids. The row limit applies separately to each one.
+- Set a password command, startup script and keep-alive interval in the
+  connection form. PostgreSQL and MySQL-family profiles also support session
+  time zones.
+- With **PostgreSQL** selected and a driver reporting PostgreSQL, switch
+  databases, pick a schema, browse routines, sequences, table sizes, roles and
+  grants, copy definitions, and export a schema with its data. Role and grant
+  changes use the same review and Full mode requirements as native Postgres.
+- **Generic SQL** and **PostgreSQL** support Import Rows, New Row, Delete Row,
+  Draft and Row mode. PostgreSQL also supports editing binary values and
+  inserting into writable views. Other SQL dialects have read-only grids.
 
-## What's different from a built-in engine
+## Editing and importing rows
 
-- **Editing needs a named table and an exact key.** The grid's rows can be
-  edited only when DBDelve can tell which rows they are: one plain `SELECT` of
-  one table named with its schema (`SELECT * FROM sales.orders`; previews
-  always are), a primary key, every key column in the result, and a key the
-  driver reads back exactly (integers, decimals, character columns, GUIDs)
-  and reports the table column it is read from (ODBC's base column and base
-  table name); a driver that does not report them leaves every result
-  read-only. With Generic SQL an unquoted name is looked up as written, in
-  upper case and in lower case; if more than one exists, quote it. Otherwise
-  the grid stays read-only and says why.
-  Other dialects are read-only for now, and Import Rows is off for every ODBC
-  connection.
-- **Saved edits are all or nothing.** A batch of edits runs as one transaction
-  through the driver, and each statement must change exactly one row: if one
-  changes none or several, every change is rolled back and nothing is saved.
-  Edits made in a query tab are shown for review rather than added to the
-  buffer. While a transaction you opened with `BEGIN` is still open, saving is
-  refused: commit or roll it back first.
+Use a plain query of one schema-qualified table such as
+`SELECT * FROM sales.orders` or open the table preview. Include the entire
+primary key. For PostgreSQL, the schema can be omitted when the driver
+identifies it for every column. The driver must report the base table and column for each key
+and return its value exactly. With Generic SQL, quote names if different
+capitalizations refer to different tables. PostgreSQL tables without a primary
+key can use every column when each meets those requirements and the original
+values identify exactly one row.
+
+The grid rechecks the original values before saving. The driver must support
+transactions and confirm serializable isolation for verified edits. Each
+change must affect one row. A conflict or failure rolls back the batch.
+Finish any transaction you opened before saving edits. Query-tab edits go
+through review. Import Rows uses a separate connection and supports committing
+the whole file or committing as it goes. Check the table before retrying if
+the driver loses the commit acknowledgement.
+
+## Driver differences
+
 - **New ODBC connections start in Read-only.** With Generic SQL, the server
   isn't asked to enforce Read-only, so DBDelve checks each statement itself.
   It refuses anything it can't prove is a read, including calls to functions
   it doesn't know are safe. A query that calls one of your own functions needs
   Read-write.
-- **Manual transactions aren't supported yet.** A `BEGIN … COMMIT` you type
-  reaches the server only as the driver passes it on: psqlODBC keeps the
-  transaction open, while a driver that commits each statement itself doesn't.
+- **Manual transactions depend on the driver.** DBDelve sends transaction
+  statements as written. psqlODBC keeps a transaction opened with `BEGIN`
+  across queries. Some drivers commit every statement independently.
+- **Escape scanning** must be disabled for SQL to run unchanged. If the
+  driver refuses `SQL_ATTR_NOSCAN`, the catalog can still be browsed.
 - **A `;` can't appear in the user name or password.**
 - **psqlODBC changes some dates and timestamps** on the way through: BC dates,
   `infinity`, years past 9999 and `timestamptz` offsets. Cast them to `::text`,
-  or use DBDelve's built-in Postgres engine.
+  or use DBDelve's built-in Postgres engine. Schema exports request the
+  server's text for temporal columns automatically.
 - **Db2 `BEGIN … END` blocks** are split at their inner semicolons under
   Generic SQL.
 

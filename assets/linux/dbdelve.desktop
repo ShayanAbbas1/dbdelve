@@ -2,7 +2,7 @@
 Type=Application
 Name=DBDelve
 Comment=A fast, native, multi-engine database client
-Exec=dbdelve %f
+Exec=dbdelve %F
 Icon=dbdelve
 Terminal=false
 Categories=Development;Database;

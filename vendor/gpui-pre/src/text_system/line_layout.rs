@@ -56,6 +56,15 @@ pub struct ShapedGlyph {
     pub is_emoji: bool,
 }
 
+/// dbdelve patch: one cluster of a line holding right-to-left text.
+struct BidiCluster {
+    run_ix: usize,
+    index: usize,
+    left: Pixels,
+    right: Pixels,
+    right_to_left: bool,
+}
+
 impl LineLayout {
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
@@ -76,6 +85,10 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        // dbdelve patch: right-to-left text puts glyphs out of byte order.
+        if !self.is_byte_ordered() {
+            return self.bidi_closest_index_for_x(x);
+        }
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -106,6 +119,10 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        // dbdelve patch: right-to-left text puts glyphs out of byte order.
+        if !self.is_byte_ordered() {
+            return self.bidi_x_for_index(index);
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -118,6 +135,20 @@ impl LineLayout {
 
     /// The corresponding Font at the given index
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
+        // dbdelve patch: right-to-left text puts glyphs out of byte order.
+        if !self.is_byte_ordered() {
+            return self
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(move |glyph| (glyph.index, run.font_id))
+                })
+                .filter(|(glyph_index, _)| *glyph_index >= index)
+                .min_by_key(|(glyph_index, _)| *glyph_index)
+                .map(|(_, font_id)| font_id);
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -136,6 +167,10 @@ impl LineLayout {
     ///   shifted left so the first glyph starts at x=0, and byte indices rebased to 0.
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
+        // dbdelve patch: right-to-left text puts glyphs out of byte order.
+        if !self.is_byte_ordered() {
+            return self.bidi_split_at(byte_index);
+        }
         let x_offset = self.x_for_index(byte_index);
 
         // Partition glyph runs. A single run may contribute glyphs to both halves.
@@ -188,6 +223,183 @@ impl LineLayout {
         };
 
         (left, right)
+    }
+
+    /// dbdelve patch: whether every glyph's byte index rises with its x, as
+    /// it does in text with no right-to-left run.
+    fn is_byte_ordered(&self) -> bool {
+        self.runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .is_sorted()
+    }
+
+    /// dbdelve patch: the line's clusters in visual order. A cluster is right
+    /// to left when the cluster after it in the text sits on its left, or the
+    /// one before it sits on its right. Runs can't tell: on Linux cosmic-text
+    /// joins a font's glyphs into one run across a direction change. A cluster
+    /// with neither neighbour beside it reads as left to right.
+    fn bidi_clusters(&self) -> Vec<BidiCluster> {
+        let mut clusters: Vec<BidiCluster> = Vec::new();
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            for glyph in &run.glyphs {
+                if let Some(last) = clusters.last_mut()
+                    && last.run_ix == run_ix
+                    && last.index == glyph.index
+                {
+                    continue;
+                }
+                if let Some(last) = clusters.last_mut() {
+                    last.right = glyph.position.x;
+                }
+                clusters.push(BidiCluster {
+                    run_ix,
+                    index: glyph.index,
+                    left: glyph.position.x,
+                    right: self.width,
+                    right_to_left: false,
+                });
+            }
+        }
+        let mut text_order: Vec<usize> = (0..clusters.len()).collect();
+        text_order.sort_by_key(|&ix| clusters[ix].index);
+        for (rank, &ix) in text_order.iter().enumerate() {
+            let previous = rank.checked_sub(1).map(|rank| text_order[rank]);
+            let next = text_order.get(rank + 1).copied();
+            clusters[ix].right_to_left =
+                next.is_some_and(|next| next + 1 == ix) || previous == Some(ix + 1);
+        }
+        clusters
+    }
+
+    /// dbdelve patch: the caret before the byte at `index` sits at the leading
+    /// edge of its cluster: the left edge left to right, the right edge right
+    /// to left. Past the last byte it sits at the last cluster's trailing edge.
+    fn bidi_x_for_index(&self, index: usize) -> Pixels {
+        let clusters = self.bidi_clusters();
+        if let Some(cluster) = clusters
+            .iter()
+            .filter(|cluster| cluster.index >= index)
+            .min_by_key(|cluster| cluster.index)
+        {
+            return if cluster.right_to_left {
+                cluster.right
+            } else {
+                cluster.left
+            };
+        }
+        // Past the last byte: the trailing edge of the last cluster.
+        clusters
+            .iter()
+            .max_by_key(|cluster| cluster.index)
+            .map_or(self.width, |cluster| {
+                if cluster.right_to_left {
+                    cluster.left
+                } else {
+                    cluster.right
+                }
+            })
+    }
+
+    /// dbdelve patch: each cluster's edges are two caret positions, the byte
+    /// before the cluster at its leading edge and the byte after at its
+    /// trailing one.
+    fn bidi_closest_index_for_x(&self, x: Pixels) -> usize {
+        let clusters = self.bidi_clusters();
+        let mut starts: Vec<usize> = clusters.iter().map(|cluster| cluster.index).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let after = |index: usize| {
+            let next = starts.partition_point(|start| *start <= index);
+            starts.get(next).copied().unwrap_or(self.len)
+        };
+        let edges = |cluster: &BidiCluster| {
+            let (at_left, at_right) = if cluster.right_to_left {
+                (after(cluster.index), cluster.index)
+            } else {
+                (cluster.index, after(cluster.index))
+            };
+            [(cluster.left, at_left), (cluster.right, at_right)]
+        };
+        let nearest = |edges: &mut dyn Iterator<Item = (Pixels, usize)>| {
+            edges
+                .min_by(|(a, _), (b, _)| {
+                    f32::from((*a - x).abs()).total_cmp(&f32::from((*b - x).abs()))
+                })
+                .map_or(0, |(_, index)| index)
+        };
+        // Two clusters of opposite directions meet at one x with different
+        // carets, so the cluster under the pointer decides.
+        match clusters
+            .iter()
+            .find(|cluster| cluster.left <= x && x < cluster.right)
+        {
+            Some(cluster) => nearest(&mut edges(cluster).into_iter()),
+            None => nearest(&mut clusters.iter().flat_map(edges)),
+        }
+    }
+
+    /// dbdelve patch: [`Self::split_at`] for glyphs out of byte order. A half
+    /// is the glyphs on its side of the byte index, wherever they sit, not a
+    /// contiguous slice. Each half spans its own clusters: the prefix keeps its
+    /// positions, the suffix is moved to start at zero, and an empty half is
+    /// zero wide.
+    fn bidi_split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
+        let clusters = self.bidi_clusters();
+        let span = |prefix: bool| {
+            let (left, right) = clusters
+                .iter()
+                .filter(|cluster| (cluster.index < byte_index) == prefix)
+                .fold((None::<Pixels>, Pixels::ZERO), |(left, right), cluster| {
+                    (
+                        Some(left.map_or(cluster.left, |left| left.min(cluster.left))),
+                        right.max(cluster.right),
+                    )
+                });
+            left.map_or((Pixels::ZERO, Pixels::ZERO), |left| (left, right))
+        };
+        let (_, left_right) = span(true);
+        let (right_left, right_right) = span(false);
+        let mut left_runs = Vec::new();
+        let mut right_runs = Vec::new();
+        for run in &self.runs {
+            let (left, right): (Vec<_>, Vec<_>) = run
+                .glyphs
+                .iter()
+                .cloned()
+                .partition(|g| g.index < byte_index);
+            if !left.is_empty() {
+                left_runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: left,
+                });
+            }
+            if !right.is_empty() {
+                right_runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: right
+                        .into_iter()
+                        .map(|g| ShapedGlyph {
+                            position: point(g.position.x - right_left, g.position.y),
+                            index: g.index - byte_index,
+                            ..g
+                        })
+                        .collect(),
+                });
+            }
+        }
+        let half = |runs, width, len| LineLayout {
+            font_size: self.font_size,
+            width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs,
+            len,
+        };
+        (
+            half(left_runs, left_right, byte_index),
+            half(right_runs, right_right - right_left, self.len - byte_index),
+        )
     }
 
     fn compute_wrap_boundaries(
@@ -426,6 +638,9 @@ impl WrappedLineLayout {
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if !self.unwrapped_layout.is_byte_ordered() {
+            return self.bidi_position_for_index(index, line_height);
+        }
         let mut line_start_ix = 0;
         let mut line_end_indices = self
             .wrap_boundaries
@@ -452,6 +667,29 @@ impl WrappedLineLayout {
         }
 
         None
+    }
+
+    /// dbdelve patch: [`Self::position_for_index`] for glyphs out of byte
+    /// order. Rows are cut along the line's visual order, so a byte's row is
+    /// found from its caret's x, not by comparing byte indices. A caret on a
+    /// cut belongs to the row that ends there.
+    fn bidi_position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if index > self.len() {
+            return None;
+        }
+        let x = self.unwrapped_layout.x_for_index(index);
+        let mut row = 0;
+        let mut row_start_x = Pixels::ZERO;
+        for wrap_boundary in &self.wrap_boundaries {
+            let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
+            let boundary_x = run.glyphs[wrap_boundary.glyph_ix].position.x;
+            if boundary_x >= x {
+                break;
+            }
+            row += 1;
+            row_start_x = boundary_x;
+        }
+        Some(point(x - row_start_x, row as f32 * line_height))
     }
 }
 

@@ -622,8 +622,15 @@ mod tests {
 
         fs::set_permissions(&apps, fs::Permissions::from_mode(0o555)).unwrap();
         let locked = kind_of(&exe, image, dir, None);
+        // Root writes into a read-only folder regardless, and is right to be let.
+        let root = fs::write(apps.join("probe"), "").is_ok();
         fs::set_permissions(&apps, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(locked, Err("the AppImage's folder is not writable"));
+        let expected = if root {
+            Ok(Kind::AppImage(appimage.clone()))
+        } else {
+            Err("the AppImage's folder is not writable")
+        };
+        assert_eq!(locked, expected);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -671,8 +678,15 @@ mod tests {
 
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
         let locked = kind_of(&installed, None, None, Some(&home));
+        // Root writes into a read-only folder regardless, and is right to be let.
+        let root = fs::write(bin.join("probe"), "").is_ok();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(locked, Err("~/.local/bin is not writable"));
+        let expected = if root {
+            tarball
+        } else {
+            Err("~/.local/bin is not writable")
+        };
+        assert_eq!(locked, expected);
         fs::remove_dir_all(directory).unwrap();
     }
 

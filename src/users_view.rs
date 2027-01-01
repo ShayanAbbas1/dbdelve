@@ -6,20 +6,20 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px, relative,
+    AnyElement, App, Context, Corners, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
     Disableable as _, Icon,
     button::Button,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
 
 use crate::actions::{UsersListFirst, UsersListLast, UsersListNext, UsersListPrevious};
 use crate::db::roles::{Reach, Reports, Role, Roles};
 use crate::icons::icon;
-use crate::theme::{ConnectionColor, Theme, fonts, layout, theme};
+use crate::theme::{ConnectionColor, Theme, fonts, layout, popup_theme, theme};
 use crate::ui::{self, Control, Tone};
 
 /// What has been read of something, for a part of the tab that waits on it.
@@ -43,7 +43,7 @@ pub enum UsersEvent {
     Edit(String),
     /// Copy the statements that drop a role; nothing is run.
     CopyDropRole(String),
-    ResetPassword(String),
+    ChangePassword(String),
     ShowGrants(String),
     /// Turn a login off, or back on.
     SetLogin(String, bool),
@@ -60,10 +60,9 @@ pub enum RoleAction {
     NewUser,
     NewRole,
     Edit,
-    ResetPassword,
+    ChangePassword,
     ShowGrants,
-    Deactivate,
-    Reactivate,
+    BlockLogin,
     AllowLogin,
     /// Puts the statements that drop the role on the clipboard, and sends
     /// nothing.
@@ -77,17 +76,42 @@ impl RoleAction {
     /// What a button and a menu call it.
     pub fn label(self) -> &'static str {
         match self {
-            RoleAction::NewUser => "New User…",
-            RoleAction::NewRole => "New Role…",
-            RoleAction::Edit => "Edit…",
-            RoleAction::ResetPassword => "Reset Password…",
-            RoleAction::ShowGrants => "Show Grants",
-            RoleAction::Deactivate => "Deactivate…",
-            RoleAction::Reactivate => "Reactivate…",
-            RoleAction::AllowLogin => "Allow Login…",
-            RoleAction::CopyDropRole => "Copy DROP ROLE",
-            RoleAction::CopyDropUser => "Copy DROP USER",
+            RoleAction::NewUser => crate::i18n::t("users_view.new_user"),
+            RoleAction::NewRole => crate::i18n::t("users_view.new_role"),
+            RoleAction::Edit => crate::i18n::t("users_view.edit"),
+            RoleAction::ChangePassword => crate::i18n::t("users_view.change_password"),
+            RoleAction::ShowGrants => crate::i18n::t("sidebar.show_grants"),
+            RoleAction::BlockLogin => crate::i18n::t("users_view.block_login"),
+            RoleAction::AllowLogin => crate::i18n::t("users_view.allow_login"),
+            RoleAction::CopyDropRole => crate::i18n::t("users_view.copy_drop_role"),
+            RoleAction::CopyDropUser => crate::i18n::t("users_view.copy_drop_user"),
         }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            RoleAction::NewUser => icon::NEW_USER,
+            RoleAction::NewRole => icon::USERS,
+            RoleAction::Edit => icon::EDIT,
+            RoleAction::ChangePassword => icon::PASSWORD,
+            RoleAction::ShowGrants => icon::SHIELD,
+            RoleAction::BlockLogin => icon::BLOCK_LOGIN,
+            RoleAction::AllowLogin => icon::ALLOW_LOGIN,
+            // Not the trash: it copies the statement and drops nothing.
+            RoleAction::CopyDropRole | RoleAction::CopyDropUser => icon::COPY,
+        }
+    }
+
+    /// Whether a menu puts a separator above it: what only copies and what
+    /// turns a login on or off each stand apart from the rest.
+    fn starts_section(self) -> bool {
+        matches!(
+            self,
+            RoleAction::CopyDropRole
+                | RoleAction::CopyDropUser
+                | RoleAction::BlockLogin
+                | RoleAction::AllowLogin
+        )
     }
 
     /// What the tab is asked for `name`, which the two New ones ignore.
@@ -97,13 +121,43 @@ impl RoleAction {
             RoleAction::NewUser => UsersEvent::NewRole { login: true },
             RoleAction::NewRole => UsersEvent::NewRole { login: false },
             RoleAction::Edit => UsersEvent::Edit(name),
-            RoleAction::ResetPassword => UsersEvent::ResetPassword(name),
+            RoleAction::ChangePassword => UsersEvent::ChangePassword(name),
             RoleAction::ShowGrants => UsersEvent::ShowGrants(name),
             RoleAction::CopyDropRole | RoleAction::CopyDropUser => UsersEvent::CopyDropRole(name),
-            RoleAction::Deactivate => UsersEvent::SetLogin(name, false),
-            RoleAction::Reactivate | RoleAction::AllowLogin => UsersEvent::SetLogin(name, true),
+            RoleAction::BlockLogin => UsersEvent::SetLogin(name, false),
+            RoleAction::AllowLogin => UsersEvent::SetLogin(name, true),
         }
     }
+}
+
+/// `actions` as menu items, each running `run`: the one menu a right click
+/// opens in the tab and on the connections tree's Users and roles rows.
+pub fn action_items(
+    mut menu: PopupMenu,
+    actions: &[RoleAction],
+    cx: &App,
+    run: impl Fn(RoleAction, &mut Window, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let danger = popup_theme(cx).danger;
+    for &action in actions {
+        if action.starts_section() {
+            menu = menu.separator();
+        }
+        // The margin doubles the menu's own gap. Every item here has an icon,
+        // so the labels stay in line.
+        let glyph = icon(action.icon())
+            .mr_1()
+            .when(action == RoleAction::BlockLogin, |glyph| {
+                glyph.text_color(danger)
+            });
+        let run = run.clone();
+        menu = menu.item(
+            PopupMenuItem::new(action.label())
+                .icon(glyph)
+                .on_click(move |_, window, cx| run(action, window, cx)),
+        );
+    }
+    menu
 }
 
 /// What a group row and the Users and roles row offer where roles are
@@ -119,7 +173,7 @@ pub fn new_actions(edits: bool) -> &'static [RoleAction] {
 /// What `role`'s row offers, in the order its buttons and menus list it.
 /// Where roles are only listed (`edits` false) that is Show Grants and the
 /// drop's text, which writes nothing: Copy DROP USER for a login, Copy DROP
-/// ROLE for a role. Deactivate is a login's alone: a NOLOGIN role has
+/// ROLE for a role. Block Login is a login's alone: a NOLOGIN role has
 /// nothing to switch off, it acts only through membership and grants. A
 /// login turned off reads as one only where passwords can be read;
 /// elsewhere a role that cannot log in may be one, so letting it log in
@@ -132,17 +186,15 @@ pub fn role_actions(role: &Role, edits: bool) -> Vec<RoleAction> {
         };
         return vec![RoleAction::ShowGrants, drop];
     }
-    let mut actions = vec![RoleAction::Edit];
+    let mut actions = vec![RoleAction::Edit, RoleAction::ShowGrants];
     if is_login(role) {
-        actions.push(RoleAction::ResetPassword);
-    }
-    actions.push(RoleAction::ShowGrants);
-    match (role.login, role.deactivated()) {
-        (true, _) => actions.push(RoleAction::Deactivate),
-        (false, true) => actions.push(RoleAction::Reactivate),
-        (false, false) => actions.push(RoleAction::AllowLogin),
+        actions.push(RoleAction::ChangePassword);
     }
     actions.push(RoleAction::CopyDropRole);
+    actions.push(match role.login {
+        true => RoleAction::BlockLogin,
+        false => RoleAction::AllowLogin,
+    });
     actions
 }
 
@@ -170,6 +222,10 @@ pub struct UsersView {
     focus: FocusHandle,
     /// The list's scroll, to bring a row the keys picked into view.
     scroll: ScrollHandle,
+    /// The window corners this view paints against. Zero unless its tab is
+    /// the last surface in the window: a status bar below it owns the bottom
+    /// corners instead.
+    window_corners: Corners<Pixels>,
 }
 
 impl EventEmitter<UsersEvent> for UsersView {}
@@ -178,7 +234,7 @@ impl EventEmitter<UsersEvent> for UsersView {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Active,
-    Deactivated,
+    LoginBlocked,
     NeverLoggedIn,
     Role,
 }
@@ -186,7 +242,7 @@ pub enum Status {
 impl Status {
     pub fn of(role: &Role, roles: &Roles) -> Self {
         if role.deactivated() {
-            Status::Deactivated
+            Status::LoginBlocked
         } else if !role.login {
             Status::Role
         } else if roles.records_logins && role.last_login.is_none() {
@@ -198,10 +254,10 @@ impl Status {
 
     fn label(self) -> &'static str {
         match self {
-            Status::Active => "Active",
-            Status::Deactivated => "Deactivated",
-            Status::NeverLoggedIn => "Never logged in",
-            Status::Role => "Role",
+            Status::Active => crate::i18n::t("users_view.active"),
+            Status::LoginBlocked => crate::i18n::t("users_view.login_blocked"),
+            Status::NeverLoggedIn => crate::i18n::t("users_view.never_logged_in"),
+            Status::Role => crate::i18n::t("form.role"),
         }
     }
 }
@@ -227,7 +283,7 @@ pub fn ordered(roles: &Roles) -> Vec<&Role> {
 /// routine's `EXECUTE` or a schema's `CREATE` is not counted.
 pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
     if role.superuser {
-        return "Everything: a superuser bypasses every grant.".into();
+        return crate::i18n::t("users_view.everything_a_superuser_bypasses_every_grant").into();
     }
     // One phrase per schema, count and route, its privileges joined.
     let mut phrases: Vec<(String, u64, Vec<String>, Vec<String>)> = Vec::new();
@@ -250,13 +306,23 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
         .map(|(schema, count, privileges, through)| {
             let privileges = match privileges.as_slice() {
                 [only] => only.clone(),
-                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                [rest @ .., last] => crate::i18n::tf(
+                    "users_view.and",
+                    &[("rest_join", &(rest.join(", "))), ("last", &last)],
+                ),
                 [] => String::new(),
             };
-            let relations = if count == 1 { "relation" } else { "relations" };
+            let relations = if count == 1 {
+                crate::i18n::t("units.relation")
+            } else {
+                crate::i18n::t("units.relations")
+            };
             let route = match through.as_slice() {
                 [] => String::new(),
-                through => format!(", through {}", through.join(", ")),
+                through => crate::i18n::tf(
+                    "users_view.through",
+                    &[("through_join", &(through.join(", ")))],
+                ),
             };
             // Where the database holds its relations with no schema between,
             // the entry's schema is the database and the reach names none.
@@ -264,7 +330,16 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
                 true => schema,
                 false => format!("{}.{schema}", reach.database),
             };
-            format!("{privileges} on {count} {relations} in {place}{route}.")
+            crate::i18n::tf(
+                "users_view.on_in",
+                &[
+                    ("privileges", &privileges),
+                    ("count", &count),
+                    ("relations", &relations),
+                    ("place", &place),
+                    ("route", &route),
+                ],
+            )
         })
         .collect();
     if reach.owns > 0 {
@@ -273,18 +348,29 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
         } else {
             "relations"
         };
-        sentences.push(format!("Owns {} {relations}.", reach.owns));
+        sentences.push(crate::i18n::tf(
+            "users_view.owns",
+            &[("reach_owns", &reach.owns), ("relations", &relations)],
+        ));
     }
     // A predefined role reaches past every grant above; naming it is the
     // only honest summary of what it adds.
     if !reach.predefined.is_empty() {
-        sentences.push(format!("Holds {}.", reach.predefined.join(", ")));
+        sentences.push(crate::i18n::tf(
+            "users_view.holds",
+            &[("reach_predefined_join", &(reach.predefined.join(", ")))],
+        ));
     }
     match sentences.is_empty() {
-        true if reach.database.is_empty() => "No grant on a relation.".into(),
-        true => format!("No grant on a relation in {}.", reach.database),
+        true if reach.database.is_empty() => {
+            crate::i18n::t("users_view.no_grant_on_a_relation").into()
+        }
+        true => crate::i18n::tf(
+            "users_view.no_grant_on_a_relation_in",
+            &[("reach_database", &reach.database)],
+        ),
         false => {
-            sentences.push("No other grant on a relation.".into());
+            sentences.push(crate::i18n::t("users_view.no_other_grant_on_a_relation").into());
             sentences.join(" ")
         }
     }
@@ -379,11 +465,20 @@ impl UsersView {
             reports: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            window_corners: Corners::default(),
         }
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// Record the window corners the tab ends against. Returns whether they
+    /// moved, so the caller can repaint a cached view only when they did.
+    pub(crate) fn set_window_corners(&mut self, corners: Corners<Pixels>) -> bool {
+        let changed = self.window_corners != corners;
+        self.window_corners = corners;
+        changed
     }
 
     /// Move the pick by `step`, as a click on that row would, and bring the
@@ -544,14 +639,17 @@ impl UsersView {
                     .text_size(px(layout::chrome(15.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
-                    .child(crate::sidebar::USERS_AND_ROLES),
+                    .child(crate::sidebar::users_and_roles()),
             )
             .child(
                 div()
                     .font_family(mono)
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child(format!("{} · server-wide", self.server)),
+                    .child(crate::i18n::tf(
+                        "users_view.server_wide",
+                        &[("self_server", &self.server)],
+                    )),
             )
             .when(!denied, |header| {
                 header.child(
@@ -561,7 +659,7 @@ impl UsersView {
                         .child(
                             ui::segmented_choice(
                                 "users-tab-users",
-                                crate::sidebar::USERS_AND_ROLES,
+                                crate::sidebar::users_and_roles(),
                                 !self.reports_shown,
                                 true,
                                 t,
@@ -571,7 +669,7 @@ impl UsersView {
                         .child(
                             ui::segmented_choice(
                                 "users-tab-reports",
-                                "Reports",
+                                crate::i18n::t("users_view.reports"),
                                 self.reports_shown,
                                 true,
                                 t,
@@ -585,7 +683,7 @@ impl UsersView {
                 header.child(
                     ui::button(
                         "users-export",
-                        "Export CSV…",
+                        crate::i18n::t("users_view.export_csv"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -599,7 +697,7 @@ impl UsersView {
                     .child(
                         ui::button(
                             "users-new-user",
-                            "New User…",
+                            crate::i18n::t("users_view.new_user"),
                             Tone::Primary,
                             Control::Compact,
                             t,
@@ -607,7 +705,13 @@ impl UsersView {
                         .on_click(new_user),
                     )
                     .child(
-                        outline_button("users-new-role", "New Role…", t, t.text).on_click(new_role),
+                        outline_button(
+                            "users-new-role",
+                            crate::i18n::t("users_view.new_role"),
+                            t,
+                            t.text,
+                        )
+                        .on_click(new_role),
                     )
             })
     }
@@ -644,11 +748,26 @@ impl UsersView {
                 .child(child)
         };
         let header = columns(div().h(px(32.)))
-            .child(cell(0, head("Name").into_any_element()))
-            .child(cell(1, head("Kind").into_any_element()))
-            .child(cell(2, head("Member of").into_any_element()))
-            .child(cell(3, head("Last login").into_any_element()))
-            .child(cell(4, head("Status").into_any_element()));
+            .child(cell(
+                0,
+                head(crate::i18n::t("form.name")).into_any_element(),
+            ))
+            .child(cell(
+                1,
+                head(crate::i18n::t("users_view.kind")).into_any_element(),
+            ))
+            .child(cell(
+                2,
+                head(crate::i18n::t("users_view.member_of")).into_any_element(),
+            ))
+            .child(cell(
+                3,
+                head(crate::i18n::t("users_view.last_login")).into_any_element(),
+            ))
+            .child(cell(
+                4,
+                head(crate::i18n::t("palette.status")).into_any_element(),
+            ));
         let view = cx.entity().downgrade();
         let rows = self.listing.iter().map(|Listed { role, member_of }| {
             let status = Status::of(role, roles);
@@ -684,7 +803,7 @@ impl UsersView {
                         .font_family(mono.clone())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(match status {
-                            Status::Deactivated => t.text_faint,
+                            Status::LoginBlocked => t.text_faint,
                             _ => t.text,
                         })
                         .child(role.name.clone())
@@ -694,7 +813,11 @@ impl UsersView {
                     1,
                     div()
                         .text_color(t.text_muted)
-                        .child(if is_login(role) { "Login" } else { "Role" })
+                        .child(if is_login(role) {
+                            crate::i18n::t("users_view.login")
+                        } else {
+                            crate::i18n::t("form.role")
+                        })
                         .into_any_element(),
                 ))
                 .child(cell(
@@ -730,30 +853,49 @@ impl UsersView {
                         }
                     }),
                 )
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, _, cx| {
                     let (view, name) = (menu_view.clone(), menu_name.clone());
-                    actions.iter().fold(menu, |menu, action| {
-                        menu.item(action_item(*action, &name, &view))
+                    action_items(menu, &actions, cx, move |action, _, cx| {
+                        _ = view.update(cx, |_, cx| cx.emit(action.event(&name)));
                     })
                 })
         });
         div()
-            .id("users-list")
-            .key_context("UsersList")
-            .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|view, _: &UsersListPrevious, _, cx| view.step(Step::Previous, cx)),
-            )
-            .on_action(cx.listener(|view, _: &UsersListNext, _, cx| view.step(Step::Next, cx)))
-            .on_action(cx.listener(|view, _: &UsersListFirst, _, cx| view.step(Step::First, cx)))
-            .on_action(cx.listener(|view, _: &UsersListLast, _, cx| view.step(Step::Last, cx)))
             .flex_1()
             .min_w_0()
-            .py(px(layout::SPACE_SM))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(header)
-            .children(rows)
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // The inset sits outside the scroller, so the scroll viewport
+            // itself ends above the window's bottom-left arc.
+            .pb(self.window_corners.bottom_left)
+            .child(
+                div()
+                    .id("users-list")
+                    .key_context("UsersList")
+                    .track_focus(&self.focus)
+                    .on_action(cx.listener(|view, _: &UsersListPrevious, _, cx| {
+                        view.step(Step::Previous, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|view, _: &UsersListNext, _, cx| view.step(Step::Next, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &UsersListFirst, _, cx| view.step(Step::First, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &UsersListLast, _, cx| view.step(Step::Last, cx)),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .pt(px(layout::SPACE_SM))
+                    .pb(px(layout::SPACE_SM))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(header)
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -775,6 +917,7 @@ impl UsersView {
             .border_l_1()
             .border_color(t.border)
             .bg(t.panel_glass())
+            .rounded_br(self.window_corners.bottom_right)
             .debug_selector(|| "users-detail".into());
         let Some(role) = self.selected.as_deref().and_then(|name| roles.role(name)) else {
             return panel
@@ -782,7 +925,7 @@ impl UsersView {
                     div()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
-                        .child("No login or role picked."),
+                        .child(crate::i18n::t("users_view.no_login_or_role_picked")),
                 )
                 .into_any_element();
         };
@@ -790,29 +933,49 @@ impl UsersView {
         let member_of = roles.member_of(&role.name);
         let members = roles.members(&role.name);
         let subtitle = match (login, member_of.as_slice(), members.len()) {
-            (true, [], _) => "Login".to_string(),
-            (true, of, _) => format!("Login · member of {}", of.join(", ")),
-            (false, _, 0) => "Role · no members".to_string(),
-            (false, _, 1) => "Role · 1 member".to_string(),
-            (false, _, n) => format!("Role · {n} members"),
+            (true, [], _) => crate::i18n::t("users_view.login").to_string(),
+            (true, of, _) => crate::i18n::tf(
+                "users_view.login_member_of",
+                &[("of_join", &(of.join(", ")))],
+            ),
+            (false, _, 0) => crate::i18n::t("users_view.role_no_members").to_string(),
+            (false, _, 1) => crate::i18n::t("users_view.role_1_member").to_string(),
+            (false, _, n) => crate::i18n::tf("users_view.role_members", &[("n", &n)]),
         };
-        let yes_no = |yes: bool| if yes { "Yes" } else { "No" }.to_string();
+        let yes_no = |yes: bool| {
+            if yes {
+                crate::i18n::t("users_view.yes")
+            } else {
+                "No"
+            }
+            .to_string()
+        };
         let facts = [
             (
-                "Password expires",
+                crate::i18n::t("users_view.password_expires"),
                 role.password_expires
                     .clone()
-                    .unwrap_or_else(|| "Never".into()),
+                    .unwrap_or_else(|| crate::i18n::t("users_view.never").into()),
                 true,
             ),
             (
-                "Connection limit",
-                role.connection_limit
-                    .map_or_else(|| "No limit".into(), |limit| limit.to_string()),
+                crate::i18n::t("users_view.connection_limit"),
+                role.connection_limit.map_or_else(
+                    || crate::i18n::t("row_limit.no_limit").into(),
+                    |limit| limit.to_string(),
+                ),
                 true,
             ),
-            ("Can log in", yes_no(role.login), false),
-            ("Superuser", yes_no(role.superuser), false),
+            (
+                crate::i18n::t("grants.can_log_in"),
+                yes_no(role.login),
+                false,
+            ),
+            (
+                crate::i18n::t("grants.superuser"),
+                yes_no(role.superuser),
+                false,
+            ),
         ];
         let fact = |(label, value, code): (&'static str, String, bool)| {
             div()
@@ -829,8 +992,11 @@ impl UsersView {
         };
         let reach = match &self.reach {
             Some(Loaded::Ready(reach)) => reach_sentence(role, reach),
-            Some(Loaded::Failed(message)) => format!("Could not read the grants: {message}"),
-            Some(Loaded::Loading) | None => "Reading the grants…".into(),
+            Some(Loaded::Failed(message)) => crate::i18n::tf(
+                "users_view.could_not_read_the_grants",
+                &[("message", &message)],
+            ),
+            Some(Loaded::Loading) | None => crate::i18n::t("users_view.reading_the_grants").into(),
         };
         let name = role.name.clone();
         let actions = role_actions(role, self.edits);
@@ -895,7 +1061,7 @@ impl UsersView {
                         div()
                             .text_size(px(layout::chrome(layout::TEXT_XS)))
                             .text_color(t.text_muted)
-                            .child("CAN REACH"),
+                            .child(crate::i18n::t("users_view.can_reach")),
                     )
                     .child(
                         div()
@@ -910,16 +1076,17 @@ impl UsersView {
                 actions.into_iter().map(|action| {
                     let name = name.clone();
                     let (id, ink) = match action {
-                        RoleAction::Deactivate => ("users-deactivate", t.danger),
-                        RoleAction::Reactivate | RoleAction::AllowLogin => {
-                            ("users-reactivate", t.text)
-                        }
-                        RoleAction::ResetPassword => ("users-password", t.text),
+                        RoleAction::BlockLogin => ("users-block-login", t.danger),
+                        RoleAction::AllowLogin => ("users-allow-login", t.text),
+                        RoleAction::ChangePassword => ("users-password", t.text),
                         RoleAction::ShowGrants => ("users-grants", t.text),
+                        RoleAction::CopyDropRole | RoleAction::CopyDropUser => {
+                            ("users-copy-drop", t.text)
+                        }
                         _ => ("users-edit", t.text),
                     };
                     outline_button(id, action.label(), t, ink)
-                        .when(action == RoleAction::Deactivate, |button| {
+                        .when(action == RoleAction::BlockLogin, |button| {
                             button.border_color(t.danger.alpha(0.45))
                         })
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(action.event(&name))))
@@ -936,15 +1103,9 @@ impl UsersView {
                     .line_height(px(layout::chrome(17.)))
                     .text_color(t.text_muted)
                     .child(match self.edits {
-                        true => {
-                            "Every change is shown as the exact statement (CREATE ROLE, ALTER \
-                             ROLE … NOLOGIN) and runs only after you approve it, at a connection \
-                             mode that allows it."
-                        }
+                        true => crate::i18n::t("users_view.every_change_is_shown_as_the_exact"),
                         false => {
-                            "Read only: these accounts are listed and their grants shown, and \
-                             nothing here changes them. Copy DROP puts the statement on the \
-                             clipboard and runs nothing."
+                            crate::i18n::t("users_view.read_only_these_accounts_are_listed_and")
                         }
                     }),
             )
@@ -962,13 +1123,16 @@ impl UsersView {
             Some(Loaded::Failed(message)) => {
                 return body
                     .text_color(t.danger)
-                    .child(format!("Could not read the reports: {message}"))
+                    .child(crate::i18n::tf(
+                        "users_view.could_not_read_the_reports",
+                        &[("message", &message)],
+                    ))
                     .into_any_element();
             }
             _ => {
                 return body
                     .text_color(t.text_muted)
-                    .child("Reading the reports…")
+                    .child(crate::i18n::t("users_view.reading_the_reports"))
                     .into_any_element();
             }
         };
@@ -1037,7 +1201,9 @@ impl UsersView {
                     .mt(px(layout::SPACE_LG))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child("Read from the server's own catalogs. Export any report as CSV."),
+                    .child(crate::i18n::t(
+                        "users_view.read_from_the_server_s_own_catalogs",
+                    )),
             )
             .into_any_element()
     }
@@ -1057,29 +1223,29 @@ pub struct ReportCard {
 /// server cannot answer is left out rather than shown as empty.
 pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
     let names = |names: &[String]| match names.is_empty() {
-        true => "None".to_string(),
+        true => crate::i18n::t("connection_form.none").to_string(),
         false => names.join(", "),
     };
     let mut cards = vec![ReportCard {
-        title: "Superusers",
+        title: crate::i18n::t("users_view.superusers"),
         count: reports.superusers.len().to_string(),
-        detail: "Roles that bypass every grant.".into(),
+        detail: crate::i18n::t("users_view.roles_that_bypass_every_grant").into(),
         names: names(&reports.superusers),
         hue: Some(ConnectionColor::Red),
     }];
     if let Some(idle) = &reports.idle {
         cards.push(ReportCard {
-            title: "Idle for 90 days",
+            title: crate::i18n::t("users_view.idle_for_90_days"),
             count: idle.len().to_string(),
-            detail: "Logins that can still connect but haven't.".into(),
+            detail: crate::i18n::t("users_view.logins_that_can_still_connect_but_haven").into(),
             names: names(idle),
             hue: Some(ConnectionColor::Orange),
         });
     }
     cards.extend([ReportCard {
-        title: "Passwords past expiry",
+        title: crate::i18n::t("users_view.passwords_past_expiry"),
         count: reports.expired.len().to_string(),
-        detail: "Their password is refused; any other way in still works.".into(),
+        detail: crate::i18n::t("users_view.their_password_is_refused_any_other_way").into(),
         names: names(&reports.expired),
         hue: Some(ConnectionColor::Orange),
     }]);
@@ -1087,17 +1253,17 @@ pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
     // relation is open to every role.
     if let Some(public) = &reports.public_grants {
         cards.push(ReportCard {
-            title: "Grants to PUBLIC",
+            title: crate::i18n::t("users_view.grants_to_public"),
             count: public.len().to_string(),
-            detail: "Relations every role holds a privilege on.".into(),
+            detail: crate::i18n::t("users_view.relations_every_role_holds_a_privilege_on").into(),
             names: names(public),
             hue: Some(ConnectionColor::Blue),
         });
     }
     cards.extend([ReportCard {
-        title: "Unused roles",
+        title: crate::i18n::t("users_view.unused_roles"),
         count: reports.unused_roles.len().to_string(),
-        detail: "Roles with no members that own and hold nothing here.".into(),
+        detail: crate::i18n::t("users_view.roles_with_no_members_that_own_and").into(),
         names: names(&reports.unused_roles),
         hue: Some(ConnectionColor::Blue),
     }]);
@@ -1106,11 +1272,14 @@ pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
     cards.push(ReportCard {
-        title: "Sessions right now",
+        title: crate::i18n::t("users_view.sessions_right_now"),
         count: sessions.to_string(),
         detail: match by_login.is_empty() {
-            true => "No client is connected.".into(),
-            false => format!("By login: {}.", by_login.join(", ")),
+            true => crate::i18n::t("users_view.no_client_is_connected").into(),
+            false => crate::i18n::tf(
+                "users_view.by_login",
+                &[("by_login_join", &(by_login.join(", ")))],
+            ),
         },
         names: (reports.sessions.iter())
             .map(|(name, _)| name.clone())
@@ -1164,7 +1333,7 @@ pub fn reports_csv(reports: &Reports) -> String {
 fn status_pill(status: Status, t: Theme) -> impl IntoElement {
     let (fill, ink) = match status {
         Status::Active => (ConnectionColor::Green.fill(), ConnectionColor::Green.ink(t)),
-        Status::Deactivated => (ConnectionColor::Gray.fill(), ConnectionColor::Gray.ink(t)),
+        Status::LoginBlocked => (ConnectionColor::Gray.fill(), ConnectionColor::Gray.ink(t)),
         Status::NeverLoggedIn => (
             ConnectionColor::Orange.fill(),
             ConnectionColor::Orange.ink(t),
@@ -1185,19 +1354,6 @@ fn status_pill(status: Status, t: Theme) -> impl IntoElement {
             .font_weight(FontWeight::SEMIBOLD)
             .child(status.label()),
     )
-}
-
-/// A menu item running `action` on `name` through the tab's own event, the
-/// code path its button takes.
-fn action_item(
-    action: RoleAction,
-    name: &str,
-    view: &gpui::WeakEntity<UsersView>,
-) -> PopupMenuItem {
-    let (view, name) = (view.clone(), name.to_string());
-    PopupMenuItem::new(action.label()).on_click(move |_, _, cx| {
-        _ = view.update(cx, |_, cx| cx.emit(action.event(&name)));
-    })
 }
 
 /// A button drawn as a hairline outline, its label in `ink`.
@@ -1238,12 +1394,15 @@ impl Render for UsersView {
             (Loaded::Loading, _) => div()
                 .p(px(18.))
                 .text_color(t.text_muted)
-                .child("Reading the roles…")
+                .child(crate::i18n::t("users_view.reading_the_roles"))
                 .into_any_element(),
             (Loaded::Failed(message), _) => div()
                 .p(px(18.))
                 .text_color(t.danger)
-                .child(format!("Could not read the roles: {message}"))
+                .child(crate::i18n::tf(
+                    "users_view.could_not_read_the_roles",
+                    &[("message", &message)],
+                ))
                 .into_any_element(),
             (Loaded::Ready(roles), false) => {
                 listed = true;
@@ -1269,6 +1428,8 @@ impl Render for UsersView {
             .flex()
             .flex_col()
             .bg(t.data_glass())
+            .rounded_bl(self.window_corners.bottom_left)
+            .rounded_br(self.window_corners.bottom_right)
             .child(body);
         div()
             .size_full()
@@ -1394,7 +1555,7 @@ mod tests {
             .map(|role| role.name.as_str())
             .collect();
         assert_eq!(names, ["ana", "intern", "reporting"]);
-        assert_eq!(Status::of(&roles.roles[1], &roles), Status::Deactivated);
+        assert_eq!(Status::of(&roles.roles[1], &roles), Status::LoginBlocked);
         assert_eq!(Status::of(&roles.roles[0], &roles), Status::Role);
         // Postgres records no logins, so no login is called never logged in.
         assert_eq!(Status::of(&roles.roles[2], &roles), Status::Active);
@@ -1409,16 +1570,16 @@ mod tests {
         };
         assert_eq!(
             role_actions(&role("ana", true), true),
-            [Edit, ResetPassword, ShowGrants, Deactivate, CopyDropRole]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_actions(&off, true),
-            [Edit, ResetPassword, ShowGrants, Reactivate, CopyDropRole],
-            "a turned off login is brought back, not deactivated again"
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin],
+            "a blocked login is allowed again, not blocked twice"
         );
         assert_eq!(
             role_actions(&role("reporting", false), true),
-            [Edit, ShowGrants, AllowLogin, CopyDropRole],
+            [Edit, ShowGrants, CopyDropRole, AllowLogin],
             "a NOLOGIN role has nothing to switch off and no password to reset"
         );
         assert_eq!(new_actions(true), [NewUser, NewRole]);
@@ -1468,7 +1629,7 @@ mod tests {
         ));
         assert!(matches!(RoleAction::Edit.event("ana"), UsersEvent::Edit(n) if n == "ana"));
         assert!(matches!(
-            RoleAction::Deactivate.event("ana"),
+            RoleAction::BlockLogin.event("ana"),
             UsersEvent::SetLogin(n, false) if n == "ana"
         ));
         assert!(matches!(

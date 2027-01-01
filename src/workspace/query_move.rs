@@ -52,7 +52,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Move Here".into()),
+            prompt: Some(crate::i18n::t("query_move.move_here").into()),
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let picked = picked.await;
@@ -242,8 +242,11 @@ impl Workspace {
             QueriesNotice::Offer => {
                 let line = match self.saved_query_count() {
                     0 => return None,
-                    1 => "Your saved query is now a file.".to_string(),
-                    count => format!("Your {count} saved queries are now files."),
+                    1 => crate::i18n::t("query_move.your_saved_query_is_now_a_file").to_string(),
+                    count => crate::i18n::tf(
+                        "query_move.your_saved_queries_are_now_files",
+                        &[("count", &count)],
+                    ),
                 };
                 let queries = store::dbdelve_directory().ok()?.join("queries");
                 (line, queries)
@@ -254,7 +257,14 @@ impl Workspace {
                 failed,
                 folder,
             } => (
-                format!("Moved {moved}, skipped {skipped}, failed {failed}."),
+                crate::i18n::tf(
+                    "query_move.moved_skipped_failed",
+                    &[
+                        ("moved", &moved),
+                        ("skipped", &skipped),
+                        ("failed", &failed),
+                    ],
+                ),
                 folder.clone(),
             ),
         };
@@ -263,7 +273,11 @@ impl Workspace {
             ui::button(id, label, Tone::Quiet, Control::Compact, t)
                 .debug_selector(move || id.to_string())
         };
-        let dismiss = if offer { "Not Now" } else { "Dismiss" };
+        let dismiss = if offer {
+            crate::i18n::t("query_move.not_now")
+        } else {
+            crate::i18n::t("cleanup.dismiss")
+        };
         Some(
             div()
                 .flex_shrink_0()
@@ -296,7 +310,8 @@ impl Workspace {
                     row.child(
                         ui::accent_button(
                             "queries-notice-move",
-                            "Move to Folder…",
+                            crate::i18n::t("query_move.move_to_folder"),
+                            true,
                             Control::Compact,
                             t,
                             cx,
@@ -308,7 +323,7 @@ impl Workspace {
                     )
                 })
                 .child(
-                    quiet("queries-notice-reveal", "Reveal")
+                    quiet("queries-notice-reveal", crate::i18n::t("query_move.reveal"))
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                 )
                 .child(

@@ -151,7 +151,9 @@ impl Workspace {
                         workspace.note(message, cx);
                     }
                 }
-                DiagramEvent::Viewed => workspace.remember_profiles(cx),
+                DiagramEvent::Viewed => {
+                    workspace.remember_profiles(cx);
+                }
                 DiagramEvent::Moved => workspace.remember_profiles_soon(cx),
                 DiagramEvent::Export(file) => workspace.export_diagram(view, *file, cx),
                 DiagramEvent::CopyMermaid => workspace.copy_diagram_mermaid(view, cx),
@@ -165,6 +167,7 @@ impl Workspace {
             schema,
             name: String::new(),
             kind: None,
+            export_format: Default::default(),
             body: ObjectBody::Diagram {
                 view,
                 side: None,
@@ -172,6 +175,7 @@ impl Workspace {
             },
         });
         profile.session.place_last(session::TabKey::Object(id));
+        self.register_pane_tab(Tab::Object(id));
         Some(id)
     }
 
@@ -182,6 +186,16 @@ impl Workspace {
                 ObjectBody::Diagram { view, .. } => Some(view.clone()),
                 _ => None,
             })
+    }
+
+    /// A database titles the drawing only when it contains the schemas.
+    /// A catalog that lists databases as schemas has no such heading.
+    fn diagram_database(&self, view: &Entity<DiagramView>) -> Option<String> {
+        let profile = self.profile()?;
+        let tab = (profile.session.objects.iter()).find(
+            |tab| matches!(&tab.body, ObjectBody::Diagram { view: shown, .. } if shown == view),
+        )?;
+        arrangement_database(profile, tab.database.as_deref()).flatten()
     }
 
     /// The diagram tab in front, written as its Export menu would.
@@ -209,8 +223,11 @@ impl Workspace {
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(drawing.mermaid()));
-        self.confirm("Copied the diagram as Mermaid.".to_string(), cx);
+        views::copy_to_clipboard(ClipboardItem::new_string(drawing.mermaid()), cx);
+        self.confirm(
+            crate::i18n::t("diagrams.copied_the_diagram_as_mermaid").to_string(),
+            cx,
+        );
     }
 
     /// Write a diagram to a file the user picks, as it is drawn now. The
@@ -222,9 +239,11 @@ impl Workspace {
         file: DiagramFile,
         cx: &mut Context<Self>,
     ) {
+        let database = self.diagram_database(view);
         let Some(drawing) = view.read(cx).drawing(cx) else {
             return;
         };
+        let drawing = drawing.titled(database);
         let Some(profile) = self.profile() else {
             return;
         };
@@ -238,7 +257,10 @@ impl Workspace {
             // A large PNG takes seconds to draw, with nothing else to show
             // for it until it is written.
             if file == DiagramFile::Png {
-                let (id, notice) = (id.clone(), "Exporting the diagram as PNG…".to_string());
+                let (id, notice) = (
+                    id.clone(),
+                    crate::i18n::t("diagrams.exporting_the_diagram_as_png").to_string(),
+                );
                 _ = workspace.update(cx, |workspace, cx| {
                     if let Some(profile) = workspace.issued_to(&id, generation) {
                         profile.session.notice = Some(notice);
@@ -363,9 +385,8 @@ impl Workspace {
             let Some(own) = reading.publish(session) else {
                 return Ok(None);
             };
-            let graph = without_hidden(own.schema_graph(&schema)?, |name| {
-                listed.shows_relation(&schema, name)
-            });
+            let graph = own.schema_graph_with(std::slice::from_ref(&schema), &reading.token)?;
+            let graph = without_hidden(graph, |name| listed.shows_relation(&schema, name));
             let keys_only =
                 wanted.unwrap_or(known_tables.unwrap_or(graph.tables.len()) > KEYS_ONLY_ABOVE);
             let scene = Scene::new(layout::schema(&graph, keys_only));
@@ -426,8 +447,13 @@ impl Workspace {
                         Ok(None) => return,
                         Err(error) => {
                             tracing::debug!(error = %error.message, "schema graph read failed");
-                            let message =
-                                format!("Could not read {}: {}", tab.schema, error.message);
+                            let message = crate::i18n::tf(
+                                "diagrams.could_not_read",
+                                &[
+                                    ("tab_schema", &tab.schema),
+                                    ("error_message", &error.message),
+                                ],
+                            );
                             // A diagram already drawn stays, with the reason in
                             // the status bar, and is tried again when next shown.
                             if shown {
@@ -514,7 +540,7 @@ impl Workspace {
 fn stop_side_read(side: Arc<SideRead<Connection>>, cx: &mut Context<Workspace>) {
     spawn_cancel(cx.background_executor(), move || {
         if let Some(connection) = side.cancel() {
-            let _ = connection.cancel(&CancelToken::default());
+            let _ = connection.cancel(&side.token);
         }
     })
     .detach();
@@ -526,6 +552,7 @@ fn stop_side_read(side: Arc<SideRead<Connection>>, cx: &mut Context<Workspace>) 
 /// statements are out.
 pub(crate) struct SideRead<T> {
     state: Mutex<Side<T>>,
+    token: CancelToken,
 }
 
 enum Side<T> {
@@ -538,6 +565,7 @@ impl<T> SideRead<T> {
     fn new() -> Self {
         Self {
             state: Mutex::new(Side::Opening),
+            token: CancelToken::default(),
         }
     }
 
@@ -732,17 +760,20 @@ fn write_drawing(drawing: &Drawing, file: DiagramFile, path: &Path) -> Result<Op
 
 fn exported_drawing(file: DiagramFile, path: &Path, shrunk: Option<f32>) -> String {
     match shrunk {
-        None => format!(
-            "Exported the diagram as {} to {}.",
-            file.label(),
-            path.display()
+        None => crate::i18n::tf(
+            "diagrams.exported_the_diagram_as_to",
+            &[("file_label", &(file.label())), ("path", &(path.display()))],
         ),
-        Some(scale) => format!(
-            "Exported the diagram as {} to {}, drawn at {:.0}% because it is too large \
-             to draw whole. SVG keeps every detail.",
-            file.label(),
-            path.display(),
-            (scale * 100.0).floor().max(1.0),
+        Some(scale) => crate::i18n::tf(
+            "diagrams.exported_the_diagram_as_to_drawn_at",
+            &[
+                ("file_label", &(file.label())),
+                ("path", &(path.display())),
+                (
+                    "scale_100_0_floor_max_1_0",
+                    &(format_args!("{:.0}", (scale * 100.0).floor().max(1.0))),
+                ),
+            ],
         ),
     }
 }
@@ -854,6 +885,7 @@ mod tests {
             partition_of: partition_of.map(Into::into),
             size: None,
             rows: None,
+            comment: None,
         };
         let catalog = Catalog {
             schemas: vec![Schema {
@@ -888,10 +920,13 @@ mod tests {
             unique: primary,
         };
         let table = |name: &str, columns: Vec<GraphColumn>| GraphTable {
+            schema: "public".into(),
             name: name.to_string().into(),
             columns,
+            composite_unique_keys: Vec::new(),
         };
         let key = |name: &str, table: u32, referenced: KeyTarget| GraphKey {
+            child_unique: None,
             name: name.to_string().into(),
             table,
             columns: vec![1],
@@ -902,7 +937,7 @@ mod tests {
             columns: vec![0],
         };
         let graph = SchemaGraph {
-            schema: "public".into(),
+            schemas: vec!["public".into()],
             tables: vec![
                 table(
                     "a",
@@ -982,6 +1017,7 @@ mod tests {
                 partition_of: None,
                 size: None,
                 rows: None,
+                comment: None,
             }],
             routines: Vec::new(),
             sequences: Vec::new(),

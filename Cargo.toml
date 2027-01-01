@@ -1,7 +1,7 @@
 # First in the file: the release scripts read the version from the first line
 # that starts with `version`, and the plugin crates under plugins/ share it.
 [workspace.package]
-version = "0.8.0"
+version = "0.10.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -21,6 +21,12 @@ publish = false
 # republish of zed main. gpui-component depends on it under the name `gpui`, so
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
+sys-locale = "0.3.2"
+# Empty working directory for each local ACP session, and private staging
+# files beside a backup, published without replacing a file.
+tempfile = "=3.27.0"
+# Dashboard constructors run on a private Luau VM without I/O or host objects.
+mlua = { version = "=0.12.3", default-features = false, features = ["luau"] }
 gpui = { package = "gpui-pre", version = "=0.3.9" }
 gpui-component = { version = "=0.8.0", features = ["tree-sitter-sql", "tree-sitter-javascript", "tree-sitter-bash"] }
 
@@ -44,6 +50,9 @@ tree-sitter-sequel = "=0.3.13"
 # links one copy, not two.
 tree-sitter-javascript = "=0.23.1"
 
+# Presentation only. Dashboard validation and execution stay with mlua.
+tree-sitter-luau = "=1.2.0"
+
 # The vocabulary gpui-component's completion provider speaks, and nothing more:
 # no language server is started, and none could be -- the completions come from
 # the catalog DBDelve already loaded. The library re-exports `Position` but not
@@ -58,11 +67,26 @@ lsp-types = "=0.97.0"
 # actions caught are the ones its keymap dispatches.
 gpui-base = "=0.8.0"
 
+# The dates and times gpui-component's `Calendar` and `TimeField` are set to and
+# answer with (`date_card.rs`), and nothing else: `time` is the crate for the
+# rest. `clock` is the card's Now, in the user's own zone. Already in the graph
+# through gpui-component, pinned to the locked version so naming it links no
+# second copy.
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+
 # The pool every blocking connection, network, disk and Keychain call runs on
 # (`workspace::spawn_blocking`), so the background executor only awaits them.
 # smol's: capped, and it lowers the cap rather than panicking when the OS will
 # not start another thread. Pinned to the version already locked through GPUI.
 blocking = "=1.6.2"
+
+# Copy as HTML only: GPUI's clipboard holds text, an image or paths, never
+# HTML beside the text, which is what makes a paste into mail a table. Every
+# other copy stays on GPUI's. No default features: they are image support,
+# which pulls in the `image` crate for nothing copied here.
+# `wayland-data-control` is how it writes on Wayland itself; a compositor
+# without that protocol has it write through XWayland's X11 clipboard instead.
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 
 # Async, driven the way SQL Server's tiberius is below: each connection owns a
 # tokio current-thread runtime and blocks on it from the background executor,
@@ -70,6 +94,10 @@ blocking = "=1.6.2"
 # `postgres` crate, whose `simple_query` collects every row before returning
 # one, which leaves nothing to stop at a row limit. See AGENTS.md.
 tokio-postgres = "0.7"
+# The login a Postgres profile with no username signs in as, the name libpq
+# and tokio-postgres fall back to. Already in the graph through tokio-postgres,
+# pinned to the version locked there.
+whoami = "=2.1.3"
 
 # The SCRAM-SHA-256 verifier a new or reset password is sent as, so a role
 # change carries the hash and never the password itself, as psql's
@@ -97,7 +125,7 @@ rusqlite = { version = "0.40", default-features = false, features = [
 # opens with no extension downloaded at run time; `vtab` is duckdb-rs's
 # table-function API, through which `db::xlsx` adds `read_xlsx`. Its default
 # features only add a prebuilt-library download that `bundled` has no use for.
-duckdb = { version = "=1.20000.1", default-features = false, features = [
+duckdb = { optional = true, version = "=1.20000.1", default-features = false, features = [
     "bundled",
     "parquet",
     "json",
@@ -112,9 +140,11 @@ calamine = { version = "=0.37.0", features = ["dates"] }
 uuid = "=1.24.1"
 num-bigint = "=0.4.8"
 
-# Turso, a local file only, through the blocking rsapi; turso_core for its Value.
-turso_sdk_kit = { version = "=0.8.2", default-features = false, features = ["fts"] }
-turso_core = "=0.8.2"
+# Turso, a local file only, through the blocking rsapi; turso_core for its Value
+# and its schema parser (`db::turso::foreign_keys`), which the ER diagram reads
+# foreign keys through, so this pin also decides which keys a diagram draws.
+turso_sdk_kit = { optional = true, version = "=0.8.2", default-features = false, features = ["fts"] }
+turso_core = { optional = true, version = "=0.8.2" }
 
 # MySQL. Blocking, and with no tokio anywhere in its tree -- rust-mysql-simple
 # is the sibling of the blocking `postgres` client, not of `mysql_async`.
@@ -128,7 +158,7 @@ turso_core = "=0.8.2"
 # Keychain the Postgres path reads. That divergence is deliberate and recorded
 # in the multi-engine spec, section 4.3: it fails loudly rather than quietly
 # accepting less than the sslmode asked for.
-mysql = { version = "28", default-features = false, features = [
+mysql = { version = "28.0.3", default-features = false, features = [
     "minimal-rust",
     "buffer-pool",
     "rustls-tls-ring",
@@ -139,6 +169,12 @@ mysql = { version = "28", default-features = false, features = [
 # but receives readable WKT rather than binary rendered as hexadecimal.
 geozero = { version = "=0.15.1", default-features = false, features = ["with-wkb"] }
 hex = "=0.4.3"
+# Matching only, for a pattern an agent is given in place of file names: the
+# walk is DBDelve's own, so it is bounded. Pinned to the version already locked.
+glob = "=0.3.4"
+# The row panel's map reads the WKT the boundary renders. The version geozero
+# already compiles, with the features it already turns on.
+wkt = "=0.14.0"
 
 # TLS. The driver ships none of its own -- `Client::connect` takes a connector,
 # and `NoTls` is a real type that refuses -- so this is what makes `sslmode`
@@ -221,7 +257,9 @@ tiberius = { version = "=0.12.3", default-features = false, features = [
 # The runtime tiberius is driven on, and the adapter from tokio's socket to the
 # `futures` I/O traits tiberius speaks. Pinned to the versions already locked,
 # so naming them adds no copy. `rt-multi-thread`, `sync` and `macros` are for
-# MongoDB's runtime, below, which already enables all three itself.
+# MongoDB's runtime, below, which already enables all three itself. `io-util`
+# is for the `dbdelve mcp` shim, which reads and writes its socket and stdio
+# through tokio's I/O traits.
 tokio = { version = "=1.53.1", default-features = false, features = [
     "rt",
     "rt-multi-thread",
@@ -229,6 +267,8 @@ tokio = { version = "=1.53.1", default-features = false, features = [
     "time",
     "sync",
     "macros",
+    "io-util",
+    "process",
 ] }
 tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 # `try_next` over tiberius's result stream. Already linked through tiberius.
@@ -247,6 +287,9 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter"] }
 tracing-appender = { version = "=0.2.5", default-features = false }
 
+# BSON also renders saved cells and query plans without a running driver.
+bson = "=2.15.0"
+
 # MongoDB. The official driver, async on tokio like tiberius and driven the
 # same way: each connection owns a runtime and every call is a `block_on` on
 # the background thread it already runs on. A multi-thread runtime of one
@@ -258,11 +301,33 @@ tracing-appender = { version = "=0.2.5", default-features = false }
 # `rustls-tls` is rustls 0.23 *on ring* with webpki-roots, the copies already in
 # the graph; `dns-resolver` is what resolves `mongodb+srv`; `compat-3-0-0` is
 # the 3.x API, which the crate makes every user name.
-mongodb = { version = "=3.9.1", default-features = false, features = [
+mongodb = { optional = true, version = "=3.9.1", default-features = false, features = [
     "compat-3-0-0",
     "rustls-tls",
     "dns-resolver",
+    "aws-auth",
 ] }
+# MONGODB-AWS. The driver's `aws-auth` signs the login and takes a credential
+# provider per client, which is how a profile picks its own AWS profile without
+# the process environment. It also turns on aws-config's `default-https-client`,
+# which is rustls on aws-lc-rs: the one place that provider enters the graph,
+# and with nothing here to turn it off. So rustls has two providers compiled
+# in and can no longer pick one itself; `tls::install_provider` names ring for
+# every driver that asks rustls for its default.
+#
+# `credentials-process` and `sso` are the two profile kinds the driver's own
+# feature set leaves out: `credential_process`, and IAM Identity Center.
+# `credentials-login` stays off.
+aws-config = { optional = true, version = "=1.13.4", default-features = false, features = [
+    "credentials-process",
+    "sso",
+] }
+# Already in the graph under aws-config, named for the provider trait the
+# credential cache implements, and for the config files and the environment a
+# profile listing reads.
+aws-credential-types = { optional = true, version = "=1.3.1" }
+aws-runtime = "=1.10.4"
+aws-types = "=1.7.0"
 # Redis, and what speaks its protocol (Valkey, KeyDB, Dragonfly). redis-rs's
 # blocking client, the sibling of `mysql` above rather than of the drivers
 # that own a runtime: `aio` and every `*-comp` feature stay off, so no tokio.
@@ -273,7 +338,7 @@ mongodb = { version = "=3.9.1", default-features = false, features = [
 # `tls-rustls` is rustls 0.23 with its default features off, so on the `ring`
 # provider already linked and the platform trust store the Postgres path reads;
 # `tls-rustls-insecure` is what `require` and `verify-ca` are spelled with.
-redis = { version = "=1.7.1", default-features = false, features = [
+redis = { optional = true, version = "=1.7.1", default-features = false, features = [
     "tls-rustls",
     "tls-rustls-insecure",
 ] }
@@ -299,15 +364,18 @@ unicode-width = "=0.2.2"
 # appends to a body across read boundaries, and `memchr_iter` counts the rows
 # of a result being drained. Already in the graph through nucleo-matcher and
 # the regex stack; pinned to the locked version so naming it links no second copy.
-memchr = "=2.8.3"
+memchr = { optional = true, version = "=2.8.3" }
 
 serde = { version = "1", features = ["derive"] }
+rmp-serde = "1.3"
 # `raw_value` lets Import Rows keep a JSON number's own text (`import_rows::Json`),
 # which `Value` reads through an f64. Already on in the graph through gpui; named
 # so it does not depend on that. Not `arbitrary_precision`: that feature unifies
 # into every serde_json user in the graph (bson, mysql_common, gpui's settings)
 # and changes how they read numbers.
-serde_json = { version = "1", features = ["raw_value"] }
+# `float_roundtrip` enables correctly rounded f64 parsing for every serde_json
+# user in the graph. The JSON view needs it to preserve nested BSON doubles.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 # VS Code theme files are JSONC: comments and trailing commas, which serde_json
 # refuses. dprint's parser, straight into a serde_json `Value`; its `serde`
 # feature adds only serde, already in the graph.
@@ -330,9 +398,16 @@ time = { version = "=0.3.55", default-features = false, features = [
     "macros",
 ] }
 
-# Import Rows' UTF-16 and Windows-1252 files; std decodes only UTF-8. Already
+# Import Rows' UTF-16 and Windows-1252 files, and comments in a Postgres
+# database that is not UTF-8; std decodes only UTF-8. Already
 # in the graph; pinned to the locked version so naming it links no second copy.
 encoding_rs = "=0.8.35"
+
+# Oracle's own driver, pure Rust over TNS with no Instant Client, blocking like
+# mysql and rusqlite. Vendored through `[patch.crates-io]` below. 26.0.0-beta.6
+# is the newest release and a beta: the pin is exact, and it is not bumped
+# unasked.
+oracledb = {version = "=26.0.0-beta.6", optional = true}
 
 # Classification only, for `sql::classify`: the mode check reads a typed
 # `Statement` so it cannot mistake one statement for another. tree-sitter-sequel
@@ -364,6 +439,10 @@ sqlformat = { version = "=0.5.0", default-features = false }
 # The frames and messages an engine plugin speaks, shared with the plugins so
 # the host's reading of a frame cannot drift from theirs.
 dbdelve-plugin-protocol = { path = "plugins/protocol" }
+# AWS SSM remote-host forwarding: tool discovery, the CLI, its watchdog and
+# remote termination. DBDelve keeps the saved settings, the handshake and TLS
+# identity, retry scheduling and the cleanup notices.
+ssm-tunnel = "=0.1.3"
 # A plugin's Arrow batches, turned into the text the grid shows. `arrow-cast`
 # for display formatting only; all four are already in the graph through
 # duckdb, at the version it locks.
@@ -406,6 +485,8 @@ gpui_platform = { version = "=0.3.9", package = "gpui-pre-platform", features = 
 ] }
 
 [dev-dependencies]
+# Lets the cleanup notice tests hand an attempt a report without AWS tools.
+ssm-tunnel = { version = "=0.1.3", features = ["test-support"] }
 # Headless keyboard regressions exercise GPUI's real focus and action dispatch.
 gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 # The SQL snapshots are the net that lets the engine-spec refactor prove it
@@ -419,10 +500,18 @@ insta = { version = "=1.49.0", default-features = false }
 # updater compares. Pinned to the version already locked, so naming it adds no
 # copy.
 [target.'cfg(windows)'.dependencies]
+# The system accent, through the bindings GPUI already uses.
+windows = { version = "=0.62.2", default-features = false, features = ["UI_ViewManagement", "Win32_System_Com"] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
     "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
 ] }
@@ -438,18 +527,32 @@ zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+# The MCP server of the `dbdelve mcp` shim process only. `macros` is off
+# because the tool table is written by hand, and the exact pin follows the
+# rest of the manifest.
+rmcp = { version = "=3.7.0", default-features = false, features = ["server", "transport-io"] }
+
 # Checking a downloaded update against the key releases are signed with. Zero
 # dependencies. The platforms that update themselves.
-[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 minisign-verify = "=0.3.0"
 
-# Unpacking a Linux update tarball. Both already in the graph (tar through
-# libduckdb-sys's build, flate2 through mysql and zip) and pinned to the
-# versions locked there, so naming them adds no crate. No default features:
-# tar's only one restores extended attributes, which a release never carries.
+# Driver downloads on every desktop platform, and Linux updates.
+flate2 = "=1.1.9"
+
+# Unpacking a Linux update tarball. No default features: tar's only one
+# restores extended attributes, which a release never carries.
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.9"
+# The desktop accent, through the portal client GPUI already uses.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
+# GPUI's X11 window icon is an `image::RgbaImage`: the copy it already links.
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "=0.6.0"
+# The system accent, through the bindings GPUI already uses.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSColor", "NSColorSpace", "objc2-core-foundation"] }
 
 # Signing the updater's test files the way the release pipeline's minisign
 # does, so no tool has to be installed to run them.
@@ -460,10 +563,22 @@ minisign = "=0.10.0"
 # are written on.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.9"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
 
 [features]
+# A development build can run all drivers locally. A packaged app selects
+# drivers explicitly, and each worker enables the driver it serves.
+desktop = ["dep:duckdb"]
+default = ["desktop", "native-oracle", "native-databricks", "native-redis", "native-mongodb", "native-turso", "native-clickhouse", "native-snowflake"]
+native-redis = ["dep:redis"]
+native-mongodb = ["dep:mongodb", "dep:aws-config", "dep:aws-credential-types"]
+native-turso = ["dep:turso_core", "dep:turso_sdk_kit"]
+native-clickhouse = ["dep:memchr"]
+native-snowflake = []
+native-oracle = ["dep:oracledb"]
+native-databricks = []
+driver-worker = []
+
 # Lets an end-to-end test point the updater at its own feed and key, and lets a
 # DBDELVE_VARIANT build update itself. Never on in a shipped build, so no
 # released app can be redirected to another feed or key.
@@ -496,14 +611,33 @@ winresource = "=0.1.31"
 # DirectX reserve the Vec at its size. A far zoom over a wide diagram draws
 # millions a frame, and macOS kept each frame's realloc'd block in the
 # footprint. Drop these once upstream sizes the buffer up front.
+#
+# The DirectWrite text system (Windows) lays a right-to-left run out from its
+# right edge (`DrawGlyphRun` in direct_write.rs). Upstream lays every run out
+# left to right, so Arabic and Hebrew came out mirrored; cosmic-text (Linux)
+# and Core Text (macOS) order the runs themselves. Drop it once upstream
+# honours the run's bidi level. Glyphs in visual order put byte indices out of
+# order, which gpui-pre's caret, hit test, split and style-run painting assumed
+# they never were (line_layout.rs, line.rs); those take another path when they
+# are, on every platform, and keep upstream's for any other line.
 # The vendored wgpu renderer is a member only so CI can run its tests, and the
 # plugin crates so they share this lockfile and target directory;
 # default-members stays the root package, so plain cargo commands are unchanged.
 [workspace]
-members = ["vendor/gpui-pre-wgpu", "plugins/protocol", "plugins/echo", "plugins/odbc"]
+members = [
+    "vendor/gpui-pre-wgpu",
+    "plugins/protocol",
+    "plugins/echo",
+    "plugins/odbc",
+]
 default-members = ["."]
 
 [patch.crates-io]
+# gpui-pre-macos 0.3.9 requires the 0.26 adapter. Drop this backport of
+# AccessKit#835 once GPUI accepts accesskit_macos 0.27.2 or newer.
+accesskit_macos = { path = "vendor/accesskit_macos" }
+# dbdelve patch: a render-time motion opt-out independent of gpui-base's
+# OS preference. Drop once GPUI exposes both controls separately.
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
@@ -516,9 +650,20 @@ gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # washes for the hover and selection inside it. Its `theme/mod.rs` also maps
 # the OS "always show scrollbars" setting to `ScrollbarMode::Always` instead of
 # `Hover`, so a user who asked the system to always show scrollbars gets a bar
-# at rest rather than only under the pointer. Every change is marked
+# at rest rather than only under the pointer. Its Linux window frame takes the
+# app's border colour instead of a hard-coded pair of greys. The JSON highlight
+# query gives object keys and literals distinct roles. Custom popup rows can
+# supply accessible names and tables can fade the horizontal scrollbar without
+# changing their gutters until upstream exposes these. Every change is marked
 # `dbdelve patch`; re-apply them on a gpui-component bump.
 gpui-component = { path = "vendor/gpui-component" }
+# oracledb is vendored for local changes, each marked `dbdelve patch`: its rustls
+# dependency takes `ring` with default features off, so the aws-lc-rs C build
+# its manifest would bring in stays out of the graph, and it exposes an
+# interrupt a Cancel can send from another thread. Incomplete redirects and
+# markers return errors. See docs/agents/stack.md for the full patch list. The
+# pin is exact because it is a beta and its errors change between betas.
+oracledb = { path = "vendor/oracledb" }
 
 # GPUI does layout, text shaping and scene building on the CPU every frame, so
 # an unoptimized gpui drops frames the moment a grid scrolls. Dependencies are

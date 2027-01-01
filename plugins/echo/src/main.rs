@@ -37,7 +37,9 @@
 //!
 //! `graph` answers the dev seed's `accounts`, `orders` and `order_items`, with
 //! a key into `elsewhere`, for any schema but `fail`, which answers as that
-//! statement does, and `sleep`, which waits up to 60 s for a `cancel`.
+//! statement does, `sleep`, which waits up to 60 s for a `cancel`, and `late`,
+//! which waits as long for one and then answers anyway, as a driver that had
+//! finished before the `cancel` reached it.
 //!
 //! `write` runs its statements as one fake transaction: each changes one row,
 //! but one holding `'missing'` changes none, which fails the lot with nothing
@@ -249,6 +251,7 @@ fn structure(schema: &str, relation: &str) -> wire::Structure {
             columns: columns
                 .iter()
                 .map(|(name, data_type)| wire::Column {
+                    comment: None,
                     name: (*name).into(),
                     data_type: (*data_type).into(),
                     nullable: true,
@@ -265,6 +268,7 @@ fn structure(schema: &str, relation: &str) -> wire::Structure {
 /// a foreign key.
 fn accounts(schema: &str, relation: &str) -> wire::Structure {
     let column = |name: &str, data_type: &str, nullable, default: Option<&str>| wire::Column {
+        comment: None,
         name: name.into(),
         data_type: data_type.into(),
         nullable,
@@ -304,6 +308,7 @@ fn accounts(schema: &str, relation: &str) -> wire::Structure {
 /// key into another schema.
 fn graph() -> wire::Graph {
     let column = |name: &str, data_type: &str, nullable| wire::Column {
+        comment: None,
         name: name.into(),
         data_type: data_type.into(),
         nullable,
@@ -608,6 +613,10 @@ impl Echo {
                 "fail" => self.error(id, ErrorKind::Server, "no such schema".into(), None, false),
                 "sleep" if self.control.cancelled_within(Duration::from_secs(60)) => {
                     self.cancelled(id);
+                }
+                "late" => {
+                    self.control.cancelled_within(Duration::from_secs(60));
+                    self.reply(id, Response::Graph(graph()));
                 }
                 _ => self.reply(id, Response::Graph(graph())),
             },

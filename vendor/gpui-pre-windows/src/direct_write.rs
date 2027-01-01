@@ -632,6 +632,13 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            // dbdelve patch: DirectWrite draws the runs in text order; gpui's
+            // hit testing walks them left to right.
+            runs.sort_by(|a, b| {
+                let x =
+                    |run: &ShapedRun| run.glyphs.first().map_or(0., |g| f32::from(g.position.x));
+                x(a).total_cmp(&x(b))
+            });
 
             Ok(LineLayout {
                 font_size,
@@ -1505,7 +1512,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
     fn DrawGlyphRun(
         &self,
         clientdrawingcontext: *const ::core::ffi::c_void,
-        _baselineoriginx: f32,
+        baselineoriginx: f32,
         _baselineoriginy: f32,
         _measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
@@ -1590,6 +1597,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             )?
         };
 
+        // dbdelve patch: upstream laid every run out left to right from the
+        // running width, so a right-to-left run (odd bidi level) came out
+        // mirrored. DirectWrite has already run the bidi algorithm: each run
+        // comes with its own origin, and a right-to-left run's glyphs in text
+        // order, advancing leftwards from the run's right edge. They are pushed
+        // in visual order, as cosmic-text gives them on Linux, so their text
+        // indices descend.
+        let right_to_left = glyphrun.bidiLevel % 2 == 1;
+        let mut pen = baselineoriginx;
         let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
         let mut utf16_idx = desc.textPosition as usize;
         let mut glyph_idx = 0;
@@ -1606,18 +1622,33 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let is_emoji =
                     color_font && is_color_glyph(font_face, id, &context.components.factory);
                 let this_glyph_idx = glyph_idx + cluster_glyph_idx;
+                let advance = glyph_advances[this_glyph_idx];
+                let offset = glyph_offsets[this_glyph_idx];
+                let x = if right_to_left {
+                    pen -= advance;
+                    pen - offset.advanceOffset
+                } else {
+                    pen += advance;
+                    pen - advance + offset.advanceOffset
+                };
                 glyphs.push(ShapedGlyph {
                     id,
-                    position: point(
-                        px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
-                        px(-glyph_offsets[this_glyph_idx].ascenderOffset),
-                    ),
+                    position: point(px(x), px(-offset.ascenderOffset)),
                     index: context.index_converter.utf8_ix,
                     is_emoji,
                 });
-                context.width += glyph_advances[this_glyph_idx];
             }
             glyph_idx += cluster_glyph_count;
+        }
+        // dbdelve patch: the line is as wide as its furthest run reaches, which
+        // the glyph positions above are measured against.
+        let run_right = if right_to_left { baselineoriginx } else { pen };
+        context.width = context.width.max(run_right);
+        if glyphs.is_empty() {
+            return Ok(());
+        }
+        if right_to_left {
+            glyphs.reverse();
         }
         context.runs.push(ShapedRun { font_id, glyphs });
         Ok(())
@@ -1719,6 +1750,12 @@ impl<'a> StringIndexConverter<'a> {
     }
 
     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
+        // dbdelve patch: nothing promises the runs arrive in text order, and
+        // moving only forwards would pin every later index to the end.
+        if utf16_target < self.utf16_ix {
+            self.utf8_ix = 0;
+            self.utf16_ix = 0;
+        }
         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
             if self.utf16_ix >= utf16_target {
                 self.utf8_ix += ix;
@@ -1967,7 +2004,8 @@ mod tests {
     use crate::directx_devices::DirectXDevices;
     use anyhow::Result;
     use gpui::{
-        DevicePixels, Font, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, point, px, size,
+        DevicePixels, Font, FontRun, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, point,
+        px, size,
     };
     use std::ffi::c_void;
     use windows::Win32::Graphics::Direct3D11::{
@@ -2012,6 +2050,67 @@ mod tests {
         assert_eq!(next, Some((5, 1)));
         let next = analyzer.next();
         assert_eq!(next, None);
+    }
+
+    // dbdelve patch: right-to-left runs keep their visual order.
+    #[test]
+    fn right_to_left_runs_are_laid_out_right_to_left() -> Result<()> {
+        let text_system = DirectWriteTextSystem::new(None)?;
+        let font_id = text_system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        // The digits are a left-to-right run inside the Arabic one, so text
+        // order and visual order disagree: "12" sits left of "مرحبا".
+        let text = "ab مرحبا 12 عليكم";
+        let layout = text_system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+        let xs: Vec<_> = glyphs.iter().map(|glyph| glyph.position.x).collect();
+        assert!(xs.is_sorted(), "glyphs out of visual order: {xs:?}");
+        let x_of = |index: usize| {
+            glyphs
+                .iter()
+                .find(|glyph| glyph.index == index)
+                .unwrap_or_else(|| panic!("no glyph at {index}"))
+                .position
+                .x
+        };
+        let index_of = |needle: &str| text.find(needle).unwrap();
+        assert!(x_of(0) < x_of(1), "the Latin run reads left to right");
+        assert!(x_of(1) < x_of(index_of("ع")), "the Arabic follows it");
+        // Right to left: each word's first letter is right of its last, the
+        // first word is the rightmost, and the digits still read 1, 2.
+        assert!(x_of(index_of("م")) > x_of(index_of("ا")));
+        assert!(x_of(index_of("ع")) > x_of(index_of("ك")));
+        assert!(x_of(index_of("مرحبا")) > x_of(index_of("1")));
+        assert!(x_of(index_of("1")) < x_of(index_of("2")));
+        assert!(x_of(index_of("2")) < x_of(index_of("مرحبا")));
+        assert!(x_of(index_of("عليكم")) < x_of(index_of("1")));
+
+        // The caret before each letter of "مرحبا" sits on its right edge, so it
+        // moves left as the byte index rises, and a click there finds it again.
+        let word = index_of("مرحبا");
+        let carets: Vec<_> = "مرحبا"
+            .char_indices()
+            .map(|(offset, _)| layout.x_for_index(word + offset))
+            .collect();
+        assert!(
+            carets[0] > x_of(word),
+            "the first caret is the word's right edge"
+        );
+        assert!(carets.is_sorted_by(|a, b| a > b), "carets: {carets:?}");
+        for (offset, _) in "مرحبا".char_indices().skip(1) {
+            let x = layout.x_for_index(word + offset);
+            assert_eq!(layout.closest_index_for_x(x - px(1.)), word + offset);
+        }
+        Ok(())
     }
 
     #[test]

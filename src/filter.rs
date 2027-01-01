@@ -14,7 +14,9 @@ use gpui_component::input::{CompletionProvider, EditorState, InputEvent};
 use serde::Deserialize;
 
 use crate::{
-    Workspace, db,
+    Workspace,
+    completion::ValueCompletions,
+    db,
     db::{Engine, EngineSpec, RegexMatch, SubstringMatch, Syntax},
     explorer::preview_sql,
     sql,
@@ -93,10 +95,10 @@ impl Operator {
             Self::GreaterOrEqual => ">=",
             Self::Less => "<",
             Self::LessOrEqual => "<=",
-            Self::IsNull => "is NULL",
-            Self::IsNotNull => "is not NULL",
-            Self::IsEmpty => "is empty",
-            Self::IsNotEmpty => "is not empty",
+            Self::IsNull => crate::i18n::t("filter.is_null"),
+            Self::IsNotNull => crate::i18n::t("filter.is_not_null"),
+            Self::IsEmpty => crate::i18n::t("filter.is_empty"),
+            Self::IsNotEmpty => crate::i18n::t("filter.is_not_empty"),
             Self::InList => "IN (..)",
             Self::NotInList => "NOT IN (..)",
             Self::Between => "BETWEEN",
@@ -110,22 +112,22 @@ impl Operator {
         match self {
             Self::Equals => "=",
             Self::NotEquals => "!=",
-            Self::Contains => "contains",
-            Self::NotContains => "not contains",
-            Self::StartsWith => "starts with",
-            Self::EndsWith => "ends with",
+            Self::Contains => crate::i18n::t("filter.contains"),
+            Self::NotContains => crate::i18n::t("filter.not_contains"),
+            Self::StartsWith => crate::i18n::t("filter.starts_with"),
+            Self::EndsWith => crate::i18n::t("filter.ends_with"),
             Self::Greater => ">",
             Self::GreaterOrEqual => ">=",
             Self::Less => "<",
             Self::LessOrEqual => "<=",
-            Self::IsNull => "is null",
-            Self::IsNotNull => "is not null",
-            Self::IsEmpty => "is empty",
-            Self::IsNotEmpty => "is not empty",
+            Self::IsNull => crate::i18n::t("filter.is_null_2"),
+            Self::IsNotNull => crate::i18n::t("filter.is_not_null_2"),
+            Self::IsEmpty => crate::i18n::t("filter.is_empty"),
+            Self::IsNotEmpty => crate::i18n::t("filter.is_not_empty"),
             Self::InList => "in",
-            Self::NotInList => "not in",
-            Self::Between => "between",
-            Self::Regex => "regex",
+            Self::NotInList => crate::i18n::t("filter.not_in"),
+            Self::Between => crate::i18n::t("filter.between"),
+            Self::Regex => crate::i18n::t("filter.regex"),
         }
     }
 
@@ -134,30 +136,30 @@ impl Operator {
     pub(crate) fn label(self, engine: Engine) -> &'static str {
         if engine.syntax() != Syntax::Sql {
             return match self {
-                Self::Equals => "= equals",
-                Self::NotEquals => "!= not equals",
-                Self::Greater => "> greater than",
-                Self::GreaterOrEqual => ">= greater or equal",
-                Self::Less => "< less than",
-                Self::LessOrEqual => "<= less or equal",
+                Self::Equals => crate::i18n::t("filter.equals"),
+                Self::NotEquals => crate::i18n::t("filter.not_equals"),
+                Self::Greater => crate::i18n::t("filter.greater_than"),
+                Self::GreaterOrEqual => crate::i18n::t("filter.greater_or_equal"),
+                Self::Less => crate::i18n::t("filter.less_than"),
+                Self::LessOrEqual => crate::i18n::t("filter.less_or_equal"),
                 other => other.mongo_symbol(),
             };
         }
         match self {
-            Self::Equals => "= equals",
-            Self::NotEquals => "!= not equals",
-            Self::Contains => "LIKE %..% contains",
-            Self::NotContains => "NOT LIKE %..% not contains",
-            Self::StartsWith => "LIKE ..% starts with",
-            Self::EndsWith => "LIKE %.. ends with",
-            Self::Greater => "> greater than",
-            Self::GreaterOrEqual => ">= greater or equal",
-            Self::Less => "< less than",
-            Self::LessOrEqual => "<= less or equal",
-            Self::InList => "IN (..) in list",
-            Self::NotInList => "NOT IN (..) not in list",
-            Self::Between => "BETWEEN between",
-            Self::Regex => "~ matches regex",
+            Self::Equals => crate::i18n::t("filter.equals"),
+            Self::NotEquals => crate::i18n::t("filter.not_equals"),
+            Self::Contains => crate::i18n::t("filter.like_contains"),
+            Self::NotContains => crate::i18n::t("filter.not_like_not_contains"),
+            Self::StartsWith => crate::i18n::t("filter.like_starts_with"),
+            Self::EndsWith => crate::i18n::t("filter.like_ends_with"),
+            Self::Greater => crate::i18n::t("filter.greater_than"),
+            Self::GreaterOrEqual => crate::i18n::t("filter.greater_or_equal"),
+            Self::Less => crate::i18n::t("filter.less_than"),
+            Self::LessOrEqual => crate::i18n::t("filter.less_or_equal"),
+            Self::InList => crate::i18n::t("filter.in_in_list"),
+            Self::NotInList => crate::i18n::t("filter.not_in_not_in_list"),
+            Self::Between => crate::i18n::t("filter.between_between"),
+            Self::Regex => crate::i18n::t("filter.matches_regex"),
             // The four that are their own English already.
             other => other.symbol(engine),
         }
@@ -177,7 +179,7 @@ impl Operator {
         match self {
             Self::Between => "min..max",
             Self::InList | Self::NotInList => "a, b, c",
-            _ => "Value…",
+            _ => crate::i18n::t("filter.value"),
         }
     }
 
@@ -314,7 +316,7 @@ impl FilterRow {
 /// that ran on every keystroke would put a half-typed predicate on the wire.
 ///
 /// `completions` is what the bar offers while it is raw
-/// (`Session::filter_completions`).
+/// (`Session::filter_completions`); a column's bar has [`ValueCompletions`].
 pub(crate) fn filter_row(
     engine: Engine,
     id: u64,
@@ -325,7 +327,16 @@ pub(crate) fn filter_row(
 ) -> FilterRow {
     let applied = bar.value.clone();
     let (raw, operator) = (bar.raw, bar.operator);
+    let workspace = cx.weak_entity();
     let input = cx.new(|cx| {
+        let completions: Option<Rc<dyn CompletionProvider>> = match raw {
+            true => completions,
+            false => Some(Rc::new(ValueCompletions::new(
+                workspace,
+                id,
+                cx.entity_id(),
+            ))),
+        };
         let mut state = EditorState::new(window, cx)
             .line_number(false)
             .folding(false)
@@ -345,6 +356,10 @@ pub(crate) fn filter_row(
         }
     })
     .detach();
+    // A column's bar holds a bare value, whose quotes are its own.
+    if raw {
+        crate::completion::close_past_literal(&input, cx);
+    }
     FilterRow {
         column: bar.column,
         operator: bar.operator,
@@ -358,8 +373,9 @@ pub(crate) fn filter_row(
 /// Dress a bar's value box for the shape the bar has. Raw, it is written in
 /// the engine's own language, highlighted and completed as the query editor
 /// is; a column's bar holds a value to compare against, where a keyword's
-/// colour or a column offered would only be noise.
-pub(crate) fn shape_value(
+/// colour or a column offered would only be noise. `completions` is the
+/// shape's own source.
+fn shape_value(
     state: &mut EditorState,
     engine: Engine,
     raw: bool,
@@ -370,7 +386,7 @@ pub(crate) fn shape_value(
 ) {
     state.set_highlighter(value_language(engine, raw), cx);
     state.set_placeholder(value_placeholder(engine, raw, operator), window, cx);
-    state.lsp_mut().completion_provider = completions.filter(|_| raw);
+    state.lsp_mut().completion_provider = completions;
 }
 
 /// The grammar a bar's value is highlighted with, `"text"` being none.
@@ -1246,10 +1262,12 @@ mod tests {
             ("name", "nvarchar(50)"),
         ]
         .map(|(name, data_type)| db::ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: data_type.into(),
             nullable: true,
             default: None,
+            comment: None,
         });
         let sql = |column: &str, operator, value: &str| {
             bar_predicate(

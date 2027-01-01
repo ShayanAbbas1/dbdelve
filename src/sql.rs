@@ -20,10 +20,11 @@ use serde::Deserialize;
 // Aliased: `tree_sitter::Parser` already owns the name `Parser` in this file,
 // and the two parsers are never interchangeable -- see `classify`'s doc.
 use sqlparser::ast::{
-    AlterTableOperation, ConditionalStatementBlock, CopySource, CopyTarget, CreateTableOptions,
-    Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Set, SetExpr, SqlOption,
-    Statement, TableFactor, TableObject, TransactionAccessMode, TransactionMode, Update,
-    UtilityOption, Visit, Visitor, visit_statements,
+    AlterTableOperation, ConditionalStatementBlock, ContextModifier, CopySource, CopyTarget,
+    CreateTableOptions, Delete, Expr, Insert, Merge, ObjectName, ObjectNamePart, Query, Select,
+    Set, SetExpr, SetSessionParamKind, SqlOption, Statement, TableFactor, TableObject,
+    TransactionAccessMode, TransactionMode, Update, UtilityOption, Visit, Visitor,
+    visit_statements,
 };
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
@@ -31,7 +32,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser as SqlParser;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace, Word};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerError, Whitespace, Word};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::db::{
@@ -41,6 +42,15 @@ use crate::db::{
 };
 use crate::import_rows::Value;
 use crate::result_grid::{NewValue, PendingRow};
+
+mod agent;
+
+#[cfg(test)]
+pub(crate) use agent::agent_gate;
+pub(crate) use agent::{AgentVerdict, Expiry, Refusal, agent_gate_for, agent_gate_on};
+pub(crate) use agent::{
+    ApprovalKind, approval_kind, counts_rows, creates_index_concurrently, matched_rows_sql,
+};
 
 /// The runnable statements of a query buffer, as byte ranges into it.
 pub struct Buffer {
@@ -54,6 +64,29 @@ impl Buffer {
         Self {
             statements: statements_in(sql),
         }
+    }
+
+    /// Completion needs each query's aliases, even inside a block or
+    /// procedure that must run as one unit. Keep GO boundaries and mask
+    /// bracketed names just as the execution parser does.
+    pub(crate) fn for_completion(engine: Engine, sql: &str) -> Self {
+        if !batches_on(engine) {
+            return Self::parse(sql);
+        }
+        let mut statements = Vec::new();
+        for batch in batches(sql) {
+            let (_, masked) = tsql_masked(&sql[batch.clone()]);
+            // Keep boundaries the grammar finds without a semicolon. It
+            // can also group a whole BEGIN ... END block, so look inside
+            // each range for separators outside names, strings and comments.
+            for range in statements_in(&masked) {
+                let (queries, _) = unread_pieces(&masked, range);
+                for query in queries {
+                    statements.push(batch.start + query.start..batch.start + query.end);
+                }
+            }
+        }
+        Self { statements }
     }
 
     /// T-SQL is read a batch at a time, the way the server reads it: `GO`
@@ -71,6 +104,8 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
+            Syntax::Sql if delimiters_on(engine) => delimiter_statements(engine, sql)
+                .unwrap_or_else(|| statements_in(&as_grammar_reads(engine, sql))),
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -169,21 +204,6 @@ pub(crate) fn queued_statements(
         .collect()
 }
 
-/// How many result sets one submission of `sql` is expected to return: the
-/// statements inside it on SQL Server, where the unit submitted is the batch,
-/// and one everywhere else, where the unit submitted is the statement.
-///
-/// An expectation, not a promise. A statement returns at most one set and
-/// usually none, so this is an upper bound for the ordinary batch -- but a
-/// procedure call, a loop or a trigger can return more sets than the batch has
-/// statements, and there is no reading that off the text.
-pub(crate) fn expected_sets(engine: Engine, sql: &str) -> usize {
-    match batches_on(engine) {
-        true => tsql_statements(sql, 0..sql.len()).len().max(1),
-        false => 1,
-    }
-}
-
 /// One range per `GO`-separated batch, trimmed, skipping any that holds no
 /// statement -- a batch of nothing but comments is not a batch to send, the
 /// same judgement `one_batch` makes.
@@ -210,7 +230,7 @@ pub(crate) fn split_reads(
 ) -> Vec<Range<usize>> {
     let reads_alone = |batch: &str| {
         plain_read(engine, batch)
-            && !tsql_scan(batch).0.iter().any(|word| {
+            && !tsql_scan(batch).words.iter().any(|word| {
                 let word = &batch[word.clone()];
                 word.starts_with('#') || word.starts_with('@') && !word.starts_with("@@")
             })
@@ -253,6 +273,24 @@ impl SortKey {
     }
 }
 
+/// Select Top's `FETCH FIRST` is outside the grammar. For sorting alone,
+/// parse a copy with a LIMIT at the same byte and require it to be the
+/// outer query's entire limit. Only offsets up to its start are used, so
+/// the splice always keeps the original FETCH clause.
+fn sort_tree(engine: Engine, sql: &str) -> Option<Tree> {
+    parse(sql).or_else(|| {
+        if engine.spec().sql.paging != Paging::OffsetFetchByKey {
+            return None;
+        }
+        let (head, rows) = first_page(sql)?;
+        let copy = format!("{head} LIMIT {rows}");
+        let tree = parse(&copy)?;
+        let anchor = clause_anchor(&tree, &copy)?;
+        let limit = child_of_kind(&anchor, "limit")?;
+        (limit.byte_range() == (head.len() + 1..copy.len())).then_some(tree)
+    })
+}
+
 /// The keys of a statement's `ORDER BY`, in order. `Some(empty)` is a statement
 /// that could carry one and does not; `None` is a statement dbdelve cannot read
 /// well enough to say without guessing.
@@ -264,7 +302,7 @@ pub fn order_by(engine: Engine, statement: &str) -> Option<Vec<SortKey>> {
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let Some(clause) = child_of_kind(&anchor, "order_by") else {
         return Some(Vec::new());
@@ -316,7 +354,7 @@ pub fn with_order_by(engine: Engine, statement: &str, keys: &[SortKey]) -> Optio
         Syntax::Sql => {}
     }
     let sql = statement;
-    let tree = parse(sql)?;
+    let tree = sort_tree(engine, sql)?;
     let anchor = clause_anchor(&tree, sql)?;
     let clause = match keys.is_empty() {
         true => String::new(),
@@ -355,6 +393,10 @@ pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> 
     }
 }
 
+/// What an `OFFSET … FETCH` page is ordered by when nothing orders it: a
+/// constant, so the clause is satisfied and no row order is promised.
+const UNORDERED: &str = " ORDER BY (SELECT NULL)";
+
 /// A generated preview's page, spelled the way `spec` reads one.
 ///
 /// Every engine but SQL Server takes the `LIMIT … OFFSET …` a preview is
@@ -367,8 +409,11 @@ pub fn paged(engine: Engine, statement: &str, key: &[String]) -> Option<String> 
 /// columns that tell its rows apart: without a total order the server may hand
 /// the same row to two pages and none to another. The key follows a
 /// `(SELECT NULL)` that orders nothing, which is how [`unpaged`] tells it from
-/// a sort the user asked for, and is all there is when no key is known. A
-/// preview with no limit is one page already, and comes back as it is.
+/// a sort the user asked for, and is all there is when no key is known. Oracle
+/// reads the same clauses but takes no `(SELECT NULL)` before 23, so its page
+/// is ordered by the key alone, or not at all, and a first page is a bare
+/// `FETCH FIRST`. A preview with no limit is one page already, and comes back
+/// as it is.
 ///
 /// `None` for a statement this cannot read, or whose limit it cannot.
 pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> Option<String> {
@@ -380,22 +425,27 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     let Some(limit) = child_of_kind(&anchor, "limit") else {
         return Some(statement.to_string());
     };
+    let quoted_key = || {
+        key.iter()
+            .map(|column| spec.quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if spec.sql.paging == Paging::LimitOffsetByKey {
         // Without a key (none declared, or an expression such as `toDate(ts)`)
         // the page stays unordered: there is nothing honest to order it by.
         if child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
             return Some(statement.to_string());
         }
-        let order = key
-            .iter()
-            .map(|column| spec.quote_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ");
         return Some(splice(
             statement,
             &tree,
             limit.byte_range(),
-            &format!("ORDER BY {order} {}", &statement[limit.byte_range()]),
+            &format!(
+                "ORDER BY {} {}",
+                quoted_key(),
+                &statement[limit.byte_range()]
+            ),
         ));
     }
     let number = |node: tree_sitter::Node| -> Option<usize> {
@@ -409,11 +459,27 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
         Some(offset) => number(offset)?,
         None => 0,
     };
+    if spec.sql.paging == Paging::OffsetFetchByKey {
+        let order = match child_of_kind(&anchor, "order_by").is_some() || key.is_empty() {
+            true => String::new(),
+            false => format!("ORDER BY {} ", quoted_key()),
+        };
+        let fetch = match offset {
+            0 => format!("FETCH FIRST {rows} ROWS ONLY"),
+            _ => format!("OFFSET {offset} ROWS FETCH NEXT {rows} ROWS ONLY"),
+        };
+        return Some(splice(
+            statement,
+            &tree,
+            limit.byte_range(),
+            &format!("{order}{fetch}"),
+        ));
+    }
     let order = match child_of_kind(&anchor, "order_by") {
         Some(_) => String::new(),
         None => {
             key.iter()
-                .fold("ORDER BY (SELECT NULL)".to_string(), |order, column| {
+                .fold(UNORDERED.trim_start().to_string(), |order, column| {
                     format!("{order}, {}", spec.quote_identifier(column))
                 })
                 + " "
@@ -427,26 +493,49 @@ pub(crate) fn sql_paged(spec: &EngineSpec, statement: &str, key: &[String]) -> O
     ))
 }
 
+fn first_page(statement: &str) -> Option<(&str, &str)> {
+    let (head, rows) = statement
+        .strip_suffix(" ROWS ONLY")?
+        .rsplit_once(" FETCH FIRST ")?;
+    rows.parse::<usize>().ok()?;
+    Some((head, rows))
+}
+
+/// The exact trailer `sql_paged` writes for SQL Server. Keep the order,
+/// including an implicit key, for a server that needs an older paging syntax.
+pub(crate) fn offset_fetch(statement: &str) -> Option<(&str, usize, usize)> {
+    let (head, tail) = statement.rsplit_once(" OFFSET ")?;
+    let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
+    let rows = tail.strip_suffix(" ROWS ONLY")?;
+    Some((head, offset.parse().ok()?, rows.parse().ok()?))
+}
+
 /// [`paged`] undone: the `LIMIT … OFFSET …` spelling back from the
-/// `OFFSET … FETCH` one, so the preview that runs can be read by the same
-/// parse that wrote it. Anything not in exactly the shape `paged` writes
-/// comes back unchanged.
+/// `OFFSET … FETCH` and `FETCH FIRST` ones, so the preview that runs can be
+/// read by the same parse that wrote it. Anything not in exactly the shape
+/// `paged` writes comes back unchanged. The key Oracle's page is ordered by
+/// carries no marker and stays: its caller reads the statement it was paged
+/// from instead (`statement_before_paging`).
 pub fn unpaged(statement: &str) -> String {
     let unpage = || {
-        let (head, tail) = statement.rsplit_once(" OFFSET ")?;
-        let (offset, tail) = tail.split_once(" ROWS FETCH NEXT ")?;
-        let rows = tail.strip_suffix(" ROWS ONLY")?;
-        offset.parse::<usize>().ok()?;
-        rows.parse::<usize>().ok()?;
-        // A sort the user asked for ends in its direction, never in a quoted
-        // key column, so one inside a filter's string literal is left alone.
-        let head = head
-            .rsplit_once(" ORDER BY (SELECT NULL)")
-            .filter(|(_, key)| key.is_empty() || (key.starts_with(", ") && key.ends_with('"')))
-            .map_or(head, |(head, _)| head);
+        let (head, offset, rows) = offset_fetch(statement)?;
+        // Only a real ORDER token starts the pager's marker. Both a
+        // filter literal and a quoted key can contain a marker of their own.
+        let tokens = located_tokens(&GenericDialect {}, head)?;
+        let head = tokens.iter().rev().find_map(|(token, range)| {
+            if !matches!(token, Token::Word(word) if word.keyword == Keyword::ORDER && word.quote_style.is_none()) {
+                return None;
+            }
+            let start = range.start.checked_sub(1)?;
+            let order = head.get(start..)?;
+            let key = order.strip_prefix(UNORDERED)?;
+            (key.is_empty() || (key.starts_with(", ") && key.ends_with('"'))).then(|| &head[..start])
+        }).unwrap_or(head);
         Some(format!("{head} LIMIT {rows} OFFSET {offset}"))
     };
-    unpage().unwrap_or_else(|| statement.to_string())
+    unpage()
+        .or_else(|| first_page(statement).map(|(head, rows)| format!("{head} LIMIT {rows}")))
+        .unwrap_or_else(|| statement.to_string())
 }
 
 /// [`sql_update_statement`] for `engine`. MongoDB's and Redis's edits are
@@ -734,11 +823,9 @@ pub(crate) fn sql_delete_row(
     row: Match,
     types: &[(String, String)],
 ) -> Option<String> {
-    Some(format!(
-        "DELETE FROM {} WHERE {}",
-        spec.qualified(schema, table),
-        sql_match(spec, row, types)?
-    ))
+    let table = spec.qualified(schema, table);
+    let predicate = write_predicate(spec, &table, row, types)?;
+    Some(format!("DELETE FROM {table} WHERE {predicate}"))
 }
 
 /// The columns a statement names a row by: the values the server sent, and the
@@ -749,6 +836,20 @@ pub(crate) fn sql_delete_row(
 pub(crate) struct Match<'a> {
     pub keys: &'a [(&'a str, &'a str)],
     pub nulls: &'a [&'a str],
+}
+
+fn write_predicate(
+    spec: &EngineSpec,
+    table: &str,
+    row: Match,
+    types: &[(String, String)],
+) -> Option<String> {
+    let predicate = sql_match(spec, row, types)?;
+    Some(if spec.sql.counted_match {
+        format!("{predicate} AND (SELECT COUNT(*) FROM {table} WHERE {predicate}) = 1")
+    } else {
+        predicate
+    })
 }
 
 /// The `WHERE` of a one-row statement, or `None` when it would name no row, or
@@ -888,10 +989,12 @@ pub(crate) fn generated_write(spec: &SqlSpec, sql: &str) -> bool {
     // exactly-one guard can count, so each update must be that shape too.
     let updates = !kinds.is_empty()
         && kinds.iter().all(|kind| *kind == "update")
-        && statements.iter().all(|statement| match spec.row_terms {
-            true => one_row_update(spec, *statement, sql).is_some(),
-            false => literal_sets(spec, *statement, sql),
-        });
+        && statements
+            .iter()
+            .all(|statement| match spec.row_terms || spec.counted_match {
+                true => one_row_update(spec, *statement, sql).is_some(),
+                false => literal_sets(spec, *statement, sql),
+            });
 
     // One insert alone, or a batch of updates. Several inserts are a draft's
     // and were read by the arm above. A comment anywhere refuses either: MySQL
@@ -1614,6 +1717,7 @@ pub fn draft_deletes_match(
 /// is a conjunction of one-row terms. `None` for anything else, and for a count
 /// [`is_generated_select`] does not admit: a caller that gets no guard runs
 /// nothing.
+#[cfg(any(test, feature = "native-clickhouse"))]
 pub fn row_guard(engine: Engine, statement: &str) -> Option<String> {
     if engine.syntax() != Syntax::Sql {
         return None;
@@ -2035,8 +2139,33 @@ fn delete_key_columns(spec: &SqlSpec, sql: &str) -> Option<Vec<String>> {
         return None;
     }
     let [statement] = only_statement(&root)?;
-    let (_, predicate) = one_row_delete(statement)?;
-    row_columns(spec, predicate, sql)
+    let (table, predicate) = one_row_delete(statement)?;
+    write_columns(spec, table, predicate, sql)
+}
+
+/// Read the outer conjunction from the tree. The only subquery allowed here
+/// counts that very same table and predicate, byte for byte.
+fn write_columns(spec: &SqlSpec, table: Node, predicate: Node, sql: &str) -> Option<Vec<String>> {
+    if !spec.counted_match {
+        return row_columns(spec, predicate, sql);
+    }
+    // A warehouse may substitute variables even inside a quoted string.
+    if sql.contains("${") || sql.contains('\0') {
+        return None;
+    }
+    let mut cursor = predicate.walk();
+    let parts: Vec<_> = predicate.children(&mut cursor).collect();
+    let [terms, and, count] = parts.as_slice() else {
+        return None;
+    };
+    if predicate.kind() != "binary_expression" || and.kind() != "keyword_and" {
+        return None;
+    }
+    let columns = row_columns(spec, *terms, sql)?;
+    let table = sql.get(table.byte_range())?;
+    let terms = sql.get(terms.byte_range())?;
+    (sql.get(count.byte_range())? == format!("(SELECT COUNT(*) FROM {table} WHERE {terms}) = 1"))
+        .then_some(columns)
 }
 
 /// The root's one child, when it is a statement.
@@ -2134,7 +2263,7 @@ fn one_row_update<'tree>(
     }
     distinct(&columns)?;
     let predicate = predicate_of(filter)?;
-    row_columns(spec, predicate, sql)?;
+    write_columns(spec, table, predicate, sql)?;
     Some((table, predicate))
 }
 
@@ -2573,6 +2702,12 @@ const STATEMENT_KINDS: [&str; 3] = ["statement", "block", "transaction"];
 
 fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     let root = tree.root_node();
+    if root.is_error() && contains_with(root) {
+        // ERROR in place of a program: children can be arbitrary fragments
+        // of a VALUES CTE and even omit the tail of a following DELETE.
+        // Account for every source byte, including gaps between children.
+        return unread_node(sql, root).0;
+    }
     let mut cursor = root.walk();
     let mut statements: Vec<Range<usize>> = Vec::new();
     // Whether a `;` has closed the statement before this node. Read off the
@@ -2595,7 +2730,7 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
             // It can swallow the `;` that ends it -- and whole statements
             // after that, readable ones included -- so it is cut at its own
             // separators before anything is made of it.
-            let (pieces, closed) = unread_pieces(sql, node.byte_range());
+            let (pieces, closed) = unread_node(sql, node);
             let mut opened = false;
             for (index, piece) in pieces.into_iter().enumerate() {
                 // After a statement with no `;` between, the first piece is
@@ -2654,6 +2789,11 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
     statements
 }
 
+fn contains_with(node: Node<'_>) -> bool {
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "keyword_with")
+}
+
 /// Text the grammar could not read, cut at the `;`s that separate statements
 /// in it, and whether the last piece was closed by one.
 ///
@@ -2668,6 +2808,38 @@ fn collect_statements(tree: &Tree, sql: &str) -> Vec<Range<usize>> {
 /// operator and `\` is not an escape -- the fix is a dialect here, not a
 /// bigger scanner, and it can wait for someone who hits it.
 fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
+    scan_pieces(sql, range, false, std::iter::empty())
+}
+
+fn unread_node(sql: &str, node: Node<'_>) -> (Vec<Range<usize>>, bool) {
+    if node.parent().is_some() {
+        // A final separator can move the same broken CTE one level down.
+        return if contains_with(node) {
+            scan_pieces(sql, node.byte_range(), true, std::iter::empty())
+        } else {
+            unread_pieces(sql, node.byte_range())
+        };
+    }
+    // A broken root can still contain complete statements or transactions.
+    // Step over those children as units, never splitting their internal ';'s.
+    let mut cursor = node.walk();
+    let parsed = node
+        .children(&mut cursor)
+        // A dialect-specific command inside a transaction can have a
+        // parse error while the surrounding block is still recognized.
+        .filter(|n| {
+            matches!(n.kind(), "transaction" | "block")
+                || (n.kind() == "statement" && !n.has_error())
+        });
+    scan_pieces(sql, 0..sql.len(), true, parsed)
+}
+
+fn scan_pieces<'tree>(
+    sql: &str,
+    range: Range<usize>,
+    cte: bool,
+    parsed: impl Iterator<Item = Node<'tree>>,
+) -> (Vec<Range<usize>>, bool) {
     let text = sql.get(range.clone()).unwrap_or_default();
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -2675,8 +2847,24 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
     let mut index = 0;
     let mut closed = false;
 
+    let mut parsed = parsed.peekable();
     while index < bytes.len() {
+        while parsed.peek().is_some_and(|n| n.start_byte() < index) {
+            parsed.next();
+        }
+        if let Some(child) = parsed.next_if(|n| n.start_byte() == index) {
+            index = child.end_byte();
+            continue;
+        }
         let rest = &text[index..];
+        // Comments between statements are gaps, never standalone commands.
+        // Preserve comments inside a statement, as well as executable ones.
+        let gap = cte
+            && (rest.starts_with("--")
+                || (rest.starts_with("/*")
+                    && !rest.starts_with("/*!")
+                    && !rest.starts_with("/*M!")))
+            && text[start..index].trim().is_empty();
         index += match bytes[index] {
             b';' => {
                 pieces.extend(trim_range(sql, range.start + start..range.start + index));
@@ -2695,7 +2883,11 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             b'/' if rest.starts_with("/*") => {
                 rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
             }
-            b'$' => {
+            // A dollar inside a bare name (a$$ or col$tag$) is not
+            // the opening of a quoted body. Check across node boundaries.
+            b'$' if !sql[..range.start + index]
+                .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) =>
+            {
                 // `$$` or `$tag$`, closed by the same marker.
                 let tag = rest[1..]
                     .find('$')
@@ -2717,13 +2909,76 @@ fn unread_pieces(sql: &str, range: Range<usize>) -> (Vec<Range<usize>>, bool) {
             // next `&text[index..]` panics.
             _ => rest.chars().next().map_or(1, char::len_utf8),
         };
+        if gap {
+            start = index;
+        }
     }
 
     match trim_range(sql, range.start + start..range.end) {
         Some(tail) => pieces.push(tail),
         None => closed = !pieces.is_empty() || text.trim_end().ends_with(';'),
     }
+    if cte {
+        keep_following_blocks(sql, &mut pieces);
+    }
     (pieces, closed)
+}
+
+// A failed CTE parse can also consume a following transaction. Reparse
+// that suffix once for block boundaries, blanking subsequent CTEs so
+// the same error cannot obscure another block. Only join ranges of the
+// original buffer. No masked text reaches the gate or the database.
+fn keep_following_blocks(sql: &str, pieces: &mut Vec<Range<usize>>) {
+    let starts = |piece: &Range<usize>, keyword: &str| {
+        let text = &sql[piece.clone()];
+        text.get(..keyword.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(keyword))
+            && !text[keyword.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    let Some(first) = pieces
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, r)| starts(r, "BEGIN").then_some(i))
+    else {
+        return;
+    };
+    let offset = pieces[first].start;
+    let mut suffix = sql.as_bytes()[offset..pieces.last().unwrap().end].to_vec();
+    for piece in &pieces[first + 1..] {
+        if starts(piece, "WITH") {
+            suffix[piece.start - offset..piece.end - offset].fill(b' ');
+        }
+    }
+    let mut parser = Parser::new();
+    let Some(tree) = parser
+        .set_language(&tree_sitter_sequel::LANGUAGE.into())
+        .ok()
+        .and_then(|_| parser.parse(&suffix, None))
+    else {
+        return;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut blocks = root
+        .children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "transaction" | "block"))
+        .map(|n| offset + n.start_byte()..offset + n.end_byte())
+        .peekable();
+    pieces.dedup_by(|later, earlier| {
+        while blocks.peek().is_some_and(|b| b.end <= later.start) {
+            blocks.next();
+        }
+        if blocks
+            .peek()
+            .is_some_and(|b| b.start == earlier.start && later.start < b.end)
+        {
+            earlier.end = later.end;
+            return true;
+        }
+        false
+    });
 }
 
 fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
@@ -2748,19 +3003,55 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     };
     // A buffer still being typed may stop tokenizing at an open quote; what
     // came before it is blanked all the same.
-    let (tokens, _) = located_prefix(dialect.as_ref(), sql);
+    let (tokens, complete) = located_prefix(dialect.as_ref(), sql);
+    // A quoted subscript like ARRAY['a;]'] can look like a bracketed
+    // name ending at the first ']'. Then the lexer stops at the very
+    // next quote. A later error after another token is unrelated.
+    let broken_quote = tokens
+        .last()
+        .map(|(_, range)| range.end)
+        .filter(|&at| !complete && sql[at..].starts_with('\''));
+    // A semicolon inside a nested PostgreSQL comment is never a boundary.
+    // Leave comment-only buffers untouched for the conservative grammar
+    // cross-check in grammar_finds_more_than_comments.
+    // An open quote later in the buffer does not invalidate a comment
+    // token the lexer already finished reading.
+    let nested_comments = engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+        && sql.contains("/*")
+        && tokens
+            .iter()
+            .any(|(t, _)| !matches!(t, Token::Whitespace(_) | Token::SemiColon));
     let mut masked: Option<Vec<u8>> = None;
     for (token, range) in tokens {
         let text = &sql[range.clone()];
+        let dollar_quote = matches!(token, Token::DollarQuotedString(_))
+            && engine.spec().sql.parser_dialect == ParserDialect::PostgreSql
+            && text.starts_with('$')
+            && text.ends_with('$');
         // A token's span is trusted only where the text under it is that
         // token: inside a MySQL `/*! … */` the tokenizer places what it
         // expands at the comment's own start, and blanking there would open
         // the comment up instead.
+        // A dialect that quotes a name in brackets can put a semicolon
+        // inside it. Let the grammar see one ordinary quoted identifier.
+        let bracketed = matches!(&token, Token::Word(word) if word.quote_style == Some('['))
+            && text.starts_with('[')
+            && text.ends_with(']')
+            && !(broken_quote == Some(range.end) && text[1..].trim_start().starts_with('\''));
         let blank = match token {
+            _ if bracketed || dollar_quote => range.clone(),
+            Token::Whitespace(Whitespace::MultiLineComment(_))
+                if nested_comments
+                    && text.starts_with("/*")
+                    && text.ends_with("*/")
+                    && text[2..].contains("/*") =>
+            {
+                range.start + 2..range.end - 2
+            }
             Token::Whitespace(Whitespace::SingleLineComment { prefix, .. })
                 if prefix != "--" && text.starts_with(prefix.as_str()) =>
             {
-                range
+                range.clone()
             }
             Token::Whitespace(_) => continue,
             _ if text.contains('\\') => match quoted_interior(text) {
@@ -2774,6 +3065,14 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
             if *byte != b'\n' {
                 *byte = b' ';
             }
+        }
+        if bracketed {
+            bytes[range.start] = b'"';
+            bytes[range.end - 1] = b'"';
+        } else if dollar_quote {
+            // Tree-sitter must see one string while its byte ranges still point into the buffer.
+            bytes[range.start] = b'\'';
+            bytes[range.end - 1] = b'\'';
         }
     }
     // Every byte of a span is overwritten, continuation bytes included, and
@@ -2804,15 +3103,39 @@ fn statements_in(sql: &str) -> Vec<Range<usize>> {
         .unwrap_or_default()
 }
 
-/// The bare words of T-SQL text, and where its `[bracketed]` names are: what is
-/// left once strings, quoted names and comments are stepped over, so a `GO`, a
-/// `BEGIN` or an `END` inside one of those is not read as a keyword.
-///
-/// ponytail: block comments are read flat. T-SQL nests them, so an `END`
-/// after the inner `*/` of `/* /* */ END */` counts; nobody has written one.
-fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+/// Past the closing delimiter of the block comment at `open`, if complete.
+pub(crate) fn block_comment_end(sql: &str, open: usize, nests: bool) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let (mut index, mut depth) = (open + 2, 1);
+    while depth > 0 {
+        index += match bytes.get(index..index + 2)? {
+            b"*/" => {
+                depth -= 1;
+                2
+            }
+            b"/*" if nests => {
+                depth += 1;
+                2
+            }
+            _ => 1,
+        };
+    }
+    Some(index)
+}
+
+#[derive(Default)]
+struct TsqlScan {
+    words: Vec<Range<usize>>,
+    brackets: Vec<Range<usize>>,
+    nested_comments: Vec<Range<usize>>,
+    unfinished_nested: Option<Range<usize>>,
+}
+
+/// Only bare words can be GO, BEGIN or END. Keep the spans the grammar
+/// needs help with so that punctuation inside them stays out of the SQL.
+fn tsql_scan(text: &str) -> TsqlScan {
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
-    let (mut words, mut brackets) = (Vec::new(), Vec::new());
+    let mut scan = TsqlScan::default();
     let mut index = 0;
     while let Some(c) = text[index..].chars().next() {
         let rest = &text[index..];
@@ -2829,28 +3152,39 @@ fn tsql_scan(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                         None => break end = rest.len(),
                     }
                 }
-                brackets.push(index..index + end);
+                scan.brackets.push(index..index + end);
                 end
             }
             '-' if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
-            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+            '/' if rest.starts_with("/*") => {
+                let close = block_comment_end(text, index, true);
+                let end = close.unwrap_or(text.len());
+                if text[index + 2..end].contains("/*") {
+                    if close.is_some() {
+                        scan.nested_comments.push(index..end);
+                    } else {
+                        scan.unfinished_nested = Some(index + 2..end);
+                    }
+                }
+                end - index
+            }
             c if is_word(c) => {
                 let len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
-                words.push(index..index + len);
+                scan.words.push(index..index + len);
                 len
             }
             c => c.len_utf8(),
         };
     }
-    (words, brackets)
+    scan
 }
 
 /// SQL Server's `GO` lines: the word alone on its line, give or take a repeat
 /// count and a trailing comment. `GO` is sqlcmd's and SSMS's batch separator,
 /// never T-SQL, and the server reads one sent to it as a column alias.
 fn go_lines(sql: &str) -> Vec<(Range<usize>, Option<u64>)> {
-    let (words, _) = tsql_scan(sql);
-    words
+    tsql_scan(sql)
+        .words
         .into_iter()
         .filter(|word| sql[word.clone()].eq_ignore_ascii_case("go"))
         .filter_map(|word| {
@@ -2879,6 +3213,457 @@ fn batches_on(engine: Engine) -> bool {
     engine.syntax() == Syntax::Sql && engine.spec().sql.statement_split == StatementSplit::Batches
 }
 
+/// Whether `engine` honors client-side `DELIMITER <token>` directives.
+fn delimiters_on(engine: Engine) -> bool {
+    engine.syntax() == Syntax::Sql && engine.spec().sql.statement_split == StatementSplit::Delimiter
+}
+
+fn is_mysql_line_comment(rest: &str) -> bool {
+    rest.starts_with('#')
+        || rest.starts_with("--")
+            && rest
+                .as_bytes()
+                .get(2)
+                .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+}
+
+struct DelimiterDirective<'a> {
+    token: Cow<'a, str>,
+    // A selection may end after the argument but before a comment or CRLF.
+    argument_end: usize,
+    line_end: usize,
+}
+
+/// Read the whole line even for a selection, so a partial token cannot look complete.
+fn parse_delimiter_directive(sql: &str, line_start: usize) -> Option<DelimiterDirective<'_>> {
+    let line_end = sql[line_start..]
+        .find('\n')
+        .map_or(sql.len(), |at| line_start + at + 1);
+    let line = sql[line_start..line_end].trim_end_matches(['\r', '\n']);
+    let after_indent = line.trim_start_matches([' ', '\t']);
+    let keyword = after_indent.get(..9)?;
+    if !keyword.eq_ignore_ascii_case("delimiter") {
+        return None;
+    }
+    let after_kw = &after_indent[9..];
+    if !after_kw.starts_with([' ', '\t']) {
+        return None;
+    }
+    let token_start = after_kw.trim_start_matches([' ', '\t']);
+    let (token, tail) = match token_start.chars().next()? {
+        quote @ ('\'' | '"' | '`') => {
+            let mut chars = token_start[1..].chars();
+            let mut decoded = String::new();
+            loop {
+                match chars.next()? {
+                    c if c == quote => break,
+                    '\\' => decoded.push(chars.next()?),
+                    c => decoded.push(c),
+                }
+            }
+            (Cow::Owned(decoded), chars.as_str())
+        }
+        _ => {
+            let end = token_start.find([' ', '\t']).unwrap_or(token_start.len());
+            (Cow::Borrowed(&token_start[..end]), &token_start[end..])
+        }
+    };
+    let rest = tail.trim_start_matches([' ', '\t']);
+    if token.is_empty() || !(rest.is_empty() || is_mysql_line_comment(rest)) {
+        return None;
+    }
+    Some(DelimiterDirective {
+        token,
+        argument_end: line_start + line.len() - tail.len(),
+        line_end,
+    })
+}
+
+/// Trim surrounding whitespace and leading plain comments from a statement
+/// slice. Executable MySQL/MariaDB comments (`/*!...*/`, `/*M!...*/`) are
+/// kept as statement text.
+fn trim_statement(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let slice = sql.get(range.clone())?;
+    let mut start = range.start;
+    let end = range.start + slice.trim_end().len();
+    while start < end {
+        let rest = &sql[start..end];
+        let trimmed = rest.trim_start();
+        if trimmed.len() != rest.len() {
+            start = end - trimmed.len();
+            continue;
+        }
+        if is_mysql_line_comment(rest) {
+            start += rest.find('\n').map_or(rest.len(), |at| at + 1);
+            continue;
+        }
+        if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*M!") {
+            start += rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
+            continue;
+        }
+        break;
+    }
+    (start < end).then_some(start..end)
+}
+
+type DelimitedStatement<'a> = (Range<usize>, Cow<'a, str>);
+
+/// Split a MySQL/MariaDB script honoring client-side `DELIMITER <token>`
+/// directives. Returns `None` when no directive appears outside strings and
+/// comments, so callers fall back to normal semicolon splitting.
+fn delimiter_scan(sql: &str) -> Option<Vec<DelimitedStatement<'_>>> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut active = Cow::Borrowed(";");
+    let mut stmt_start = 0;
+    let mut index = 0;
+    let mut line_start = true;
+    let mut seen_directive = false;
+
+    while index < bytes.len() {
+        let rest = &sql[index..];
+
+        if line_start
+            && matches!(bytes[index], b'd' | b'D')
+            && let Some(directive) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
+        {
+            active = directive.token;
+            seen_directive = true;
+            index = directive.line_end;
+            stmt_start = index;
+            line_start = true;
+            continue;
+        }
+
+        if rest.starts_with(active.as_ref()) {
+            if let Some(range) = trim_statement(sql, stmt_start..index) {
+                statements.push((range, active.clone()));
+            }
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+
+        if let quote @ (b'\'' | b'"') = bytes[index] {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += sql[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+
+        if bytes[index] == b'`' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if bytes.get(index + 1) == Some(&b'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let skip = comment.find("*/").map_or(rest.len(), |at| at + 4);
+            index += skip;
+            line_start = false;
+            continue;
+        }
+
+        if is_mysql_line_comment(rest) {
+            match rest.find('\n') {
+                Some(at) => {
+                    index += at + 1;
+                    line_start = true;
+                }
+                None => {
+                    index = bytes.len();
+                    line_start = false;
+                }
+            }
+            continue;
+        }
+
+        match bytes[index] {
+            b'\n' => {
+                line_start = true;
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' => {
+                index += 1;
+            }
+            _ => {
+                line_start = false;
+                index += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    if !seen_directive {
+        return None;
+    }
+    if let Some(range) = trim_statement(sql, stmt_start..bytes.len()) {
+        statements.push((range, active));
+    }
+    Some(statements)
+}
+
+fn delimiter_statements(engine: Engine, sql: &str) -> Option<Vec<Range<usize>>> {
+    delimiters_on(engine)
+        .then(|| delimiter_scan(sql))
+        .flatten()
+        .map(|statements| statements.into_iter().map(|(range, _)| range).collect())
+}
+
+const MULTIPLE_DELIMITED: &str = "The selection holds more than one statement separated by a custom DELIMITER, \
+     and dbdelve sends one statement at a time.";
+
+/// Whether `range` holds only whitespace, plain comments (`--`, `#`, `/* */`
+/// excluding executable MySQL/MariaDB comments), and valid `DELIMITER` lines.
+fn only_trivia_or_directives(sql: &str, range: Range<usize>) -> bool {
+    let mut start = range.start;
+    let end = range.end;
+    let mut line_start = start == 0 || sql.as_bytes().get(start - 1) == Some(&b'\n');
+    while start < end {
+        let rest = &sql[start..end];
+        if let Some(byte) = rest.as_bytes().first() {
+            match byte {
+                b'\n' => {
+                    start += 1;
+                    line_start = true;
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    start += 1;
+                    continue;
+                }
+                b'd' | b'D' if line_start => {
+                    if let Some(directive) = parse_delimiter_directive(sql, start)
+                        && directive.argument_end <= end
+                    {
+                        start = directive.line_end;
+                        line_start = true;
+                        continue;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if is_mysql_line_comment(rest) {
+            match rest.find('\n') {
+                Some(at) => {
+                    start += at + 1;
+                    line_start = true;
+                }
+                None => return true,
+            }
+            continue;
+        }
+        if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*M!") {
+            let Some(close) = rest[2..].find("*/") else {
+                return false;
+            };
+            start += close + 4;
+            line_start = false;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether `offset` falls strictly inside a skipped plain comment when scanning
+/// `sql` under MySQL/MariaDB `DELIMITER` rules (so a custom delimiter like
+/// `/*` is not treated as starting a comment).
+fn in_delimited_comment(sql: &str, offset: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut active = Cow::Borrowed(";");
+    let mut stmt_start = 0;
+    let mut index = 0;
+    let mut line_start = true;
+    while index < bytes.len() && index < offset {
+        let rest = &sql[index..];
+        if line_start
+            && matches!(bytes[index], b'd' | b'D')
+            && let Some(directive) = parse_delimiter_directive(sql, index)
+            && trim_statement(sql, stmt_start..index).is_none()
+        {
+            active = directive.token;
+            index = directive.line_end;
+            stmt_start = index;
+            line_start = true;
+            continue;
+        }
+        if rest.starts_with(active.as_ref()) {
+            index += active.len();
+            stmt_start = index;
+            line_start = false;
+            continue;
+        }
+        if let quote @ (b'\'' | b'"') = bytes[index] {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 1;
+                    if index < bytes.len() {
+                        index += sql[index..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if bytes.get(index + 1) == Some(&quote) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if bytes[index] == b'`' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'`' {
+                    if bytes.get(index + 1) == Some(&b'`') {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+            line_start = false;
+            continue;
+        }
+        if let Some(comment) = rest.strip_prefix("/*") {
+            let end = index + comment.find("*/").map_or(rest.len(), |at| at + 4);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = end;
+            line_start = false;
+            continue;
+        }
+        if is_mysql_line_comment(rest) {
+            let end = rest.find('\n').map_or(bytes.len(), |at| index + at);
+            if index < offset && offset < end {
+                return true;
+            }
+            index = (end + 1).min(bytes.len());
+            line_start = rest.find('\n').is_some();
+            continue;
+        }
+        match bytes[index] {
+            b'\n' => {
+                line_start = true;
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' => index += 1,
+            _ => {
+                line_start = false;
+                index += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    false
+}
+
+/// A quoted delimiter can itself start with whitespace.
+fn after_delimiter<'a>(text: &'a str, delimiter: &str) -> Option<&'a str> {
+    let (before, after) = text.split_once(delimiter)?;
+    before.trim().is_empty().then_some(after)
+}
+
+/// When `selection` covers a single statement under a custom `DELIMITER`
+/// declared earlier in `sql` and includes its trailing custom delimiter (and
+/// optionally the preceding statement's delimiter or trailing `DELIMITER`
+/// directive lines), return the statement range without those delimiters.
+/// Selections spanning multiple custom-delimited statements return an error
+/// rather than passing raw delimiters through. Selections strictly inside a
+/// statement body return `Ok(None)` so the user can run them verbatim.
+pub(crate) fn selection_without_delimiter(
+    engine: Engine,
+    sql: &str,
+    selection: Range<usize>,
+) -> Result<Option<Range<usize>>, String> {
+    if !delimiters_on(engine) {
+        return Ok(None);
+    }
+    let Some(scanned) = delimiter_scan(sql) else {
+        return Ok(None);
+    };
+    let mut prev_delimiter: Option<&str> = None;
+    let mut first: Option<(Range<usize>, &str, Option<&str>)> = None;
+    let mut count = 0usize;
+    let mut any_custom = false;
+    for (range, delimiter) in &scanned {
+        if range.start < selection.end && selection.start < range.end {
+            if delimiter != ";" {
+                any_custom = true;
+            }
+            if first.is_none() {
+                first = Some((range.clone(), delimiter.as_ref(), prev_delimiter));
+            }
+            count += 1;
+        }
+        prev_delimiter = Some(delimiter.as_ref());
+    }
+    if count > 1 && any_custom {
+        return Err(MULTIPLE_DELIMITED.into());
+    }
+    let Some((range, delimiter, prev_delimiter)) = first else {
+        return Ok(None);
+    };
+    if delimiter == ";" || selection.start > range.start || selection.end < range.end {
+        return Ok(None);
+    }
+    let lead = sql.get(selection.start..range.start).unwrap_or("");
+    let lead_ok = trim_statement(sql, selection.start..range.start).is_none()
+        || prev_delimiter.is_some_and(|prev| {
+            after_delimiter(lead, prev).is_some_and(|rest| {
+                let offset = range.start - rest.len();
+                trim_statement(sql, offset..range.start).is_none()
+            })
+        });
+    let tail_ok = sql
+        .get(range.end..selection.end)
+        .and_then(|tail| after_delimiter(tail, delimiter))
+        .is_some_and(|rest| {
+            let offset = selection.end - rest.len();
+            only_trivia_or_directives(sql, offset..selection.end)
+        });
+    Ok((lead_ok && tail_ok).then_some(range))
+}
+
 /// The text between `GO` lines.
 fn batches(sql: &str) -> Vec<Range<usize>> {
     let mut batches = Vec::new();
@@ -2891,17 +3676,23 @@ fn batches(sql: &str) -> Vec<Range<usize>> {
     batches
 }
 
-/// One batch's statements. The grammar finds the boundaries, reading each
-/// `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
-/// separates nothing and every offset still points into `sql`. Then what T-SQL
-/// holds together is put back together: a routine's body to the end of the
-/// batch, and a `BEGIN … END` block (`CASE … END` counted too, as it closes on
-/// the same word) whole.
-fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
-    let text = &sql[batch.clone()];
-    let (words, brackets) = tsql_scan(text);
+/// One batch's words and text with bracketed names masked. The grammar reads
+/// each `[name]` as a `"name"` of the same length so a `;` or a `'` inside one
+/// separates nothing and every offset still points into `text`.
+fn tsql_masked(text: &str) -> (Vec<Range<usize>>, String) {
+    let scan = tsql_scan(text);
     let mut masked = text.as_bytes().to_vec();
-    for bracket in brackets {
+    // The grammar stops at the first */. Hide the entire nested comment
+    // so a semicolon after an inner close cannot expose a statement in it.
+    for comment in scan.nested_comments {
+        masked[comment].fill(b' ');
+    }
+    // Keep the opening /* and a nonblank tail on an unfinished comment.
+    // With whitespace alone the grammar can drop the surrounding BEGIN.
+    if let Some(body) = scan.unfinished_nested {
+        masked[body].fill(b'x');
+    }
+    for bracket in scan.brackets {
         masked[bracket.clone()].fill(b'_');
         masked[bracket.start] = b'"';
         if text[bracket.clone()].ends_with(']') {
@@ -2911,7 +3702,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
     // Every byte of a bracket is overwritten, continuation bytes included, so
     // what is left is still UTF-8.
     let masked = String::from_utf8(masked).unwrap_or_else(|_| text.to_string());
+    (scan.words, masked)
+}
 
+/// For execution, put back together what T-SQL holds together: a routine's
+/// body to the end of the batch, and a `BEGIN … END` block (`CASE … END`
+/// counted too, as it closes on the same word) whole.
+fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
+    let text = &sql[batch.clone()];
+    let (words, masked) = tsql_masked(text);
     let word = |index: usize| {
         words
             .get(index)
@@ -2967,6 +3766,15 @@ fn tsql_statements(sql: &str, batch: Range<usize>) -> Vec<Range<usize>> {
 /// `GO` lines around it. More than one batch, or a batch asked to run more than
 /// once, is refused rather than sent as text the server cannot read.
 pub(crate) fn one_batch(engine: Engine, sql: &str) -> Result<&str, String> {
+    if delimiters_on(engine)
+        && let Some(statements) = delimiter_statements(engine, sql)
+    {
+        return match statements.as_slice() {
+            [] => Ok(""),
+            [only] => Ok(&sql[only.clone()]),
+            _ => Err(MULTIPLE_DELIMITED.into()),
+        };
+    }
     if !batches_on(engine) {
         return Ok(sql);
     }
@@ -3257,7 +4065,7 @@ fn sql_update_statement(
 
     let table = spec.qualified(schema, table);
     let assignments = sql_assignments(spec, sets, types, ", ")?;
-    let predicate = sql_match(spec, row, types)?;
+    let predicate = write_predicate(spec, &table, row, types)?;
     Some(match update {
         UpdateSpelling::Update => format!("UPDATE {table} SET {assignments} WHERE {predicate}"),
         UpdateSpelling::AlterUpdate => format!(
@@ -3352,6 +4160,15 @@ impl Mode {
             Mode::ReadOnly => Mode::ReadWrite,
             Mode::ReadWrite => Mode::Full,
             Mode::Full => Mode::ReadOnly,
+        }
+    }
+
+    /// Stable, human-readable spelling in the MCP connection list and on-disk audit.
+    pub(crate) fn audit_label(self) -> &'static str {
+        match self {
+            Mode::ReadOnly => "Read-only",
+            Mode::ReadWrite => "Read-write",
+            Mode::Full => "Full",
         }
     }
 
@@ -3589,78 +4406,654 @@ pub(crate) fn typed_explain(engine: Engine, sql: &str) -> Option<ExplainMode> {
 /// finds statement boundaries in a buffer someone is still typing into;
 /// this needs a typed statement, and would rather refuse than guess.
 pub(crate) fn classify(engine: Engine, sql: &str) -> Verdict {
+    parsed(engine, sql).verdict
+}
+
+/// What one parse of a submission says: the verdict [`classify`] returns, and
+/// what the same parse knows that a `Verdict` drops. Read once, so the human's
+/// gate and the agent's cannot judge two different readings of one text.
+struct Parsed {
+    verdict: Verdict,
+    /// How many statements the parse that was judged produced, MariaDB's
+    /// executable comments expanded, so a statement a comment carries is
+    /// counted.
+    statements: usize,
+    /// Whether any statement the walk reached is a `DELETE`, whatever its
+    /// shape: top level, a CTE's body, under `EXPLAIN ANALYZE`, in an `IF` or a
+    /// scripting block, a ClickHouse mutation that amounts to one. On MongoDB
+    /// and Redis it is whether any statement or command removes data, which
+    /// those engines' own readers decide.
+    removes: bool,
+    /// Whether any `ALTER TABLE` the walk reached carries an operation other
+    /// than `ADD COLUMN`.
+    alters: bool,
+    /// Whether any statement the parse judged leaves its session changed: a
+    /// transaction bracket, a `SET`, a `USE`, a temporary table, a temporary
+    /// view, a variable target, a savepoint. Read off the statements themselves, never off
+    /// [`leaves`], which says nothing on an engine that keeps no session and
+    /// also flags plain reads of what the session holds.
+    session: bool,
+    /// Whether any statement is one a server-side script runs from: a Redis
+    /// `EVAL` or `FCALL` (the read-only forms too), `SCRIPT LOAD`, `FUNCTION
+    /// LOAD`, a MongoDB `$where`, `$function` or `$accumulator`. SQL leaves it
+    /// false: its functions are the deny-list's.
+    scripts: bool,
+    /// Whether any statement is one that returns credentials, password hashes,
+    /// the user's privileges or other clients' details (D-27): the Redis
+    /// commands `CONFIG GET`, `CLIENT LIST`, `ACL LIST` and `ACL GETUSER`, a
+    /// MongoDB `currentOp` in any spelling (the command, the `$currentOp` stage
+    /// and the `db.currentOp()` helper) and `connectionStatus` asked for its
+    /// privileges. SQL leaves it false.
+    discloses: bool,
+    /// Whether a Redis line splits but is a command the editor never sends
+    /// (`MONITOR`, `SELECT`): [`classify`] rates it a read because it is never
+    /// sent, so only this tells it from a read that is.
+    unsent: bool,
+    /// Whether any statement the judged parse holds calls a function the
+    /// engine's built-in list does not name, in any clause, in `FROM` or under
+    /// `EXPLAIN`. The agent path reads it; the human path never does, except
+    /// through Generic's raise in [`parsed`].
+    unlisted_call: bool,
+    /// What a Redis command schedules beyond itself, read by
+    /// [`crate::redis_cmd::expiry_in`]. Other engines leave it `None`. Only the
+    /// agent path reads it.
+    expiry: Option<Expiry>,
+}
+
+impl Parsed {
+    /// A verdict and a count, for the readings that look at no tree.
+    fn counted(verdict: Verdict, statements: usize) -> Self {
+        Self {
+            verdict,
+            statements,
+            removes: false,
+            alters: false,
+            session: false,
+            scripts: false,
+            discloses: false,
+            unsent: false,
+            unlisted_call: false,
+            expiry: None,
+        }
+    }
+
+    /// The more restrictive of two readings of one text: the higher verdict,
+    /// the larger count, and every flag either sets.
+    fn merged(self, other: Self) -> Self {
+        Self {
+            verdict: self.verdict.max(other.verdict),
+            statements: self.statements.max(other.statements),
+            removes: self.removes || other.removes,
+            alters: self.alters || other.alters,
+            session: self.session || other.session,
+            scripts: self.scripts || other.scripts,
+            discloses: self.discloses || other.discloses,
+            unsent: self.unsent || other.unsent,
+            unlisted_call: self.unlisted_call || other.unlisted_call,
+            expiry: self.expiry.or(other.expiry),
+        }
+    }
+
+    fn read(
+        engine: Engine,
+        reading: Reading,
+        statements: &[Statement],
+        unlisted_call: bool,
+    ) -> Self {
+        Self {
+            verdict: reading.verdict,
+            statements: statements.len(),
+            removes: reading.removes,
+            alters: reading.alters,
+            session: statements
+                .iter()
+                .any(|statement| changes_session(engine, statement)),
+            scripts: false,
+            discloses: false,
+            unsent: false,
+            unlisted_call,
+            expiry: None,
+        }
+    }
+}
+
+/// Whether `statement`, or a statement it holds in an `IF` branch or a
+/// scripting block, leaves its session changed. [`Leaves::add`] answers for
+/// every kind it knows; it is not changed, because the queue of the user's
+/// own statements reads it. This adds what an agent cannot be allowed to do
+/// unseen and the queue does not care about: a savepoint, which brackets a
+/// transaction an agent has no way to end, and a session change inside a
+/// branch, and a `SELECT ... INTO` a temporary table or variable that sits
+/// under a set operation or in parentheses, where [`Leaves::add`] looks only at
+/// a bare `SELECT`.
+///
+/// A temporary view is added for a reason of its own. It is searched ahead of
+/// the permanent schema (Postgres's `pg_temp`, SQLite's `temp`), so it shadows
+/// a table of the same name for every later statement on the session, and a
+/// write approved after it would hit the view, not the table the human read.
+fn changes_session(engine: Engine, statement: &Statement) -> bool {
+    match statement {
+        Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::Rollback {
+            savepoint: Some(_), ..
+        } => true,
+        Statement::If(branching) => std::iter::once(&branching.if_block)
+            .chain(&branching.elseif_blocks)
+            .chain(&branching.else_block)
+            .flat_map(ConditionalStatementBlock::statements)
+            .any(|statement| changes_session(engine, statement)),
+        Statement::StartTransaction { statements, .. } if !statements.is_empty() => statements
+            .iter()
+            .any(|statement| changes_session(engine, statement)),
+        Statement::CreateView(view) if view.temporary => true,
+        Statement::Query(query) if selects_into_session(&query.body) => true,
+        // An `EXPLAIN` that runs its statement leaves what the statement
+        // leaves, read as `statement_verdict` reads ANALYZE; a plain one runs
+        // nothing.
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if *analyze || options.iter().flatten().any(analyze_option_is_on) => {
+            changes_session(engine, statement)
+        }
+        _ => {
+            let mut leaves = Leaves::default();
+            leaves.add(engine, statement);
+            // A DDL statement that commits implicitly on MySQL ends a
+            // transaction without changing the session; only an explicit
+            // `COMMIT` or `ROLLBACK` is a session change here.
+            if leaves.transaction == Some(false)
+                && !matches!(
+                    statement,
+                    Statement::Commit { .. } | Statement::Rollback { .. }
+                )
+            {
+                leaves.transaction = None;
+            }
+            leaves != Leaves::default()
+        }
+    }
+}
+
+/// Whether a `SELECT ... INTO` anywhere in `body` makes a temporary table or
+/// a variable that lasts the session. It restates the predicate [`Leaves::add`]
+/// applies to a bare `SELECT`: [`Leaves::add`] reads only that one shape and is
+/// left as it is because the user's queue reads it, so a set operation or
+/// parentheses would otherwise hide the target from the agent's gate.
+fn selects_into_session(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => select.into.as_ref().is_some_and(|into| {
+            into.temporary
+                || into
+                    .targets
+                    .iter()
+                    .any(|target| target.to_string().starts_with(['#', '@']))
+        }),
+        SetExpr::Query(query) => selects_into_session(&query.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            selects_into_session(left) || selects_into_session(right)
+        }
+        _ => false,
+    }
+}
+
+/// A [`Verdict`] and what the walk that reached it saw that a verdict drops.
+/// One walk answers for the human's gate and the agent's, so what the agent is
+/// refused for comes from the tree the verdict was read off, never from the
+/// text: `classify` keeps only the verdict, and every record of it is unmoved.
+#[derive(Debug)]
+struct Reading {
+    verdict: Verdict,
+    removes: bool,
+    alters: bool,
+}
+
+impl Reading {
+    const READ: Self = Self {
+        verdict: Verdict::READ,
+        removes: false,
+        alters: false,
+    };
+
+    /// The more restrictive of two readings: [`Verdict::max`] of the verdicts,
+    /// and either flag set by either.
+    fn max(self, other: Self) -> Self {
+        Self {
+            verdict: self.verdict.max(other.verdict),
+            removes: self.removes || other.removes,
+            alters: self.alters || other.alters,
+        }
+    }
+}
+
+impl From<Verdict> for Reading {
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            removes: false,
+            alters: false,
+        }
+    }
+}
+
+/// [`classify`]'s reading of `sql`, with everything the parse knew.
+///
+/// A comment MySQL or MariaDB runs only from a server version on
+/// (`/*!50000 … */`, `/*M!100100 … */`) runs or not by a version DBDelve does
+/// not know here, so the submission is read once for every version range the
+/// comments split it into ([`versioned_comments`]): each comment run from its
+/// floor on, ignored below it. The submission needs what the most demanding
+/// reading needs, so `/*!99999 EXPLAIN */ DELETE FROM t`, a read to a server
+/// that runs the comment and a delete to one that does not, is the delete.
+fn parsed(engine: Engine, sql: &str) -> Parsed {
+    let Some(dialect) = dialect(engine) else {
+        return parsed_as_run(engine, sql);
+    };
+    if engine.spec().sql.parser_dialect != ParserDialect::MySql {
+        return parsed_as_run(engine, sql);
+    }
+    let comments = versioned_comments(dialect.as_ref(), sql);
+    if comments.is_empty() {
+        return parsed_as_run(engine, sql);
+    }
+    parsed_as_run(engine, sql).merged(below_floors(engine, sql, &comments))
+}
+
+/// Every reading of `sql` but the one that runs all of `comments`: one per
+/// floor, each comment from it on ignored, and each of those again with the
+/// comments a server family never runs ignored too, merged. Past
+/// [`MAX_VERSION_FLOORS`] it is unreadable instead.
+fn below_floors(engine: Engine, sql: &str, comments: &[VersionedComment]) -> Parsed {
+    let mut floors: Vec<u64> = comments.iter().map(|comment| comment.floor).collect();
+    floors.sort_unstable();
+    floors.dedup();
+    if floors.len() > MAX_VERSION_FLOORS {
+        return Parsed::counted(unreadable_verdict(engine), 0);
+    }
+    let mut merged = Parsed::counted(Verdict::READ, 0);
+    // What a server family never runs, whatever its version: MySQL no
+    // `/*M! */`, MariaDB no `/*!N */` with N from 50700 to 99999. Each is
+    // read skipped under every floor too, since it can leave a higher comment
+    // running past a lower one it skips, which no floor alone reproduces.
+    let never_run: [fn(&VersionedComment) -> bool; 3] = [
+        |_| false,
+        |comment| comment.mariadb,
+        |comment| !comment.mariadb && (50_700..=99_999).contains(&comment.floor),
+    ];
+    for skipped in never_run {
+        for floor in floors.iter().map(Some).chain([None]) {
+            // A server just below `floor`: every comment from it on is a comment.
+            let mut below = sql.to_string();
+            for comment in comments.iter().filter(|comment| {
+                skipped(comment) || floor.is_some_and(|floor| comment.floor >= *floor)
+            }) {
+                below.replace_range(comment.bang..comment.bang + 1, " ");
+            }
+            merged = merged.merged(parsed_as_run(engine, &below));
+        }
+    }
+    merged
+}
+
+/// How many distinct version floors [`parsed`] reads a submission under
+/// before it stops and calls it unreadable: one parse each, so a text built to
+/// carry thousands would cost thousands of parses.
+const MAX_VERSION_FLOORS: usize = 16;
+
+/// An executable comment the server runs only from a version on.
+struct VersionedComment {
+    /// The byte offset of its `!`, which a space in its place turns into a
+    /// comment every server ignores.
+    bang: usize,
+    /// The version it names, the digits as written.
+    floor: u64,
+    /// A `/*M! … */`, which only MariaDB runs.
+    mariadb: bool,
+}
+
+/// Every `/*!NNNNN … */` and `/*M!NNNNN … */` in `sql`, as `dialect`'s lexer
+/// finds them, so a marker inside a literal or a plain comment is not one.
+///
+/// sqlparser's MySQL tokenizer replaces a `/*! … */` with the tokens of its
+/// body, placed from where the comment opens, so a token that starts at a
+/// `/*!` in the text is the first of such a comment's body; one whose body is
+/// empty leaves none, and runs nothing either way. MariaDB's `/*M! … */` stays
+/// a comment token. Any digits after `/*!` are a floor; after `/*M!`, only five
+/// or more are ([`executable_body`]).
+fn versioned_comments(dialect: &dyn Dialect, sql: &str) -> Vec<VersionedComment> {
+    let digits_at = |at: usize| {
+        // Every byte counted is one ASCII digit, so the slice is on boundaries.
+        let digits = sql.get(at..).map_or("", |rest| {
+            &rest[..rest.bytes().take_while(u8::is_ascii_digit).count()]
+        });
+        (digits.len(), digits.parse::<u64>().unwrap_or(u64::MAX))
+    };
+    let mut comments: Vec<VersionedComment> = Vec::new();
+    for (token, range) in located_prefix(dialect, sql).0 {
+        let opening = &sql.as_bytes()[range.start..];
+        let comment = match token {
+            Token::Whitespace(Whitespace::MultiLineComment(text))
+                if text
+                    .get(..2)
+                    .is_some_and(|marker| marker.eq_ignore_ascii_case("M!")) =>
+            {
+                let (digits, floor) = digits_at(range.start + 4);
+                (digits >= 5).then_some(VersionedComment {
+                    bang: range.start + 3,
+                    floor,
+                    mariadb: true,
+                })
+            }
+            Token::Whitespace(Whitespace::MultiLineComment(_)) => None,
+            _ if opening.starts_with(b"/*!") => {
+                let (digits, floor) = digits_at(range.start + 3);
+                (digits > 0).then_some(VersionedComment {
+                    bang: range.start + 2,
+                    floor,
+                    mariadb: false,
+                })
+            }
+            _ => None,
+        };
+        if let Some(comment) = comment
+            && comments.last().is_none_or(|last| last.bang != comment.bang)
+        {
+            comments.push(comment);
+        }
+    }
+    comments
+}
+
+/// One reading respelled by its own leading keyword (an `ANALYZE` as the
+/// `EXPLAIN ANALYZE` it runs, `ANALYSE` as `ANALYZE`), read as it runs: the
+/// other version readings are [`parsed`]'s, each respelled or not by its own
+/// keyword.
+///
+/// A versioned comment still in the respelling is also read ignored, under the
+/// respelling's prefix ([`below_floors`]). No server runs that text, but it
+/// keeps the gate as strict as it was: `ANALYZE /*!50000 SELECT 1 */` is
+/// unreadable, not the bare `ANALYZE` its reading below the floor is.
+fn respelled_as_run(engine: Engine, dialect: &dyn Dialect, respelled: &str) -> Parsed {
+    let run = parsed_as_run(engine, respelled);
+    if engine.spec().sql.parser_dialect != ParserDialect::MySql {
+        return run;
+    }
+    let comments = versioned_comments(dialect, respelled);
+    match comments.is_empty() {
+        true => run,
+        false => run.merged(below_floors(engine, respelled, &comments)),
+    }
+}
+
+/// [`parsed`] for one reading of which executable comments run: every
+/// `/*! … */` and `/*M! … */` still in `sql` is run.
+fn parsed_as_run(engine: Engine, sql: &str) -> Parsed {
+    // Redis and MongoDB text is split or parsed once, and every flag read off
+    // that one reading.
     if engine.syntax() == Syntax::Redis {
-        return crate::redis_cmd::classify(sql);
+        let lines = crate::redis_cmd::Lines::of(sql);
+        let commands = &lines.commands;
+        return Parsed {
+            session: crate::redis_cmd::leaves_of(&lines) != Leaves::default(),
+            removes: crate::redis_cmd::removes_in(commands),
+            scripts: crate::redis_cmd::runs_script_in(commands),
+            discloses: crate::redis_cmd::discloses_in(commands),
+            // Where a line does not split, `classify` has already said
+            // `Unreadable`, which the agent path asks first.
+            unsent: !lines.sendable(),
+            expiry: crate::redis_cmd::expiry_in(commands),
+            ..Parsed::counted(crate::redis_cmd::classify_lines(&lines), lines.lines)
+        };
     }
     let Some(dialect) = dialect(engine) else {
-        return crate::mql::classify(sql);
+        let (spans, statements) = crate::mql::statements_and_parse(sql);
+        return Parsed {
+            removes: crate::mql::removes_parsed(sql, &statements),
+            scripts: crate::mql::runs_script_parsed(&statements),
+            discloses: crate::mql::discloses_parsed(sql, &statements),
+            ..Parsed::counted(crate::mql::classify_parsed(&statements), spans.len())
+        };
     };
 
     if engine.spec().sql.explain_analyze == Some(ExplainPrefix::Analyze)
         && let Some(explain) = mariadb_analyze_as_explain(dialect.as_ref(), sql)
     {
-        return classify(engine, &explain);
+        return respelled_as_run(engine, dialect.as_ref(), &explain);
     }
 
     if let Some(american) = analyse_as_analyze(dialect.as_ref(), sql) {
-        return classify(engine, &american);
+        return respelled_as_run(engine, dialect.as_ref(), &american);
     }
 
     let spec = engine.spec();
-    let calls = calls_verdict(dialect.as_ref(), spec.sql.parser_dialect, sql);
+    let calls = calls_verdict(engine, dialect.as_ref(), sql);
     if spec.sql.unreadable_floor == UnreadableFloor::FirstKeyword {
-        return by_statement(spec, dialect.as_ref(), sql).max(calls);
+        let read = by_statement(engine, dialect.as_ref(), sql);
+        return Parsed {
+            verdict: raised(engine, sql, read.verdict).max(calls),
+            ..read
+        };
     }
 
     // All or nothing: one statement it cannot read makes the whole submission
     // one it cannot vouch for.
-    // An unreadable verdict's mode is the lowest one it may be run once in.
-    // Any, where the server holds Read-only to reads; otherwise nothing stops
-    // what it turns out to write, so Read-only may not run it at all.
-    let unreadable = || {
-        Verdict {
-            mode: if engine.holds_read_only() {
-                Mode::ReadOnly
-            } else {
-                Mode::ReadWrite
-            },
-            destructive: vec![Destructive::Unreadable],
-        }
-        .max(calls.clone())
-    };
     let parser_dialect = spec.sql.parser_dialect;
+    // MySQL ignores a `/*M! … */` that MariaDB runs, and a MySQL profile may
+    // point at either server, so on MySQL the submission is read both ways --
+    // expanded below ([`executed_tokens`]), and here as MySQL runs it, with the
+    // comment ignored -- and held unreadable as well. MariaDB reads it expanded
+    // only, which is what it runs.
+    let calls = match engine == Engine::MySql && runs_mariadb_comment(dialect.as_ref(), sql) {
+        true => {
+            let ignored =
+                SqlParser::parse_sql(dialect.as_ref(), sql).map_or(Verdict::READ, |statements| {
+                    statements
+                        .iter()
+                        .map(|statement| spec_verdict(spec, statement).verdict)
+                        .fold(Verdict::READ, Verdict::max)
+                });
+            calls.max(unreadable_verdict(engine)).max(ignored)
+        }
+        false => calls,
+    };
+    // An unreadable verdict carries what the calls in it need as well.
+    let unreadable = || Parsed::counted(unreadable_verdict(engine).max(calls.clone()), 0);
     if parser_dialect == ParserDialect::Generic && lexes_apart(dialect.as_ref(), sql)
-        || parser_dialect == ParserDialect::MySql && runs_mariadb_comment(dialect.as_ref(), sql)
         || !ends_line_comments_as_sqlparser_does(parser_dialect)
             && line_comment_past_carriage_return(dialect.as_ref(), sql)
     {
         return unreadable();
     }
-    let parsed = SqlParser::parse_sql(dialect.as_ref(), sql).or_else(|error| {
-        match db2_spelled(dialect.as_ref(), sql)
-            .filter(|_| parser_dialect == ParserDialect::Generic)
-        {
-            Some(respelled) => SqlParser::parse_sql(dialect.as_ref(), &respelled),
-            None => Err(error),
-        }
-    });
-    let Ok(statements) = parsed else {
+    let parsed = match executed_tokens(engine, dialect.as_ref(), sql) {
+        // The derived stream is read here and goes no further: the driver is
+        // handed `sql`, exactly as typed.
+        Some(tokens) => tokens.ok().and_then(|tokens| {
+            SqlParser::new(dialect.as_ref())
+                .with_tokens(tokens)
+                .parse_statements()
+                .ok()
+        }),
+        None => SqlParser::parse_sql(dialect.as_ref(), sql)
+            .or_else(|error| {
+                match db2_spelled(dialect.as_ref(), sql)
+                    .filter(|_| parser_dialect == ParserDialect::Generic)
+                {
+                    Some(respelled) => SqlParser::parse_sql(dialect.as_ref(), &respelled),
+                    None => Err(error),
+                }
+            })
+            .ok(),
+    };
+    let Some(statements) = parsed else {
         return unreadable();
     };
 
-    let calls = match parser_dialect == ParserDialect::Generic
-        && statements.iter().any(calls_unknown_function)
-    {
+    // An empty or comment-only string parses to no statements at all. There is
+    // nothing there to be dangerous, and a dialog over nothing is noise -- but
+    // only when the grammar agrees there is nothing, so a range it finds that
+    // the typed parser skipped is refused rather than run silently.
+    if statements.is_empty() && grammar_finds_more_than_comments(engine, dialect.as_ref(), sql) {
+        return unreadable();
+    }
+
+    let unlisted_call = statements
+        .iter()
+        .any(|statement| calls_unlisted_function(engine, statement));
+    let calls = match engine.reads_only_listed_calls() && unlisted_call {
         true => calls.max(Verdict::WRITE),
         false => calls,
     };
 
-    // An empty or comment-only string parses to no statements at all. There is
-    // nothing there to be dangerous, and a dialog over nothing is noise.
-    statements
+    let reading = statements
         .iter()
-        .map(|statement| spec_verdict(spec, statement))
-        .fold(calls, Verdict::max)
+        .map(|statement| spec_verdict(engine.spec(), statement))
+        .fold(Reading::READ, Reading::max);
+    let read = Parsed::read(engine, reading, &statements, unlisted_call);
+    Parsed {
+        verdict: raised(engine, sql, read.verdict).max(calls),
+        ..read
+    }
+}
+
+/// `verdict`, raised by what the whole text says on its own, whichever of
+/// [`classify`]'s two readings produced it: a call to a function the engine
+/// denies, or a server-wide `SET`. Both paths go through here, so an engine
+/// read statement by statement is held to the same rule as one read as a whole.
+fn raised(engine: Engine, sql: &str, verdict: Verdict) -> Verdict {
+    // Raised, never replaced: the statements above may already need more.
+    if calls_denied_function(engine, sql) || sets_server_wide(engine, sql) {
+        verdict.max(Verdict::WRITE)
+    } else {
+        verdict
+    }
+}
+
+/// What a submission `classify` cannot vouch for is: unreadable, and runnable
+/// once. The mode is the lowest one it may be run once in -- Read-only where the
+/// server holds Read-only to reads, otherwise nothing stops what it turns out
+/// to write, so Read-only may not run it at all. One construction, so a parse
+/// error and the zero-statement cross-check cannot drift apart.
+fn unreadable_verdict(engine: Engine) -> Verdict {
+    Verdict {
+        mode: if engine.holds_read_only() {
+            Mode::ReadOnly
+        } else {
+            Mode::ReadWrite
+        },
+        destructive: vec![Destructive::Unreadable],
+    }
+}
+
+/// Whether the grammar finds a statement range in `sql` that holds more than
+/// whitespace, semicolons and comments *to `sqlparser`'s own lexer*, for a
+/// submission `sqlparser` read as no statement at all.
+///
+/// The two parsers disagree on comment-only text, and nearly always because the
+/// grammar is one standard dialect: it reads a MySQL or Snowflake `#` line
+/// comment as a statement, and an inner `*/` of a nested comment as a leftover.
+/// A range is divergent only when the lexer of the engine's own dialect finds a
+/// real token in it, which is what clears every line comment a dialect has
+/// without a comment stripper of ours. Leftovers of a nested block comment on
+/// the two dialects that nest (`*/` lexes as operators) stay refused: rare, and
+/// the conservative side. A range the lexer cannot read counts as divergent.
+fn grammar_finds_more_than_comments(engine: Engine, dialect: &dyn Dialect, sql: &str) -> bool {
+    // The batch parser masks nested comments to find safe cursor ranges.
+    // Keep refusing comment-only input the unmasked grammar cannot read.
+    if batches_on(engine) && !tsql_scan(sql).nested_comments.is_empty() {
+        return true;
+    }
+    Buffer::for_engine(engine, sql)
+        .statements()
+        .iter()
+        .any(|range| holds_a_token(dialect, &sql[range.clone()]))
+}
+
+/// Whether `text` holds a token to the dialect's own lexer that is neither
+/// whitespace, a comment nor a `;`. A range it cannot read counts as holding
+/// one.
+fn holds_a_token(dialect: &dyn Dialect, text: &str) -> bool {
+    Tokenizer::new(dialect, text)
+        .tokenize()
+        .map_or(true, |tokens| {
+            tokens
+                .iter()
+                .any(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon))
+        })
+}
+
+/// `sql` as the server will read it, for a dialect whose server runs the text
+/// of a MariaDB-only executable comment (`/*M!100100 … */`): the tokens, with
+/// each such comment replaced by the tokens of what it holds. `None` where
+/// there is nothing to expand, so every other submission is read as it always
+/// was.
+///
+/// The server inlines the comment's text into its neighbours rather than
+/// running it as a statement of its own, so a fragment (`INTO @y`) belongs to
+/// the statement around it and a comment followed by a bare statement fuses
+/// with it into one the server rejects. Expanding in the token stream and
+/// parsing once reads exactly that, names the destructive kind the inner
+/// statement carries, and cannot recurse. The one space after each expansion
+/// keeps two words from fusing into one that neither text holds.
+///
+/// MySQL ignores the marker, and a MySQL profile may point at a MariaDB server
+/// that runs it, so on MySQL [`parsed`] also reads the submission with the
+/// comment ignored and holds it unreadable: the expansion alone would take
+/// `DELETE FROM t /*M! WHERE 1 = 0 */` for a filtered delete when MySQL
+/// deletes every row. The `/*!` form needs no help here, the pinned tokenizer
+/// expands it itself.
+///
+/// Never returned beyond [`classify`] and [`calls_denied_function`]: the
+/// statement DBDelve sends is the statement the user typed.
+fn executed_tokens(
+    engine: Engine,
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> Option<Result<Vec<Token>, TokenizerError>> {
+    if engine.spec().sql.parser_dialect != ParserDialect::MySql {
+        return None;
+    }
+    let tokens = Tokenizer::new(dialect, sql).tokenize().ok()?;
+    if !tokens.iter().any(|token| executable_body(token).is_some()) {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        match executable_body(&token) {
+            Some(body) => match Tokenizer::new(dialect, body).tokenize() {
+                Ok(inner) => {
+                    expanded.extend(inner);
+                    expanded.push(Token::Whitespace(Whitespace::Space));
+                }
+                Err(error) => return Some(Err(error)),
+            },
+            None => expanded.push(token),
+        }
+    }
+    Some(Ok(expanded))
+}
+
+/// The text the server runs out of a comment token, when it is a MariaDB-only
+/// executable comment: `M!`, then a version of no digits or of five or more,
+/// then the code. One to four digits are not a version, and the server reads
+/// them as part of a comment it then rejects, so they stay a comment here.
+///
+/// Matched on bytes, as ASCII, because the comment is arbitrary user text: a
+/// multi-byte character straight after the marker or where the digits end must
+/// not be split, and a full-width digit is not a version digit.
+fn executable_body(token: &Token) -> Option<&str> {
+    let Token::Whitespace(Whitespace::MultiLineComment(comment)) = token else {
+        return None;
+    };
+    let rest = comment
+        .get(..2)
+        .filter(|marker| marker.eq_ignore_ascii_case("M!"))
+        .map(|_| &comment[2..])?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    // Every byte counted is one ASCII digit, so `digits` is a character boundary.
+    (!(1..=4).contains(&digits)).then(|| &rest[digits..])
 }
 
 /// `sql` with what Db2 reads and sqlparser's Generic dialect does not spelled
@@ -3707,11 +5100,13 @@ fn db2_spelled(dialect: &dyn Dialect, sql: &str) -> Option<String> {
     changed.then_some(respelled)
 }
 
-/// Whether `statement` calls, anywhere in it, a function that is not one of
-/// [`SIDE_EFFECT_FREE_FUNCTIONS`]: a scalar or aggregate call, or a function
-/// in `FROM`. A function can write whatever its body does, and nothing in the
-/// call says, so on a server that holds nothing ([`Engine::holds_read_only`])
-/// only a known built-in reads.
+/// Whether `statement` calls, anywhere in it, a function that is not on
+/// `engine`'s [`SqlSpec::builtin_functions`]: a scalar or aggregate call, or a
+/// function in `FROM`. A function can write whatever its body does, and nothing
+/// in the call says. Two readers act on that: on Generic, which holds nothing
+/// ([`Engine::holds_read_only`]), the human path raises an unlisted call to a
+/// write; on every engine the agent path asks before one runs at Read-write
+/// and Full.
 ///
 /// Only a bare, unquoted name is matched against the list: `s.upper(x)` and
 /// `"UPPER"(x)` may name a function of the user's. An overload of a listed
@@ -3720,13 +5115,37 @@ fn db2_spelled(dialect: &dyn Dialect, sql: &str) -> Option<String> {
 /// it by its arguments' types, which SQL alone cannot resolve. That is
 /// accepted: Read-only guards against the user's mistakes, not a schema built
 /// to trap it.
-fn calls_unknown_function(statement: &Statement) -> bool {
-    struct Calls;
+///
+/// ponytail: the ceiling is what the text does not show. Postgres field
+/// notation (`t.f` calls `f(t)` with no parenthesis, and telling it from a
+/// column takes the catalog), a view, policy, rule, cast or operator that
+/// calls a function. A listed name the connected server's version lacks is
+/// the agent gate's to weigh, by version (`agent_gate_on`). The upgrade path
+/// is a catalog lookup on the live connection.
+fn calls_unlisted_function(engine: Engine, statement: &Statement) -> bool {
+    calls_unlisted_in(engine, statement, false)
+}
+
+fn calls_unlisted_in(engine: Engine, statement: &Statement, isolated_files: bool) -> bool {
+    struct Calls {
+        engine: Engine,
+        isolated_files: bool,
+    }
     impl Visitor for Calls {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Function(function) if !side_effect_free(&function.name) => {
+                // DuckDB treats unnest(list) in a projection as a special
+                // function but catalogs it only as a table function. The
+                // Files instance has no user functions and no refresh SQL.
+                Expr::Function(function)
+                    if self.isolated_files
+                        && matches!(function.name.0.as_slice(), [ObjectNamePart::Identifier(id)]
+                        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("unnest")) =>
+                {
+                    ControlFlow::Continue(())
+                }
+                Expr::Function(function) if !listed(self.engine, &function.name) => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),
@@ -3740,7 +5159,7 @@ fn calls_unknown_function(statement: &Statement) -> bool {
                     ..
                 }
                 | TableFactor::Function { name, .. }
-                    if !side_effect_free(name) =>
+                    if !listed(self.engine, name) =>
                 {
                     ControlFlow::Break(())
                 }
@@ -3748,236 +5167,41 @@ fn calls_unknown_function(statement: &Statement) -> bool {
             }
         }
     }
-    statement.visit(&mut Calls).is_break()
+    statement
+        .visit(&mut Calls {
+            engine,
+            isolated_files,
+        })
+        .is_break()
 }
 
-fn side_effect_free(name: &ObjectName) -> bool {
-    matches!(
-        name.0.as_slice(),
-        [ObjectNamePart::Identifier(ident)]
-            if ident.quote_style.is_none()
-                && SIDE_EFFECT_FREE_FUNCTIONS
-                    .contains(&ident.value.to_ascii_lowercase().as_str())
-    )
+/// Whether `name` is one bare, unquoted word on `engine`'s built-in list.
+/// Case is folded unless the server tells names apart by it. Where it does,
+/// a case-insensitive built-in is listed as its lower and its UPPER spelling,
+/// so a name whose two spellings are both listed matches in any casing, and
+/// any other only as spelled.
+fn listed(engine: Engine, name: &ObjectName) -> bool {
+    let sql = &engine.spec().sql;
+    let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() else {
+        return false;
+    };
+    if ident.quote_style.is_some() {
+        return false;
+    }
+    let on_list = |spelling: &str| {
+        sql.builtin_functions
+            .lines()
+            .any(|line| !line.starts_with('#') && line == spelling)
+    };
+    match sql.case_sensitive_functions {
+        true => {
+            on_list(&ident.value)
+                || (on_list(&ident.value.to_ascii_lowercase())
+                    && on_list(&ident.value.to_ascii_uppercase()))
+        }
+        false => on_list(&ident.value.to_ascii_lowercase()),
+    }
 }
-
-/// The functions a Generic Read-only connection may call: built-ins of
-/// Postgres, Db2 and ANSI SQL that compute a value and change nothing, so a
-/// call to one is a read wherever it stands. Anything not listed needs
-/// Read-write there ([`calls_unknown_function`]). Keep it to functions whose
-/// every spelling across those servers is side-effect free.
-const SIDE_EFFECT_FREE_FUNCTIONS: &[&str] = &[
-    // Aggregates.
-    "count",
-    "sum",
-    "avg",
-    "min",
-    "max",
-    "every",
-    "any_value",
-    "bool_and",
-    "bool_or",
-    "bit_and",
-    "bit_or",
-    "array_agg",
-    "string_agg",
-    "listagg",
-    "median",
-    "mode",
-    "percentile_cont",
-    "percentile_disc",
-    "stddev",
-    "stddev_pop",
-    "stddev_samp",
-    "variance",
-    "var_pop",
-    "var_samp",
-    "corr",
-    "covar_pop",
-    "covar_samp",
-    "covariance",
-    "regr_slope",
-    "regr_intercept",
-    "regr_count",
-    "regr_r2",
-    "regr_avgx",
-    "regr_avgy",
-    "regr_sxx",
-    "regr_syy",
-    "regr_sxy",
-    "grouping",
-    // Window functions.
-    "row_number",
-    "rank",
-    "dense_rank",
-    "percent_rank",
-    "cume_dist",
-    "ntile",
-    "lag",
-    "lead",
-    "first_value",
-    "last_value",
-    "nth_value",
-    // Nulls and choices.
-    "coalesce",
-    "nullif",
-    "ifnull",
-    "nvl",
-    "nvl2",
-    "value",
-    "greatest",
-    "least",
-    "decode",
-    // Numbers.
-    "abs",
-    "ceil",
-    "ceiling",
-    "floor",
-    "round",
-    "trunc",
-    "truncate",
-    "mod",
-    "power",
-    "pow",
-    "sqrt",
-    "exp",
-    "ln",
-    "log",
-    "log10",
-    "sign",
-    "pi",
-    "degrees",
-    "radians",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "atan2",
-    "random",
-    "rand",
-    // Strings.
-    "upper",
-    "lower",
-    "ucase",
-    "lcase",
-    "initcap",
-    "length",
-    "char_length",
-    "character_length",
-    "octet_length",
-    "bit_length",
-    "substr",
-    "substring",
-    "trim",
-    "ltrim",
-    "rtrim",
-    "btrim",
-    "replace",
-    "translate",
-    "concat",
-    "concat_ws",
-    "left",
-    "right",
-    "lpad",
-    "rpad",
-    "repeat",
-    "reverse",
-    "position",
-    "strpos",
-    "locate",
-    "instr",
-    "posstr",
-    "split_part",
-    "starts_with",
-    "regexp_replace",
-    "regexp_substr",
-    "regexp_like",
-    "regexp_instr",
-    "regexp_count",
-    "chr",
-    "ascii",
-    "md5",
-    "hex",
-    "to_hex",
-    "digits",
-    "space",
-    "format",
-    // Dates and times.
-    "current_date",
-    "current_time",
-    "current_timestamp",
-    "localtime",
-    "localtimestamp",
-    "now",
-    "date_trunc",
-    "date_part",
-    "extract",
-    "year",
-    "month",
-    "day",
-    "hour",
-    "minute",
-    "second",
-    "microsecond",
-    "dayofweek",
-    "dayofyear",
-    "dayofmonth",
-    "week",
-    "quarter",
-    "days",
-    "julian_day",
-    "monthname",
-    "dayname",
-    "age",
-    "make_date",
-    "make_timestamp",
-    "last_day",
-    "next_day",
-    "add_months",
-    "months_between",
-    "timestampdiff",
-    "timestamp_format",
-    "varchar_format",
-    "to_char",
-    "to_date",
-    "to_timestamp",
-    "to_number",
-    // Casts.
-    "cast",
-    "try_cast",
-    "int",
-    "integer",
-    "bigint",
-    "smallint",
-    "decimal",
-    "dec",
-    "numeric",
-    "double",
-    "real",
-    "float",
-    "char",
-    "varchar",
-    "date",
-    "time",
-    "timestamp",
-    // The session's own names.
-    "current_user",
-    "session_user",
-    "user",
-    "current_schema",
-    "current_database",
-    "current_catalog",
-    "current_setting",
-    "version",
-    // A sequence's value as this session last advanced it.
-    "currval",
-    "lastval",
-    // Rows from values.
-    "generate_series",
-    "unnest",
-];
 
 /// What a submission's calls do that its tree does not show, read off its
 /// tokens wherever they stand, so a call in a statement sqlparser cannot read
@@ -3991,11 +5215,20 @@ const SIDE_EFFECT_FREE_FUNCTIONS: &[&str] = &[
 /// - a `set_config` that may lift the read-only hold ([`READ_ONLY_SETTINGS`])
 ///   is a write. One naming another setting by a plain literal is left alone;
 ///   any other first argument might name the hold.
-fn calls_verdict(dialect: &dyn Dialect, parser_dialect: ParserDialect, sql: &str) -> Verdict {
-    let (tokens, _) = located_prefix(dialect, sql);
+fn calls_verdict(engine: Engine, dialect: &dyn Dialect, sql: &str) -> Verdict {
+    let parser_dialect = engine.spec().sql.parser_dialect;
+    // The calls the server will run, so one inside an executable comment
+    // counts, as it does for [`calls_denied_function`].
+    let tokens: Vec<Token> = match executed_tokens(engine, dialect, sql) {
+        Some(Ok(tokens)) => tokens,
+        _ => located_prefix(dialect, sql)
+            .0
+            .into_iter()
+            .map(|(token, _)| token)
+            .collect(),
+    };
     let tokens: Vec<&Token> = tokens
         .iter()
-        .map(|(token, _)| token)
         .filter(|token| !matches!(token, Token::Whitespace(_)))
         .collect();
     let bare = |at: usize, name: &str| matches!(tokens.get(at), Some(Token::Word(word)) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
@@ -4102,16 +5335,9 @@ fn set_lifts_hold(set: &Set) -> bool {
         Set::MultipleAssignments { assignments } => assignments
             .iter()
             .any(|assignment| lifts(&assignment.name, std::slice::from_ref(&assignment.value))),
-        Set::SetTransaction { modes, .. } => opens_read_write(modes),
+        Set::SetTransaction { modes, .. } => grants_write(modes),
         _ => false,
     }
-}
-
-/// Whether a transaction's characteristics include `READ WRITE`.
-fn opens_read_write(modes: &[TransactionMode]) -> bool {
-    modes.contains(&TransactionMode::AccessMode(
-        TransactionAccessMode::ReadWrite,
-    ))
 }
 
 /// Whether a server whose lexer is not known, as Generic's is not, could
@@ -4154,13 +5380,15 @@ fn lexes_apart(dialect: &dyn Dialect, sql: &str) -> bool {
 
 /// Whether `sql` holds MariaDB's `/*M! … */`, which MariaDB runs and
 /// sqlparser's MySQL tokenizer keeps as a comment, unlike the `/*! … */` it
-/// reads the inside of. Nothing in the dialect tells MariaDB from MySQL, which
-/// ignores it, so it is unreadable to both.
+/// reads the inside of. MySQL ignores it, and a MySQL profile may well point
+/// at a MariaDB server, so on MySQL it is unreadable. Either spelling of the
+/// marker counts, whatever follows it.
 fn runs_mariadb_comment(dialect: &dyn Dialect, sql: &str) -> bool {
     located_prefix(dialect, sql).0.iter().any(|(token, _)| {
         matches!(
             token,
-            Token::Whitespace(Whitespace::MultiLineComment(comment)) if comment.starts_with("M!")
+            Token::Whitespace(Whitespace::MultiLineComment(comment))
+                if comment.get(..2).is_some_and(|marker| marker.eq_ignore_ascii_case("M!"))
         )
     })
 }
@@ -4207,7 +5435,8 @@ fn carriage_return_inside(comment: &str) -> bool {
 /// ([`misread`]), a word the server runs may be one the tokenizer never saw,
 /// so the submission needs Full. A tokenizer error is placed by the words it
 /// read before the error, and at Read-write at least.
-fn by_statement(spec: &EngineSpec, dialect: &dyn Dialect, sql: &str) -> Verdict {
+fn by_statement(engine: Engine, dialect: &dyn Dialect, sql: &str) -> Parsed {
+    let spec = engine.spec();
     let (tokens, whole) = located_prefix(dialect, sql);
     // What the tokenizer stopped at is unread, so anything there [`misread`]
     // might have caught counts as caught.
@@ -4219,7 +5448,10 @@ fn by_statement(spec: &EngineSpec, dialect: &dyn Dialect, sql: &str) -> Verdict 
     let trusted = whole && !misread;
 
     let mut unreadable = !trusted;
-    let verdict = between_semicolons(&tokens)
+    let mut counted = 0;
+    let mut session = false;
+    let mut unlisted_call = false;
+    let reading = between_semicolons(&tokens)
         .into_iter()
         .map(|range| {
             // A character the tokenizer does not know may be a space to the
@@ -4240,31 +5472,50 @@ fn by_statement(spec: &EngineSpec, dialect: &dyn Dialect, sql: &str) -> Verdict 
                     None => SqlParser::parse_sql(dialect, text).ok(),
                 },
             };
-            let verdict = match parsed {
-                Some(statements) => statements
-                    .iter()
-                    .map(|statement| spec_verdict(spec, statement))
-                    .fold(Verdict::READ, Verdict::max),
+            let reading = match parsed {
+                Some(statements) => {
+                    counted += statements.len();
+                    session |= statements
+                        .iter()
+                        .any(|statement| changes_session(engine, statement));
+                    unlisted_call |= statements
+                        .iter()
+                        .any(|statement| calls_unlisted_function(engine, statement));
+                    statements
+                        .iter()
+                        .map(|statement| spec_verdict(spec, statement))
+                        .fold(Reading::READ, Reading::max)
+                }
                 None => {
+                    // A range it could not read is still a statement.
+                    counted += 1;
                     unreadable = true;
-                    first_keyword_verdict(&words)
+                    first_keyword_verdict(&words).into()
                 }
             };
-            verdict.max(words_verdict(&words))
+            reading.max(words_verdict(&words).into())
         })
-        .fold(Verdict::READ, Verdict::max);
+        .fold(Reading::READ, Reading::max);
 
     let floor = match (misread, whole) {
         (true, _) => Mode::Full,
         (false, false) => Mode::ReadWrite,
-        (false, true) => Mode::ReadOnly,
+        (false, true) => unreadable_verdict(engine).mode,
     };
-    match unreadable {
+    let verdict = match unreadable {
         true => Verdict {
-            mode: verdict.mode.max(floor),
+            mode: reading.verdict.mode.max(floor),
             destructive: vec![Destructive::Unreadable],
         },
-        false => verdict,
+        false => reading.verdict,
+    };
+    Parsed {
+        verdict,
+        removes: reading.removes,
+        alters: reading.alters,
+        session,
+        unlisted_call,
+        ..Parsed::counted(Verdict::READ, counted)
     }
 }
 
@@ -4393,11 +5644,11 @@ fn words_verdict(words: &[&Token]) -> Verdict {
 /// `CREATE TABLE` on a table engine outside the spec's `local_table_engines`
 /// keeps its rows somewhere else, a URL, a file or another server, so it needs
 /// Full.
-fn spec_verdict(spec: &EngineSpec, statement: &Statement) -> Verdict {
-    let verdict = statement_verdict(statement);
+fn spec_verdict(spec: &EngineSpec, statement: &Statement) -> Reading {
+    let reading = statement_verdict(&spec.sql, statement);
     let (Some(local), Statement::CreateTable(create)) = (spec.sql.local_table_engines, statement)
     else {
-        return verdict;
+        return reading;
     };
     let options = match &create.table_options {
         CreateTableOptions::None => &[][..],
@@ -4417,8 +5668,8 @@ fn spec_verdict(spec: &EngineSpec, statement: &Statement) -> Verdict {
         _ => false,
     });
     match elsewhere {
-        true => verdict.max(Verdict::FULL),
-        false => verdict,
+        true => reading.max(Verdict::FULL.into()),
+        false => reading,
     }
 }
 
@@ -4571,6 +5822,7 @@ fn parser(dialect: ParserDialect) -> Box<dyn Dialect> {
         ParserDialect::Sqlite => Box::new(SQLiteDialect {}),
         ParserDialect::DuckDb => Box::new(DuckDbDialect {}),
         ParserDialect::Snowflake => Box::new(SnowflakeDialect {}),
+        ParserDialect::Databricks => Box::new(sqlparser::dialect::DatabricksDialect),
         ParserDialect::MsSql => Box::new(MsSqlDialect {}),
         ParserDialect::ClickHouse => Box::new(ClickHouseDialect {}),
     }
@@ -5125,6 +6377,140 @@ pub(crate) fn bare_words(engine: Engine, sql: &str) -> Option<Vec<String>> {
     )
 }
 
+/// One part of a dotted name as the server reads it: unquoted, and whether it
+/// was quoted, which is what decides whether its case counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamePart {
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// Resolve only a relation in the statement under the pointer. A column,
+/// alias or keyword can have precisely the spelling of a real table, so the
+/// catalog alone is not enough to turn a word into a link.
+pub(crate) fn name_at(
+    engine: Engine,
+    sql: &str,
+    offset: usize,
+) -> Option<(Range<usize>, Vec<NamePart>)> {
+    let dialect = dialect(engine)?;
+    let range = Buffer::for_engine(engine, sql).statement_at(offset)?;
+    let statement = &sql[range.clone()];
+    let before = statement.get(..offset.checked_sub(range.start)?)?;
+    let at = Location::new(
+        1 + before.bytes().filter(|byte| *byte == b'\n').count() as u64,
+        1 + before.rsplit('\n').next()?.chars().count() as u64,
+    );
+    let parsed = SqlParser::parse_sql(dialect.as_ref(), statement).ok()?;
+    let mut visitor = RelationAt {
+        at,
+        postgres: engine.spec().sql.parser_dialect == ParserDialect::PostgreSql,
+        aliases: Vec::new(),
+    };
+    let name = parsed.visit(&mut visitor).break_value()??;
+    let mut offset_of = location_offsets(statement);
+    let mut whole = 0..0;
+    let mut parts = Vec::new();
+    for part in &name.0 {
+        let ident = part.as_ident()?;
+        let start = offset_of(ident.span.start);
+        if parts.is_empty() {
+            whole.start = start;
+        } else if statement.get(whole.end..start)?.trim() != "." {
+            // A comment between the two parts is never itself a link.
+            return None;
+        }
+        whole.end = offset_of(ident.span.end);
+        parts.push(NamePart {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        });
+    }
+    Some((range.start + whole.start..range.start + whole.end, parts))
+}
+
+struct RelationAt {
+    at: Location,
+    postgres: bool,
+    aliases: Vec<(String, Location)>,
+}
+
+impl RelationAt {
+    fn identifier(&self, ident: &sqlparser::ast::Ident) -> String {
+        if self.postgres && ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    }
+
+    fn covers(&self, name: &ObjectName) -> bool {
+        use sqlparser::ast::Spanned;
+        let span = name.span();
+        span.start <= self.at && self.at <= span.end
+    }
+}
+
+impl Visitor for RelationAt {
+    type Break = Option<ObjectName>;
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
+        // The parser visits the name of a table-valued function as a relation.
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = table
+            && self.covers(name)
+        {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                // PostgreSQL's non-recursive WITH exposes an alias only to
+                // later definitions and the body. RECURSIVE exposes them all.
+                let visible = if self.postgres && !with.recursive {
+                    cte.closing_paren_token.0.span.end
+                } else {
+                    Location::new(0, 0)
+                };
+                self.aliases
+                    .push((self.identifier(&cte.alias.name), visible));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if let Some(with) = &query.with {
+            self.aliases
+                .truncate(self.aliases.len() - with.cte_tables.len());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
+        if !self.covers(name) {
+            return ControlFlow::Continue(());
+        }
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice() {
+            let key = self.identifier(ident);
+            if self
+                .aliases
+                .iter()
+                .any(|(alias, visible)| *visible <= self.at && *alias == key)
+            {
+                return ControlFlow::Break(None);
+            }
+        }
+        ControlFlow::Break(Some(name.clone()))
+    }
+}
+
 /// Whether `sql` is nothing but queries that only read: no `SET`, `USE`,
 /// transaction control, declaration or `SELECT … INTO`, no call that reads or
 /// changes what only its session holds, and nothing `classify` cannot read.
@@ -5141,6 +6527,84 @@ pub(crate) fn plain_read(engine: Engine, sql: &str) -> bool {
         None => true,
     };
     queries_only && rerunnable(engine, sql) && !touches_session(engine, sql)
+}
+
+/// A single read that can be sent again to replace a restored result.
+pub(crate) fn snapshot_read(engine: Engine, sql: &str) -> bool {
+    snapshot_read_check(engine, sql, false).is_ok()
+}
+
+pub(crate) fn agent_snapshot_read(
+    config: &crate::db::ConnectionConfig,
+    sql: &str,
+) -> Result<(), &'static str> {
+    snapshot_read_check(config.engine(), sql, config.lives_with_its_connection())
+}
+
+fn snapshot_read_check(
+    engine: Engine,
+    sql: &str,
+    isolated_files: bool,
+) -> Result<(), &'static str> {
+    let safe = match engine.syntax() {
+        Syntax::Sql => {
+            let dialect = dialect(engine).ok_or("unrecognized SQL dialect")?;
+            let statements = SqlParser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|_| "could not parse the entire statement for a snapshot")?;
+            let [statement @ Statement::Query(_)] = statements.as_slice() else {
+                return Err("only a single query can supply a snapshot");
+            };
+            if statement.visit(&mut QueryEffects).is_break() {
+                return Err("the query includes locks, settings or other side effects");
+            }
+            if calls_unlisted_in(engine, statement, isolated_files) {
+                return Err("a function is outside this engine’s snapshot allowlist");
+            }
+            if Buffer::for_engine(engine, sql).statements().len() != 1 {
+                return Err("could not verify one statement boundary");
+            }
+            rerunnable(engine, sql) && !touches_session(engine, sql)
+        }
+        Syntax::Mongo => crate::mql::snapshot_read(sql),
+        Syntax::Redis => crate::redis_cmd::snapshot_read(sql),
+    };
+    safe.then_some(())
+        .ok_or("not a repeatable, session-independent read")
+}
+
+/// Effects that a nested query or table reference can carry within a read.
+struct QueryEffects;
+
+impl Visitor for QueryEffects {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        if !matches!(statement, Statement::Query(_)) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if !query.locks.is_empty() || query.settings.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.into.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+        if matches!(table, TableFactor::Table { with_hints, .. } if !with_hints.is_empty()) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Calls whose answer or effect belongs to the session they run on: a
@@ -5195,6 +6659,205 @@ fn touches_session(engine: Engine, sql: &str) -> bool {
         }
     }
     false
+}
+
+/// Names an engine can spell as a member with no call at all, which the period
+/// arm of [`calls_denied_function`] reads as the call it stands for. A call is
+/// always followed by a parenthesis, so the arm is needed only for such a
+/// spelling, and the project knows one: the sequence pseudo-column
+/// `seq.nextval`, which Snowflake reads and MariaDB reads in its Oracle mode
+/// (a session can turn that on). Only on those two ([`member_forms`]):
+/// Postgres and DuckDB have no such spelling, so there `t.nextval` is a
+/// column. Any other listed name after a period is an ordinary column
+/// reference and stays a read. The list is one long because that is how many
+/// such spellings are known; another goes here, with a corpus case beside the
+/// `member form` one in `hardening.rs`.
+const MEMBER_FORMS: &[&str] = &["nextval"];
+
+/// The [`MEMBER_FORMS`] `engine` reads as calls.
+fn member_forms(engine: Engine) -> &'static [&'static str] {
+    match engine {
+        Engine::Snowflake | Engine::MariaDb => MEMBER_FORMS,
+        _ => &[],
+    }
+}
+
+/// Whether a query calls one of the engine's `denied_functions`, wherever the
+/// call sits: the parser puts one in four different nodes (scalar, table,
+/// `LATERAL` table and `TABLE(..)` position), so the tokens are read instead.
+/// Only the last word before the parenthesis is compared, so a schema-qualified
+/// call counts, and a word on [`MEMBER_FORMS`] straight after a period counts
+/// without one. A column that merely shares a listed name is a read unless the
+/// name is on that list or is followed by a parenthesis, which is how a
+/// column called `query` on DuckDB is a read and `FROM query(..)` is not.
+///
+/// Separate from [`SESSION_FUNCTIONS`], which answers what the session keeps;
+/// this answers whether Read-only may run the call. A name may be on both.
+///
+/// A call the list does not name stays a read: a user-defined function keeps
+/// its statement. A denied call carried as text inside another function is
+/// seen only because that other function is itself listed, since the scan
+/// compares names and never reads what a string says. The list is therefore
+/// best-effort inside a `SELECT`, and a name missing from it is not a small
+/// matter. Where an engine holds Read-only on the server, the hold refuses a
+/// write that goes through the executor, but not a large-object write, a file
+/// the server writes outside the database, or a call carried inside a carrier's
+/// text: the conformance scenarios run the first and last with the hold armed,
+/// so the list is what stops those. Where an engine has no hold, the list is
+/// the whole boundary. The same root cause reached the list six times: a
+/// spelling of a name, a sibling family of names, the functions that execute
+/// their text argument, one of those whose text argument the catalog does not
+/// name, so a shape probe over the catalog could not find it, the functions in
+/// an extension outside `pg_catalog` that run text they are handed, and the file
+/// functions a contrib extension (`adminpack`) installs into `pg_catalog`.
+fn calls_denied_function(engine: Engine, sql: &str) -> bool {
+    calls_listed(
+        engine,
+        sql,
+        engine.spec().sql.denied_functions,
+        member_forms(engine),
+    )
+}
+
+/// Whether `sql` calls any function on `listed`, by the scan
+/// [`calls_denied_function`] describes. One scan answers both lists, so the
+/// deny-list and the agent's egress list cannot read a call two ways.
+/// `member_forms` is the deny-list's period arm only: an egress name straight
+/// after a period is a column reference and stays a read.
+fn calls_listed(engine: Engine, sql: &str, listed: &[&str], member_forms: &[&str]) -> bool {
+    // An engine that lists nothing is judged by the parse alone, as it was
+    // before the list existed.
+    if listed.is_empty() {
+        return false;
+    }
+    let Some(dialect) = dialect(engine) else {
+        return false;
+    };
+    // The calls the server will run, so one inside an executable comment counts.
+    let tokens = executed_tokens(engine, dialect.as_ref(), sql)
+        .unwrap_or_else(|| Tokenizer::new(dialect.as_ref(), sql).tokenize());
+    let Ok(tokens) = tokens else {
+        return true;
+    };
+    // Read before the whitespace is dropped: the whitespace is what separates a
+    // bit-and from the escape form.
+    if escapes_an_identifier(&tokens) {
+        return true;
+    }
+    let mut tokens = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .peekable();
+    let mut previous = None;
+    while let Some(token) = tokens.next() {
+        if let Token::Word(word) = token {
+            let name = word.value.to_lowercase();
+            // Snowflake reads a sequence as `seq.nextval`, no call at all, so
+            // that spelling and only that one is stopped without a
+            // parenthesis. What the narrowing leaves: a listed name used as a
+            // CTE name or a derived-table alias with a column list is still
+            // followed by one and still stopped. Deciding a word's position
+            // from the tokens would be a second parser kept in step with six
+            // dialects by hand, so those are recorded in the corpus instead.
+            if listed.contains(&name.as_str())
+                && (tokens.peek() == Some(&&Token::LParen)
+                    || (previous == Some(&Token::Period) && member_forms.contains(&name.as_str())))
+            {
+                return true;
+            }
+        }
+        previous = Some(token);
+    }
+    false
+}
+
+/// Whether `sql` has `SET` followed straight away by a server-wide or
+/// persistent scope word: `GLOBAL`, `PERSIST` or `PERSIST_ONLY`.
+///
+/// Read from the tokens because the parser has already dropped the scope of
+/// `SET GLOBAL TRANSACTION ...` into the `session` flag of `SetTransaction`,
+/// and [`set_verdict`] rates a transaction that asks for no write access a
+/// read, so a server-wide change to the default access mode or isolation level
+/// would pass as one. Only the word straight after `SET` counts, so `SET @global`
+/// (a user variable), `SET @@global.x` (which [`setting_verdict`] already
+/// stops) and `SET LOCAL TRANSACTION` are untouched. The pair is looked for
+/// anywhere rather than at the start of a statement, because the parser also
+/// accepts a `SET` inside an `IF ... THEN` block, where the statement opens
+/// with something else; and it is a pair, so the order of two statements does
+/// not matter.
+///
+/// What it moves, read from the corpus rather than from the intent: the
+/// transaction spelling whose scope the parser discarded, and two shapes that
+/// are not a `SET` statement. A `SELECT` of a column `set` aliased `global`,
+/// written with no `AS` ("ordinary identifiers spelling the scope pair, no SET
+/// statement"), is two adjacent unquoted words and so is raised from a read to
+/// a write. So is a scope word under a plain `EXPLAIN` ("server-wide
+/// transaction under a plain explain"), where `EXPLAIN SET ROLE other` stays a
+/// read because the parser sees the explained statement. Both fail towards a
+/// prompt, never towards a refusal or a run. The cost is accepted: telling an
+/// identifier from a keyword, or looking under an `EXPLAIN`, would mean reading
+/// statement structure from tokens the parser has already discarded. Both
+/// records are in `hardening_settings`.
+///
+/// A tokenizer failure answers `false`, unlike [`calls_denied_function`]. That
+/// one is only asked on an engine that lists a function; this is asked on every
+/// SQL engine, and a submission the tokenizer cannot read is already refused by
+/// name as unreadable. Raising here would fold a write into that verdict and
+/// move every record that says so.
+fn sets_server_wide(engine: Engine, sql: &str) -> bool {
+    let Some(dialect) = dialect(engine) else {
+        return false;
+    };
+    // The statements the server will run, so a scope inside an executable
+    // comment counts the way a denied call does.
+    let tokens = executed_tokens(engine, dialect.as_ref(), sql)
+        .unwrap_or_else(|| Tokenizer::new(dialect.as_ref(), sql).tokenize());
+    let Ok(tokens) = tokens else {
+        return false;
+    };
+    let words: Vec<Option<&Word>> = tokens
+        .iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .map(|token| match token {
+            Token::Word(word) if word.quote_style.is_none() => Some(word),
+            _ => None,
+        })
+        .collect();
+    words.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [Some(set), Some(scope)]
+                if set.value.eq_ignore_ascii_case("set")
+                    && ["global", "persist", "persist_only"]
+                        .iter()
+                        .any(|name| scope.value.eq_ignore_ascii_case(name))
+        )
+    })
+}
+
+/// Whether the tokens spell an identifier as a unicode escape, `U&"..."`: an
+/// unquoted `U`, an ampersand and a double-quoted word, written with nothing
+/// between them.
+///
+/// Postgres decodes the escape and the lexer reports the raw text, so the name
+/// the server calls is not the name [`calls_denied_function`] would compare.
+/// The form is the answer rather than the name: the escape character is
+/// changeable by a `UESCAPE` clause, so a decoder would be a second lexer kept
+/// in step with the server by hand, and a decoded name can itself be escaped.
+///
+/// One false positive, on an engine that lists any function: a bit-and of a
+/// double-quoted column written with no whitespace. It fails towards a prompt,
+/// and a space makes it a read again.
+fn escapes_an_identifier(tokens: &[Token]) -> bool {
+    tokens.windows(3).any(|window| {
+        matches!(
+            window,
+            [Token::Word(prefix), Token::Ampersand, Token::Word(name)]
+                if prefix.quote_style.is_none()
+                    && prefix.value.eq_ignore_ascii_case("u")
+                    && name.quote_style == Some('"')
+        )
+    })
 }
 
 /// Whether `sql` runs statements it does not show, so what they did to the
@@ -5296,6 +6959,24 @@ pub(crate) fn leaves(engine: Engine, sql: &str) -> Leaves {
             };
             if defines_stored_program(engine, &tokens) {
                 leaves.transaction = Some(false);
+            } else if engine.spec().sql.manual_dml
+                && matches!(
+                    first,
+                    Some(
+                        Keyword::BEGIN
+                            | Keyword::DECLARE
+                            | Keyword::CALL
+                            | Keyword::INSERT
+                            | Keyword::UPDATE
+                            | Keyword::DELETE
+                            | Keyword::MERGE
+                            | Keyword::LOCK
+                    )
+                )
+            {
+                // PL/SQL and dialect-specific DML can escape the Generic
+                // parser. Keep their session until an explicit end is known.
+                leaves.transaction = Some(true);
             }
         }
     }
@@ -5674,7 +7355,25 @@ fn savepoint_opens_transaction(engine: Engine) -> bool {
 
 impl Leaves {
     fn add(&mut self, engine: Engine, statement: &Statement) {
+        let manual_dml = engine.spec().sql.manual_dml;
+        let ddl_commits = manual_dml || implicitly_commits(engine);
         match statement {
+            // A procedure can write even if its invocation names no table.
+            // Assume pending work until the user commits or rolls back.
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::Call(_)
+            | Statement::Declare { .. }
+            | Statement::StartTransaction { .. }
+            | Statement::Savepoint { .. }
+            | Statement::LockTables { .. }
+            | Statement::Set(Set::SetTransaction { .. })
+                if manual_dml =>
+            {
+                self.transaction = Some(true)
+            }
             // A T-SQL `BEGIN … END` block, which opens no transaction itself.
             Statement::StartTransaction {
                 has_end_keyword: true,
@@ -5724,11 +7423,11 @@ impl Leaves {
             | Statement::Pragma { is_eq: true, .. } => self.settings = true,
             Statement::CreateTable(table) => {
                 self.settings |= table.temporary || table.name.to_string().starts_with('#');
-                if !table.temporary && implicitly_commits(engine) {
+                if !table.temporary && ddl_commits {
                     self.transaction = Some(false);
                 }
             }
-            Statement::Drop { temporary, .. } if !temporary && implicitly_commits(engine) => {
+            Statement::Drop { temporary, .. } if !temporary && ddl_commits => {
                 self.transaction = Some(false)
             }
             Statement::CreateView(_)
@@ -5759,11 +7458,14 @@ impl Leaves {
             | Statement::Analyze(_)
             | Statement::OptimizeTable { .. }
             | Statement::Flush { .. }
-                if implicitly_commits(engine) =>
+                if ddl_commits =>
             {
                 self.transaction = Some(false)
             }
             Statement::Query(query) => {
+                if manual_dml && locks_rows(query) {
+                    self.transaction = Some(true);
+                }
                 if let SetExpr::Select(select) = query.body.as_ref()
                     && let Some(into) = &select.into
                 {
@@ -5819,11 +7521,11 @@ fn transaction_by_setting(set: &str) -> Option<bool> {
 /// data-modifying CTE, so
 /// `COPY (WITH x AS (DELETE FROM t RETURNING a) SELECT a FROM x) TO STDOUT`
 /// empties a table under a variant that reads as `COPY TO`.
-fn statement_verdict(statement: &Statement) -> Verdict {
-    let verdict = variant_verdict(statement);
+fn statement_verdict(spec: &SqlSpec, statement: &Statement) -> Reading {
+    let reading = variant_verdict(spec, statement);
     match owned_query(statement) {
-        Some(query) => verdict.max(query_verdict(query)),
-        None => verdict,
+        Some(query) => reading.max(query_verdict(spec, query)),
+        None => reading,
     }
 }
 
@@ -5849,11 +7551,11 @@ fn owned_query(statement: &Statement) -> Option<&Query> {
 
 /// What a statement's variant alone says. Never called directly: the fold in
 /// `statement_verdict` is the half that reads what the variant is carrying.
-fn variant_verdict(statement: &Statement) -> Verdict {
+fn variant_verdict(spec: &SqlSpec, statement: &Statement) -> Reading {
     match statement {
         // Read only as a variant. Everything dangerous a query can hold is
         // inside it, and `statement_verdict` folds that in.
-        Statement::Query(_) => Verdict::READ,
+        Statement::Query(_) => Reading::READ,
 
         // `EXPLAIN ANALYZE DELETE FROM t` runs the delete -- documented in
         // Postgres, and in MySQL since 8.0.18. dbdelve never sends it to SQLite:
@@ -5870,12 +7572,12 @@ fn variant_verdict(statement: &Statement) -> Verdict {
                     .flatten()
                     .any(analyze_option_is_on);
             if analyze {
-                statement_verdict(statement)
+                statement_verdict(spec, statement)
             } else {
-                Verdict::READ
+                Reading::READ
             }
         }
-        Statement::ExplainTable { .. } => Verdict::READ,
+        Statement::ExplainTable { .. } => Reading::READ,
 
         // A Snowflake Scripting block, `BEGIN DELETE FROM t; END`, parses as the
         // same variant as a bare `BEGIN` with its body inside. Any exception
@@ -5886,14 +7588,22 @@ fn variant_verdict(statement: &Statement) -> Verdict {
             ..
         } if !statements.is_empty() || exception.is_some() => {
             if exception.is_some() {
-                Verdict::FULL
+                Verdict::FULL.into()
             } else {
                 statements
                     .iter()
-                    .map(statement_verdict)
-                    .fold(Verdict::READ, Verdict::max)
+                    .map(|statement| statement_verdict(spec, statement))
+                    .fold(Reading::READ, Reading::max)
             }
         }
+
+        // A transaction opened read-write overrides the session's Read-only hold
+        // for that transaction, with no `SET` at all (Postgres spells it `BEGIN
+        // READ WRITE`). Below the scripting-block guard so a block keeps being
+        // read by what it holds.
+        Statement::StartTransaction { modes, .. } if grants_write(modes) => Verdict::WRITE.into(),
+
+        Statement::Set(set) => set_verdict(spec, set).into(),
 
         // `IF … ELSE` (T-SQL's, and the `IF … END IF` Postgres, MySQL and
         // Snowflake parse to the same variant) is as dangerous as what it holds.
@@ -5906,17 +7616,14 @@ fn variant_verdict(statement: &Statement) -> Verdict {
             blocks
                 .clone()
                 .filter_map(|block| block.condition.as_ref())
-                .map(condition_verdict)
+                .map(|condition| condition_verdict(spec, condition))
                 .chain(
                     blocks
                         .flat_map(ConditionalStatementBlock::statements)
-                        .map(statement_verdict),
+                        .map(|statement| statement_verdict(spec, statement)),
                 )
-                .fold(Verdict::READ, Verdict::max)
+                .fold(Reading::READ, Reading::max)
         }
-
-        Statement::Set(set) if set_lifts_hold(set) => Verdict::WRITE,
-        Statement::StartTransaction { modes, .. } if opens_read_write(modes) => Verdict::WRITE,
 
         Statement::ShowTables { .. }
         | Statement::ShowCatalogs { .. }
@@ -5937,13 +7644,14 @@ fn variant_verdict(statement: &Statement) -> Verdict {
         // and touches no data, so refusing it in Read-only would refuse
         // navigation, not damage.
         | Statement::Use { .. }
-        | Statement::Set { .. }
+        // A plain opening is a bracket, and the one that asks for write access
+        // is the arm above this list.
         | Statement::StartTransaction { .. }
         | Statement::Commit { .. }
         | Statement::Rollback { .. }
         // Savepoints touch no data, and `ROLLBACK TO` above is already a read.
         | Statement::Savepoint { .. }
-        | Statement::ReleaseSavepoint { .. } => Verdict::READ,
+        | Statement::ReleaseSavepoint { .. } => Reading::READ,
 
         // COPY TO reads a table out to a file; COPY FROM loads rows in. Either
         // direction against a `PROGRAM` or a file runs on the *server*: a shell
@@ -5953,14 +7661,15 @@ fn variant_verdict(statement: &Statement) -> Verdict {
             CopyTarget::File { .. } | CopyTarget::Program { .. } => Verdict::FULL,
             _ if *to => Verdict::READ,
             _ => Verdict::WRITE,
-        },
+        }
+        .into(),
 
         // Replacing an object that holds data drops that data first: `CREATE OR
         // REPLACE SCHEMA s` empties every table in `s`, and `INSERT OVERWRITE`
         // truncates before it inserts. A replaced view, function or procedure
         // holds no rows, so those stay with the object they create.
         Statement::CreateTable(create) if create.or_replace => {
-            Verdict::destroys(Destructive::Drop)
+            Verdict::destroys(Destructive::Drop).into()
         }
         Statement::CreateSchema {
             or_replace: true, ..
@@ -5971,15 +7680,15 @@ fn variant_verdict(statement: &Statement) -> Verdict {
         // An internal stage holds the files put into it.
         | Statement::CreateStage {
             or_replace: true, ..
-        } => Verdict::destroys(Destructive::Drop),
+        } => Verdict::destroys(Destructive::Drop).into(),
         // `INSERT INTO FUNCTION url(…)`, `s3(…)`, `file(…)`, `remote(…)` and
         // the rest write outside the database, as a `COPY … TO` file does.
         // Only ClickHouse's dialect parses one.
         Statement::Insert(insert) if matches!(insert.table, TableObject::TableFunction(_)) => {
-            Verdict::FULL
+            Verdict::FULL.into()
         }
         Statement::Insert(insert) if insert.overwrite => {
-            Verdict::destroys(Destructive::Truncate)
+            Verdict::destroys(Destructive::Truncate).into()
         }
 
         Statement::Insert { .. }
@@ -5990,33 +7699,195 @@ fn variant_verdict(statement: &Statement) -> Verdict {
         | Statement::CreateSchema { .. }
         | Statement::Comment { .. }
         | Statement::Analyze { .. }
-        | Statement::Vacuum { .. } => Verdict::WRITE,
+        | Statement::Vacuum { .. } => Verdict::WRITE.into(),
 
-        Statement::Delete(delete) => {
-            if delete.selection.is_some() {
+        // Every `DELETE` is flagged, filtered or not: the agent is refused all
+        // of them, and the flag is read off the statement the walk reached,
+        // wherever it sits.
+        Statement::Delete(delete) => Reading {
+            verdict: if delete.selection.is_some() {
                 Verdict::WRITE
             } else {
                 Verdict::destroys(Destructive::UnfilteredDelete)
-            }
-        }
+            },
+            removes: true,
+            alters: false,
+        },
 
-        Statement::Drop { .. } => Verdict::destroys(Destructive::Drop),
-        Statement::Truncate { .. } => Verdict::destroys(Destructive::Truncate),
+        Statement::Drop { .. } => Verdict::destroys(Destructive::Drop).into(),
+        Statement::Truncate { .. } => Verdict::destroys(Destructive::Truncate).into(),
 
         // One ALTER can carry several operations, so the verdict is the maximum
         // over them and not the first.
-        Statement::AlterTable(alter) => alter
-            .operations
-            .iter()
-            .map(alter_verdict)
-            .fold(Verdict::WRITE, Verdict::max),
+        Statement::AlterTable(alter) => Reading {
+            verdict: alter
+                .operations
+                .iter()
+                .map(alter_verdict)
+                .fold(Verdict::WRITE, Verdict::max),
+            removes: false,
+            alters: alter
+                .operations
+                .iter()
+                .any(|operation| !matches!(operation, AlterTableOperation::AddColumn { .. })),
+        },
 
         // Everything else needs Full: a statement this function has not been
         // taught about is one nobody has decided is safe. A statement type added
         // by a later crate version lands here silently, so the arm has to be the
         // conservative one -- `Statement` is not `#[non_exhaustive]`, and the
         // build will not break to ask.
-        _ => Verdict::FULL,
+        _ => Verdict::FULL.into(),
+    }
+}
+
+/// Whether a transaction's modes ask for write access. Read on its own, not
+/// through the `session` flag of `SET TRANSACTION`: the parser drops the
+/// `SESSION` keyword from `SET SESSION TRANSACTION READ WRITE`, which is the
+/// spelling that disarms a Read-only hold for the rest of the session.
+fn grants_write(modes: &[TransactionMode]) -> bool {
+    modes.iter().any(|mode| {
+        matches!(
+            mode,
+            TransactionMode::AccessMode(TransactionAccessMode::ReadWrite)
+        )
+    })
+}
+
+/// The client charsets a statement can still be lexed in: the unicode family,
+/// Latin-1, ASCII and binary. A multibyte-trail charset such as `gbk` can have
+/// a trail byte that is a backslash, which moves a quote under a reader that
+/// still assumes `SqlSpec::backslash_escapes`, the same way the strictness mode
+/// does, so any other charset is stopped.
+const SINGLE_BYTE_CHARSETS: &[&str] = &["utf8", "utf8mb3", "utf8mb4", "latin1", "ascii", "binary"];
+
+/// What a user's own `SET` may do on a Read-only profile.
+///
+/// Decided by what the parser says the statement is, not by a name, wherever a
+/// name does not have to decide it. A role or authorization change changes who
+/// the session is, and a transaction mode list granting write access defeats
+/// the server's hold. A setting is a read only when `spec.plain_settings` names
+/// it: the hold's whole value is being hard to remove, so a name nobody listed
+/// is stopped rather than assumed harmless. Every assignment of a multi-part
+/// `SET` has to pass, so the verdict does not depend on their order.
+fn set_verdict(spec: &SqlSpec, set: &Set) -> Verdict {
+    if set_lifts_hold(set) {
+        return Verdict::WRITE;
+    }
+    match set {
+        Set::SetRole { .. } | Set::SetSessionAuthorization(_) => Verdict::WRITE,
+        Set::SetTransaction { modes, .. } if grants_write(modes) => Verdict::WRITE,
+        Set::SetTransaction { .. } | Set::SetTimeZone { .. } => Verdict::READ,
+        Set::SingleAssignment {
+            scope,
+            variable,
+            values,
+            ..
+        } => {
+            // T-SQL has no list of assignments, so the parser reads `SET @x = 1,
+            // @@session.transaction_read_only = 0` as one variable with two
+            // values, the second a comparison. A variable followed by more than
+            // one value is not read past: the carve-out below covers a plain
+            // assignment, not whatever was folded into it.
+            setting_verdict(spec, *scope, variable, values.len() == 1)
+        }
+        Set::ParenthesizedAssignments { variables, .. } => settings_verdict(
+            variables
+                .iter()
+                .map(|name| setting_verdict(spec, None, name, true)),
+        ),
+        Set::MultipleAssignments { assignments } => settings_verdict(
+            assignments
+                .iter()
+                .map(|assignment| setting_verdict(spec, assignment.scope, &assignment.name, true)),
+        ),
+        Set::SetSessionParam(SetSessionParamKind::Generic(param)) => settings_verdict(
+            param
+                .names
+                .iter()
+                .map(|name| plain_setting_verdict(spec, &[name.as_str()], true)),
+        ),
+        Set::SetSessionParam(SetSessionParamKind::Statistics(_)) => Verdict::READ,
+        Set::SetNames { charset_name, .. }
+            if SINGLE_BYTE_CHARSETS.contains(&charset_name.value.to_ascii_lowercase().as_str()) =>
+        {
+            Verdict::READ
+        }
+        // Everything else the parser still accepts names no setting to look up,
+        // so nothing can have vouched for it.
+        _ => Verdict::WRITE,
+    }
+}
+
+/// The maximum over a `SET`'s assignments, and stopped when it has none.
+fn settings_verdict(verdicts: impl Iterator<Item = Verdict>) -> Verdict {
+    verdicts
+        .fold(None, |most: Option<Verdict>, verdict| {
+            Some(match most {
+                Some(most) => most.max(verdict),
+                None => verdict,
+            })
+        })
+        .unwrap_or(Verdict::WRITE)
+}
+
+/// One assigned name: a user variable is session scratch space and cannot
+/// disarm a hold, so it stays a read; a server-wide scope never does, whatever
+/// the name. `variable_ok` is whether a user variable may be read as one.
+fn setting_verdict(
+    spec: &SqlSpec,
+    scope: Option<ContextModifier>,
+    name: &ObjectName,
+    variable_ok: bool,
+) -> Verdict {
+    if scope == Some(ContextModifier::Global) {
+        return Verdict::WRITE;
+    }
+    let parts: Option<Vec<&str>> = name
+        .0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(ident) => Some(ident.value.as_str()),
+            // A name computed by a function is not a name anyone listed.
+            ObjectNamePart::Function(_) => None,
+        })
+        .collect();
+    match parts {
+        Some(parts) => plain_setting_verdict(spec, &parts, variable_ok),
+        None => Verdict::WRITE,
+    }
+}
+
+/// The name's parts as written: `["@@session", "time_zone"]`, `["TIMEZONE"]`.
+fn plain_setting_verdict(spec: &SqlSpec, parts: &[&str], variable_ok: bool) -> Verdict {
+    // One leading `@` is a user variable. Two is a system variable, which is
+    // exactly what this rule exists to look at.
+    if variable_ok
+        && let [only] = parts
+        && only.starts_with('@')
+        && !only.starts_with("@@")
+    {
+        return Verdict::READ;
+    }
+    let (scope, name) = match parts {
+        [name] => (None, *name),
+        [scope, name] => (Some(*scope), *name),
+        // A qualified name that is not a scope prefix names a setting an
+        // extension defined, which no list here can have vouched for.
+        _ => return Verdict::WRITE,
+    };
+    let scope = scope.map(|scope| scope.trim_start_matches("@@").to_ascii_lowercase());
+    // The scope keywords that make a setting server-wide or persistent, and
+    // the two that leave it session-local. Any other first part is not a scope.
+    match scope.as_deref() {
+        None | Some("session" | "local") => {}
+        Some(_) => return Verdict::WRITE,
+    }
+    let name = name.trim_start_matches("@@").to_ascii_lowercase();
+    if spec.plain_settings.contains(&name.as_str()) {
+        Verdict::READ
+    } else {
+        Verdict::WRITE
     }
 }
 
@@ -6043,33 +7914,52 @@ fn analyze_option_is_on(option: &UtilityOption) -> bool {
     }
 }
 
+// A lock in a subquery can outlive its outer SELECT, too.
+fn locks_rows(query: &Query) -> bool {
+    struct Locks;
+    impl Visitor for Locks {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            if query.locks.is_empty() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+    query.visit(&mut Locks).is_break()
+}
+
 /// A CTE body can be a `DELETE`. `WITH x AS (DELETE FROM t RETURNING *) SELECT *
 /// FROM x` parses as `Statement::Query`, so reading only the top-level variant
 /// calls a statement that empties a table a read.
-fn query_verdict(query: &Query) -> Verdict {
-    let mut verdict = set_expr_verdict(&query.body);
+fn query_verdict(spec: &SqlSpec, query: &Query) -> Reading {
+    let mut reading = set_expr_verdict(spec, &query.body);
+    if spec.manual_dml && locks_rows(query) {
+        reading = reading.max(Verdict::WRITE.into());
+    }
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            verdict = verdict.max(query_verdict(&cte.query));
+            reading = reading.max(query_verdict(spec, &cte.query));
         }
     }
-    verdict
+    reading
 }
 
-fn set_expr_verdict(body: &SetExpr) -> Verdict {
+fn set_expr_verdict(spec: &SqlSpec, body: &SetExpr) -> Reading {
     match body {
         // `SELECT * INTO newt FROM t` is DDL wearing a select's clothes: same
         // variant as a read, one field apart, and it creates a table.
-        SetExpr::Select(select) if select.into.is_some() => Verdict::WRITE,
-        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => Verdict::READ,
-        SetExpr::Query(query) => query_verdict(query),
+        SetExpr::Select(select) if select.into.is_some() => Verdict::WRITE.into(),
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => Reading::READ,
+        SetExpr::Query(query) => query_verdict(spec, query),
         SetExpr::SetOperation { left, right, .. } => {
-            set_expr_verdict(left).max(set_expr_verdict(right))
+            set_expr_verdict(spec, left).max(set_expr_verdict(spec, right))
         }
         SetExpr::Insert(statement)
         | SetExpr::Update(statement)
         | SetExpr::Delete(statement)
-        | SetExpr::Merge(statement) => statement_verdict(statement),
+        | SetExpr::Merge(statement) => statement_verdict(spec, statement),
     }
 }
 
@@ -6078,9 +7968,9 @@ fn set_expr_verdict(body: &SetExpr) -> Verdict {
 /// write anything a Postgres or Snowflake function can, so everything but
 /// operators over names, values and subqueries keeps that verdict. A subquery
 /// is read like any other query.
-fn condition_verdict(condition: &Expr) -> Verdict {
+fn condition_verdict(spec: &SqlSpec, condition: &Expr) -> Reading {
     match condition {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => Verdict::READ,
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => Reading::READ,
         Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::IsTrue(expr)
@@ -6090,7 +7980,7 @@ fn condition_verdict(condition: &Expr) -> Verdict {
         | Expr::IsUnknown(expr)
         | Expr::IsNotUnknown(expr)
         | Expr::Nested(expr)
-        | Expr::UnaryOp { expr, .. } => condition_verdict(expr),
+        | Expr::UnaryOp { expr, .. } => condition_verdict(spec, expr),
         Expr::BinaryOp { left, right, .. }
         | Expr::Like {
             expr: left,
@@ -6103,21 +7993,21 @@ fn condition_verdict(condition: &Expr) -> Verdict {
             pattern: right,
             escape_char: None,
             ..
-        } => condition_verdict(left).max(condition_verdict(right)),
+        } => condition_verdict(spec, left).max(condition_verdict(spec, right)),
         Expr::Between {
             expr, low, high, ..
-        } => condition_verdict(expr)
-            .max(condition_verdict(low))
-            .max(condition_verdict(high)),
+        } => condition_verdict(spec, expr)
+            .max(condition_verdict(spec, low))
+            .max(condition_verdict(spec, high)),
         Expr::InList { expr, list, .. } => list
             .iter()
-            .map(condition_verdict)
-            .fold(condition_verdict(expr), Verdict::max),
-        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => query_verdict(subquery),
+            .map(|item| condition_verdict(spec, item))
+            .fold(condition_verdict(spec, expr), Reading::max),
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => query_verdict(spec, subquery),
         Expr::InSubquery { expr, subquery, .. } => {
-            condition_verdict(expr).max(query_verdict(subquery))
+            condition_verdict(spec, expr).max(query_verdict(spec, subquery))
         }
-        _ => Verdict::FULL,
+        _ => Verdict::FULL.into(),
     }
 }
 
@@ -6181,14 +8071,24 @@ pub(crate) fn gate(verdict: &Verdict, mode: Mode, confirmed: &[Destructive]) -> 
 /// `gate` for a statement the user ran, with `run_unreadable`, their app-wide
 /// opt-in, letting what dbdelve cannot parse through unasked. Only `RunOnce`
 /// gives way: an unreadable `Upgrade` is the mode check where nothing on the
-/// server holds Read-only, and Read-only has to keep meaning it.
+/// server holds Read-only, and Read-only has to keep meaning it. Nor does a
+/// kind the submission was also read to carry: `DROP TABLE t; SELCT 1` still
+/// asks about the `DROP` unless that kind is silenced.
 pub(crate) fn gate_own_run(
     verdict: &Verdict,
     mode: Mode,
     confirmed: &[Destructive],
     run_unreadable: bool,
 ) -> Option<Stop> {
-    gate(verdict, mode, confirmed).filter(|stop| !(run_unreadable && *stop == Stop::RunOnce))
+    match gate(verdict, mode, confirmed) {
+        Some(Stop::RunOnce) if run_unreadable => verdict
+            .destructive
+            .iter()
+            .find(|kind| **kind != Destructive::Unreadable && !confirmed.contains(kind))
+            .copied()
+            .map(Stop::Confirm),
+        stop => stop,
+    }
 }
 
 /// The statements of a profile's startup script, judged as the statements of
@@ -6215,40 +8115,46 @@ pub(crate) fn startup_statements(
     if script.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let refused = |reason: String| format!("The startup script was not run: {reason}");
+    let refused = |reason: String| {
+        crate::i18n::tf("sql.the_startup_script_was_not_run", &[("reason", &reason)])
+    };
     batch_counts(engine, script).map_err(refused)?;
     let units: Vec<String> = queued_statements(engine, script, None)
         .into_iter()
         .map(|range| script[range].to_string())
         .collect();
     if units.is_empty() {
-        return Err("The startup script holds no statement.".into());
+        return Err(crate::i18n::t("sql.the_startup_script_holds_no_statement").into());
     }
     for unit in &units {
         match gate(&classify(engine, unit), mode, confirmed) {
             None => {}
             Some(Stop::Upgrade(needed)) => {
-                return Err(refused(format!(
-                    "it holds a statement that needs {}, and this connection is {}.",
-                    needed.label(),
-                    mode.label()
+                return Err(refused(crate::i18n::tf(
+                    "sql.it_holds_a_statement_that_needs_and",
+                    &[
+                        ("needed_label", &(needed.label())),
+                        ("mode_label", &(mode.label())),
+                    ],
                 )));
             }
             Some(Stop::Confirm(kind)) => {
-                return Err(refused(format!(
-                    "it holds a {} statement, which this connection asks about first.",
-                    kind.label()
+                return Err(refused(crate::i18n::tf(
+                    "sql.it_holds_a_statement_which_this_connection",
+                    &[("kind_label", &(kind.label()))],
                 )));
             }
             Some(Stop::RunOnce) => {
                 return Err(refused(
-                    "DBDelve could not read one of its statements.".into(),
+                    crate::i18n::t("sql.dbdelve_could_not_read_one_of_its").into(),
                 ));
             }
         }
     }
     if leaves(engine, script).transaction == Some(true) || transaction_uncertain(engine, script) {
-        return Err(refused("it would leave a transaction open.".into()));
+        return Err(refused(
+            crate::i18n::t("sql.it_would_leave_a_transaction_open").into(),
+        ));
     }
     Ok(units)
 }
@@ -6310,6 +8216,40 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
     }
     let reader = parser(engine.spec().sql.parser_dialect);
     let layout = sqlformat_dialect(engine.spec().sql.format_dialect);
+    let options = sqlformat::FormatOptions {
+        dialect: layout,
+        ..sqlformat::FormatOptions::default()
+    };
+    if let Some(before_scan) = delimiters_on(engine).then(|| delimiter_scan(sql)).flatten() {
+        let mut formatted = String::with_capacity(sql.len());
+        let mut written = 0;
+        for (index, (statement, _)) in before_scan.iter().enumerate() {
+            let slice = &sql[statement.clone()];
+            let Some(tokens) = located_tokens(reader.as_ref(), slice) else {
+                return Err(UNENDED);
+            };
+            let piece = sqlformat::format(slice, &sqlformat::QueryParams::default(), &options);
+            let before = layout_free(tokens.into_iter().map(|(token, _)| token));
+            let after = Tokenizer::new(reader.as_ref(), &piece)
+                .tokenize()
+                .ok()
+                .map(layout_free);
+            if after != Some(before) {
+                return Err(FORMAT_CHANGED);
+            }
+            append_gap(&mut formatted, &sql[written..statement.start], index);
+            formatted += &piece;
+            written = statement.end;
+        }
+        formatted += &sql[written..];
+        let unchanged = delimiter_scan(&formatted).is_some_and(|after_scan| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &formatted, &after_scan)
+        });
+        return match unchanged {
+            true => Ok(formatted),
+            false => Err(FORMAT_CHANGED),
+        };
+    }
     if has_dollar_quote(sql) {
         return Err(DOLLAR_QUOTED);
     }
@@ -6320,25 +8260,11 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         true => Buffer::for_engine(engine, sql).statements().to_vec(),
         false => between_semicolons(&tokens),
     };
-    let options = sqlformat::FormatOptions {
-        dialect: layout,
-        ..sqlformat::FormatOptions::default()
-    };
 
     let mut formatted = String::with_capacity(sql.len());
     let mut written = 0;
     for (index, statement) in statements.iter().enumerate() {
-        let gap = &sql[written..statement.start];
-        let gap = match gap.rfind('\n') {
-            Some(line) if gap[line + 1..].trim().is_empty() => &gap[..=line],
-            Some(_) => gap,
-            None if index > 0 => {
-                formatted += gap.trim_end();
-                "\n"
-            }
-            None => gap,
-        };
-        formatted += gap;
+        append_gap(&mut formatted, &sql[written..statement.start], index);
         formatted += &sqlformat::format(
             &sql[statement.clone()],
             &sqlformat::QueryParams::default(),
@@ -6355,7 +8281,67 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
         .map(layout_free);
     match after == Some(before) {
         true => Ok(formatted),
-        false => Err("Not formatting: the new layout would read as different SQL."),
+        false => Err(FORMAT_CHANGED),
+    }
+}
+
+fn same_delimited_statements(
+    reader: &dyn Dialect,
+    before_sql: &str,
+    before: &[DelimitedStatement<'_>],
+    after_sql: &str,
+    after: &[DelimitedStatement<'_>],
+) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|((b_range, b_delim), (a_range, a_delim))| {
+                let b_slice = &before_sql[b_range.clone()];
+                let a_slice = &after_sql[a_range.clone()];
+                b_delim == a_delim
+                    && (b_slice == a_slice
+                        || located_tokens(reader, b_slice)
+                            .zip(located_tokens(reader, a_slice))
+                            .is_some_and(|(b_tok, a_tok)| {
+                                layout_free(b_tok.into_iter().map(|(token, _)| token))
+                                    == layout_free(a_tok.into_iter().map(|(token, _)| token))
+                            }))
+            })
+}
+
+fn check_assembled_delimited(
+    engine: Engine,
+    sql: &str,
+    selection: Range<usize>,
+    replaced: String,
+) -> Result<String, &'static str> {
+    let assembled = format!(
+        "{}{replaced}{}",
+        &sql[..selection.start],
+        &sql[selection.end..]
+    );
+    let reader = parser(engine.spec().sql.parser_dialect);
+    let unchanged = delimiter_scan(sql)
+        .zip(delimiter_scan(&assembled))
+        .is_some_and(|(before_scan, after_scan)| {
+            same_delimited_statements(reader.as_ref(), sql, &before_scan, &assembled, &after_scan)
+        });
+    match unchanged {
+        true => Ok(replaced),
+        false => Err(FORMAT_CHANGED),
+    }
+}
+
+fn append_gap(formatted: &mut String, gap: &str, index: usize) {
+    match gap.rfind('\n') {
+        Some(line) if gap[line + 1..].trim().is_empty() => *formatted += &gap[..=line],
+        Some(_) => *formatted += gap,
+        None if index > 0 => {
+            *formatted += gap.trim_end();
+            *formatted += "\n";
+        }
+        None => *formatted += gap,
     }
 }
 
@@ -6368,6 +8354,7 @@ fn sqlformat_dialect(dialect: FormatDialect) -> sqlformat::Dialect {
 
 const DOLLAR_QUOTED: &str = "Not formatting: a dollar-quoted body would be rewritten.";
 const UNENDED: &str = "Not formatting: a string, quoted name or comment does not end.";
+const FORMAT_CHANGED: &str = "Not formatting: the new layout would read as different SQL.";
 
 /// [`format`] of the `selection` of `sql` alone.
 ///
@@ -6379,6 +8366,51 @@ pub(crate) fn format_selection(
     sql: &str,
     selection: Range<usize>,
 ) -> Result<String, &'static str> {
+    if delimiters_on(engine) {
+        match selection_without_delimiter(engine, sql, selection.clone()) {
+            Ok(Some(range)) => {
+                let body = format(engine, &sql[range.clone()])?;
+                let replaced = format!(
+                    "{}{body}{}",
+                    &sql[selection.start..range.start],
+                    &sql[range.end..selection.end]
+                );
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Err(_) if delimiter_scan(&sql[selection.clone()]).is_none() => {
+                let replaced = format(engine, &sql[selection.clone()])?;
+                return check_assembled_delimited(engine, sql, selection, replaced);
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    if delimiters_on(engine)
+        && delimiter_scan(&sql[selection.clone()]).is_some()
+        && let Some(full_scan) = delimiter_scan(sql)
+    {
+        let reader = parser(engine.spec().sql.parser_dialect);
+        let splits = [selection.start, selection.end].iter().any(|&at| {
+            in_delimited_comment(sql, at)
+                || full_scan
+                    .iter()
+                    .find(|(range, _)| range.start < at && at < range.end)
+                    .is_some_and(|(range, _)| {
+                        let local = at - range.start;
+                        located_tokens(reader.as_ref(), &sql[range.clone()]).is_none_or(|tokens| {
+                            tokens.iter().any(|(token, span)| {
+                                !is_layout(token) && span.start < local && local < span.end
+                            })
+                        })
+                    })
+        });
+        if splits {
+            return Err(
+                "Not formatting: the selection starts or ends partway through a word, string or \
+                 comment.",
+            );
+        }
+        return format(engine, &sql[selection]);
+    }
     let splits = match dialect(engine) {
         Some(reader) => {
             // Text past the end's line cannot change how the text up to it
@@ -6471,11 +8503,24 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
     let whole = Tokenizer::new(dialect, sql)
         .tokenize_with_location_into_buf(&mut tokens)
         .is_ok();
+    let mut offset_of = location_offsets(sql);
+    let tokens = tokens
+        .into_iter()
+        .map(|token| {
+            let start = offset_of(token.span.start);
+            (token.token, start..offset_of(token.span.end))
+        })
+        .collect();
+    (tokens, whole)
+}
+
+/// Convert locations in source order.
+fn location_offsets(sql: &str) -> impl FnMut(Location) -> usize + '_ {
     // Spans are lines and columns of chars, in source order, so one walk
     // forward through the text turns them all into byte offsets.
     let mut chars = sql.char_indices().peekable();
     let (mut line, mut column) = (1, 1);
-    let mut offset_of = |location: Location| {
+    move |location: Location| {
         while (line, column) < (location.line, location.column) {
             let Some((_, c)) = chars.next() else {
                 break;
@@ -6487,15 +8532,7 @@ fn located_prefix(dialect: &dyn Dialect, sql: &str) -> (Vec<(Token, Range<usize>
             }
         }
         chars.peek().map_or(sql.len(), |(offset, _)| *offset)
-    };
-    let tokens = tokens
-        .into_iter()
-        .map(|token| {
-            let start = offset_of(token.span.start);
-            (token.token, start..offset_of(token.span.end))
-        })
-        .collect();
-    (tokens, whole)
+    }
 }
 
 /// Whether `sql` opens a `$$` or `$tag$` body anywhere.
@@ -6791,6 +8828,60 @@ mod tests {
                 assert_eq!(classify(engine, verb).mode, Mode::ReadOnly, "{engine:?}");
             }
         }
+    }
+
+    #[test]
+    fn oracle_locks_need_write_access_and_leave_a_transaction() {
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR UPDATE NOWAIT",
+            "SELECT * FROM (SELECT id FROM t FOR UPDATE) x",
+        ] {
+            assert_eq!(classify(Engine::Oracle, sql).mode, Mode::ReadWrite, "{sql}");
+            assert_eq!(leaves(Engine::Oracle, sql).transaction, Some(true), "{sql}");
+        }
+        let literal = "SELECT 'FOR UPDATE' FROM DUAL";
+        assert_eq!(classify(Engine::Oracle, literal), Verdict::READ);
+        assert_eq!(leaves(Engine::Oracle, literal).transaction, None);
+    }
+
+    #[test]
+    fn oracle_tracks_pending_work_until_a_transaction_end_or_ddl() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 2",
+            "DELETE FROM t",
+            "MERGE INTO t USING s ON (s.id = t.id) WHEN MATCHED THEN UPDATE SET t.a = s.a",
+            "BEGIN p; END",
+            "DECLARE n INTEGER; BEGIN p; END",
+            "CALL p()",
+            "SAVEPOINT s",
+            "UPDATE t SET a = 2; ROLLBACK TO SAVEPOINT s",
+        ] {
+            assert_eq!(leaves(Engine::Oracle, sql).transaction, Some(true), "{sql}");
+        }
+        for sql in [
+            "COMMIT",
+            "ROLLBACK",
+            "CREATE TABLE u (id INT)",
+            "DROP TABLE u",
+            "ALTER TABLE t ADD b INT",
+            "TRUNCATE TABLE t",
+        ] {
+            assert_eq!(
+                leaves(Engine::Oracle, sql).transaction,
+                Some(false),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            leaves(Engine::Oracle, "ROLLBACK TO SAVEPOINT s").transaction,
+            None
+        );
+        assert_eq!(
+            leaves(Engine::Postgres, "UPDATE t SET a = 2").transaction,
+            None
+        );
     }
 
     #[test]
@@ -7215,6 +9306,150 @@ mod tests {
     }
 
     #[test]
+    fn a_values_cte_survives_an_error_at_the_root_of_the_tree() {
+        let cte = "WITH x(y) AS (VALUES ('a;b')) SELECT * FROM x";
+        let transaction = "BEGIN; SELECT 1; COMMIT";
+        assert_eq!(texts(cte), [cte]);
+        assert_eq!(texts(&format!("SELECT 9; {cte}")), ["SELECT 9", cte]);
+        assert_eq!(texts(&format!("{cte}; SELECT 42")), [cte, "SELECT 42"]);
+        assert_eq!(texts(&format!("{cte}; {cte}")), [cte, cte]);
+        assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+        let unfinished = format!("{cte} WHERE");
+        assert_eq!(texts(&unfinished), [unfinished.as_str()]);
+    }
+
+    #[test]
+    fn a_failed_root_keeps_comment_gaps_and_dollar_names_between_statements() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("SELECT 2; {gap} {cte}");
+            assert_eq!(texts(&sql), ["SELECT 2", cte]);
+            let at = sql.find("gap").unwrap();
+            assert_eq!(Buffer::parse(&sql).statement_at(at), Some(0..8));
+        }
+        for name in ["a$$", "col$tag$"] {
+            let first = format!("SELECT 1 AS {name}");
+            let sql = format!("{first}; DELETE FROM t; {cte}");
+            assert_eq!(texts(&sql), [first.as_str(), "DELETE FROM t", cte]);
+            let query = format!("WITH x(y) AS (VALUES (1)) SELECT 1 AS {name}");
+            assert_eq!(
+                texts(&format!("{query}; SELECT 2")),
+                [query.as_str(), "SELECT 2"]
+            );
+        }
+        let quoted = "WITH x(y) AS (VALUES ($$a;b$$)) SELECT * FROM x";
+        assert_eq!(texts(quoted), [quoted]);
+    }
+
+    #[test]
+    fn root_recovery_never_drops_the_tail_of_a_following_statement() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for tail in [
+            "DELETE FROM t AND",
+            r#"DELETE FROM t WHERE id = "a"";b""#,
+            r#"SELECT 1 AS "a""b""#,
+        ] {
+            for ending in ["", ";"] {
+                let sql = format!("{cte}; {tail}{ending}");
+                assert_eq!(texts(&sql), [cte, tail]);
+            }
+        }
+        assert_eq!(
+            texts(&format!("{cte}; /* gap */; SELECT 1")),
+            [cte, "SELECT 1"]
+        );
+    }
+
+    #[test]
+    fn postgres_nested_comment_contents_never_become_statement_choices() {
+        let first = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let next = "WITH t(x) AS (VALUES(1)) SELECT /* /* inner */ ; SELECT 'sample'; */ 1";
+        for tail in ["", " WHERE a='"] {
+            let second = format!("{next}{tail}");
+            let sql = format!("{first}; {second}");
+            let buffer = Buffer::for_engine(Engine::Postgres, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [first, second.as_str()]
+            );
+            assert_eq!(
+                &sql[buffer.statement_at(sql.find("sample").unwrap()).unwrap()],
+                second
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_bracketed_names_keep_embedded_semicolons() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT y AS [a;b] FROM x";
+        let sql = format!("{cte}; SELECT 2");
+        let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+        assert_eq!(queued_texts(&sql, buffer.statements()), [cte, "SELECT 2"]);
+    }
+
+    #[test]
+    fn finished_sqlite_names_stay_whole_before_an_unfinished_literal() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for name in [
+            "[a;b]",
+            "[it's]",
+            "[a; DELETE FROM t; b]",
+            "['a; DELETE FROM t; b]",
+        ] {
+            for prefix in ["SELECT ", "SELECT 1 AS", "SELECT 1"] {
+                let first = format!("{prefix}{name} FROM t");
+                let sql = format!("{first}; SELECT '");
+                let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+                assert_eq!(
+                    queued_texts(&sql, buffer.statements()),
+                    [first.as_str(), "SELECT '"]
+                );
+            }
+            let second = format!("WITH t(x) AS (VALUES(1)) SELECT {name} FROM t WHERE a='");
+            let sql = format!("{cte}; {second}");
+            let buffer = Buffer::for_engine(Engine::Sqlite, &sql);
+            assert_eq!(
+                queued_texts(&sql, buffer.statements()),
+                [cte, second.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn a_cte_never_exposes_one_statement_from_an_adjacent_transaction() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        for transaction in [
+            "BEGIN; SELECT 1; ROLLBACK",
+            "BEGIN IMMEDIATE; DELETE FROM t; ROLLBACK",
+            "BEGIN; SAVEPOINT a; DELETE FROM t; ROLLBACK",
+        ] {
+            assert_eq!(texts(&format!("{transaction}; {cte}")), [transaction, cte]);
+            assert_eq!(texts(&format!("{cte}; {transaction};")), [cte, transaction]);
+        }
+        for gap in ["/* gap */", "/* gap */;", "-- gap\n;"] {
+            let sql = format!("{cte}; {gap} SELECT 2;");
+            assert_eq!(texts(&sql), [cte, "SELECT 2"]);
+            assert_eq!(
+                Buffer::parse(&sql).statement_at(sql.find("gap").unwrap()),
+                Some(0..cte.len())
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_recovery_keeps_comments_and_handles_repeated_ctes() {
+        let cte = "WITH x(y) AS (VALUES (1)) SELECT * FROM x";
+        let first = "BEGIN/* note */; DELETE FROM t; ROLLBACK /* note */";
+        let next = "BEGIN-- note\n; SELECT 1; COMMIT";
+        let sql = format!("{cte}; {first}; {cte}; {next};");
+        assert_eq!(texts(&sql), [cte, first, cte, next]);
+        assert_eq!(
+            texts(&format!("{cte}; {first}; SELECT 2;")),
+            [cte, first, "SELECT 2"]
+        );
+    }
+
+    #[test]
     fn a_statement_whose_opening_is_unread_is_sent_whole() {
         // The grammar reads this as an unknown `GRANT`, a `SELECT ON t`, and an
         // unknown `TO r`. It is one statement up to its `;`.
@@ -7455,18 +9690,6 @@ mod tests {
         }
     }
 
-    /// A batch is what SQL Server is sent, so a grid is reserved per statement
-    /// inside it; everywhere else a submission is one statement and answers
-    /// with at most one set.
-    #[test]
-    fn a_sql_server_batch_expects_a_result_set_per_statement_in_it() {
-        let sql = "SELECT 1; SELECT 2;";
-        assert_eq!(expected_sets(Engine::SqlServer, sql), 2);
-        assert_eq!(expected_sets(Engine::Postgres, sql), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, "SELECT 1"), 1);
-        assert_eq!(expected_sets(Engine::SqlServer, ""), 1);
-    }
-
     #[test]
     fn a_counted_go_is_refused_rather_than_run_once() {
         let sql = "SELECT 1;\nGO 5\nSELECT 2;";
@@ -7579,6 +9802,50 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_nested_comment_does_not_drop_its_batch() {
+        for sql in [
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END",
+            "BEGIN SELECT 1 /* a /* b */; SELECT 2; END\nGO",
+            "BEGIN SELECT 1; SELECT 2 /* a /* b */; SELECT 3; END",
+        ] {
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(
+                queued_batches(sql).as_slice(),
+                std::slice::from_ref(&(0..sql.len()))
+            );
+        }
+        assert!(tsql("/* a /* b */; SELECT 2; END */").is_empty());
+    }
+
+    #[test]
+    fn the_cursor_cannot_run_text_inside_a_nested_comment() {
+        let comment = "/* outer /* inner */\nBEGIN SELECT 90; SELECT 91; END\n*/";
+        assert!(tsql(comment).is_empty());
+        let sql = format!("{comment} SELECT 2");
+        assert_eq!(tsql(&sql), ["SELECT 2"]);
+        let sql = format!("SELECT 1 {comment} AS x; SELECT 2");
+        let first = format!("SELECT 1 {comment} AS x");
+        assert_eq!(tsql(&sql), [first.as_str(), "SELECT 2"]);
+        let sql = "SELECT 1 /* outer /* inner */\nGO\n; SELECT 90;\n*/ AS x";
+        assert_eq!(tsql(sql), [sql]);
+    }
+
+    #[test]
+    fn a_nested_comment_ends_only_at_its_outer_close_in_a_batch() {
+        for sql in [
+            "SELECT 1 /* a /* b */\nGO\n*/ AS x",
+            "SELECT 1 /* a /* b */\nGO 2\n*/ AS x",
+        ] {
+            assert_eq!(tsql(sql), [sql]);
+            assert_eq!(one_batch(Engine::SqlServer, sql).unwrap(), sql);
+            let followed = format!("{sql}\nGO\nSELECT 2");
+            assert_eq!(tsql(&followed), [sql, "SELECT 2"]);
+            assert!(one_batch(Engine::SqlServer, &followed).is_err());
+        }
+    }
+
+    #[test]
     fn a_go_line_separates_t_sql_batches_and_is_never_sent() {
         let cases: &[(&str, &[&str])] = &[
             ("SELECT 1\nGO", &["SELECT 1"]),
@@ -7639,6 +9906,301 @@ mod tests {
     }
 
     #[test]
+    fn mysql_and_mariadb_honor_delimiter_directives() {
+        fn statement_texts(engine: Engine, sql: &str) -> Vec<&str> {
+            let ranges = queued_statements(engine, sql, None);
+            queued_texts(sql, &ranges)
+        }
+        let issue_script = "\
+DELIMITER $$
+
+DROP PROCEDURE IF EXISTS proc_one $$ CREATE PROCEDURE proc_one() BEGIN SELECT 1; END $$
+
+DROP PROCEDURE IF EXISTS proc_two $$ CREATE PROCEDURE proc_two() BEGIN SELECT 2; END $$
+
+DELIMITER ;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert_eq!(
+                statement_texts(engine, issue_script),
+                [
+                    "DROP PROCEDURE IF EXISTS proc_one",
+                    "CREATE PROCEDURE proc_one() BEGIN SELECT 1; END",
+                    "DROP PROCEDURE IF EXISTS proc_two",
+                    "CREATE PROCEDURE proc_two() BEGIN SELECT 2; END",
+                ],
+                "{engine:?}"
+            );
+
+            // Cursor inside a routine body picks the entire procedure.
+            let buffer = Buffer::for_engine(engine, issue_script);
+            let inside = issue_script.find("SELECT 1;").unwrap();
+            assert_eq!(
+                &issue_script[buffer.statement_at(inside).unwrap()],
+                "CREATE PROCEDURE proc_one() BEGIN SELECT 1; END",
+                "{engine:?}"
+            );
+        }
+
+        let cases = [
+            (
+                "statements before and after",
+                "SELECT 1;\nDELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 2;\n  SELECT 3;\nEND//\nDELIMITER ;\nSELECT 4;",
+                vec![
+                    "SELECT 1",
+                    "CREATE PROCEDURE p()\nBEGIN\n  SELECT 2;\n  SELECT 3;\nEND",
+                    "SELECT 4",
+                ],
+            ),
+            (
+                "lowercase, indentation, CRLF and trailing comments",
+                "  delimiter ;; -- set\r\nCREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN SET @x = 1; END;;\r\n\tdelimiter ; # reset\r\nSELECT 1;",
+                vec![
+                    "CREATE TRIGGER t AFTER INSERT ON a FOR EACH ROW BEGIN SET @x = 1; END",
+                    "SELECT 1",
+                ],
+            ),
+            (
+                "delimiter inside strings, identifiers and comments",
+                "DELIMITER $$\nSELECT 'a $$ b', 'it\\'s $$', 'path\\\\', \"c $$ d\", `e $$ f`, 1--1 -- $$\n# $$\n/* $$ */ $$ \nDELIMITER ;",
+                vec![
+                    "SELECT 'a $$ b', 'it\\'s $$', 'path\\\\', \"c $$ d\", `e $$ f`, 1--1 -- $$\n# $$\n/* $$ */",
+                ],
+            ),
+            (
+                "delimiter text inside a string is not a directive",
+                "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT '\nDELIMITER ;\n'; END $$\nDELIMITER ;",
+                vec!["CREATE PROCEDURE p() BEGIN SELECT '\nDELIMITER ;\n'; END"],
+            ),
+            (
+                "comment-only chunks are skipped and executable comments stay",
+                "DELIMITER ;;\n-- header\n;;\n/* plain */\n;;\n/*!50003 CREATE*/ /*!50003 PROCEDURE p() BEGIN SELECT 1; END */;;\n-- trailing\nDELIMITER ;",
+                vec!["/*!50003 CREATE*/ /*!50003 PROCEDURE p() BEGIN SELECT 1; END */"],
+            ),
+            (
+                "directive only buffer has no statements",
+                "DELIMITER $$\n-- nothing here\nDELIMITER ;",
+                vec![],
+            ),
+            (
+                "column named delimiter inside CREATE TABLE is not a directive",
+                "CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n);",
+                vec!["CREATE TABLE cfg (\n  id INT,\n  delimiter CHAR(1)\n)"],
+            ),
+            (
+                "custom delimiter starting with comment markers matches outside strings",
+                "DELIMITER ##\nSELECT '##' AS d ##\nCREATE PROCEDURE p() BEGIN SELECT 1; END ##\nDELIMITER --\nSELECT 2 --\nDELIMITER /*\nSELECT 3 /*\nDELIMITER ;",
+                vec![
+                    "SELECT '##' AS d",
+                    "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+                    "SELECT 2",
+                    "SELECT 3",
+                ],
+            ),
+        ];
+        for (name, sql, expected) in cases {
+            assert_eq!(statement_texts(Engine::MySql, sql), expected, "{name}");
+        }
+
+        // Only MySQL/MariaDB honor DELIMITER directives.
+        assert_eq!(
+            one_batch(Engine::Postgres, "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;"),
+            Ok("DELIMITER $$\nSELECT 1 $$\nDELIMITER ;")
+        );
+        assert_eq!(
+            one_batch(Engine::Sqlite, "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;"),
+            Ok("DELIMITER $$\nSELECT 1 $$\nDELIMITER ;")
+        );
+    }
+
+    #[test]
+    fn mysql_delimiter_arguments_and_selection_boundaries() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for argument in ["'//'", "\"//\"", "`//`", r"'\/\/'"] {
+                let sql = format!("DELIMITER {argument}\nSELECT 1//\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &sql), Ok("SELECT 1"));
+            }
+            for (argument, token) in [("' // '", " // "), ("\"'x\"", "'x")] {
+                let sql =
+                    format!("DELIMITER {argument}\nSELECT 1{token}\nSELECT 2{token}\nDELIMITER ;");
+                let start = sql.find("SELECT 1").unwrap() + "SELECT 1".len();
+                let range = selection_without_delimiter(engine, &sql, start..sql.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 2");
+                let single = format!("DELIMITER {argument}\nSELECT 1{token}\nDELIMITER ;");
+                assert_eq!(one_batch(engine, &single), Ok("SELECT 1"));
+            }
+            for suffix in ["   \n", " -- reset\n", "\r\n", " # reset\n"] {
+                let sql = format!("DELIMITER //\nSELECT 1//\nDELIMITER ;{suffix}");
+                let selection = sql.find("SELECT").unwrap()..sql.find(';').unwrap() + 1;
+                let range = selection_without_delimiter(engine, &sql, selection)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&sql[range], "SELECT 1");
+            }
+            let sql = "DELIMITER //\nSELECT 1 --\x0b note // SELECT 2 //\n//";
+            assert_eq!(
+                one_batch(engine, sql),
+                Ok("SELECT 1 --\x0b note // SELECT 2 //")
+            );
+        }
+    }
+
+    #[test]
+    fn delimiter_one_batch_and_selection_stripping() {
+        assert_eq!(
+            one_batch(
+                Engine::MySql,
+                "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$\nDELIMITER ;"
+            ),
+            Ok("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+        );
+        assert_eq!(one_batch(Engine::MySql, "DELIMITER $$\n"), Ok(""));
+        assert!(
+            one_batch(
+                Engine::MySql,
+                "DELIMITER $$\nDROP PROCEDURE IF EXISTS p $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            one_batch(Engine::MySql, "SELECT 1;\nSELECT 2;"),
+            Ok("SELECT 1;\nSELECT 2;")
+        );
+
+        let sql = "DELIMITER $$\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND $$\nDELIMITER ;";
+        // Selecting the procedure together with its closing $$ strips $$.
+        let with_delim = sql.find("CREATE").unwrap()..sql.find("DELIMITER ;").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, with_delim)
+                .unwrap()
+                .map(|range| &sql[range]),
+            Some("CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND")
+        );
+        // Selecting just a query inside the body runs it verbatim.
+        let inner = sql.find("SELECT 1;").unwrap()..sql.find("SELECT 1;").unwrap() + 9;
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, inner),
+            Ok(None)
+        );
+        // Selecting the procedure without its trailing $$ stays verbatim.
+        let without_delim = sql.find("CREATE").unwrap()..sql.find(" $$").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, sql, without_delim),
+            Ok(None)
+        );
+
+        let multi = "DELIMITER $$\nDROP PROCEDURE IF EXISTS p $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END $$\nDELIMITER ;";
+        // Selecting multiple custom-delimited statements returns an error
+        // instead of forwarding raw $$ terminators (e.g. from Explain).
+        let both = multi.find("DROP").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, multi, both).is_err());
+        // Starting at the $$ after the first statement through the second.
+        let second_from_delim =
+            multi.find(" $$\nCREATE").unwrap()..multi.find("DELIMITER ;").unwrap();
+        assert_eq!(
+            selection_without_delimiter(Engine::MySql, multi, second_from_delim)
+                .unwrap()
+                .map(|range| &multi[range]),
+            Some("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+        );
+
+        // Extending a selection through the trailing reset directive strips
+        // both the custom delimiter and the directive on MySQL and MariaDB.
+        let reset = "DELIMITER //\nSELECT 1//\nDELIMITER ;";
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let up_to_delim = reset.find("SELECT 1").unwrap()..reset.find("\nDELIMITER ;").unwrap();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, up_to_delim)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+            let through_reset = reset.find("SELECT 1").unwrap()..reset.len();
+            assert_eq!(
+                selection_without_delimiter(engine, reset, through_reset)
+                    .unwrap()
+                    .map(|range| &reset[range]),
+                Some("SELECT 1"),
+                "{engine:?}"
+            );
+        }
+
+        // Trailing SQL text after the delimiter is still rejected.
+        let extra = "DELIMITER //\nSELECT 1//\nSELECT 2//\nDELIMITER ;";
+        assert!(
+            selection_without_delimiter(
+                Engine::MySql,
+                extra,
+                extra.find("SELECT 1").unwrap()..extra.find("DELIMITER ;").unwrap()
+            )
+            .is_err()
+        );
+        // Selecting a statement plus a half-selected directive is rejected.
+        let trailing_words = "DELIMITER //\nSELECT 1//\nDELIMITER ; extra";
+        let half = trailing_words.find("SELECT 1").unwrap()..trailing_words.find(" extra").unwrap();
+        assert!(selection_without_delimiter(Engine::MySql, trailing_words, half).is_err());
+
+        // Directive lines that only appear in strings or comments do not activate.
+        let fake = "SELECT '\nDELIMITER $$\n';\n-- DELIMITER //\nSELECT 'a;b';";
+        assert_eq!(
+            queued_texts(fake, &queued_statements(Engine::MySql, fake, None)),
+            ["SELECT '\nDELIMITER $$\n'", "SELECT 'a;b'"]
+        );
+    }
+
+    #[test]
+    fn formatting_a_mysql_delimiter_script_preserves_directives() {
+        let script = "DELIMITER $$\nselect 1 from t $$\nDELIMITER ;";
+        let formatted = format(Engine::MySql, script).unwrap();
+        assert!(formatted.starts_with("DELIMITER $$\n"), "{formatted}");
+        assert!(formatted.contains("$$\nDELIMITER ;"), "{formatted}");
+
+        // A delimiter that starts with `/*` must not be tokenized as SQL.
+        let slash_star = "DELIMITER /*\nselect 1 from t /*\nDELIMITER ;";
+        let formatted = format(Engine::MySql, slash_star).unwrap();
+        assert!(formatted.starts_with("DELIMITER /*\n"), "{formatted}");
+        assert!(formatted.contains("/*\nDELIMITER ;"), "{formatted}");
+
+        // Formatting a selected custom-delimited statement keeps its delimiter.
+        let selection = script.find("select").unwrap()..script.find("\nDELIMITER ;").unwrap();
+        let selected = format_selection(Engine::MySql, script, selection).unwrap();
+        assert!(selected.ends_with(" $$"), "{selected}");
+        assert!(selected.contains("from\n"), "{selected}");
+
+        // Select-all on a `DELIMITER /*` script formats via the directive scanner.
+        let selected_all =
+            format_selection(Engine::MySql, slash_star, 0..slash_star.len()).unwrap();
+        assert!(selected_all.starts_with("DELIMITER /*\n"), "{selected_all}");
+        assert!(selected_all.contains("/*\nDELIMITER ;"), "{selected_all}");
+
+        // Formatting must not turn a delimiter-free span into the active delimiter.
+        let parens = "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nDELIMITER ;";
+        assert!(format(Engine::MySql, parens).is_err());
+        let parens_sel = parens.find("CREATE").unwrap()..parens.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens, parens_sel).is_err());
+
+        // Multi-statement selection without its own directive also checks boundaries.
+        let parens_multi =
+            "DELIMITER ()\nCREATE PROCEDURE p ( ) BEGIN SELECT 1; END ()\nSELECT 2 ()\nDELIMITER ;";
+        let multi_sel =
+            parens_multi.find("CREATE").unwrap()..parens_multi.find("\nDELIMITER ;").unwrap();
+        assert!(format_selection(Engine::MySql, parens_multi, multi_sel).is_err());
+
+        // An unchanged unfinished statement outside the selection does not block formatting.
+        let unfinished = "DELIMITER //\nselect 1 from t //\nSELECT 'unterminated";
+        let valid_sel = unfinished.find("select").unwrap()..unfinished.find("\nSELECT").unwrap();
+        let formatted_sel = format_selection(Engine::MySql, unfinished, valid_sel).unwrap();
+        assert!(formatted_sel.ends_with(" //"), "{formatted_sel}");
+
+        // Selection endpoints strictly inside a skipped comment are refused.
+        let commented = "/*\nDELIMITER //\nselect 1 from t //\n*/\nDELIMITER ;\nselect 2;";
+        let in_comment = commented.find("DELIMITER //").unwrap()..commented.find("\n*/").unwrap();
+        assert!(format_selection(Engine::MySql, commented, in_comment).is_err());
+    }
+
+    #[test]
     fn only_sql_server_reads_t_sql_boundaries() {
         for sql in [
             "SELECT ARRAY['a;]'] FROM t; SELECT arr[1] FROM t",
@@ -7652,11 +10214,23 @@ mod tests {
                 .into_iter()
                 .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
             {
-                assert_eq!(
-                    Buffer::for_engine(engine, sql).statements(),
-                    Buffer::parse(sql).statements(),
-                    "{engine:?}: {sql}"
-                );
+                let buffer = Buffer::for_engine(engine, sql);
+                if engine.spec().sql.parser_dialect == ParserDialect::Sqlite
+                    && sql.starts_with("SELECT [it's]")
+                {
+                    // SQLite also recognizes bracketed names. The apostrophe
+                    // inside one cannot swallow the next statement.
+                    assert_eq!(
+                        queued_texts(sql, buffer.statements()),
+                        ["SELECT [it's] FROM t", "DELETE FROM u WHERE id = 1"]
+                    );
+                } else {
+                    assert_eq!(
+                        buffer.statements(),
+                        Buffer::parse(sql).statements(),
+                        "{engine:?}: {sql}"
+                    );
+                }
             }
         }
     }
@@ -7714,6 +10288,29 @@ mod tests {
         assert!(found[0].contains("RETURN 1;"));
         assert!(found[0].contains("END;"));
         assert_eq!(found[1], "SELECT 1");
+    }
+
+    #[test]
+    fn postgres_do_dollar_quoted_body_is_one_statement() {
+        let sql = "DO $$\nBEGIN\n    RAISE NOTICE 'Test successful';\nEND;\n$$;";
+        let buffer = Buffer::for_engine(Engine::Postgres, sql);
+        assert_eq!(buffer.statements().len(), 1);
+        let cursor = sql.find("END;").unwrap();
+        assert_eq!(
+            &sql[buffer.statement_at(cursor).unwrap()],
+            sql.trim_end_matches(';')
+        );
+
+        let script = "SELECT 1;\nDO $body$ BEGIN RAISE NOTICE '%', $inner$a;b$inner$; END; $body$;\nSELECT 2;";
+        let statements = queued_statements(Engine::Postgres, script, Some(0..script.len()));
+        assert_eq!(
+            queued_texts(script, &statements),
+            vec![
+                "SELECT 1",
+                "DO $body$ BEGIN RAISE NOTICE '%', $inner$a;b$inner$; END; $body$",
+                "SELECT 2"
+            ]
+        );
     }
 
     #[test]
@@ -8102,10 +10699,12 @@ mod tests {
 
     fn column(name: &str, default: Option<&str>) -> ColumnDefinition {
         ColumnDefinition {
+            choices: Vec::new(),
             name: name.into(),
             data_type: "integer".into(),
             nullable: true,
             default: default.map(Into::into),
+            comment: None,
         }
     }
 
@@ -10071,6 +12670,60 @@ mod tests {
     }
 
     #[test]
+    fn databricks_grid_writes_require_the_same_one_row_predicate_in_the_count() {
+        let engine = Engine::Databricks;
+        let predicate = "`id` = '1' AND `name` IS NULL";
+        for write in ["DELETE FROM `s`.`t`", "UPDATE `s`.`t` SET `name` = 'Ada'"] {
+            let bare = format!("{write} WHERE {predicate}");
+            let guarded =
+                format!("{bare} AND (SELECT COUNT(*) FROM `s`.`t` WHERE {predicate}) = 1");
+            assert!(is_generated_write_on(engine, &guarded), "{guarded}");
+            for bad in [
+                bare,
+                guarded.replace("COUNT(*)", "COUNT(`name`)"),
+                guarded.replace(
+                    "FROM `s`.`t` WHERE `id` = '1' AND `name` IS NULL)",
+                    "FROM `s`.`other` WHERE `id` = '1' AND `name` IS NULL)",
+                ),
+                guarded.replacen("'1'", "'2'", 1),
+                guarded.replace("= 1", "> 0"),
+                guarded.replace("AND (SELECT", "OR (SELECT"),
+                guarded.replace("`id`", r#""id""#),
+                guarded.replace("`id`", "toString(`id`)"),
+                guarded.replace("'1'", "'${value}'"),
+                guarded.replace("IS NULL", "IS NOT NULL"),
+                guarded.replace("AND `name`", "OR `name`"),
+                guarded.replace("'Ada'", "upper('Ada')") + " /* comment */",
+            ] {
+                assert!(!is_generated_write_on(engine, &bad), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn databricks_previews_are_gated_and_warehouse_calls_are_not_plain_reads() {
+        let engine = Engine::Databricks;
+        let preview =
+            crate::explorer::preview_sql(engine, "sales", "order lines", "`id` > 10", Some(25), 50);
+        assert_eq!(
+            preview,
+            "SELECT * FROM `sales`.`order lines` WHERE `id` > 10 LIMIT 25 OFFSET 50"
+        );
+        assert!(is_generated_select(engine, &preview));
+        assert_eq!(classify(engine, &preview), Verdict::READ);
+        assert!(!is_generated_select(
+            engine,
+            &format!("{preview}; DELETE FROM t")
+        ));
+        assert_ne!(
+            classify(engine, "SELECT http_request('connection')"),
+            Verdict::READ
+        );
+        assert!(!engine.holds_read_only());
+        assert_eq!(engine.begins_transaction(), None);
+    }
+
+    #[test]
     fn a_sql_server_preview_is_paged_with_offset_and_fetch() {
         let statement = |limit: &str| format!("SELECT * FROM \"dbo\".\"accounts\"{limit}");
         // `OFFSET` needs an `ORDER BY`, so an unsorted page gets one that
@@ -10096,8 +12749,12 @@ mod tests {
                  ORDER BY \"id\" DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY"
             )
         );
-        // Every other engine runs the statement the gate read, unchanged.
-        for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::SqlServer) {
+        // Every other engine but Oracle, which has no `LIMIT`, runs the
+        // statement the gate read, unchanged.
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|e| !matches!(e, Engine::SqlServer | Engine::Oracle))
+        {
             assert_eq!(
                 paged(engine, &sorted, &[]).as_deref(),
                 Some(sorted.as_str()),
@@ -10110,6 +12767,15 @@ mod tests {
             Some(statement("").as_str())
         );
         assert_eq!(paged(Engine::SqlServer, "DELETE FROM t LIMIT 1", &[]), None);
+    }
+
+    #[test]
+    fn unpaging_keeps_a_marker_in_a_filter_literal() {
+        let sql = format!(r#"SELECT * FROM "t" WHERE "v" = '{UNORDERED}, x' LIMIT 10 OFFSET 2"#);
+        for key in ["ID".to_string(), format!("ID{UNORDERED}, X")] {
+            let page = paged(Engine::SqlServer, &sql, &[key]).unwrap();
+            assert_eq!(unpaged(&page), sql);
+        }
     }
 
     #[test]
@@ -10229,6 +12895,87 @@ mod tests {
         .unwrap();
         let quoted_page = paged(Engine::SqlServer, &quoted, &key).unwrap();
         assert_eq!(unpaged(&quoted_page), quoted);
+    }
+
+    #[test]
+    fn an_oracle_select_top_sorts_before_the_fetch_and_keeps_its_bound() {
+        let engine = Engine::Oracle;
+        let sql = crate::explorer::select_top_sql(engine, "HR", "EMPLOYEES").unwrap();
+        assert_eq!(
+            Buffer::for_engine(engine, &sql).statement_at(0),
+            Some(0..sql.len())
+        );
+        assert_eq!(order_by(engine, &sql), Some(vec![]));
+        let keys = [SortKey::new(r#""NAME""#, false)];
+        let sorted = with_order_by(engine, &sql, &keys).unwrap();
+        assert_eq!(
+            sorted,
+            r#"SELECT * FROM "HR"."EMPLOYEES" ORDER BY "NAME" DESC FETCH FIRST 100 ROWS ONLY"#
+        );
+        assert_eq!(classify(engine, &sorted).mode, Mode::ReadOnly);
+        assert_eq!(order_by(engine, &sorted).unwrap(), keys);
+        let other = [SortKey::new(r#""ID""#, true)];
+        let replaced = with_order_by(engine, &sorted, &other).unwrap();
+        assert_eq!(order_by(engine, &replaced).unwrap(), other);
+        assert_eq!(with_order_by(engine, &replaced, &[]), Some(sql));
+        for bad in [
+            "DELETE FROM t FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t; SELECT * FROM u FETCH FIRST 100 ROWS ONLY",
+            "SELECT * FROM t FETCH FIRST ? ROWS ONLY",
+            "SELECT * FROM t WHERE x = ' FETCH FIRST 100 ROWS ONLY",
+        ] {
+            assert!(order_by(engine, bad).is_none(), "{bad}");
+            assert!(with_order_by(engine, bad, &keys).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_oracle_page_is_fetched_without_limit_and_ordered_by_the_key_alone() {
+        let first = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100";
+        let third = "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100 OFFSET 200";
+        let key = ["EMPLOYEE_ID".to_string()];
+        let first_page = paged(Engine::Oracle, first, &key).unwrap();
+        assert_eq!(
+            first_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             FETCH FIRST 100 ROWS ONLY"
+        );
+        let third_page = paged(Engine::Oracle, third, &key).unwrap();
+        assert_eq!(
+            third_page,
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" ORDER BY \"EMPLOYEE_ID\" \
+             OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY"
+        );
+        // `(SELECT NULL)` needs a FROM on Oracle before 23: a keyless page
+        // stays unordered.
+        assert_eq!(
+            paged(Engine::Oracle, third, &[]).as_deref(),
+            Some("SELECT * FROM \"HR\".\"EMPLOYEES\" OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY")
+        );
+        // A sort the user asked for is the order, key or no key.
+        let sorted =
+            with_order_by(Engine::Oracle, third, &[SortKey::new("\"NAME\"", true)]).unwrap();
+        assert_eq!(
+            paged(Engine::Oracle, &sorted, &key),
+            paged(Engine::Oracle, &sorted, &[])
+        );
+        assert!(
+            !paged(Engine::Oracle, &sorted, &key)
+                .unwrap()
+                .contains("EMPLOYEE_ID")
+        );
+        for page in [&first_page, &third_page] {
+            assert!(!page.contains("LIMIT"), "{page}");
+            assert_eq!(
+                classify(Engine::Oracle, page).mode,
+                Mode::ReadOnly,
+                "{page}"
+            );
+        }
+        assert_eq!(
+            unpaged("SELECT * FROM \"HR\".\"EMPLOYEES\" FETCH FIRST 100 ROWS ONLY"),
+            "SELECT * FROM \"HR\".\"EMPLOYEES\" LIMIT 100"
+        );
     }
 
     #[test]
@@ -10807,6 +13554,120 @@ mod tests {
         );
     }
 
+    /// A MariaDB `ANALYZE` in or around a versioned comment is respelled per
+    /// version reading, each by the keyword that reading opens with, and the
+    /// submission needs what the most demanding reading needs.
+    #[test]
+    fn mariadb_analyze_is_read_per_version_reading() {
+        let reads = [
+            "/*!50000 ANALYZE */ SELECT * FROM t",
+            "/*!99999 ANALYZE */ SELECT * FROM t",
+        ];
+        for sql in reads {
+            assert_eq!(classify(Engine::MariaDb, sql), Verdict::READ, "{sql}");
+        }
+        // The respelling read below the comment's floor, `EXPLAIN ANALYZE`
+        // alone, keeps it unreadable rather than the bare `ANALYZE` a server
+        // below the floor runs.
+        assert_eq!(
+            classify(Engine::MariaDb, "ANALYZE /*!50000 SELECT 1 */").destructive,
+            vec![Destructive::Unreadable],
+        );
+        assert_eq!(
+            classify(Engine::MariaDb, "/*!99999 ANALYZE */ DELETE FROM t"),
+            Verdict::destroys(Destructive::UnfilteredDelete),
+        );
+        assert_eq!(
+            classify(Engine::MariaDb, "/*!99999 EXPLAIN */ ANALYZE DELETE FROM t"),
+            Verdict::destroys(Destructive::UnfilteredDelete),
+        );
+        assert_eq!(
+            classify(
+                Engine::MariaDb,
+                "ANALYZE /*!99999 SELECT 1; */ UPDATE t SET a = 1 WHERE id = 2"
+            ),
+            Verdict::WRITE,
+        );
+
+        // What the gate said before each reading was respelled on its own
+        // (CodeRabbit G49), when the respelling re-entered `parsed`: the same
+        // verdict, never a looser one.
+        let unreadable = Verdict {
+            mode: Mode::ReadWrite,
+            destructive: vec![Destructive::Unreadable],
+        };
+        let before = [
+            ("/*!50000 ANALYZE */ SELECT * FROM t", Verdict::READ),
+            ("/*!99999 ANALYZE */ SELECT * FROM t", Verdict::READ),
+            ("ANALYZE /*!50000 SELECT 1 */", unreadable),
+            (
+                "/*!99999 ANALYZE */ DELETE FROM t",
+                Verdict::destroys(Destructive::UnfilteredDelete),
+            ),
+            (
+                "/*!99999 EXPLAIN */ ANALYZE DELETE FROM t",
+                Verdict::destroys(Destructive::UnfilteredDelete),
+            ),
+            (
+                "ANALYZE /*!99999 SELECT 1; */ UPDATE t SET a = 1 WHERE id = 2",
+                Verdict::WRITE,
+            ),
+        ];
+        for (sql, verdict) in before {
+            assert_eq!(classify(Engine::MariaDb, sql), verdict, "{sql}");
+        }
+    }
+
+    /// Redis and MongoDB text is read once for every flag, and each flag still
+    /// says what that engine's reader of the text alone says.
+    #[test]
+    fn parsed_reads_redis_and_mongo_flags_as_their_text_readers_do() {
+        use crate::{mql, redis_cmd};
+        for text in [
+            "",
+            "# note\n\nGET k",
+            "DEL k\nEXPIRE k 10",
+            "SET k v EX 5",
+            "EXPIRE k 0",
+            "MULTI\nSET k v",
+            "EVAL \"return 1\" 0",
+            "CONFIG GET *",
+            "MONITOR",
+            "GET k\nSELECT 1",
+            "SET k \"open",
+            "NOPE x",
+        ] {
+            let parsed = parsed_as_run(Engine::Redis, text);
+            assert_eq!(parsed.verdict, redis_cmd::classify(text), "{text}");
+            assert_eq!(parsed.statements, redis_cmd::statements(text).len());
+            let session = redis_cmd::leaves(text) != Leaves::default();
+            assert_eq!(parsed.session, session, "{text}");
+            assert_eq!(parsed.removes, redis_cmd::removes(text), "{text}");
+            assert_eq!(parsed.scripts, redis_cmd::runs_script(text), "{text}");
+            assert_eq!(parsed.discloses, redis_cmd::discloses(text), "{text}");
+            assert_eq!(parsed.unsent, redis_cmd::parse(text).is_err(), "{text}");
+            assert_eq!(parsed.expiry, redis_cmd::expiry(text), "{text}");
+        }
+        for text in [
+            "",
+            "db.c.find({})",
+            "db.c.deleteOne({ _id: 1 }); db.c.find({})",
+            "db.c.remove({})",
+            "db.c.find({ $where: \"true\" })",
+            "db.runCommand({ currentOp: 1 })",
+            "db.currentOp()",
+            "db.c.find({",
+            "db.c.nope()",
+        ] {
+            let parsed = parsed_as_run(Engine::MongoDb, text);
+            assert_eq!(parsed.verdict, mql::classify(text), "{text}");
+            assert_eq!(parsed.statements, mql::statements(text).len(), "{text}");
+            assert_eq!(parsed.removes, mql::removes(text), "{text}");
+            assert_eq!(parsed.scripts, mql::runs_script(text), "{text}");
+            assert_eq!(parsed.discloses, mql::discloses(text), "{text}");
+        }
+    }
+
     #[test]
     fn a_typed_explain_is_read_from_its_leading_words() {
         use ExplainMode::{Analyze, Plan};
@@ -11166,20 +14027,129 @@ mod tests {
         }
     }
 
+    /// A versioned comment runs on a server at or past its version and is a
+    /// comment below it, and which server is behind the profile is not known
+    /// here: a submission asks what either reading needs, so a write hidden by
+    /// a version is never a read.
     #[test]
-    fn mysql_dialect_reads_as_unreadable_a_comment_mariadb_runs() {
-        for engine in [Engine::MariaDb, Engine::MySql] {
+    fn a_versioned_comment_is_read_both_run_and_ignored() {
+        for engine in [Engine::MySql, Engine::MariaDb] {
             for sql in [
-                "SELECT 1 /*M! ; DELETE FROM t */",
-                "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */",
-                "DELETE FROM t /*M! WHERE 1 = 0 */",
+                // Run, an `EXPLAIN`; ignored, a delete.
+                "/*!99999 EXPLAIN */ DELETE FROM t",
+                "/*M!999999 EXPLAIN */ DELETE FROM t",
+                // Run, a filtered delete; ignored, every row.
+                "DELETE FROM t /*!99999 WHERE 1 = 0 */",
+                "DELETE FROM t /*M!999999 WHERE 1 = 0 */",
+                // Two floors: between them only the first runs.
+                "/*!50000 EXPLAIN */ /*!99999 SELECT 1; */ DELETE FROM t",
             ] {
-                assert_eq!(
-                    classify(engine, sql),
-                    unreadable_at(Mode::ReadOnly),
-                    "{engine:?} {sql:?}"
+                let verdict = classify(engine, sql);
+                assert!(
+                    verdict.destructive.contains(&Destructive::UnfilteredDelete),
+                    "{engine:?} {sql:?}: {verdict:?}"
                 );
             }
+            // Where the readings agree, the comment changes nothing.
+            assert_eq!(
+                classify(engine, "SELECT 1 /*!40101 , 2 */ FROM t"),
+                Verdict::READ,
+                "{engine:?}"
+            );
+            assert_eq!(
+                classify(
+                    engine,
+                    "UPDATE t SET a = 1 /*!50000 , b = 2 */ WHERE id = 1"
+                ),
+                Verdict::WRITE,
+                "{engine:?}"
+            );
+            // A marker in a literal or a plain comment is not a comment.
+            for sql in ["SELECT '/*!99999' FROM t", "SELECT 1 /* !99999 x */"] {
+                assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql:?}");
+            }
+        }
+        // The agent never takes the run reading's word for it.
+        assert!(matches!(
+            agent_gate(
+                Engine::MySql,
+                "/*!99999 EXPLAIN */ DELETE FROM t",
+                Mode::Full
+            ),
+            AgentVerdict::Refuse(_)
+        ));
+    }
+
+    /// A version floor is not the only thing that decides which comments run.
+    /// MariaDB never runs a `/*!N */` with N from 50700 to 99999, whatever its
+    /// version, while it runs a `/*M!N */` from N on; MySQL never runs a
+    /// `/*M! */`. Either can run a higher comment and skip a lower one, which
+    /// no single floor reproduces, so a write hidden that way is still read.
+    #[test]
+    fn a_comment_one_server_family_never_runs_is_read_as_skipped() {
+        for (engine, sql) in [
+            // MariaDB 10.1+: the `/*!50700` is skipped, the `/*M!100100` runs.
+            (
+                Engine::MariaDb,
+                "/*!50700 EXPLAIN */ /*M!100100 DELETE FROM t WHERE id = 1; */ SELECT 1",
+            ),
+            // MySQL 8: the `/*M!50000` is skipped, the `/*!80000` runs.
+            (
+                Engine::MySql,
+                "/*M!50000 EXPLAIN */ /*!80000 DELETE FROM t WHERE id = 1; */ SELECT 1",
+            ),
+        ] {
+            let verdict = classify(engine, sql);
+            assert!(
+                verdict.mode >= Mode::ReadWrite,
+                "{engine:?} {sql:?}: {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_dialect_reads_as_unreadable_a_comment_mariadb_runs() {
+        // MySQL ignores the comment, but the server behind the profile may be
+        // a MariaDB that runs it: read both ways, and unreadable.
+        assert_eq!(
+            classify(
+                Engine::MySql,
+                "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */"
+            ),
+            unreadable_at(Mode::ReadOnly)
+        );
+        // What MySQL runs is the unfiltered delete, what MariaDB runs the
+        // filtered one; the delete is named either way.
+        for sql in [
+            "DELETE FROM t /*M! WHERE 1 = 0 */",
+            "DELETE FROM t /*M!100100 WHERE */",
+            "SELECT 1 /*M! ; DELETE FROM t */",
+        ] {
+            let verdict = classify(Engine::MySql, sql);
+            assert_eq!(verdict.mode, Mode::Full, "{sql:?}");
+            for kind in [Destructive::UnfilteredDelete, Destructive::Unreadable] {
+                assert!(verdict.destructive.contains(&kind), "{sql:?}: {verdict:?}");
+            }
+            assert_eq!(verdict.destructive.len(), 2, "{sql:?}: {verdict:?}");
+        }
+        // MariaDB runs what the comment holds, so it is read with it.
+        assert_eq!(
+            classify(Engine::MariaDb, "SELECT 1 /*M! ; DELETE FROM t */"),
+            Verdict::destroys(Destructive::UnfilteredDelete)
+        );
+        // sqlparser cannot read `INTO OUTFILE`, with or without the comment.
+        assert_eq!(
+            classify(
+                Engine::MariaDb,
+                "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */"
+            ),
+            unreadable_at(Mode::ReadOnly)
+        );
+        assert_eq!(
+            classify(Engine::MariaDb, "DELETE FROM t /*M! WHERE 1 = 0 */"),
+            Verdict::WRITE
+        );
+        for engine in [Engine::MariaDb, Engine::MySql] {
             assert_eq!(classify(engine, "SELECT 1 /* M! */"), Verdict::READ);
         }
     }
@@ -11331,9 +14301,6 @@ mod tests {
 
         for engine in [Engine::Postgres, Engine::MySql, Engine::MariaDb] {
             for sql in [
-                "SET search_path = x",
-                "SET default_transaction_read_only = on",
-                "SET transaction_read_only = 1",
                 "BEGIN",
                 "START TRANSACTION READ ONLY",
                 "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
@@ -11341,14 +14308,41 @@ mod tests {
             ] {
                 assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
             }
+            // Setting a read-only setting on is not a lift, but a setting the
+            // engine's `plain_settings` does not list is a write whatever it
+            // is set to ([`set_verdict`]), which is stricter.
+            for sql in [
+                "SET default_transaction_read_only = on",
+                "SET transaction_read_only = 1",
+            ] {
+                assert_eq!(classify(engine, sql), Verdict::WRITE, "{engine:?} {sql}");
+            }
+        }
+        assert_eq!(
+            classify(Engine::Postgres, "SET search_path = x"),
+            Verdict::READ
+        );
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert_eq!(
+                classify(engine, "SET search_path = x"),
+                Verdict::WRITE,
+                "{engine:?}: not a setting this engine lists as plain"
+            );
         }
         for sql in [
             "BEGIN READ ONLY",
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-            "SELECT set_config('search_path', 'x', false)",
         ] {
             assert_eq!(classify(Engine::Postgres, sql), Verdict::READ, "{sql}");
         }
+        // Postgres's deny-list names `set_config` whatever it sets.
+        assert_eq!(
+            classify(
+                Engine::Postgres,
+                "SELECT set_config('search_path', 'x', false)"
+            ),
+            Verdict::WRITE
+        );
     }
 
     /// Advancing a sequence writes, and no engine's read-only hold stops it
@@ -11377,9 +14371,9 @@ mod tests {
             }
         }
         // `s.NEXTVAL` only where the server spells an advance that way: Db2
-        // and Oracle behind Generic, and Snowflake. Anywhere else, and quoted
+        // through Generic, Oracle and Snowflake. Anywhere else, and quoted
         // anywhere, it is a column.
-        for engine in [Engine::Generic, Engine::Snowflake] {
+        for engine in [Engine::Generic, Engine::Oracle, Engine::Snowflake] {
             for sql in [
                 "SELECT s.NEXTVAL FROM SYSIBM.SYSDUMMY1",
                 "SELECT DELVETEST.SEQ.NEXTVAL FROM SYSIBM.SYSDUMMY1",
@@ -11395,15 +14389,33 @@ mod tests {
             }
         }
         for (engine, sql) in [
-            (Engine::Postgres, "SELECT t.nextval FROM t"),
-            (Engine::Postgres, "SELECT t.\"nextval\" FROM t"),
             (Engine::MySql, "SELECT t.nextval FROM t"),
             (Engine::SqlServer, "SELECT t.nextval FROM t"),
-            (Engine::DuckDb, "SELECT t.nextval FROM t"),
             (Engine::Generic, "SELECT t.\"NEXTVAL\" FROM t"),
-            (Engine::Snowflake, "SELECT t.\"NEXTVAL\" FROM t"),
         ] {
             assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
+        }
+        // Where the dialect spells a sequence advance as a member, its member
+        // form after a period is read as the advance, quoted or not
+        // ([`MEMBER_FORMS`]); where it does not, the same text is a column.
+        for (engine, sql) in [
+            (Engine::Snowflake, "SELECT seq1.nextval"),
+            (Engine::Snowflake, "SELECT t.\"NEXTVAL\" FROM t"),
+            (Engine::MariaDb, "SELECT s.nextval"),
+        ] {
+            assert_eq!(classify(engine, sql), Verdict::WRITE, "{engine:?} {sql}");
+        }
+        for (engine, sql) in [
+            (Engine::Postgres, "SELECT t.nextval FROM t"),
+            (Engine::Postgres, "SELECT t.\"nextval\" FROM t"),
+            (Engine::DuckDb, "SELECT t.nextval FROM t"),
+        ] {
+            assert_eq!(classify(engine, sql), Verdict::READ, "{engine:?} {sql}");
+            let call = "SELECT nextval('s')";
+            assert!(
+                classify(engine, call).mode >= Mode::ReadWrite,
+                "{engine:?} {call}"
+            );
         }
         for engine in [Engine::Postgres, Engine::Generic] {
             assert_eq!(
@@ -11585,7 +14597,6 @@ mod tests {
             "DESC t",
             "USE analytics",
             "SET max_threads = 1",
-            "SET readonly = 0",
             "SELECT number FROM system.numbers",
             "SELECT * FROM url('http://example.test/x.csv', CSV)",
         ] {
@@ -11606,6 +14617,10 @@ mod tests {
             assert_eq!(verdict, unreadable_at(Mode::ReadOnly), "{sql}");
             assert_eq!(gate(&verdict, Mode::ReadOnly, &[]), Some(Stop::RunOnce));
         }
+        // Phase 1's `SET` rule: a setting not on `plain_settings` is stopped
+        // in Read-only, though the server's `readonly=2` would refuse this one
+        // on its own, because the verdict does not lean on the hold.
+        assert_eq!(classify(ch, "SET readonly = 0"), Verdict::WRITE);
         assert_eq!(
             classify(ch, "CREATE TEMPORARY TABLE t (a Int32) ENGINE = Memory"),
             Verdict::WRITE
@@ -11879,7 +14894,9 @@ mod tests {
             Verdict::READ
         );
         // `SET DEFAULT ROLE` stores a user's roles; the other `SET`s change
-        // the session, and the server's `readonly=2` refuses any `readonly`.
+        // the session. Phase 1's `SET` rule rates a role change, and a setting
+        // not on `plain_settings`, above Read-only whatever the server's
+        // `readonly=2` would refuse; `max_threads` is listed and stays a read.
         for sql in [
             "SET DEFAULT ROLE NONE TO CURRENT_USER",
             "SET DEFAULT ROLE r TO u",
@@ -11888,9 +14905,10 @@ mod tests {
         ] {
             assert_eq!(classify(ch, sql).mode, Mode::Full, "{sql}");
         }
-        for sql in ["SET readonly = 0", "SET max_threads = 1", "SET ROLE r"] {
-            assert_eq!(classify(ch, sql).mode, Mode::ReadOnly, "{sql}");
+        for sql in ["SET readonly = 0", "SET ROLE r"] {
+            assert_eq!(classify(ch, sql).mode, Mode::ReadWrite, "{sql}");
         }
+        assert_eq!(classify(ch, "SET max_threads = 1").mode, Mode::ReadOnly);
         assert_eq!(
             classify(ch, "CREATE TABLE t2 ENGINE = File(CSV) AS SELECT 1"),
             Verdict::FULL
@@ -12307,6 +15325,23 @@ mod tests {
             ),
             Some(Stop::Confirm(Destructive::Drop))
         );
+        // A known kind beside the unreadable one still asks, unless silenced.
+        let both = Verdict {
+            mode: Mode::Full,
+            destructive: vec![Destructive::Unreadable, Destructive::Drop],
+        };
+        assert_eq!(
+            gate_own_run(&both, Mode::Full, &[], true),
+            Some(Stop::Confirm(Destructive::Drop))
+        );
+        assert_eq!(
+            gate_own_run(&both, Mode::Full, &[Destructive::Drop], true),
+            None
+        );
+        assert_eq!(
+            gate_own_run(&both, Mode::Full, &[], false),
+            Some(Stop::RunOnce)
+        );
     }
 
     /// With no server-side hold behind Read-only, a statement the gate cannot
@@ -12520,6 +15555,63 @@ mod tests {
 
         assert!(formatted.lines().count() > 1, "{formatted}");
         assert!(formatted.contains("  "), "{formatted}");
+    }
+
+    #[test]
+    fn snapshot_refresh_only_repeats_a_single_plain_read() {
+        for (engine, sql) in [
+            (Engine::Sqlite, "SELECT name FROM birds WHERE id = 1"),
+            (
+                Engine::Postgres,
+                "WITH birds AS (SELECT 1 AS x) SELECT least(x, 9) FROM birds",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT least(x, 9) FROM (SELECT 1 AS x) AS birds",
+            ),
+            (Engine::Postgres, "WITH x AS (SELECT 1) SELECT * FROM x"),
+            (Engine::Postgres, "SELECT * FROM (SELECT id FROM t) AS x"),
+            (Engine::MongoDb, "db.books.find();"),
+            (Engine::MongoDb, "db.books.countDocuments()"),
+            (Engine::Redis, "HGETALL bird"),
+            (Engine::Redis, "XREAD COUNT 2 STREAMS block 0"),
+        ] {
+            assert!(snapshot_read(engine, sql), "{sql}");
+        }
+        for (engine, sql) in [
+            (Engine::Postgres, "COMMIT"),
+            (Engine::Postgres, "ROLLBACK"),
+            (Engine::Postgres, "SET search_path TO public"),
+            (Engine::Postgres, "SELECT * FROM t FOR UPDATE"),
+            (
+                Engine::Postgres,
+                "SELECT * FROM (SELECT id FROM t FOR UPDATE) AS x",
+            ),
+            (
+                Engine::Postgres,
+                "WITH x AS (SELECT id FROM t FOR SHARE) SELECT * FROM x",
+            ),
+            (
+                Engine::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM t FOR UPDATE)",
+            ),
+            (Engine::SqlServer, "SELECT * FROM t WITH (UPDLOCK)"),
+            (Engine::Postgres, "SELECT nextval('s')"),
+            (Engine::Postgres, "SELECT user_defined_function()"),
+            (Engine::Postgres, "DELETE FROM t RETURNING *"),
+            (Engine::Postgres, "EXPLAIN SELECT * FROM t"),
+            (Engine::SqlServer, "SELECT 1; SELECT 2"),
+            (Engine::MongoDb, "db.books.find().explain()"),
+            (Engine::MongoDb, "db.books.aggregate([{ $out: 'copy' }])"),
+            (Engine::MongoDb, "db.books.find(); db.books.findOne()"),
+            (Engine::Redis, "GET bird\nEXEC"),
+            (Engine::Redis, "XREAD COUNT 2 BLOCK 0 STREAMS bird 0"),
+            (Engine::Redis, "FT.CURSOR READ index 42"),
+            (Engine::Redis, "SET bird wren"),
+            (Engine::Redis, "EXEC"),
+        ] {
+            assert!(!snapshot_read(engine, sql), "{sql}");
+        }
     }
 
     #[test]
@@ -13221,5 +16313,1645 @@ mod tests {
         let counted = startup_statements(Engine::SqlServer, Mode::Full, &[], "SELECT 1;\nGO 2")
             .expect_err("a counted GO repeats its batch");
         assert!(counted.starts_with("The startup script"), "{counted}");
+    }
+
+    #[test]
+    fn a_function_the_engine_lists_stops_being_a_read() {
+        use crate::db::Engine;
+
+        let sql = "SELECT set_config('default_transaction_read_only', 'off', false)";
+        assert!(classify(Engine::Postgres, sql).mode > Mode::ReadOnly);
+        assert_eq!(
+            gate(&classify(Engine::Postgres, sql), Mode::ReadOnly, &[]),
+            Some(Stop::Upgrade(Mode::ReadWrite))
+        );
+        assert_eq!(
+            gate(&classify(Engine::Postgres, sql), Mode::ReadWrite, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_function_stays_a_read_on_an_engine_that_does_not_list_it() {
+        use crate::db::{Engine, Syntax};
+
+        // The Generic parser holds unlisted calls to Read-write.
+        for engine in Engine::ALL.into_iter().filter(|engine| {
+            engine.syntax() == Syntax::Sql
+                && *engine != Engine::Postgres
+                && !engine.reads_only_listed_calls()
+        }) {
+            assert_eq!(
+                classify(engine, "SELECT pg_stat_reset()").mode,
+                Mode::ReadOnly,
+                "{engine:?}"
+            );
+            // A `set_config` that may lift the read-only hold is a write on
+            // every engine ([`calls_verdict`]), whether or not it lists it.
+            let lift = "SELECT set_config('default_transaction_read_only', 'off', false)";
+            assert!(classify(engine, lift).mode >= Mode::ReadWrite, "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_listed_call_is_found_wherever_the_parser_can_put_one() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT nextval('s')",
+            "SELECT * FROM nextval('s')",
+            "SELECT * FROM t, LATERAL nextval('s') x",
+            "SELECT * FROM t WHERE id = (SELECT nextval('s'))",
+            "WITH n AS (SELECT nextval('s') AS v) SELECT v FROM n",
+            "SELECT nextval /* c */ ('s')",
+        ] {
+            assert!(
+                classify(Engine::Postgres, sql).mode > Mode::ReadOnly,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_schema_qualified_listed_call_reads_like_the_bare_one() {
+        use crate::db::Engine;
+
+        let bare = classify(Engine::Postgres, "SELECT set_config('a', 'b', false)");
+        let qualified = classify(
+            Engine::Postgres,
+            "SELECT pg_catalog.set_config('a', 'b', false)",
+        );
+        assert!(bare.mode > Mode::ReadOnly);
+        assert_eq!(bare.mode, qualified.mode);
+    }
+
+    #[test]
+    fn a_listed_name_inside_a_literal_or_a_comment_is_not_a_call() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT 'set_config(1)'",
+            "SELECT 1 -- set_config('a', 'b', false)",
+            "SELECT 1 /* nextval('s') */",
+            "SELECT set_config FROM t",
+        ] {
+            assert_eq!(
+                classify(Engine::Postgres, sql).mode,
+                Mode::ReadOnly,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_nobody_listed_stays_a_read_on_every_engine() {
+        use crate::db::{Engine, Syntax};
+
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.syntax() == Syntax::Sql)
+        {
+            for sql in ["SELECT my_function(1)", "SELECT * FROM my_function(1)"] {
+                // Oracle and Generic SQL have no session hold on a user's function.
+                let expected = if engine.reads_only_listed_calls() {
+                    Mode::ReadWrite
+                } else {
+                    Mode::ReadOnly
+                };
+                assert_eq!(classify(engine, sql).mode, expected, "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_listed_function_stops_being_a_read_on_the_engine_that_lists_it() {
+        use crate::db::Engine;
+
+        for engine in Engine::ALL {
+            for name in engine.spec().sql.denied_functions {
+                let sql = format!("SELECT {name}()");
+                assert!(
+                    classify(engine, &sql).mode > Mode::ReadOnly,
+                    "{engine:?}: {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_listed_calls_classify_the_same_whichever_comes_first() {
+        use crate::db::Engine;
+
+        let one = classify(
+            Engine::Postgres,
+            "SELECT nextval('s'), set_config('a', 'b', false)",
+        );
+        let other = classify(
+            Engine::Postgres,
+            "SELECT set_config('a', 'b', false), nextval('s')",
+        );
+        assert!(one.mode > Mode::ReadOnly);
+        assert_eq!(one.mode, other.mode);
+        assert_eq!(one.destructive, other.destructive);
+    }
+
+    #[test]
+    fn a_lock_call_needs_more_than_read_only_on_both_mysql_engines() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "SELECT get_lock('k', 1)",
+                "SELECT release_lock('k')",
+                "SELECT release_all_locks()",
+            ] {
+                assert!(
+                    classify(engine, sql).mode > Mode::ReadOnly,
+                    "{engine:?}: {sql}"
+                );
+            }
+            for sql in ["SELECT lastval()", "SELECT last_insert_id()"] {
+                assert_eq!(
+                    classify(engine, sql).mode,
+                    Mode::ReadOnly,
+                    "{engine:?}: {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sequence_advance_needs_more_than_read_only_only_where_sequences_exist() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MariaDb, Engine::DuckDb] {
+            for sql in ["SELECT nextval('s')", "SELECT setval('s', 1)"] {
+                assert!(
+                    classify(engine, sql).mode > Mode::ReadOnly,
+                    "{engine:?}: {sql}"
+                );
+            }
+        }
+        // MySQL has no sequences, but a call spelled as an advance is a write
+        // on every engine ([`calls_verdict`]): the stricter of the two rules.
+        assert_eq!(
+            classify(Engine::MySql, "SELECT nextval('s')").mode,
+            Mode::ReadWrite
+        );
+    }
+
+    #[test]
+    fn a_pass_through_table_function_needs_more_than_read_only_on_sql_server() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT * FROM OPENQUERY(srv, 'SELECT 1')",
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'DELETE FROM t')",
+            "SELECT * FROM OPENDATASOURCE('SQLNCLI', 'x')",
+        ] {
+            assert!(
+                classify(Engine::SqlServer, sql).mode > Mode::ReadOnly,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_control_call_and_a_bare_sequence_read_need_more_than_read_only_on_snowflake() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT system$cancel_all_queries(1)",
+            "SELECT system$cancel_query('q')",
+            "SELECT system$abort_session(1)",
+            "SELECT * FROM TABLE(GETNEXTVAL(seq1))",
+            "SELECT s.nextval",
+            "SELECT db.s.nextval FROM t",
+        ] {
+            assert!(
+                classify(Engine::Snowflake, sql).mode > Mode::ReadOnly,
+                "{sql}"
+            );
+        }
+        for sql in ["SELECT t.id FROM t", "SELECT t.nextvalue FROM t"] {
+            assert_eq!(
+                classify(Engine::Snowflake, sql).mode,
+                Mode::ReadOnly,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_extension_loader_needs_more_than_read_only_on_both_sqlite_engines() {
+        use crate::db::Engine;
+
+        for engine in [Engine::Sqlite, Engine::Turso] {
+            assert!(
+                classify(engine, "SELECT load_extension('x')").mode > Mode::ReadOnly,
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_or_url_reader_stays_a_read_on_every_engine() {
+        use crate::db::{Engine, Syntax};
+
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.syntax() == Syntax::Sql)
+        {
+            for name in ["read_csv", "read_text", "pg_read_file", "load_file", "glob"] {
+                assert!(
+                    !engine.spec().sql.denied_functions.contains(&name),
+                    "{engine:?}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_not_read_as_sql_lists_no_function() {
+        use crate::db::{Engine, Syntax};
+
+        for engine in Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.syntax() != Syntax::Sql)
+        {
+            assert!(engine.spec().sql.denied_functions.is_empty(), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_another_engine_lists_does_not_raise_this_engines_verdict() {
+        use crate::db::{Engine, Syntax};
+
+        let sql_engines = || {
+            Engine::ALL
+                .into_iter()
+                .filter(|engine| engine.syntax() == Syntax::Sql)
+        };
+        for lister in sql_engines() {
+            for name in lister.spec().sql.denied_functions {
+                for engine in sql_engines() {
+                    // Generic reads any call it does not know as a write.
+                    if engine.spec().sql.denied_functions.contains(name)
+                        || engine.reads_only_listed_calls()
+                    {
+                        continue;
+                    }
+                    let sql = format!("SELECT {name}()");
+                    // A sequence advance, a `set_config` and a call no hold
+                    // stops are read on every engine ([`calls_verdict`]).
+                    let everywhere = dialect(engine).is_some_and(|dialect| {
+                        calls_verdict(engine, dialect.as_ref(), &sql) != Verdict::READ
+                    });
+                    if everywhere {
+                        assert!(classify(engine, &sql).mode >= Mode::ReadWrite);
+                        continue;
+                    }
+                    let verdict = classify(engine, &sql);
+                    // A dialect that cannot read the name at all is refused
+                    // for that, which is not what is under test.
+                    if verdict.destructive.is_empty() {
+                        assert_eq!(verdict.mode, Mode::ReadOnly, "{engine:?}: {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_spelled_as_a_unicode_escape_is_read_as_a_denied_call() {
+        use crate::db::Engine;
+
+        for sql in [
+            // The verifier's own repro: the server decodes `\006f` to an `o`.
+            r#"SELECT U&"set_c\006fnfig"('default_transaction_read_only', 'off', false)"#,
+            // The same form spelling the name plainly stops on the name alone.
+            r#"SELECT U&"set_config"('default_transaction_read_only', 'off', false)"#,
+            r#"SELECT pg_catalog.U&"set_c\006fnfig"('a', 'b', false)"#,
+            // The lower-case prefix is the same escape to the server.
+            r#"SELECT u&"set_c\006fnfig"('a', 'b', false)"#,
+        ] {
+            assert!(is_stopped(Engine::Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_large_object_writer_is_stopped_and_a_large_object_reader_is_not() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT lo_from_bytea(1, 'abc'::bytea)",
+            "SELECT lo_put(1, 0, 'abc'::bytea)",
+            "SELECT lo_creat(-1)",
+            "SELECT lowrite(0, 'abc'::bytea)",
+            "SELECT lo_truncate(0, 1)",
+            "SELECT lo_truncate64(0, 1)",
+        ] {
+            assert!(is_stopped(Engine::Postgres, sql), "{sql}");
+        }
+        for sql in ["SELECT lo_get(1)", "SELECT loread(0, 10)"] {
+            // Generic reads only a known side-effect-free built-in as a read.
+            for engine in sql_engines().filter(|engine| !engine.reads_only_listed_calls()) {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_stat_reset_call_is_stopped_on_postgres() {
+        use crate::db::Engine;
+
+        for sql in [
+            "SELECT pg_stat_reset()",
+            "SELECT pg_stat_reset_shared('bgwriter')",
+            "SELECT pg_stat_reset_single_table_counters(1)",
+            "SELECT pg_stat_reset_single_function_counters(1)",
+            "SELECT pg_stat_reset_slru('CommitTs')",
+            "SELECT pg_stat_reset_replication_slot('s')",
+        ] {
+            assert!(is_stopped(Engine::Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_spaced_bit_and_of_a_quoted_column_is_still_a_read() {
+        for engine in sql_engines() {
+            for sql in [
+                r#"SELECT U & "x" FROM t"#,
+                "SELECT U\n&\t\"x\" FROM t",
+                r#"SELECT U/**/&"x" FROM t"#,
+                "SELECT U&x FROM t",
+            ] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_engine_that_lists_no_function_never_reads_the_escaped_spelling_as_a_call() {
+        use crate::db::Engine;
+
+        let sql = r#"SELECT U&"set_c\006fnfig"('a', 'b', false)"#;
+        let listing_nothing: Vec<_> = Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.spec().sql.denied_functions.is_empty())
+            .collect();
+        // Every SQL engine lists something, so the engines asked are the two
+        // whose requests are not SQL. The assertion fails if that changes,
+        // rather than letting the loop below pass over nothing.
+        assert!(!listing_nothing.is_empty());
+        for engine in listing_nothing {
+            assert!(!calls_denied_function(engine, sql), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_comment_only_submission_is_unmoved_by_the_escaped_spelling_rule() {
+        for engine in sql_engines() {
+            for sql in ["", "   ", "-- U&\"x\"", "/* U&\"x\" */"] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_escaped_call_and_a_plain_denied_call_classify_the_same_whichever_comes_first() {
+        use crate::db::Engine;
+
+        let one = classify(
+            Engine::Postgres,
+            r#"SELECT U&"set_c\006fnfig"('a', 'b', false), nextval('s')"#,
+        );
+        let other = classify(
+            Engine::Postgres,
+            r#"SELECT nextval('s'), U&"set_c\006fnfig"('a', 'b', false)"#,
+        );
+        assert!(one.mode > Mode::ReadOnly);
+        assert_eq!(one.mode, other.mode);
+        assert_eq!(one.destructive, other.destructive);
+    }
+
+    /// The eight engines whose requests are SQL, which is where a `SET` means
+    /// something to `classify`.
+    fn sql_engines() -> impl Iterator<Item = crate::db::Engine> {
+        use crate::db::Syntax;
+
+        crate::db::Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.syntax() == Syntax::Sql)
+    }
+
+    /// Needs more than Read-only, and for a reason other than the parser
+    /// having refused it: an unreadable statement says nothing about the rule.
+    fn is_stopped(engine: crate::db::Engine, sql: &str) -> bool {
+        let verdict = classify(engine, sql);
+        verdict.mode > Mode::ReadOnly && !verdict.destructive.contains(&Destructive::Unreadable)
+    }
+
+    fn is_plain_read(engine: crate::db::Engine, sql: &str) -> bool {
+        let verdict = classify(engine, sql);
+        verdict.mode == Mode::ReadOnly && verdict.destructive.is_empty()
+    }
+
+    /// What `classify` would say for `sql` on an engine whose spec is `spec`,
+    /// without the engine: the way to give a spec a list no engine carries.
+    fn verdict_under(spec: &crate::db::SqlSpec, sql: &str) -> Verdict {
+        let dialect = parser(spec.parser_dialect);
+        SqlParser::parse_sql(dialect.as_ref(), sql)
+            .expect("the statement parses in this dialect")
+            .iter()
+            .map(|statement| statement_verdict(spec, statement).verdict)
+            .fold(Verdict::READ, Verdict::max)
+    }
+
+    fn with_plain_settings(
+        parser_dialect: ParserDialect,
+        plain_settings: &'static [&'static str],
+    ) -> crate::db::SqlSpec {
+        crate::db::SqlSpec {
+            parser_dialect,
+            plain_settings,
+            ..crate::db::SqlSpec::ANSI
+        }
+    }
+
+    #[test]
+    fn a_role_change_and_an_authorization_change_need_more_than_read_only() {
+        for engine in sql_engines() {
+            for sql in [
+                "SET ROLE other",
+                "SET LOCAL ROLE other",
+                "SET SESSION AUTHORIZATION other",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+                assert_eq!(
+                    gate(&classify(engine, sql), Mode::ReadOnly, &[]),
+                    Some(Stop::Upgrade(Mode::ReadWrite)),
+                    "{engine:?}: {sql}"
+                );
+                assert_eq!(
+                    gate(&classify(engine, sql), Mode::ReadWrite, &[]),
+                    None,
+                    "{engine:?}: {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_access_mode_needs_more_than_read_only_in_every_spelling() {
+        use crate::db::Engine;
+
+        for engine in sql_engines() {
+            for sql in [
+                "SET TRANSACTION READ WRITE",
+                "SET SESSION TRANSACTION READ WRITE",
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+                "START TRANSACTION READ WRITE",
+                "BEGIN TRANSACTION READ WRITE",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        // The two dialects whose `BEGIN` opens a scripting block do not read
+        // the bare spelling as a transaction at all.
+        for engine in sql_engines().filter(|e| !matches!(e, Engine::Snowflake | Engine::SqlServer))
+        {
+            assert!(is_stopped(engine, "BEGIN READ WRITE"), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_access_mode_and_an_isolation_level_stay_reads() {
+        for engine in sql_engines() {
+            for sql in [
+                "SET TRANSACTION READ ONLY",
+                "SET SESSION TRANSACTION READ ONLY",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "START TRANSACTION READ ONLY",
+            ] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_brackets_stay_reads() {
+        for engine in sql_engines() {
+            for sql in [
+                "BEGIN",
+                "START TRANSACTION",
+                "COMMIT",
+                "ROLLBACK",
+                "SAVEPOINT a",
+                "RELEASE SAVEPOINT a",
+                "BEGIN; SELECT 1; COMMIT",
+            ] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_wide_scope_needs_more_than_read_only_whatever_the_name() {
+        use crate::db::Engine;
+
+        for engine in sql_engines() {
+            assert!(
+                is_stopped(engine, "SET GLOBAL time_zone = 'UTC'"),
+                "{engine:?}"
+            );
+        }
+        for engine in [Engine::MySql, Engine::MariaDb, Engine::SqlServer] {
+            assert!(
+                is_stopped(engine, "SET @@global.time_zone = 'UTC'"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_wide_transaction_scope_is_stopped_whatever_the_parser_dropped() {
+        use crate::db::Engine;
+
+        // The parser reads these as a transaction with no scope, and a
+        // transaction that asks for no write access is a read, so the scope has
+        // to come from the tokens.
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "SET GLOBAL TRANSACTION READ ONLY",
+                "set global transaction read only",
+                "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "SET /* scope */ GLOBAL TRANSACTION READ ONLY",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        // Wherever a dialect parses the persistent scopes they are raised the
+        // same way; one that cannot is refused for that, as it was.
+        for engine in sql_engines() {
+            for sql in [
+                "SET PERSIST TRANSACTION READ ONLY",
+                "SET PERSIST_ONLY TRANSACTION READ ONLY",
+            ] {
+                let verdict = classify(engine, sql);
+                if !verdict.destructive.contains(&Destructive::Unreadable) {
+                    assert!(verdict.mode > Mode::ReadOnly, "{engine:?}: {sql}");
+                }
+            }
+        }
+        // Per statement, so the order of two does not matter.
+        for engine in sql_engines() {
+            assert_eq!(
+                classify(engine, "SELECT 1; SET GLOBAL TRANSACTION READ ONLY"),
+                classify(engine, "SET GLOBAL TRANSACTION READ ONLY; SELECT 1"),
+                "{engine:?}"
+            );
+        }
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(
+                is_stopped(engine, "SELECT 1; SET GLOBAL TRANSACTION READ ONLY"),
+                "{engine:?}"
+            );
+        }
+        // The parser also accepts the statement inside a block, where it does
+        // not open the statement.
+        for engine in [Engine::MySql, Engine::MariaDb, Engine::Postgres] {
+            assert!(
+                is_stopped(
+                    engine,
+                    "IF 1 = 1 THEN SET GLOBAL TRANSACTION READ ONLY; END IF"
+                ),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_scope_and_a_variable_that_begins_with_the_scope_word_stay_reads() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for sql in [
+                "SET SESSION TRANSACTION READ ONLY",
+                "SET TRANSACTION READ ONLY",
+                "SET LOCAL TRANSACTION READ ONLY",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "SET @global = 1",
+                "SET @globally = 1",
+            ] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+            // The two spellings that already named the scope keep their verdict.
+            for sql in [
+                "SET GLOBAL max_execution_time = 1",
+                "SET @@global.time_zone = 'UTC'",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        for engine in sql_engines() {
+            for sql in ["BEGIN", "START TRANSACTION", "SELECT 1 AS global"] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_the_tokenizer_cannot_read_is_not_raised_by_the_scope_rule() {
+        for engine in sql_engines() {
+            // Refused by name already; raising it would fold a write into the
+            // unreadable verdict.
+            assert_eq!(
+                classify(engine, "SET GLOBAL TRANSACTION READ ONLY; SELECT 'x"),
+                classify(engine, "SELECT 'x"),
+                "{engine:?}"
+            );
+            for sql in ["", "-- nothing here", "/* nor here */"] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_variable_stays_a_read_and_a_doubled_at_session_setting_does_not() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb, Engine::SqlServer] {
+            assert!(is_plain_read(engine, "SET @x = 1"), "{engine:?}");
+            assert!(
+                is_stopped(engine, "SET @@session.transaction_read_only = 0"),
+                "{engine:?}"
+            );
+            assert!(
+                is_stopped(engine, "SET @@transaction_read_only = OFF"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reordering_the_assignments_of_one_set_does_not_change_its_verdict() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb, Engine::SqlServer] {
+            let hold_last = classify(engine, "SET @x = 1, @@session.transaction_read_only = 0");
+            let hold_first = classify(engine, "SET @@session.transaction_read_only = 0, @x = 1");
+            assert!(
+                is_stopped(engine, "SET @x = 1, @@session.transaction_read_only = 0"),
+                "{engine:?}"
+            );
+            assert_eq!(hold_last, hold_first, "{engine:?}");
+
+            let unknown_last = classify(engine, "SET @x = 1, y = 2");
+            let unknown_first = classify(engine, "SET y = 2, @x = 1");
+            assert!(is_stopped(engine, "SET y = 2, @x = 1"), "{engine:?}");
+            assert_eq!(unknown_last, unknown_first, "{engine:?}");
+        }
+        // T-SQL has no list of assignments, and its parse folds the second one
+        // into the first as a value, so only the MySQL family reads this one.
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            assert!(is_plain_read(engine, "SET @x = 1, @y = 2"), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_setting_on_no_list_needs_more_than_read_only_on_every_engine() {
+        for engine in sql_engines() {
+            assert!(is_stopped(engine, "SET x = 1"), "{engine:?}");
+            assert!(is_stopped(engine, "SET x = 1, y = 2"), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_set_nested_in_a_block_reaches_the_verdict_it_has_alone() {
+        use crate::db::Engine;
+
+        for engine in sql_engines() {
+            // A plain EXPLAIN runs nothing, so only the analysing one carries
+            // the verdict of what it explains.
+            assert!(
+                is_stopped(engine, "EXPLAIN ANALYZE SET ROLE other"),
+                "{engine:?}"
+            );
+            assert!(
+                is_plain_read(engine, "EXPLAIN SET ROLE other"),
+                "{engine:?}"
+            );
+
+            let (conditional, scripting) = match engine {
+                Engine::SqlServer => (
+                    Some("IF 1 = 1 SET ROLE other"),
+                    Some("BEGIN SET ROLE other; END"),
+                ),
+                Engine::Snowflake => (
+                    Some("IF 1 = 1 THEN SET ROLE other; END IF"),
+                    Some("BEGIN SET ROLE other; END"),
+                ),
+                // No conditional block to nest a statement in: the `IF` is the
+                // first word of a statement `sqlparser` cannot read, rated
+                // Read-write and unreadable, so it is no verdict to compare.
+                // Below, it is held above Read-only by that rating instead.
+                Engine::ClickHouse => (None, None),
+                _ => (Some("IF 1 = 1 THEN SET ROLE other; END IF"), None),
+            };
+            for sql in conditional.into_iter().chain(scripting) {
+                assert_eq!(
+                    classify(engine, sql),
+                    classify(engine, "SET ROLE other"),
+                    "{engine:?}: {sql}"
+                );
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        for engine in sql_engines().filter(|e| {
+            !matches!(
+                e,
+                Engine::Snowflake | Engine::SqlServer | Engine::ClickHouse
+            )
+        }) {
+            assert!(
+                is_stopped(engine, "IF 1 = 1 THEN SET x = 1; END IF"),
+                "{engine:?}"
+            );
+        }
+        assert_eq!(
+            classify(Engine::ClickHouse, "IF 1 = 1 THEN SET x = 1; END IF"),
+            unreadable_at(Mode::ReadWrite)
+        );
+        assert!(is_stopped(
+            Engine::Snowflake,
+            "BEGIN START TRANSACTION READ WRITE; END"
+        ));
+        assert!(is_plain_read(Engine::Snowflake, "BEGIN COMMIT; END"));
+    }
+
+    #[test]
+    fn a_setting_on_the_allow_list_is_found_at_any_nesting_depth() {
+        let postgres = with_plain_settings(ParserDialect::PostgreSql, &["search_path"]);
+        let snowflake = with_plain_settings(ParserDialect::Snowflake, &["search_path"]);
+
+        for sql in [
+            "SET search_path TO other",
+            "IF 1 = 1 THEN SET search_path TO other; END IF",
+            "EXPLAIN ANALYZE SET search_path TO other",
+        ] {
+            assert_eq!(verdict_under(&postgres, sql), Verdict::READ, "{sql}");
+        }
+        assert_eq!(
+            verdict_under(&snowflake, "BEGIN SET search_path TO other; END"),
+            Verdict::READ
+        );
+
+        for sql in [
+            "SET x = 1",
+            "IF 1 = 1 THEN SET x = 1; END IF",
+            "EXPLAIN ANALYZE SET x = 1",
+        ] {
+            assert_eq!(verdict_under(&postgres, sql), Verdict::WRITE, "{sql}");
+        }
+        assert_eq!(
+            verdict_under(&snowflake, "BEGIN SET x = 1; END"),
+            Verdict::WRITE
+        );
+    }
+
+    #[test]
+    fn a_setting_name_is_normalised_before_the_allow_list_is_asked() {
+        let mysql = with_plain_settings(ParserDialect::MySql, &["time_zone"]);
+
+        for sql in [
+            "SET time_zone = 'UTC'",
+            "SET TIME_ZONE = 'UTC'",
+            "SET SESSION time_zone = 'UTC'",
+            "SET @@time_zone = 'UTC'",
+            "SET @@session.time_zone = 'UTC'",
+            "SET @@SESSION.Time_Zone = 'UTC'",
+            "SET LOCAL time_zone = 'UTC'",
+        ] {
+            assert_eq!(verdict_under(&mysql, sql), Verdict::READ, "{sql}");
+        }
+        // The server-wide scope wins over an allow-list hit, however it is
+        // spelled.
+        for sql in [
+            "SET GLOBAL time_zone = 'UTC'",
+            "SET @@global.time_zone = 'UTC'",
+            "SET @@GLOBAL.time_zone = 'UTC'",
+        ] {
+            assert_eq!(verdict_under(&mysql, sql), Verdict::WRITE, "{sql}");
+        }
+        // One name off the list stops the whole statement, in either order.
+        for sql in [
+            "SET time_zone = 'UTC', y = 2",
+            "SET y = 2, time_zone = 'UTC'",
+        ] {
+            assert_eq!(verdict_under(&mysql, sql), Verdict::WRITE, "{sql}");
+        }
+        assert_eq!(
+            verdict_under(&mysql, "SET time_zone = 'UTC', @x = 1"),
+            Verdict::READ
+        );
+    }
+
+    #[test]
+    fn an_allow_listed_name_on_an_engine_with_an_empty_list_is_stopped() {
+        let listed = with_plain_settings(ParserDialect::PostgreSql, &["search_path"]);
+        let empty = with_plain_settings(ParserDialect::PostgreSql, &[]);
+        let sql = "SET search_path TO other";
+        assert_eq!(verdict_under(&listed, sql), Verdict::READ);
+        assert_eq!(verdict_under(&empty, sql), Verdict::WRITE);
+    }
+
+    #[test]
+    fn a_set_the_parser_accepts_without_an_assignment_is_stopped() {
+        use crate::db::Engine;
+
+        // Accepted by the pinned parser, and carries no setting name to look
+        // up, so the allow-list has nothing to say and the default decides.
+        assert!(is_stopped(Engine::MySql, "SET NAMES DEFAULT"));
+        assert!(is_stopped(Engine::Postgres, "SET NAMES DEFAULT"));
+    }
+
+    #[test]
+    fn an_engine_with_a_session_to_set_lists_its_settings_and_the_rest_list_none() {
+        use crate::db::Engine;
+
+        for engine in [
+            Engine::Postgres,
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::DuckDb,
+            Engine::SqlServer,
+            Engine::ClickHouse,
+        ] {
+            assert!(!engine.spec().sql.plain_settings.is_empty(), "{engine:?}");
+        }
+        // SQLite and Turso configure through `PRAGMA`, which is already Full,
+        // and Snowflake's requests keep no session for a `SET` to change.
+        for engine in [Engine::Sqlite, Engine::Turso, Engine::Snowflake] {
+            assert!(engine.spec().sql.plain_settings.is_empty(), "{engine:?}");
+            for sql in [
+                "SET search_path TO other",
+                "SET timezone = 'UTC'",
+                "SET x = 1",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn clickhouse_reads_its_listed_settings_and_stops_the_rest() {
+        use crate::sql_snapshots::hardening::set_statement;
+
+        let ch = Engine::ClickHouse;
+        assert_eq!(classify(ch, "SET max_threads = 1").mode, Mode::ReadOnly);
+        // `readonly` is what the driver's per-request hold is made of, and `x`
+        // is on no list: neither is left for the server's `readonly=2` to
+        // refuse.
+        for sql in ["SET readonly = 0", "SET x = 1"] {
+            assert!(is_stopped(ch, sql), "{sql}");
+        }
+        for name in ch.spec().sql.plain_settings {
+            let sql = set_statement(ch, name);
+            assert!(is_plain_read(ch, &sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_raise_reaches_a_statement_read_by_its_first_keyword() {
+        let ch = Engine::ClickHouse;
+        // ClickHouse is read statement by statement, a path that once returned
+        // before the raise: a scope pair the text spells, here as identifiers,
+        // is rated above Read-only on every SQL engine, this one included.
+        assert!(classify(ch, "SELECT t.set global FROM t").mode >= Mode::ReadWrite);
+        // A statement `sqlparser` cannot read keeps its first keyword's rating
+        // and stays unreadable, at the mode the one construction gives.
+        let verdict = classify(ch, "SELECT garbage ) (");
+        assert!(verdict.destructive.contains(&Destructive::Unreadable));
+        assert_eq!(verdict.mode, unreadable_verdict(ch).mode);
+    }
+
+    #[test]
+    fn every_allow_listed_setting_stays_a_read_on_its_engine_unless_server_wide() {
+        use crate::sql_snapshots::hardening::set_statement;
+
+        for engine in sql_engines() {
+            for name in engine.spec().sql.plain_settings {
+                let sql = set_statement(engine, name);
+                assert!(is_plain_read(engine, &sql), "{engine:?}: {sql}");
+                let global = format!("SET GLOBAL {name} = 1");
+                assert!(is_stopped(engine, &global), "{engine:?}: {global}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_left_off_every_list_is_stopped_on_the_engine_that_has_it() {
+        use crate::sql_snapshots::hardening::{EXCLUDED_SETTINGS, set_statement};
+
+        for (engine, names) in EXCLUDED_SETTINGS {
+            for name in *names {
+                let sql = set_statement(*engine, name);
+                assert!(is_stopped(*engine, &sql), "{engine:?}: {sql}");
+                // The name is stopped because nothing listed it, so a list
+                // that gained it would be the regression.
+                assert!(
+                    !engine
+                        .spec()
+                        .sql
+                        .plain_settings
+                        .contains(&name.to_ascii_lowercase().as_str()),
+                    "{engine:?}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_and_comfort_settings_stay_reads_where_the_engine_has_them() {
+        use crate::db::Engine;
+
+        for (engine, sql) in [
+            (Engine::Postgres, "SET search_path TO other"),
+            (Engine::Postgres, "SET SESSION search_path = other"),
+            (Engine::Postgres, "SET LOCAL statement_timeout = 1000"),
+            (Engine::Postgres, "SET timezone = 'UTC'"),
+            (Engine::Postgres, "SET TIMEZONE TO 'UTC'"),
+            (Engine::MySql, "SET autocommit = 0"),
+            (Engine::MySql, "SET time_zone = 'UTC'"),
+            (Engine::MySql, "SET @@session.time_zone = 'UTC'"),
+            (Engine::MySql, "SET SESSION max_execution_time = 1000"),
+            (Engine::MariaDb, "SET autocommit = 0"),
+            (Engine::DuckDb, "SET threads = 2"),
+            (Engine::DuckDb, "SET search_path = 'main'"),
+            (Engine::SqlServer, "SET NOCOUNT ON"),
+            (Engine::SqlServer, "SET ROWCOUNT 10"),
+            (Engine::SqlServer, "SET STATISTICS IO ON"),
+        ] {
+            assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn the_two_mysql_family_servers_name_their_timeout_and_isolation_differently() {
+        use crate::db::Engine;
+
+        assert!(is_plain_read(Engine::MySql, "SET max_execution_time = 1"));
+        assert!(is_stopped(Engine::MySql, "SET max_statement_time = 1"));
+        assert!(is_plain_read(Engine::MariaDb, "SET max_statement_time = 1"));
+        assert!(is_stopped(Engine::MariaDb, "SET max_execution_time = 1"));
+        // MariaDB still answers to the older isolation-level spelling.
+        assert!(is_plain_read(Engine::MariaDb, "SET tx_isolation = 'x'"));
+        assert!(is_stopped(Engine::MySql, "SET tx_isolation = 'x'"));
+        assert!(is_plain_read(
+            Engine::MySql,
+            "SET transaction_isolation = 'x'"
+        ));
+        assert!(is_plain_read(
+            Engine::MariaDb,
+            "SET transaction_isolation = 'x'"
+        ));
+    }
+
+    #[test]
+    fn the_one_way_configuration_ratchets_on_the_embedded_analytics_engine_are_stopped() {
+        use crate::db::Engine;
+
+        // Once off, DBDelve's own CSV, Parquet and Excel opening stays off for
+        // the rest of the session, and a locked configuration refuses every
+        // later `SET`.
+        for sql in [
+            "SET enable_external_access = false",
+            "SET lock_configuration = true",
+        ] {
+            assert!(is_stopped(Engine::DuckDb, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_charset_that_cannot_swallow_a_backslash_stays_a_read() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            for charset in [
+                "utf8mb4", "UTF8MB4", "utf8mb3", "utf8", "latin1", "ascii", "binary",
+            ] {
+                let sql = format!("SET NAMES {charset}");
+                assert!(is_plain_read(engine, &sql), "{engine:?}: {sql}");
+            }
+            assert!(
+                is_plain_read(engine, "SET NAMES utf8mb4 COLLATE utf8mb4_bin"),
+                "{engine:?}"
+            );
+            for charset in ["gbk", "big5", "sjis", "cp932", "gb18030", "ucs2", "utf16"] {
+                let sql = format!("SET NAMES {charset}");
+                assert!(is_stopped(engine, &sql), "{engine:?}: {sql}");
+            }
+            assert!(is_stopped(engine, "SET NAMES DEFAULT"), "{engine:?}");
+        }
+    }
+
+    /// The engines whose server runs the marker, so `classify` expands it:
+    /// MariaDB alone. MySQL shares the dialect and ignores the marker, and is
+    /// pinned by [`on_mysql_an_executable_comment_is_ignored_and_unreadable`].
+    fn marker_engines() -> impl Iterator<Item = crate::db::Engine> {
+        [crate::db::Engine::MariaDb].into_iter()
+    }
+
+    /// Every input the MariaDB tests above read, on MySQL: MySQL ignores the
+    /// comment and a MySQL profile may point at a MariaDB server that runs it,
+    /// so the verdict holds both readings and is unreadable on top. It is never
+    /// looser than MariaDB's, so nothing MariaDB would run escapes on MySQL.
+    #[test]
+    fn on_mysql_an_executable_comment_is_ignored_and_unreadable() {
+        use crate::db::Engine;
+
+        for sql in [
+            "/*M!100100 DROP TABLE t */",
+            "/*M!DROP TABLE t */",
+            "/*M!100100DROP TABLE t */",
+            "/*m!100100 DROP TABLE t */",
+            "/*M!100100 TRUNCATE TABLE t */",
+            "/*M!100100 DELETE FROM t */",
+            "/*M!100100 INSERT INTO t VALUES (1) */",
+            "/*M!100100 SELECT 1 */",
+            "SELECT 1; /*M!100100 DROP TABLE t */",
+            "/*M!100100 SET SESSION TRANSACTION READ WRITE */",
+            "/*M!100100 SET SESSION transaction_read_only = 0 */",
+            "/*M!100100 SET GLOBAL read_only = 0 */",
+            "SELECT 1 /*M!100100 INTO @y */ FROM t",
+            "SELECT 2 /*M!100100 +1 */",
+            "/*M!100100 SELECT get_lock('k', 1) */",
+            "/*M!100100 DROP TABLE t */ SELECT 1",
+            "/*M!1234 DROP TABLE t */",
+            "/*M!*/",
+            "DELETE FROM t /*M! WHERE 1 = 0 */",
+            "INSERT INTO t VALUES (1) /*M!100100 , (2) */",
+        ] {
+            let mysql = classify(Engine::MySql, sql);
+            let mariadb = classify(Engine::MariaDb, sql);
+            assert!(
+                mysql.destructive.contains(&Destructive::Unreadable),
+                "{sql}: {mysql:?}"
+            );
+            assert!(mysql.mode >= mariadb.mode, "{sql}: {mysql:?} {mariadb:?}");
+            for kind in &mariadb.destructive {
+                assert!(mysql.destructive.contains(kind), "{sql}: {mysql:?}");
+            }
+        }
+        // A marker that is not a comment token is no marker.
+        for sql in [
+            "SELECT '/*M!100100 DROP TABLE t */'",
+            "-- /*M!100100 DROP TABLE t */\nSELECT 1",
+            "# /*M!100100 DROP TABLE t */\nSELECT 1",
+        ] {
+            assert!(is_plain_read(Engine::MySql, sql), "{sql}");
+        }
+    }
+
+    fn destroys_as(engine: crate::db::Engine, sql: &str, kind: Destructive) -> bool {
+        classify(engine, sql) == Verdict::destroys(kind)
+    }
+
+    fn is_unreadable(engine: crate::db::Engine, sql: &str) -> bool {
+        classify(engine, sql).destructive == [Destructive::Unreadable]
+    }
+
+    #[test]
+    fn a_comment_the_server_executes_is_judged_by_the_statement_it_holds() {
+        for engine in marker_engines() {
+            for sql in [
+                "/*M!100100 DROP TABLE t */",
+                "/*M!DROP TABLE t */",
+                "/*M!100100DROP TABLE t */",
+                "/*M!10010 DROP TABLE t */",
+                "/*M!100100\nDROP TABLE t */",
+            ] {
+                assert!(
+                    destroys_as(engine, sql, Destructive::Drop),
+                    "{engine:?}: {sql}"
+                );
+            }
+            assert!(
+                destroys_as(
+                    engine,
+                    "/*M!100100 TRUNCATE TABLE t */",
+                    Destructive::Truncate
+                ),
+                "{engine:?}"
+            );
+            assert!(
+                destroys_as(
+                    engine,
+                    "/*M!100100 DELETE FROM t */",
+                    Destructive::UnfilteredDelete
+                ),
+                "{engine:?}"
+            );
+            assert!(
+                is_stopped(engine, "/*M!100100 INSERT INTO t VALUES (1) */"),
+                "{engine:?}"
+            );
+            assert!(
+                is_plain_read(engine, "/*M!100100 SELECT 1 */"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_the_server_executes_after_a_statement_is_judged_the_same_way() {
+        for engine in marker_engines() {
+            for sql in [
+                "SELECT 1; /*M!100100 DROP TABLE t */",
+                "SELECT 1;\n/*M!100100 DROP TABLE t */",
+            ] {
+                assert!(
+                    destroys_as(engine, sql, Destructive::Drop),
+                    "{engine:?}: {sql}"
+                );
+            }
+            assert!(
+                is_stopped(
+                    engine,
+                    "SELECT 1; /*M!100100 SET SESSION TRANSACTION READ WRITE */"
+                ),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_the_server_executes_cannot_disarm_the_read_only_hold() {
+        for engine in marker_engines() {
+            for sql in [
+                "/*M!100100 SET SESSION TRANSACTION READ WRITE */",
+                "/*M!100100 SET SESSION transaction_read_only = 0 */",
+                "/*M!100100 SET GLOBAL read_only = 0 */",
+            ] {
+                assert!(is_stopped(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fragment_in_a_comment_the_server_executes_belongs_to_the_statement_around_it() {
+        for engine in marker_engines() {
+            assert!(
+                is_stopped(engine, "SELECT 1 /*M!100100 INTO @y */ FROM t"),
+                "{engine:?}"
+            );
+            assert!(
+                is_plain_read(engine, "SELECT 2 /*M!100100 +1 */"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_the_server_executes_fused_with_a_bare_statement_is_unreadable() {
+        // The server inlines the comment into its neighbours, so the two run as
+        // one statement it rejects.
+        for engine in marker_engines() {
+            assert!(
+                is_unreadable(engine, "/*M!100100 DROP TABLE t */ SELECT 1"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_denied_call_in_a_comment_the_server_executes_is_stopped() {
+        for engine in marker_engines() {
+            assert!(
+                is_stopped(engine, "/*M!100100 SELECT get_lock('k', 1) */"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_the_server_reads_as_part_of_a_plain_comment_stays_one() {
+        for engine in marker_engines() {
+            assert!(
+                is_plain_read(engine, "/*M!1234 DROP TABLE t */"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_comment_token_is_left_alone() {
+        for engine in marker_engines() {
+            for sql in [
+                "SELECT '/*M!100100 DROP TABLE t */'",
+                "-- /*M!100100 DROP TABLE t */\nSELECT 1",
+                "# /*M!100100 DROP TABLE t */\nSELECT 1",
+            ] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dialect_that_does_not_expand_the_marker_is_not_affected_by_it() {
+        use crate::db::Engine;
+
+        // MySQL holds the marker unreadable (see the test above). Generic
+        // and Oracle cannot tell which server runs it, so any `/*M!` makes
+        // the submission one it may lex otherwise (`lexes_apart`).
+        for engine in sql_engines().filter(|engine| {
+            !marker_engines().any(|marker| marker == *engine)
+                && *engine != Engine::MySql
+                && engine.spec().sql.parser_dialect != crate::db::ParserDialect::Generic
+        }) {
+            assert!(
+                is_plain_read(engine, "/*M!100100 DROP TABLE t */"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_executable_comment_that_cannot_be_read_is_unreadable() {
+        for engine in marker_engines() {
+            for sql in [
+                "/*M!100100 DROP TABLE t",
+                "/*M!100100 /*M!100100 SELECT 7 */ */",
+                // The version no server reaches, which opens every dump file.
+                "/*M!999999\\- enable the sandbox mode */",
+            ] {
+                assert!(is_unreadable(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_multi_byte_character_in_an_executable_comment_cannot_split_it() {
+        for engine in marker_engines() {
+            assert!(
+                is_plain_read(engine, "/*M!100100 SELECT 'é' */"),
+                "{engine:?}"
+            );
+            for sql in [
+                "/*M!100100é DROP TABLE t */",
+                "/*M!é DROP TABLE t */",
+                "/*M!１００１００ DROP TABLE t */",
+            ] {
+                assert!(is_unreadable(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_and_a_lone_empty_executable_comment_are_silent_reads() {
+        use crate::db::Engine;
+
+        for engine in sql_engines() {
+            for sql in ["", "   \n\t"] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql:?}");
+            }
+            // MySQL holds any marker unreadable, and Generic any comment that
+            // opens with one, since neither knows the server runs nothing.
+            match engine {
+                Engine::MySql | Engine::Generic | Engine::Oracle => {
+                    assert!(is_unreadable(engine, "/*M!*/"), "{engine:?}")
+                }
+                _ => assert!(is_plain_read(engine, "/*M!*/"), "{engine:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_hash_line_comment_stays_a_silent_read_where_the_dialect_lexes_it_as_a_comment() {
+        use crate::db::Engine;
+
+        for engine in [Engine::MySql, Engine::MariaDb, Engine::Snowflake] {
+            for sql in ["# a note", "# a note\n", "/* a */ # a note"] {
+                assert!(is_plain_read(engine, sql), "{engine:?}: {sql:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_block_comment_leaves_residue_the_tokenizer_reads_as_code() {
+        use crate::db::Engine;
+
+        // Both dialects nest, and the grammar does not, so what follows the
+        // inner close is a range the lexer reads as operators. Rare, and the
+        // conservative side.
+        for engine in [Engine::Postgres, Engine::SqlServer] {
+            for sql in ["/* /* n */ */", "/* /* n */ DROP TABLE t */"] {
+                assert!(is_unreadable(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cross_check_and_a_parse_error_refuse_with_one_verdict() {
+        use crate::db::Engine;
+
+        // One engine that holds Read-only on the server and one that does not,
+        // since the mode an unreadable verdict may run in depends on it.
+        for engine in [Engine::Postgres, Engine::SqlServer] {
+            assert_eq!(
+                classify(engine, "/* /* n */ */"),
+                classify(engine, "SELECT FROM WHERE ("),
+                "{engine:?}"
+            );
+        }
+        assert_ne!(
+            classify(Engine::Postgres, "SELECT FROM WHERE (").mode,
+            classify(Engine::SqlServer, "SELECT FROM WHERE (").mode
+        );
+    }
+
+    /// What the Run action submits for a non-empty selection: the branch of
+    /// `Workspace::sql_to_run` that reads the selection. That method needs a
+    /// GPUI `Entity<EditorState>`, so this composes the same three pure
+    /// pieces it does, and a change there has to be mirrored here.
+    ///
+    /// `None` is "there is no statement to run".
+    fn submitted_for_selection(
+        engine: crate::db::Engine,
+        buffer: &str,
+        selection: Range<usize>,
+    ) -> Option<Result<String, String>> {
+        assert!(!selection.is_empty());
+        // The editor's selection is a byte range into the buffer. Slicing off a
+        // character boundary would panic, which is what the offsets named in
+        // the tests below rule out.
+        assert!(
+            buffer.is_char_boundary(selection.start) && buffer.is_char_boundary(selection.end),
+            "{engine:?}: {selection:?}"
+        );
+        match one_batch(engine, &buffer[selection]) {
+            Ok(batch) if batch.trim().is_empty() => None,
+            Ok(batch) => Some(Ok(batch.to_string())),
+            Err(message) => Some(Err(message)),
+        }
+    }
+
+    /// The answer to `HARD-07`, "does a shipped route submit text that reaches
+    /// the executable-comment shapes?": **yes**, and it is established rather
+    /// than unknown.
+    ///
+    /// Run on a non-empty editor selection that holds one statement or none
+    /// sends the selection to the driver verbatim, on every engine but SQL
+    /// Server, where only the `GO` lines around the batch are removed
+    /// (`sql_to_run`, through `one_batch`). Two shapes reach the classifier
+    /// through it, both on a Read-only profile against a MariaDB server:
+    ///
+    /// 1. the user selects `/*M!100100 ... */` alone, and the splitter finds
+    ///    no statement in it, so nothing cuts it down;
+    /// 2. the user selects one statement with an executable comment inside it,
+    ///    and the comment rides in the statement's range, since a token
+    ///    follows it.
+    ///
+    /// Before plan 01-04 the typed parser read both as a comment, and
+    /// `classify` called the first a plain read. On a live MariaDB 11.4 that
+    /// text, `SET SESSION TRANSACTION READ WRITE`, disarmed the server's own
+    /// read-only hold, after which an `INSERT` succeeded. This test pins the
+    /// closed hole through the route rather than through `classify` alone.
+    ///
+    /// The buffer is `"-- café\n/*M!100100 SET SESSION TRANSACTION READ WRITE
+    /// */\nSELECT 1;\n"`. The `é` is two bytes, so byte offsets and character
+    /// offsets differ, and the selection is bytes `9..57`: byte 9 follows the
+    /// newline that ends the first line and byte 57 is the end of `*/`. Both
+    /// fall on character boundaries, so the slice cannot panic.
+    #[test]
+    fn a_selection_of_only_an_executable_comment_reaches_the_classifier_whole() {
+        let buffer = "-- café\n/*M!100100 SET SESSION TRANSACTION READ WRITE */\nSELECT 1;\n";
+        let selection = 9..57;
+        let comment = "/*M!100100 SET SESSION TRANSACTION READ WRITE */";
+        assert_eq!(&buffer[selection.clone()], comment);
+
+        for engine in sql_engines() {
+            let found = queued_statements(engine, buffer, Some(selection.clone()));
+            assert!(found.len() <= 1, "{engine:?}: {found:?}");
+
+            // SQL Server reads its buffer a batch at a time and trims the one
+            // it sends, so what it submits is not the selection byte for byte.
+            if batches_on(engine) {
+                continue;
+            }
+            let submitted = submitted_for_selection(engine, buffer, selection.clone())
+                .unwrap_or_else(|| panic!("{engine:?}: a selection that holds text submits it"))
+                .unwrap_or_else(|message| panic!("{engine:?}: {message}"));
+            assert_eq!(submitted, comment, "{engine:?}");
+        }
+
+        for engine in marker_engines() {
+            let verdict = classify(engine, comment);
+            assert!(is_stopped(engine, comment), "{engine:?}");
+            assert!(
+                gate(&verdict, Mode::ReadOnly, &[]).is_some(),
+                "{engine:?}: a Read-only profile lets the release through"
+            );
+        }
+        // MySQL ignores the comment, and the human confirms it all the same.
+        let verdict = classify(crate::db::Engine::MySql, comment);
+        assert!(verdict.destructive.contains(&Destructive::Unreadable));
+        assert!(gate(&verdict, Mode::ReadOnly, &[]).is_some());
+    }
+
+    /// The second reachable shape: one selected statement with the comment
+    /// inside it. The buffer is `"SELECT 'é' /*M!100100 INTO @y */ FROM t;\n"`
+    /// and the selection is bytes `0..41`, the statement and its `;`. Byte 41
+    /// is the end of the `;`, a character boundary, and the `é` makes the
+    /// range one byte longer than the 40 characters in it.
+    #[test]
+    fn a_selection_with_an_executable_comment_inside_a_statement_carries_it_to_the_classifier() {
+        let buffer = "SELECT 'é' /*M!100100 INTO @y */ FROM t;\n";
+        let selection = 0..41;
+        assert_eq!(
+            &buffer[selection.clone()],
+            "SELECT 'é' /*M!100100 INTO @y */ FROM t;"
+        );
+
+        for engine in sql_engines() {
+            let found = queued_statements(engine, buffer, Some(selection.clone()));
+            assert_eq!(found.len(), 1, "{engine:?}: {found:?}");
+            assert!(
+                buffer[found[0].clone()].contains("/*M!100100 INTO @y */"),
+                "{engine:?}: the comment travels inside the statement's range"
+            );
+
+            if batches_on(engine) {
+                continue;
+            }
+            let submitted = submitted_for_selection(engine, buffer, selection.clone())
+                .unwrap_or_else(|| panic!("{engine:?}: a selection that holds text submits it"))
+                .unwrap_or_else(|message| panic!("{engine:?}: {message}"));
+            assert_eq!(submitted, &buffer[selection.clone()], "{engine:?}");
+        }
+
+        let submitted = &buffer[selection.clone()];
+        for engine in marker_engines() {
+            assert!(is_stopped(engine, submitted), "{engine:?}");
+            assert!(
+                gate(&classify(engine, submitted), Mode::ReadOnly, &[]).is_some(),
+                "{engine:?}"
+            );
+        }
+        // MySQL ignores the comment, and the human confirms it all the same.
+        let verdict = classify(crate::db::Engine::MySql, submitted);
+        assert!(verdict.destructive.contains(&Destructive::Unreadable));
+        assert!(gate(&verdict, Mode::ReadOnly, &[]).is_some());
+    }
+
+    /// An empty selection does not take the selection branch: `sql_to_run`
+    /// falls through to the statement under the cursor, so the whole-selection
+    /// answer above says nothing about it. Here the cursor sits inside the
+    /// comment, byte 20, and the statement it runs is `SELECT 1`, not the
+    /// comment: the splitter has no statement for a comment on its own.
+    #[test]
+    fn an_empty_selection_runs_the_statement_at_the_cursor_and_not_the_selection() {
+        let buffer = "-- café\n/*M!100100 SET SESSION TRANSACTION READ WRITE */\nSELECT 1;\n";
+
+        for engine in sql_engines() {
+            // An empty selection is no selection to `queued_statements`.
+            assert_eq!(
+                queued_statements(engine, buffer, Some(20..20)),
+                queued_statements(engine, buffer, None),
+                "{engine:?}"
+            );
+            if batches_on(engine) {
+                continue;
+            }
+            let range = Buffer::for_engine(engine, buffer)
+                .statement_at(20)
+                .unwrap_or_else(|| panic!("{engine:?}: the buffer holds a statement"));
+            assert_eq!(&buffer[range], "SELECT 1", "{engine:?}");
+        }
+    }
+
+    /// A selection of only whitespace holds nothing to run: `sql_to_run`
+    /// returns no statement and the Run action says so.
+    #[test]
+    fn a_selection_of_only_whitespace_submits_nothing() {
+        let buffer = "SELECT 1;\n \t\n";
+        // Bytes 10..13 are the space, the tab and the newline after the first
+        // line, all one byte wide.
+        let selection = 10..13;
+        assert_eq!(&buffer[selection.clone()], " \t\n");
+
+        for engine in sql_engines() {
+            assert!(
+                submitted_for_selection(engine, buffer, selection.clone()).is_none(),
+                "{engine:?}"
+            );
+        }
+    }
+
+    /// [`name_at`] for a caret at `|`, as each part's text and whether it was
+    /// quoted, and the text the whole name covers.
+    fn name_at_caret(engine: Engine, sql: &str) -> Option<(String, Vec<(String, bool)>)> {
+        let offset = sql.find('|').expect("the test must mark the caret");
+        let sql = sql.replace('|', "");
+        let (range, parts) = name_at(engine, &sql, offset)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| (part.value, part.quoted))
+            .collect();
+        Some((sql[range].to_string(), parts))
+    }
+
+    #[test]
+    fn postgres_relation_links_honor_cte_scope_and_quoted_case() {
+        let linked = |sql| name_at_caret(Engine::Postgres, sql).is_some();
+        assert!(linked(
+            "WITH birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT * FROM birds) SELECT * FROM bir|ds"
+        ));
+        assert!(!linked(
+            "WITH RECURSIVE birds AS (SELECT * FROM bir|ds) SELECT * FROM birds"
+        ));
+        assert!(!linked(
+            "WITH birds AS (SELECT 1), b AS (SELECT * FROM bir|ds) SELECT * FROM b"
+        ));
+        assert!(linked(
+            "WITH b AS (SELECT * FROM bir|ds), birds AS (SELECT 1) SELECT * FROM b"
+        ));
+        assert!(linked(r#"WITH "Birds" AS (SELECT 1) SELECT * FROM bir|ds"#));
+        assert!(!linked(
+            r#"WITH "Birds" AS (SELECT 1) SELECT * FROM "Bir|ds""#
+        ));
+        assert!(!linked(
+            r#"WITH BIRDS AS (SELECT 1) SELECT * FROM "bir|ds""#
+        ));
+        assert!(linked(r#"WITH birds AS (SELECT 1) SELECT * FROM "Bir|ds""#));
+    }
+
+    #[test]
+    fn the_name_at_a_caret_is_the_whole_dotted_name_unquoted() {
+        let pg = Engine::Postgres;
+        let bare = |name: &str| (name.to_string(), false);
+        let quoted = |name: &str| (name.to_string(), true);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public.comp|anies WHERE id = 1"),
+            Some((
+                "public.companies".to_string(),
+                vec![bare("public"), bare("companies")]
+            ))
+        );
+        // Either end of a name is on it, as a click on its last half-letter is.
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM |companies"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM companies|;"),
+            Some(("companies".to_string(), vec![bare("companies")]))
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM \"Fo|o\""),
+            Some(("\"Foo\"".to_string(), vec![quoted("Foo")]))
+        );
+
+        assert_eq!(name_at_caret(pg, "SELECT |* FROM companies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 'compa|nies'"), None);
+        assert_eq!(name_at_caret(pg, "SELECT 1 -- compa|nies"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM public|."), None);
+
+        assert_eq!(name_at_caret(pg, "SELECT * FROM bir|ds()"), None);
+        assert_eq!(
+            name_at_caret(pg, "SELECT * FROM public./*bi|rds*/birds"),
+            None
+        );
+        assert_eq!(name_at_caret(pg, "SELECT bird|s FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SEL|ECT birds FROM birds"), None);
+        assert_eq!(name_at_caret(pg, "SELECT * FROM birds AS bir|ds"), None);
+        assert_eq!(
+            name_at_caret(pg, "WITH birds AS (SELECT 1) SELECT * FROM bir|ds"),
+            None
+        );
+        assert_eq!(
+            name_at_caret(pg, "SELECT '🐦'; SELECT 'ñ'\nFROM bir|ds"),
+            Some(("birds".to_string(), vec![bare("birds")]))
+        );
+        assert_eq!(
+            name_at_caret(Engine::SqlServer, "SELECT * FROM [bir|ds]"),
+            Some(("[birds]".to_string(), vec![quoted("birds")]))
+        );
+
+        // A double quote opens a string where the dialect says so.
+        let mysql = Engine::MySql;
+        assert_eq!(name_at_caret(mysql, "SELECT \"compa|nies\""), None);
+        assert_eq!(
+            name_at_caret(mysql, "SELECT * FROM `compa|nies`"),
+            Some(("`companies`".to_string(), vec![quoted("companies")]))
+        );
+        let mongo = Engine::MongoDb;
+        assert_eq!(name_at_caret(mongo, "db.comp|anies.find()"), None);
     }
 }

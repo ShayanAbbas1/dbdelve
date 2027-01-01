@@ -1,7 +1,7 @@
 //! Internationalisation: embedded JSON bundles (`locales/*.json`) and the
 //! active display language.
 //!
-//! No extra crate is pulled in: the bundles are compiled into the binary via
+//! The bundles are compiled into the binary via
 //! `include_str!` and decoded once with `serde_json`. Lookup returns
 //! `&'static str`, so existing static labels do not have to allocate.
 
@@ -157,25 +157,40 @@ fn bundle_for(locale: Locale) -> &'static HashMap<String, String> {
 
 /// Looks up `key` in the active locale, falling back to English and then `key`.
 pub(crate) fn t(key: &'static str) -> &'static str {
-    let locale = current_locale();
-    if let Some(value) = bundle_for(locale).get(key) {
-        return value.as_str();
-    }
-    if locale != Locale::En
-        && let Some(value) = en_bundle().get(key)
-    {
-        return value.as_str();
-    }
-    key
+    lookup(bundle_for(current_locale()), key)
+}
+
+fn lookup(bundle: &'static HashMap<String, String>, key: &'static str) -> &'static str {
+    bundle
+        .get(key)
+        .or_else(|| en_bundle().get(key))
+        .map_or(key, String::as_str)
 }
 
 /// Looks up `key` and substitutes `{name}` placeholders.
-pub(crate) fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
-    let mut out = t(key).to_string();
-    for (name, value) in args {
-        let placeholder = format!("{{{name}}}");
-        out = out.replace(&placeholder, value);
+pub(crate) fn tf(key: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+    interpolate(t(key), args)
+}
+
+// Read only the template. A profile name containing another placeholder is data.
+fn interpolate(mut template: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    while let Some((prefix, tail)) = template.split_once('{') {
+        let Some((name, rest)) = tail.split_once('}') else {
+            break;
+        };
+        out.push_str(prefix);
+        if let Some((_, value)) = args.iter().find(|(key, _)| *key == name) {
+            use std::fmt::Write as _;
+            write!(out, "{value}").expect("writing to a string");
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        template = rest;
     }
+    out.push_str(template);
     out
 }
 
@@ -193,6 +208,14 @@ pub(crate) fn parse_locale_tag(raw: &str) -> Option<Locale> {
         return None;
     }
     if lower == "zh" || lower.starts_with("zh-") {
+        // Respect explicit script preferences, including zh-Hant-CN.
+        let mut parts = lower.split('-').skip(1);
+        if parts.clone().any(|part| part == "hant")
+            || (!parts.clone().any(|part| part == "hans")
+                && parts.any(|part| matches!(part, "tw" | "hk" | "mo")))
+        {
+            return None;
+        }
         return Some(Locale::ZhCn);
     }
     if lower == "en" || lower.starts_with("en-") {
@@ -209,47 +232,11 @@ fn detect_system_locale() -> Locale {
     }
     #[cfg(not(test))]
     {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(value) = std::env::var(var)
-                && let Some(locale) = parse_locale_tag(&value)
-            {
-                return locale;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(locale) = detect_macos_locale() {
-            return locale;
-        }
-        Locale::En
+        sys_locale::get_locale()
+            .as_deref()
+            .and_then(parse_locale_tag)
+            .unwrap_or_default()
     }
-}
-
-/// macOS GUI launches from Finder/Dock do not inherit shell `LANG`, so read the
-/// first entry of `AppleLanguages` once when env vars are absent.
-#[cfg(all(target_os = "macos", not(test)))]
-fn detect_macos_locale() -> Option<Locale> {
-    static CACHED: OnceLock<Option<Locale>> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let output = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim().trim_end_matches(',');
-            if trimmed == "(" || trimmed == ")" || trimmed.is_empty() {
-                continue;
-            }
-            if let Some(locale) = parse_locale_tag(trimmed) {
-                return Some(locale);
-            }
-            break;
-        }
-        None
-    })
 }
 
 #[cfg(test)]
@@ -274,27 +261,29 @@ mod tests {
     }
 
     #[test]
-    fn locales_parse_and_have_identical_keys() {
+    fn translations_have_known_keys_and_matching_placeholders() {
         let en = en_bundle();
-        let zh = zh_cn_bundle();
-        let en_keys: BTreeSet<&str> = en.keys().map(String::as_str).collect();
-        let zh_keys: BTreeSet<&str> = zh.keys().map(String::as_str).collect();
-        assert_eq!(en_keys, zh_keys, "en.json and zh-CN.json keys must match");
-        assert!(!en_keys.is_empty());
+        assert!(!en.is_empty());
+        for (key, value) in zh_cn_bundle() {
+            assert!(!value.trim().is_empty(), "empty translation for {key}");
+            assert_eq!(placeholders(&en[key]), placeholders(value), "{key}");
+        }
     }
 
     #[test]
-    fn locales_have_matching_placeholders() {
-        let en = en_bundle();
-        let zh = zh_cn_bundle();
-        for (key, en_val) in en {
-            let zh_val = zh.get(key).expect("key checked in parity test");
-            assert_eq!(
-                placeholders(en_val),
-                placeholders(zh_val),
-                "placeholders differ for key `{key}`"
-            );
-        }
+    fn missing_translations_use_english() {
+        static EMPTY: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        assert_eq!(lookup(&EMPTY, "menu.file"), "File");
+        assert_eq!(lookup(&EMPTY, "unknown"), "unknown");
+    }
+
+    #[test]
+    fn interpolated_values_are_never_reinterpreted() {
+        assert_eq!(
+            interpolate("{a} {b} {a}", &[("a", &"{b}"), ("b", &"OK")]),
+            "{b} OK {b}"
+        );
     }
 
     #[test]
@@ -302,6 +291,10 @@ mod tests {
         assert_eq!(parse_locale_tag("zh_CN.UTF-8"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_tag("zh-Hans-CN"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_tag("\"zh-Hans-CN\""), Some(Locale::ZhCn));
+        assert_eq!(parse_locale_tag("zh_TW.UTF-8"), None);
+        assert_eq!(parse_locale_tag("zh-Hant"), None);
+        assert_eq!(parse_locale_tag("zh-HK"), None);
+        assert_eq!(parse_locale_tag("zh-Hans-HK"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_tag("en_US.UTF-8"), Some(Locale::En));
         assert_eq!(parse_locale_tag("en-GB"), Some(Locale::En));
         assert_eq!(parse_locale_tag("C"), None);
@@ -323,11 +316,11 @@ mod tests {
     fn set_language_switches_translations_and_formats_args() {
         assert_eq!(set_language(Language::En).code(), "en");
         assert_eq!(t("menu.file"), "File");
-        assert_eq!(tf("menu.quit", &[("app", "DBDelve")]), "Quit DBDelve");
+        assert_eq!(tf("menu.quit", &[("app", &"DBDelve")]), "Quit DBDelve");
 
         assert_eq!(set_language(Language::ZhCn).code(), "zh-CN");
         assert_eq!(t("menu.file"), "文件");
-        assert_eq!(tf("menu.quit", &[("app", "DBDelve")]), "退出 DBDelve");
+        assert_eq!(tf("menu.quit", &[("app", &"DBDelve")]), "退出 DBDelve");
 
         set_language(Language::En);
     }

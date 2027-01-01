@@ -23,6 +23,7 @@ use crate::explorer::{
 };
 use crate::store::StoredProject;
 use crate::users_view::{RoleAction, new_actions, role_actions};
+use crate::workspace::{parent_of, project_short_name, project_within};
 
 /// Which sidebar the window draws: today's tree for the connection in front,
 /// or every connection under its project.
@@ -212,8 +213,14 @@ pub(crate) fn database_row(profile: &str, database: &str) -> String {
 /// lengths keep a `/` in any of them from moving a seam.
 pub(crate) fn scoped_row(profile: &str, database: Option<&str>, row: &str) -> String {
     match database {
-        Some(database) => format!("{}/{row}", database_row(profile, database)),
-        None => format!("{}/{row}", connection_row(profile)),
+        // One format per object, without allocating intermediate connection
+        // and database ids for every table under the same schema.
+        Some(database) => format!(
+            "connection:{}:{profile}/database:{}:{database}/{row}",
+            profile.len(),
+            database.len()
+        ),
+        None => format!("connection:{}:{profile}/{row}", profile.len()),
     }
 }
 
@@ -250,14 +257,17 @@ pub(crate) fn unscoped(id: &str) -> Option<Scoped<'_>> {
             inner: rest,
         },
     };
-    // Read back the way it was written: `+3` parses as a length, and would
-    // otherwise name the same row as `3`.
-    (scoped_row(scoped.profile, scoped.database, scoped.inner) == id).then_some(scoped)
+    Some(scoped)
 }
 
 /// `{length}:{name}` and what follows the name.
 fn length_prefixed(text: &str) -> Option<(&str, &str)> {
     let (length, rest) = text.split_once(':')?;
+    // Only canonical decimal lengths can have come from scoped_row.
+    // Check in place: re-encoding every visible id allocates on every frame.
+    if length.starts_with('+') || (length.starts_with('0') && length.len() > 1) {
+        return None;
+    }
     let name = rest.get(..length.parse().ok()?)?;
     Some((name, rest.get(name.len()..)?))
 }
@@ -266,21 +276,13 @@ fn length_prefixed(text: &str) -> Option<(&str, &str)> {
 /// connection's name or its database's: what a name matches takes its rows
 /// with it, as a schema's name does in simple mode.
 pub(crate) fn keeps_rows_whole(
-    filter: &str,
+    filter: &mut Builder,
     name: &str,
     levels: Levels,
     database: Option<&str>,
 ) -> bool {
-    let mut builder = Builder::new(filter);
-    builder.name_matches("", name)
-        || catalog_database(levels, database)
-            .is_some_and(|database| builder.name_matches("", database))
-}
-
-/// Whether `filter` matches the name of `database`, so the rows of it are
-/// kept whole.
-pub(crate) fn database_kept_whole(filter: &str, database: &str) -> bool {
-    Builder::new(filter).name_matches("", database)
+    filter.matches(name)
+        || catalog_database(levels, database).is_some_and(|database| filter.matches(database))
 }
 
 /// The database the catalog's rows sit under in the tree, if its shape draws
@@ -293,14 +295,15 @@ fn catalog_database(levels: Levels, database: Option<&str>) -> Option<&str> {
 /// the filter hid. Both trees say it, so it is built once.
 pub(crate) fn empty_catalog_line(levels: Levels, left_out: usize) -> String {
     if left_out == 0 {
-        return "No database objects found.".to_string();
+        return crate::i18n::t("sidebar.no_database_objects_found").to_string();
     }
-    let noun = match levels {
-        Levels::DatabaseThenSchema => "schema",
-        Levels::Flat | Levels::DatabaseIsSchema | Levels::DatabaseHoldsObjects => "database",
+    let key = match (levels, left_out) {
+        (Levels::DatabaseThenSchema, 1) => "sidebar.hidden_schema",
+        (Levels::DatabaseThenSchema, _) => "sidebar.hidden_schemas",
+        (_, 1) => "sidebar.hidden_database",
+        _ => "sidebar.hidden_databases",
     };
-    let plural = if left_out == 1 { "" } else { "s" };
-    format!("No database objects shown: the filter hides {left_out} {noun}{plural}.")
+    crate::i18n::tf(key, &[("count", &left_out)])
 }
 
 /// The id the tree gives `row`, one of the rows simple mode lists for the tab
@@ -328,9 +331,14 @@ pub(crate) fn schema_row_is_a_database(levels: Levels) -> bool {
 }
 
 /// What a connection that has nothing to list says in its one row.
-pub(crate) const LOADING: &str = "Loading…";
+pub(crate) fn loading_label() -> &'static str {
+    crate::i18n::t("sidebar.loading")
+}
 
 /// How much of a connection is known.
+// Built for one rebuild and taken apart by it, and nearly always `Loaded`:
+// boxing would only add an allocation per listed connection.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
     /// Never asked to load: it connects when first expanded.
     Unloaded,
@@ -375,7 +383,9 @@ pub(crate) enum RolesListing {
 }
 
 /// What the Users and roles row is called, and the tab it opens.
-pub(crate) const USERS_AND_ROLES: &str = "Users and roles";
+pub(crate) fn users_and_roles() -> &'static str {
+    crate::i18n::t("sidebar.users_and_roles")
+}
 
 /// A connection's Users and roles row.
 pub(crate) fn users_row(profile: &str) -> String {
@@ -458,15 +468,18 @@ impl NodeKind {
     /// What a number of them are called, as the tree's categories call them.
     fn plural(self) -> String {
         match self {
-            NodeKind::Connection => "connections".into(),
-            NodeKind::Database => "databases".into(),
-            NodeKind::Schema => "schemas".into(),
-            NodeKind::Routine => "routines".into(),
-            NodeKind::Sequence => "sequences".into(),
+            NodeKind::Connection => crate::i18n::t("sidebar.connections").into(),
+            NodeKind::Database => crate::i18n::t("sidebar.databases").into(),
+            NodeKind::Schema => crate::i18n::t("sidebar.schemas").into(),
+            NodeKind::Routine => crate::i18n::t("sidebar.routines").into(),
+            NodeKind::Sequence => crate::i18n::t("sidebar.sequences_2").into(),
             NodeKind::Relation(kind) => RELATION_CATEGORIES
                 .iter()
                 .find(|(of, _)| *of == kind)
-                .map_or_else(|| "items".into(), |(_, label)| label.to_lowercase()),
+                .map_or_else(
+                    || crate::i18n::t("forms.items").into(),
+                    |(_, label)| crate::explorer::category_display_label(label).to_lowercase(),
+                ),
         }
     }
 }
@@ -474,16 +487,27 @@ impl NodeKind {
 /// One thing a node offers, from its menu and the palette alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NodeAction {
+    DuplicateTable,
+    CopyTableTo,
     NewQueryHere,
     /// The name as the catalog lists it, so what is copied is what is read.
     CopyName(String),
+    /// A routine's definition, as its tab shows it. A relation's is read from
+    /// the server, through [`crate::explorer::relation_copies`].
+    CopyDdl,
     ShowDdl,
+    Maintenance {
+        action: crate::db::maintenance::TableMaintenance,
+        database: Option<String>,
+        generation: u64,
+    },
     ShowGrants,
     Refresh,
     /// Choose which of the server's databases the connection lists.
     FilterDatabases,
     /// Choose which relations of a schema the tree lists.
     FilterTables,
+    ServerReport(crate::db::ServerReport),
 }
 
 /// What a node of `kind` named `name` offers, in the order its menu lists
@@ -492,12 +516,14 @@ pub(crate) enum NodeAction {
 pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<NodeAction> {
     let copy = NodeAction::CopyName(name.to_string());
     match kind {
-        NodeKind::Connection if target.levels() != Levels::Flat => vec![
-            NodeAction::NewQueryHere,
-            copy,
-            NodeAction::Refresh,
-            NodeAction::FilterDatabases,
-        ],
+        NodeKind::Connection => {
+            let mut actions = vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh];
+            if target.levels() != Levels::Flat {
+                actions.push(NodeAction::FilterDatabases);
+            }
+            actions.extend(target.server_reports().map(NodeAction::ServerReport));
+            actions
+        }
         // The row that directly holds the relation categories: a schema, and
         // where a database's one schema is the database itself, that row.
         NodeKind::Schema => vec![
@@ -512,21 +538,25 @@ pub(crate) fn node_actions(kind: NodeKind, name: &str, target: Target) -> Vec<No
             NodeAction::Refresh,
             NodeAction::FilterTables,
         ],
-        NodeKind::Connection | NodeKind::Database => {
-            vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh]
-        }
+        NodeKind::Database => vec![NodeAction::NewQueryHere, copy, NodeAction::Refresh],
         // A target with no definition to write out has none to show.
         NodeKind::Relation(_) | NodeKind::Sequence => {
             let mut actions = vec![copy];
-            if target.copies_ddl() {
+            if match kind {
+                NodeKind::Relation(relation) => target.copies_relation_ddl(relation),
+                _ => target.copies_ddl(),
+            } {
                 actions.push(NodeAction::ShowDdl);
             }
             if target.lists_roles() {
                 actions.push(NodeAction::ShowGrants);
             }
+            if kind == NodeKind::Relation(RelationKind::Table) && target.copies_table() {
+                actions.extend([NodeAction::DuplicateTable, NodeAction::CopyTableTo]);
+            }
             actions
         }
-        NodeKind::Routine => vec![copy, NodeAction::ShowDdl],
+        NodeKind::Routine => vec![copy, NodeAction::CopyDdl, NodeAction::ShowDdl],
     }
 }
 
@@ -534,13 +564,18 @@ impl NodeAction {
     /// What a menu and the palette call it.
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            NodeAction::DuplicateTable => crate::i18n::t("sidebar.duplicate_table"),
+            NodeAction::CopyTableTo => crate::i18n::t("sidebar.copy_table_to"),
             NodeAction::NewQueryHere => crate::i18n::t("sidebar.new_query_here"),
             NodeAction::CopyName(_) => crate::i18n::t("sidebar.copy_name"),
+            NodeAction::CopyDdl => crate::i18n::t("sidebar.copy_ddl"),
             NodeAction::ShowDdl => crate::i18n::t("sidebar.show_ddl"),
+            NodeAction::Maintenance { action, .. } => action.label(),
             NodeAction::ShowGrants => crate::i18n::t("sidebar.show_grants"),
             NodeAction::Refresh => crate::i18n::t("sidebar.refresh"),
             NodeAction::FilterDatabases => crate::i18n::t("sidebar.filter_databases"),
             NodeAction::FilterTables => crate::i18n::t("sidebar.filter_tables"),
+            NodeAction::ServerReport(report) => report.label,
         }
     }
 }
@@ -577,6 +612,9 @@ pub(crate) struct SelectedNode {
     pub(crate) name: String,
     /// The schema an object is in.
     pub(crate) schema: Option<String>,
+    /// A routine's argument types, which tell it from its overloads once a
+    /// catalog read has moved what `leaf` points at.
+    pub(crate) arguments: Option<String>,
     pub(crate) leaf: Option<ExplorerLeaf>,
 }
 
@@ -618,9 +656,9 @@ impl Selection {
     }
 
     /// Forget the rows a rebuild no longer lists.
-    pub(crate) fn retain(&mut self, present: &HashSet<String>) {
-        self.rows.retain(|row| present.contains(row));
-        self.anchor = self.anchor.take().filter(|anchor| present.contains(anchor));
+    pub(crate) fn retain(&mut self, present: impl Fn(&str) -> bool) {
+        self.rows.retain(|row| present(row));
+        self.anchor = self.anchor.take().filter(|anchor| present(anchor));
     }
 }
 
@@ -701,10 +739,11 @@ pub(crate) fn selection_actions(items: &[(NodeKind, Target)]) -> Vec<SelectionAc
 pub(crate) fn selection_header(kinds: &[NodeKind]) -> String {
     let count = kinds.len();
     match kinds.split_first() {
-        Some((first, rest)) if rest.iter().all(|kind| kind == first) => {
-            format!("{count} {} selected", first.plural())
-        }
-        _ => format!("{count} items selected"),
+        Some((first, rest)) if rest.iter().all(|kind| kind == first) => crate::i18n::tf(
+            "sidebar.selected",
+            &[("count", &count), ("first_plural", &(first.plural()))],
+        ),
+        _ => crate::i18n::tf("sidebar.items_selected", &[("count", &count)]),
     }
 }
 
@@ -718,25 +757,51 @@ pub(crate) fn selection_header(kinds: &[NodeKind]) -> String {
 /// a cap that counts folds at each depth.
 pub(crate) const OPEN_ROWS_CAP: usize = 500;
 
+/// A rebuild during restore sees all earlier connections. Index their rows
+/// once so each profile need not search the entire tree on every rebuild.
+pub(crate) fn connection_rows<'a>(roots: &[&'a TreeItem]) -> HashMap<&'a str, Vec<&'a TreeItem>> {
+    let mut rows = HashMap::<_, Vec<_>>::with_capacity(roots.len());
+    for &root in roots {
+        if profile_of_row(&root.id).is_some() {
+            rows.entry(root.id.as_str()).or_default().push(root);
+        } else {
+            connection_rows_in(root, &mut rows);
+        }
+    }
+    rows
+}
+
+/// The connections of the project `group` is, then those of the projects
+/// nested in it.
+fn connection_rows_in<'a>(group: &'a TreeItem, rows: &mut HashMap<&'a str, Vec<&'a TreeItem>>) {
+    // Even a hand-edited file with duplicate ids gets the first matching
+    // connection in each project, in project order.
+    let mut seen = HashSet::new();
+    for child in &group.children {
+        if profile_of_row(&child.id).is_none() {
+            connection_rows_in(child, rows);
+        } else if seen.insert(child.id.as_str()) {
+            rows.entry(child.id.as_str()).or_default().push(child);
+        }
+    }
+}
+
 /// The ids of the open folders under `profile`'s connection row, the row
 /// itself included, in tree order, at most [`OPEN_ROWS_CAP`]. A folder inside a
 /// folded one is as open as it was left: an item keeps its rows until the
 /// next build.
-pub(crate) fn open_rows_of(items: &[TreeItem], profile: &str) -> Vec<String> {
-    let id = connection_row(profile);
-    // A connection is a root, or a row of the group that is.
-    let connection = items
-        .iter()
-        .find(|item| item.id.as_str() == id)
-        .or_else(|| {
-            items
-                .iter()
-                .flat_map(|group| &group.children)
-                .find(|item| item.id.as_str() == id)
-        });
+pub(crate) fn open_rows_of(
+    connections: &HashMap<&str, Vec<&TreeItem>>,
+    profile: &str,
+) -> Vec<String> {
     let mut rows = Vec::new();
-    if let Some(connection) = connection {
-        collect_open(connection, &mut rows);
+    if let Some(matches) = connections.get(connection_row(profile).as_str()) {
+        for connection in matches {
+            collect_open(connection, &mut rows);
+            if !rows.is_empty() {
+                break;
+            }
+        }
     }
     rows
 }
@@ -757,8 +822,8 @@ fn collect_open(item: &TreeItem, rows: &mut Vec<String>) {
 /// is made with: [`crate::explorer::folds`] less the rows the last build
 /// closed because nothing had loaded under them (`unloaded`), which nobody
 /// chose to fold. A row the user opened since is the user's, and stays.
-pub(crate) fn held_folds(items: &[TreeItem], unloaded: &HashSet<String>) -> HashMap<String, bool> {
-    let mut folds = crate::explorer::folds(items);
+pub(crate) fn held_folds(items: &[&TreeItem], unloaded: &HashSet<String>) -> HashMap<String, bool> {
+    let mut folds = crate::explorer::folds(items.iter().copied());
     folds.retain(|row, open| *open || !unloaded.contains(row));
     folds
 }
@@ -811,6 +876,9 @@ pub(crate) struct SidebarTree {
     /// only when something was left out and no search text is typed. A row
     /// without one draws its bare count.
     pub(crate) totals: HashMap<String, usize>,
+    /// What each category row's objects add up to on disk, as
+    /// [`ExplorerTree::category_sizes`] has them, by row id.
+    pub(crate) category_sizes: HashMap<String, u64>,
     /// The connection and database rows built folded because nothing had
     /// loaded under them. Their closed state is the build's, not a fold anyone
     /// chose, so a stored open row is not overruled by it.
@@ -823,17 +891,25 @@ pub(crate) struct SidebarTree {
     pub(crate) hidden: HashMap<String, String>,
 }
 
-/// What a row's count slot says: `count`, or `count of total` where a filter
-/// left some out.
-pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+/// How many of a row's items show: `count`, or `count of total` where a
+/// filter left some out. The palette's hints read it bare.
+pub(crate) fn count_text(count: usize, total: Option<usize>) -> String {
     match total {
-        Some(total) => format!("{count} of {total}"),
+        Some(total) => crate::i18n::tf("sidebar.of", &[("count", &count), ("total", &total)]),
         None => count.to_string(),
     }
 }
 
+/// What a row says beside its name. In parentheses so it reads as a note on
+/// the name, apart from the sizes in the column at the right.
+pub(crate) fn count_label(count: usize, total: Option<usize>) -> String {
+    format!("({})", count_text(count, total))
+}
+
 /// What a loaded schema or database with nothing in it says in its one row.
-pub(crate) const NO_OBJECTS: &str = "No objects";
+pub(crate) fn no_objects() -> &'static str {
+    crate::i18n::t("sidebar.no_objects")
+}
 
 /// The rows for `listed`, grouped under `projects` the way the palette's
 /// Connections scope orders them: the connections in no project first, and
@@ -845,7 +921,8 @@ pub(crate) const NO_OBJECTS: &str = "No objects";
 /// group named by `current` (`None` is the connections in no project) and
 /// nothing else, with no group row over them, as the palette lists the
 /// current project's connections as one flat group. `All` lists every group,
-/// and a group starts open only when it is `current`.
+/// a project nested in another is a row in it, below its connections, and a
+/// group starts open only when it is `current` or holds the one that is.
 ///
 /// `folds` is whether each row was open in the tree this one replaces, by
 /// row id, so a rebuild puts the user's folding back. It wins over every
@@ -902,39 +979,74 @@ pub(crate) fn build(
         return tree;
     }
     tree.unsearched = unsearched.iter().sum();
-    let current_row = group_row(current);
-    let mut buckets = buckets.into_iter();
-    // A group with nothing in it is a row that only says so, which is wanted
-    // of a project the user made and not of the absence of one.
-    let unlisted = buckets.next().unwrap_or_default();
-    let groups = (!unlisted.is_empty())
-        .then(|| (NO_PROJECT_ROW.to_string(), "No project", unlisted, false))
-        .into_iter()
-        .chain(projects.iter().zip(buckets).map(|(project, members)| {
-            (
-                project_row(&project.name),
-                project.name.as_str(),
-                members,
-                true,
-            )
-        }));
-    for (id, label, members, named_by_user) in groups {
-        // "No project" is not a name anyone gave, so typing never matches it.
-        let named = named_by_user && search.builder.name_matches(&id, label);
-        if search.filtering && !named && members.is_empty() {
+    // The rows each project is given by the ones nested in it, last first, and
+    // the first for the top level. A project comes before what is nested in
+    // it, so from the last to the first each is whole when it is reached.
+    let mut nested: Vec<Vec<TreeItem>> = vec![Vec::new(); projects.len() + 1];
+    for (at, project) in projects.iter().enumerate().rev() {
+        let id = project_row(&project.name);
+        let label = project_short_name(&project.name, projects);
+        // The whole name too, though only the last part is drawn: it is what
+        // every flat list of projects calls it.
+        let named =
+            search.builder.name_matches(&id, label) || search.builder.matches(&project.name);
+        let mut children = std::mem::take(&mut buckets[at + 1]);
+        let held = children.len()
+            + nested[at + 1]
+                .iter()
+                .filter_map(|row| tree.counts.get(row.id.as_str()))
+                .sum::<usize>();
+        children.extend(nested[at + 1].drain(..).rev());
+        if search.filtering && !named && children.is_empty() {
             continue;
         }
-        tree.nodes.insert(id.clone(), Node::Group);
-        tree.counts.insert(id.clone(), members.len());
-        let open = search.filtering || folds.get(&id).copied().unwrap_or(id == current_row);
-        tree.items.push(
-            TreeItem::new(id, label.to_string())
-                .expanded(open)
-                .children(members),
-        );
+        let open = search.filtering
+            || folds
+                .get(&id)
+                .copied()
+                .unwrap_or(current.is_some_and(|front| {
+                    front == project.name || project_within(front, &project.name)
+                }));
+        let row = group(&mut tree, id, label, children, held, open);
+        nested[parent_of(&project.name, projects).map_or(0, |parent| parent + 1)].push(row);
     }
+    // A group with nothing in it is a row that only says so, which is wanted
+    // of a project the user made and not of the absence of one.
+    let unlisted = std::mem::take(&mut buckets[0]);
+    if !unlisted.is_empty() {
+        // "No project" is not a name anyone gave, so typing never matches it.
+        let (id, held) = (NO_PROJECT_ROW.to_string(), unlisted.len());
+        let open = search.filtering || folds.get(&id).copied().unwrap_or(current.is_none());
+        let row = group(
+            &mut tree,
+            id,
+            crate::i18n::t("sidebar.no_project"),
+            unlisted,
+            held,
+            open,
+        );
+        nested[0].push(row);
+    }
+    tree.items = nested.swap_remove(0);
+    tree.items.reverse();
     tree.highlights.extend(search.builder.into_highlights());
     tree
+}
+
+/// A group's row over `children`, counting the `held` connections in it.
+fn group(
+    tree: &mut SidebarTree,
+    id: String,
+    label: &str,
+    children: Vec<TreeItem>,
+    held: usize,
+    open: bool,
+) -> TreeItem {
+    tree.nodes.insert(id.clone(), Node::Group);
+    tree.counts.insert(id.clone(), held);
+    TreeItem::new(id, label.to_string())
+        .expanded(open)
+        .children(children)
 }
 
 /// One search over the names the tree lists.
@@ -1003,12 +1115,24 @@ fn connection_item(
             tree.unloaded.insert(id.clone());
             (
                 false,
-                vec![notice(tree, connection.id, None, "loading", LOADING)],
+                vec![notice(
+                    tree,
+                    connection.id,
+                    None,
+                    "loading",
+                    loading_label(),
+                )],
             )
         }
         Content::Loading => (
             followed,
-            vec![notice(tree, connection.id, None, "loading", LOADING)],
+            vec![notice(
+                tree,
+                connection.id,
+                None,
+                "loading",
+                loading_label(),
+            )],
         ),
         Content::Failed(text) => (
             followed,
@@ -1049,6 +1173,7 @@ fn connection_item(
                 shortcuts,
                 left_out,
                 tables_left_out,
+                category_sizes,
             } = content;
             let mut rows = Rows {
                 profile: connection.id,
@@ -1056,6 +1181,7 @@ fn connection_item(
                 highlights,
                 shortcuts,
                 tables_left_out,
+                category_sizes,
                 folds,
                 filtering: search.filtering,
             };
@@ -1172,7 +1298,7 @@ fn users_item(
     whole: bool,
 ) -> Option<TreeItem> {
     let id = users_row(profile);
-    let named = search.builder.name_matches(&id, USERS_AND_ROLES) || whole;
+    let named = search.builder.name_matches(&id, users_and_roles()) || whole;
     let followed = folds.get(&id).copied().unwrap_or(false);
     let notice_row = |tree: &mut SidebarTree, text: &str| {
         let row = format!("{id}/notice");
@@ -1185,21 +1311,24 @@ fn users_item(
                 return None;
             }
             tree.unloaded.insert(id.clone());
-            (false, vec![notice_row(tree, LOADING)])
+            (false, vec![notice_row(tree, loading_label())])
         }
         RolesListing::Loading | RolesListing::Failed(_) | RolesListing::Denied(_)
             if search.filtering && !named =>
         {
             return None;
         }
-        RolesListing::Loading => (followed, vec![notice_row(tree, LOADING)]),
+        RolesListing::Loading => (followed, vec![notice_row(tree, loading_label())]),
         RolesListing::Failed(text) | RolesListing::Denied(text) => {
             (followed, vec![notice_row(tree, &text)])
         }
         RolesListing::Loaded(roles) => {
             let mut groups = Vec::new();
             let mut total = 0;
-            for (logins, label) in [(true, "Logins"), (false, "Roles")] {
+            for (logins, label) in [
+                (true, crate::i18n::t("sidebar.logins")),
+                (false, crate::i18n::t("sidebar.roles")),
+            ] {
                 let group = role_group_row(profile, logins);
                 let group_named = named || search.builder.name_matches(&group, label);
                 let under: Vec<TreeItem> = (roles.iter())
@@ -1258,7 +1387,7 @@ fn users_item(
         false => prune(tree, &id, children),
     };
     Some(
-        TreeItem::new(id, USERS_AND_ROLES.to_string())
+        TreeItem::new(id, users_and_roles().to_string())
             .expanded(open)
             .children(children),
     )
@@ -1289,13 +1418,25 @@ fn others_items(
                 tree.unloaded.insert(row.clone());
                 (
                     false,
-                    vec![notice(tree, profile, Some(&database), "loading", LOADING)],
+                    vec![notice(
+                        tree,
+                        profile,
+                        Some(&database),
+                        "loading",
+                        loading_label(),
+                    )],
                     None,
                 )
             }
             Content::Loading => (
                 followed,
-                vec![notice(tree, profile, Some(&database), "loading", LOADING)],
+                vec![notice(
+                    tree,
+                    profile,
+                    Some(&database),
+                    "loading",
+                    loading_label(),
+                )],
                 None,
             ),
             Content::Failed(text) => (
@@ -1311,6 +1452,7 @@ fn others_items(
                     shortcuts,
                     left_out,
                     tables_left_out,
+                    category_sizes,
                 } = content;
                 let mut rows = Rows {
                     profile,
@@ -1318,6 +1460,7 @@ fn others_items(
                     highlights,
                     shortcuts,
                     tables_left_out,
+                    category_sizes,
                     folds,
                     filtering: search.filtering,
                 };
@@ -1428,7 +1571,7 @@ fn hide(tree: &mut SidebarTree, parent: &str, children: &[TreeItem]) {
 fn empty_row(tree: &mut SidebarTree, parent: &str) -> TreeItem {
     let id = format!("empty:{}:{parent}", parent.len());
     tree.nodes.insert(id.clone(), Node::Notice);
-    TreeItem::new(id, NO_OBJECTS.to_string()).disabled(true)
+    TreeItem::new(id, no_objects().to_string()).disabled(true)
 }
 
 /// A row that says something about its connection and opens nothing. Its id
@@ -1453,6 +1596,7 @@ struct Rows<'a> {
     shortcuts: HashMap<String, Shortcut>,
     /// The relations a table list hid from each schema row, by unscoped row id.
     tables_left_out: HashMap<String, usize>,
+    category_sizes: HashMap<String, u64>,
     folds: &'a HashMap<String, bool>,
     /// There is text typed: every row with rows under it is open.
     filtering: bool,
@@ -1470,15 +1614,13 @@ fn scoped_item(
     mut item: TreeItem,
 ) -> TreeItem {
     let id = scoped_row(rows.profile, database, &item.id);
-    let source_id = item.id.clone();
-    tree.nodes.insert(
-        id.clone(),
-        Node::Row {
-            leaf: rows.leaves.get(item.id.as_str()).copied(),
-        },
-    );
+    let leaf = rows.leaves.get(item.id.as_str()).copied();
+    tree.nodes.insert(id.clone(), Node::Row { leaf });
     if let Some(ranges) = rows.highlights.remove(item.id.as_str()) {
         tree.highlights.insert(id.clone(), ranges);
+    }
+    if let Some(size) = rows.category_sizes.remove(item.id.as_str()) {
+        tree.category_sizes.insert(id.clone(), size);
     }
     let shortcut = rows.shortcuts.remove(item.id.as_str());
     // A folder of shortcuts counts its members even with none; an object and
@@ -1486,14 +1628,12 @@ fn scoped_item(
     let schema = is_schema_row(&item.id);
     // An unread schema holds one row saying so, and a count of nothing.
     let unread = schema && item.children.iter().all(TreeItem::is_disabled) && item.is_folder();
-    let counted = !rows.leaves.contains_key(item.id.as_str())
+    let counted = leaf.is_none()
         && !unread
         && (item.is_folder() || schema || matches!(shortcut, Some(Shortcut::Folder(_))));
     if let Some(shortcut) = shortcut {
         tree.shortcuts.insert(id.clone(), shortcut);
     }
-    let disabled = item.is_disabled();
-    let label = item.label.clone();
     let mut children: Vec<TreeItem> = std::mem::take(&mut item.children)
         .into_iter()
         .map(|child| scoped_item(tree, rows, database, child))
@@ -1512,7 +1652,7 @@ fn scoped_item(
         // Out of every relation the schema holds, the table list's hidden
         // ones too: the count of what is drawn says `N of M` like a hidden
         // database does, and not while searching.
-        let hidden = rows.tables_left_out.get(source_id.as_str()).copied();
+        let hidden = rows.tables_left_out.get(item.id.as_str()).copied();
         if let Some(hidden) = hidden.filter(|_| schema && !rows.filtering) {
             tree.totals.insert(id.clone(), count + hidden);
         }
@@ -1526,10 +1666,11 @@ fn scoped_item(
         true => children,
         false => prune(tree, &id, children),
     };
-    TreeItem::new(id, label)
-        .expanded(open)
-        .disabled(disabled)
-        .children(children)
+    // The source tree is consumed here. Reuse its state and children vector
+    // instead of allocating a second item and re-extending every child list.
+    item.id = id.into();
+    item.children = children;
+    item.expanded(open)
 }
 
 #[cfg(test)]
@@ -1600,6 +1741,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     }],
                     routines: Vec::new(),
                     sequences: Vec::new(),
@@ -1766,6 +1908,9 @@ mod tests {
         assert_eq!(unscoped("schema-main"), None);
         // The same row under a length that is not the one it was written with.
         assert_eq!(unscoped("connection:+1:a/x"), None);
+        assert_eq!(unscoped("connection:01:a/x"), None);
+        assert_eq!(unscoped("connection:1:a/database:01:b/x"), None);
+        assert_eq!(unscoped("connection:1:a/database:00:/x"), None);
         assert_eq!(
             unscoped("connection:1:a/x"),
             Some(Scoped {
@@ -1808,6 +1953,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 }],
                 routines: Vec::new(),
                 sequences: Vec::new(),
@@ -1958,7 +2104,7 @@ mod tests {
         );
         let row = find(&tree.items, &database);
         assert_eq!(row.children.len(), 1);
-        assert_eq!(row.children[0].label.as_str(), NO_OBJECTS);
+        assert_eq!(row.children[0].label.as_str(), no_objects());
         assert_eq!(count_of(&tree, &database), Some(0));
         assert_eq!(count_of(&tree, &connection_row("a")), Some(1));
 
@@ -2013,6 +2159,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     }],
                     routines: Vec::new(),
                     sequences: Vec::new(),
@@ -2153,7 +2300,7 @@ mod tests {
             row_ids(&row.children),
             [scoped_row("a", Some("other"), "loading")]
         );
-        assert_eq!(row.children[0].label.as_str(), LOADING);
+        assert_eq!(row.children[0].label.as_str(), loading_label());
         assert!(row.children[0].is_disabled());
         assert!(matches!(
             tree.nodes.get(&other),
@@ -2175,7 +2322,7 @@ mod tests {
         let tree = build_with(Content::Loading);
         let row = find(&tree.items, &other);
         assert!(row.is_expanded(), "the row just clicked stays open");
-        assert_eq!(row.children[0].label.as_str(), LOADING);
+        assert_eq!(row.children[0].label.as_str(), loading_label());
 
         let tree = build_with(Content::Loaded(birds()));
         let row = find(&tree.items, &other);
@@ -2299,6 +2446,7 @@ mod tests {
             partition_of: partition_of.map(str::to_string),
             size: None,
             rows: None,
+            comment: None,
         }
     }
 
@@ -2354,6 +2502,27 @@ mod tests {
         // A parent is one row, however many partitions it holds.
         let p = scoped_row("a", None, &explorer::relation_row("main", "p"));
         assert_eq!(count_of(&tree, &p), None);
+    }
+
+    #[test]
+    fn a_category_keeps_its_size_under_its_scoped_row_and_an_object_has_none() {
+        let sized = |name: &str, size| Relation {
+            size: Some(size),
+            ..relation(name, RelationKind::Table, None)
+        };
+        let tree = built(vec![listed(
+            "a",
+            "a",
+            Content::Loaded(content_of(vec![schema(
+                "main",
+                vec![sized("p", 2_048), sized("q", 1_024)],
+            )])),
+        )]);
+
+        assert_eq!(
+            tree.category_sizes,
+            HashMap::from([(scoped_row("a", None, "category-Tables-main"), 3_072)])
+        );
     }
 
     #[test]
@@ -2461,7 +2630,7 @@ mod tests {
         assert_eq!(count_of(&tree, &id), Some(0));
         let row = find(&tree.items, &id);
         assert_eq!(row.children.len(), 1);
-        assert_eq!(row.children[0].label.as_str(), NO_OBJECTS);
+        assert_eq!(row.children[0].label.as_str(), no_objects());
         assert!(row.children[0].is_disabled());
         assert!(matches!(
             tree.nodes.get(row.children[0].id.as_str()),
@@ -2658,8 +2827,18 @@ mod tests {
         // A name that matches keeps the connection with every row it has,
         // which the caller reads whole.
         let name = "Birdhouse";
-        assert!(keeps_rows_whole("bir", name, Levels::Flat, None));
-        assert!(!keeps_rows_whole("bir", "Pond", Levels::Flat, None));
+        assert!(keeps_rows_whole(
+            &mut Builder::new("bir"),
+            name,
+            Levels::Flat,
+            None
+        ));
+        assert!(!keeps_rows_whole(
+            &mut Builder::new("bir"),
+            "Pond",
+            Levels::Flat,
+            None
+        ));
         let tree = filtered(
             &[],
             vec![
@@ -2693,7 +2872,7 @@ mod tests {
         let row = find(&kept.items, &connection_row("u"));
         assert!(!row.is_expanded());
         assert_eq!(row.children.len(), 1);
-        assert_eq!(row.children[0].label.as_str(), LOADING);
+        assert_eq!(row.children[0].label.as_str(), loading_label());
         assert!(kept.highlights.contains_key(&connection_row("u")));
         // No text keeps every connection, as before.
         assert_eq!(with("").items.len(), 1);
@@ -2778,13 +2957,13 @@ mod tests {
         // The connection's own name did not match, so only its rows do.
         assert!(!tree.highlights.contains_key(&connection_row("a")));
         assert!(keeps_rows_whole(
-            "bird",
+            &mut Builder::new("bird"),
             "a",
             Levels::DatabaseThenSchema,
             Some("birds_db")
         ));
         assert!(!keeps_rows_whole(
-            "bird",
+            &mut Builder::new("bird"),
             "a",
             Levels::Flat,
             Some("birds_db")
@@ -2801,7 +2980,7 @@ mod tests {
         assert_eq!(row.children.len(), 1);
         let loading = &row.children[0];
         assert_eq!(loading.id.as_str(), scoped_row("a", None, "loading"));
-        assert_eq!(loading.label.as_str(), LOADING);
+        assert_eq!(loading.label.as_str(), loading_label());
         assert!(loading.is_disabled());
     }
 
@@ -2814,7 +2993,7 @@ mod tests {
             let row = find(&tree.items, &connection_row("a"));
             assert_eq!(row.is_expanded(), expanded);
             assert_eq!(row.children.len(), 1);
-            assert_eq!(row.children[0].label.as_str(), LOADING);
+            assert_eq!(row.children[0].label.as_str(), loading_label());
             assert!(row.children[0].is_disabled());
         }
     }
@@ -2982,9 +3161,11 @@ mod tests {
 
     #[test]
     fn a_count_reads_shown_of_total_from_counts_alone() {
-        assert_eq!(count_label(4, Some(38)), "4 of 38");
-        assert_eq!(count_label(0, Some(38)), "0 of 38");
-        assert_eq!(count_label(38, None), "38");
+        assert_eq!(count_label(4, Some(38)), "(4 of 38)");
+        assert_eq!(count_label(0, Some(38)), "(0 of 38)");
+        assert_eq!(count_label(38, None), "(38)");
+        assert_eq!(count_text(4, Some(38)), "4 of 38");
+        assert_eq!(count_text(38, None), "38");
 
         let counted = |names: [String; 2]| {
             let listed = Listed {
@@ -3082,7 +3263,7 @@ mod tests {
         assert_eq!(tree.totals.get(&schema_id), Some(&5), "2 of 5");
         assert_eq!(
             count_label(2, tree.totals.get(&schema_id).copied()),
-            "2 of 5"
+            "(2 of 5)"
         );
 
         let unfiltered = build(
@@ -3341,6 +3522,59 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_project_is_a_row_in_the_one_that_holds_it() {
+        let projects = [
+            project("Zoo", &["a"]),
+            project("Zoo/Birds", &["b"]),
+            project("Zoo/Fish", &["c"]),
+            project("Shop", &[]),
+        ];
+        let tree_for = |current, filter: &str| {
+            super::build(
+                &projects,
+                vec![unloaded("a"), unloaded("b"), unloaded("c"), unloaded("d")],
+                &HashMap::new(),
+                ListingScope::All,
+                current,
+                filter,
+            )
+        };
+        let tree = tree_for(Some("Zoo/Birds"), "");
+        assert_eq!(
+            row_ids(&tree.items),
+            [NO_PROJECT_ROW, &project_row("Zoo"), &project_row("Shop")]
+        );
+        let zoo = find(&tree.items, &project_row("Zoo"));
+        assert_eq!(
+            row_ids(&zoo.children),
+            [
+                connection_row("a"),
+                project_row("Zoo/Birds"),
+                project_row("Zoo/Fish")
+            ]
+        );
+        assert_eq!(zoo.children[1].label, "Birds");
+        assert_eq!(count_of(&tree, &project_row("Zoo")), Some(3));
+        assert_eq!(count_of(&tree, &project_row("Zoo/Fish")), Some(1));
+        // The one in front, and the one it is in, start open.
+        assert!(zoo.is_expanded() && zoo.children[1].is_expanded());
+        assert!(!zoo.children[2].is_expanded());
+        // Its connections' rows are found, for their folds to be saved.
+        let roots: Vec<&TreeItem> = tree.items.iter().collect();
+        let mut found: Vec<&str> = connection_rows(&roots).into_keys().collect();
+        found.sort();
+        assert_eq!(found, ["a", "b", "c", "d"].map(connection_row));
+
+        // A project is kept by what it holds however deep, and by its name.
+        for typed in ["Fish", "Zoo/Fish"] {
+            let kept = tree_for(None, typed);
+            assert_eq!(row_ids(&kept.items), [project_row("Zoo")], "{typed}");
+            let zoo = find(&kept.items, &project_row("Zoo"));
+            assert_eq!(row_ids(&zoo.children), [project_row("Zoo/Fish")]);
+        }
+    }
+
+    #[test]
     fn the_listing_scope_follows_the_project_in_front() {
         let with = |slug: &str| StoredProject {
             listing_scope: Some(slug.into()),
@@ -3387,16 +3621,33 @@ mod tests {
         let copy = || NodeAction::CopyName("birds".into());
         assert_eq!(
             on(table, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants]
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ]
         );
         assert_eq!(
             on(table, Engine::MySql),
-            [copy(), NodeAction::ShowDdl, NodeAction::ShowGrants],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::ShowGrants,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists roles shows grants, whether or not it edits them"
         );
         assert_eq!(
             on(table, Engine::Sqlite),
-            [copy(), NodeAction::ShowDdl],
+            [
+                copy(),
+                NodeAction::ShowDdl,
+                NodeAction::DuplicateTable,
+                NodeAction::CopyTableTo
+            ],
             "a target that lists no roles shows no grants"
         );
         assert_eq!(
@@ -3410,7 +3661,7 @@ mod tests {
         );
         assert_eq!(
             on(NodeKind::Routine, Engine::Postgres),
-            [copy(), NodeAction::ShowDdl]
+            [copy(), NodeAction::CopyDdl, NodeAction::ShowDdl]
         );
         assert_eq!(
             on(NodeKind::Database, Engine::Postgres),
@@ -3439,21 +3690,18 @@ mod tests {
             ],
             "where the database is the schema, its row holds the relations"
         );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Postgres),
-            [
-                NodeAction::NewQueryHere,
-                copy(),
-                NodeAction::Refresh,
-                NodeAction::FilterDatabases
-            ],
-            "a connection is the one node whose databases a filter lists"
-        );
-        assert_eq!(
-            on(NodeKind::Connection, Engine::Sqlite),
-            [NodeAction::NewQueryHere, copy(), NodeAction::Refresh],
-            "a target with no databases to choose between has nothing to filter"
-        );
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            let mut expected = vec![NodeAction::NewQueryHere, copy(), NodeAction::Refresh];
+            if engine == Engine::Postgres {
+                expected.push(NodeAction::FilterDatabases);
+            }
+            expected.extend(
+                Target::built_in(engine)
+                    .server_reports()
+                    .map(NodeAction::ServerReport),
+            );
+            assert_eq!(on(NodeKind::Connection, engine), expected);
+        }
     }
 
     #[test]
@@ -3490,15 +3738,15 @@ mod tests {
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(true, None)), true),
-            [Edit, ResetPassword, ShowGrants, Deactivate, CopyDropRole]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, BlockLogin]
         );
         assert_eq!(
             role_node_actions(&role(true), Some(&read(false, Some(true))), true),
-            [Edit, ResetPassword, ShowGrants, Reactivate, CopyDropRole]
+            [Edit, ShowGrants, ChangePassword, CopyDropRole, AllowLogin]
         );
         assert_eq!(
             role_node_actions(&role(false), Some(&read(false, None)), true),
-            [Edit, ShowGrants, AllowLogin, CopyDropRole]
+            [Edit, ShowGrants, CopyDropRole, AllowLogin]
         );
         assert!(role_node_actions(&role(false), None, true).is_empty());
         assert!(role_node_actions(&Node::Group, None, true).is_empty());
@@ -3672,7 +3920,7 @@ mod tests {
         kept.toggle("r2");
         kept.toggle("r3");
         let present: HashSet<String> = ids(&["r2", "r3", "r4"]).into_iter().collect();
-        kept.retain(&present);
+        kept.retain(|row| present.contains(row));
         assert_eq!(
             kept.rows,
             ids(&["r2", "r3"]),
@@ -3790,18 +4038,19 @@ mod tests {
             ],
             &folds,
         );
+        let connections = connection_rows(&tree.items.iter().collect::<Vec<_>>());
         assert_eq!(
-            open_rows_of(&tree.items, "a"),
+            open_rows_of(&connections, "a"),
             [connection_row("a"), schema, category],
             "open folders under that connection, its own row first, in tree order"
         );
         assert_eq!(
-            open_rows_of(&tree.items, "b"),
+            open_rows_of(&connections, "b"),
             [connection_row("b"), scoped_row("b", None, "schema-main")],
             "and none of another's"
         );
         assert!(
-            open_rows_of(&tree.items, "missing").is_empty(),
+            open_rows_of(&connections, "missing").is_empty(),
             "a profile the tree does not list has no rows"
         );
 
@@ -3812,15 +4061,30 @@ mod tests {
                     .child(TreeItem::new(format!("leaf-{at}"), "l"))
             })
             .collect();
-        let items = vec![
-            TreeItem::new(connection_row("c"), "c")
-                .expanded(true)
-                .children(many),
-        ];
-        let rows = open_rows_of(&items, "c");
+        let item = TreeItem::new(connection_row("c"), "c")
+            .expanded(true)
+            .children(many);
+        let rows = open_rows_of(&connection_rows(&[&item]), "c");
         assert_eq!(rows.len(), OPEN_ROWS_CAP);
         assert_eq!(rows[0], connection_row("c"));
         assert_eq!(rows[1], "folder-0", "what is dropped is the latest");
+    }
+
+    #[test]
+    fn open_rows_keep_the_first_match_in_each_group_and_first_nonempty_result() {
+        let connection = |open, id: &str| {
+            TreeItem::new(connection_row("a/b"), "a")
+                .expanded(open)
+                .child(TreeItem::new(id.to_string(), "row"))
+        };
+        let first = TreeItem::new(project_row("one"), "one")
+            .children(vec![connection(false, "first"), connection(true, "second")]);
+        let second = connection(true, "third");
+        assert!(open_rows_of(&connection_rows(&[&first]), "a/b").is_empty());
+        assert_eq!(
+            open_rows_of(&connection_rows(&[&first, &second]), "a/b"),
+            [connection_row("a/b")]
+        );
     }
 
     #[test]

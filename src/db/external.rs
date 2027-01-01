@@ -12,6 +12,7 @@ mod db2;
 pub(crate) mod echo;
 mod edit;
 mod host;
+mod oracle;
 #[cfg(test)]
 mod psqlodbc;
 mod rows;
@@ -32,16 +33,16 @@ use dbdelve_plugin_protocol::limits::{
 };
 use dbdelve_plugin_protocol::{
     ErrorKind, GRAPH, Graph as WireGraph, PROTOCOL, Password, REFERENCES, RelationKind as WireKind,
-    Request, Response, Structure as WireStructure, WRITE,
+    Request, Response, Structure as WireStructure, TRANSACTIONS, Transaction, WRITE,
 };
 
 use super::odbc_string::{self, Refusal};
 use super::plugin::Plugin;
 use super::tunnel::Tunnel;
 use super::{
-    CancelToken, Cancelling, Catalog, Column, ColumnDefinition, DbError, Engine, Fetch, ForeignKey,
-    Index, IndexKind, NamedDefinition, QueryResult, Reference, Relation, RelationKind, Row, Schema,
-    SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph,
+    CancelToken, Cancelling, Catalog, ColumnDefinition, DbError, Engine, Fetch, ForeignKey,
+    IncomingKey, Index, IndexKind, NamedDefinition, QueryResult, Relation, RelationKind, Schema,
+    SchemaGraph, SshTunnel, Stopped, Structure, assemble_schema_graph, named,
 };
 use crate::sql;
 use host::{Host, Routed, failure};
@@ -72,8 +73,17 @@ pub(super) fn unwritable(engine: Engine) -> Option<String> {
     })
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub time_zone: Option<String>,
+    pub password_command: Option<super::PasswordCommand>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalConfig {
+    pub options: SessionOptions,
     pub plugin: &'static Plugin,
     /// The built-in dialect DBDelve writes SQL in for this connection.
     pub speaks: Engine,
@@ -87,6 +97,8 @@ pub struct ExternalConfig {
     pub statement_timeout: u32,
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<super::SsmTunnel>,
+    pub proxy: Option<super::proxy::Proxy>,
+    pub kubernetes: Option<super::K8sTunnel>,
 }
 
 /// By hand, so no `{:?}` prints the password, nor the connection string, which
@@ -99,6 +111,8 @@ impl fmt::Debug for ExternalConfig {
             .field("user", &self.user)
             .field("statement_timeout", &self.statement_timeout)
             .field("ssh", &self.ssh)
+            .field("proxy", &self.proxy)
+            .field("kubernetes", &self.kubernetes)
             .finish_non_exhaustive()
     }
 }
@@ -117,6 +131,14 @@ pub(super) struct Opened {
 
 #[derive(Clone)]
 pub struct Connection {
+    read_only: Arc<std::sync::atomic::AtomicBool>,
+    startup: Arc<Vec<String>>,
+    schema: Arc<Mutex<Option<String>>>,
+    initial_database: Option<String>,
+    initial_schema: Option<String>,
+    initial_path: Option<String>,
+    after_startup_path: Option<String>,
+    pub(super) per_membership: Arc<std::sync::OnceLock<bool>>,
     host: Arc<Host>,
     opened: Arc<Opened>,
     /// What [`Self::apart`] opens again.
@@ -134,8 +156,9 @@ enum GraphRead {
     #[default]
     Idle,
     Sent(u64),
-    /// A Cancel came with nothing sent: the read that follows is refused
-    /// unsent, as a run's query asked to stop before it went out is.
+    /// A Cancel came: the request that follows, of this read or of the next
+    /// one if nothing was sent, is refused unsent, as a run's query asked to
+    /// stop before it went out is.
     Cancelled,
 }
 
@@ -158,17 +181,23 @@ impl Connection {
                 config.speaks.label()
             )));
         }
-        let forward = match super::tunnel::selected(config.ssh.as_ref(), config.ssm.as_ref())? {
-            Some(ssh) => Some((
-                ssh,
+        let forward = match super::tunnel::selected(
+            config.ssh.as_ref(),
+            config.ssm.as_ref(),
+            config.proxy.as_ref(),
+            config.kubernetes.as_ref(),
+            None,
+        )? {
+            Some(transport) => Some((
+                transport,
                 odbc_string::endpoint(&config.connection).map_err(refused)?,
             )),
             None => None,
         };
         let tunnel = || {
             forward
-                .map(|(ssh, endpoint)| {
-                    Tunnel::open(ssh, &endpoint.host, endpoint.port).map(Arc::new)
+                .map(|(transport, endpoint)| {
+                    Tunnel::open(transport, &endpoint.host, endpoint.port).map(Arc::new)
                 })
                 .transpose()
         };
@@ -178,8 +207,163 @@ impl Connection {
     /// A session of its own: a second process on the same config, through
     /// this one's tunnel.
     pub fn apart(&self) -> Result<Self, DbError> {
-        let tunnel = || Ok(self.tunnel.clone());
-        Self::handshake(Host::start(self.config.plugin)?, &self.config, tunnel)
+        let mut config = self.config.as_ref().clone();
+        config.options.schema = self
+            .schema
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.reopen(&config)
+    }
+
+    fn reopen(&self, config: &ExternalConfig) -> Result<Self, DbError> {
+        let session = Self::handshake(Host::start(config.plugin)?, config, || {
+            Ok(self.tunnel.clone())
+        })?;
+        if self.read_only.load(Ordering::Acquire) {
+            session.set_read_only(true)?;
+        }
+        session.with_startup(self.startup.as_ref().clone())
+    }
+
+    pub(super) fn on_database(&self, database: &str) -> Result<Self, DbError> {
+        self.pg()?;
+        let mut config = self.config.as_ref().clone();
+        config.options.database = Some(database.into());
+        config.options.schema = None;
+        self.reopen(&config)
+    }
+
+    pub(super) fn is_odbc(&self) -> bool {
+        self.config.plugin.id == "odbc"
+    }
+
+    pub(super) fn postgres(&self) -> bool {
+        self.config.plugin.id == "odbc"
+            && self.speaks() == Engine::Postgres
+            && self.opened.dbms_name.eq_ignore_ascii_case("PostgreSQL")
+    }
+
+    pub(super) fn pg(&self) -> Result<super::postgres::CatalogReader<'_>, DbError> {
+        self.postgres()
+            .then_some(super::postgres::CatalogReader::Odbc(self))
+            .ok_or_else(|| failure("This operation requires a PostgreSQL ODBC connection.".into()))
+    }
+
+    pub(super) fn internal_query(&self, sql: &str) -> Result<QueryResult, DbError> {
+        let _session = self.host.session();
+        self.query_held(sql, &CancelToken::default(), Fetch::default())
+    }
+
+    pub(super) fn with_startup(mut self, statements: Vec<String>) -> Result<Self, DbError> {
+        // The handshake already picked the profile's schema. As on native
+        // Postgres, the script runs there and can set its own search_path.
+        for statement in &statements {
+            self.internal_query(statement)?;
+        }
+        if self.postgres() && !statements.is_empty() {
+            self.after_startup_path = self
+                .internal_query("SHOW search_path")?
+                .rows
+                .first()
+                .and_then(|row| row.get(0))
+                .map(str::to_owned);
+        }
+        self.startup = Arc::new(statements);
+        Ok(self)
+    }
+
+    pub(super) fn current_database(&self) -> Option<&str> {
+        self.initial_database.as_deref()
+    }
+
+    pub(super) fn current_schema(&self) -> Option<&str> {
+        self.initial_schema.as_deref()
+    }
+
+    pub(super) fn set_schema(&self, schema: Option<&str>) {
+        *self.schema.lock().unwrap_or_else(PoisonError::into_inner) = schema.map(str::to_owned);
+    }
+
+    fn place_held(&self, schema: Option<&str>, cancel: &CancelToken) -> Result<(), DbError> {
+        self.pg()?;
+        let path = self.initial_path.as_deref().unwrap_or_default();
+        let path = match schema {
+            // Restore the script's path for an unbound run. An explicit
+            // schema always goes ahead of the server's original default.
+            None => self
+                .after_startup_path
+                .as_deref()
+                .unwrap_or(path)
+                .to_owned(),
+            Some(name) => {
+                let quoted = Engine::Postgres.quote_identifier(name);
+                if path.is_empty() {
+                    quoted
+                } else {
+                    format!("{quoted}, {path}")
+                }
+            }
+        };
+        let open = self.host.in_transaction.load(Ordering::Relaxed);
+        let query = if open {
+            "SHOW search_path".to_string()
+        } else {
+            format!(
+                "SELECT pg_catalog.set_config('search_path', {}, false)",
+                super::postgres_literal(&path)
+            )
+        };
+        let result = self.query_held(&query, cancel, Fetch::default())?;
+        if result.rows.first().and_then(|row| row.get(0)) != Some(path.as_str()) {
+            return Err(failure(
+                "Commit or roll back before switching schemas.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_schema(&self) -> Result<(), DbError> {
+        let _session = self.host.session();
+        let schema = self
+            .schema
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.place_held(schema.as_deref(), &CancelToken::default())
+    }
+
+    pub(super) fn query_bound(
+        &self,
+        schema: Option<&str>,
+        sql: &str,
+        cancel: &CancelToken,
+        fetch: Fetch,
+    ) -> Result<QueryResult, DbError> {
+        let read = {
+            let _session = self.host.session();
+            self.place_held(schema, cancel).map_err(super::unplaced)?;
+            self.read_held(sql, cancel, fetch)?
+        };
+        if fetch.skip_edit_target {
+            return Ok(read.0);
+        }
+        Ok(self.editable(sql, read))
+    }
+
+    pub(super) fn ping(&self, idle: &dyn Fn() -> bool) -> Result<(), DbError> {
+        let Some(_session) = self.host.session_by(Instant::now()) else {
+            return Ok(());
+        };
+        if idle() && !self.host.in_transaction.load(Ordering::Relaxed) {
+            let sql = match self.speaks() {
+                Engine::Oracle => "SELECT 1 FROM DUAL",
+                Engine::Generic => "VALUES (1)",
+                _ => "SELECT 1",
+            };
+            self.query_held(sql, &CancelToken::default(), Fetch::default())?;
+        }
+        Ok(())
     }
 
     pub fn speaks(&self) -> Engine {
@@ -202,6 +386,9 @@ impl Connection {
         let held = self.query_held(statement, &CancelToken::default(), Fetch::default());
         if read_only && held.is_err() {
             self.host.lose_session();
+        }
+        if held.is_ok() {
+            self.read_only.store(read_only, Ordering::Release);
         }
         held.map(|_| ())
     }
@@ -239,16 +426,35 @@ impl Connection {
         };
 
         let tunnel = tunnel()?;
+        let command = config.options.password_command.as_ref();
+        let endpoint = if command
+            .is_some_and(|c| c.command.contains("%HOSTNAME%") || c.command.contains("%PORT%"))
+        {
+            Some(odbc_string::endpoint(&config.connection).map_err(refused)?)
+        } else {
+            None
+        };
+        let login = super::ServerConfig {
+            host: endpoint
+                .as_ref()
+                .map(|e| e.host.clone())
+                .unwrap_or_default(),
+            port: endpoint.map(|e| e.port),
+            user: config.user.clone(),
+            password: config.password.clone(),
+            password_command: command.cloned(),
+            ..Default::default()
+        };
         let opened = || {
             let forward = tunnel.as_deref().map(Tunnel::dial).transpose()?;
             let mut fields = fields;
             fields.insert("connection".to_owned(), dialled(config, forward)?);
             let open = Request::Open {
                 fields,
-                password: Password(config.password.clone()),
+                password: Password(login.login_password(config.speaks)?.into_owned()),
                 statement_timeout: config.statement_timeout,
             };
-            ask(&host, open, "open", OPEN_DEADLINE)
+            login.forgetting_on_failure(config.speaks, ask(&host, open, "open", OPEN_DEADLINE))
         };
         let answer = match &tunnel {
             Some(tunnel) => opened().map_err(|error| tunnel.explain(error)),
@@ -274,13 +480,55 @@ impl Connection {
                 .filter(|message| optional.contains(message))
                 .collect(),
         };
-        Ok(Self {
+        let mut connection = Self {
             host,
             opened: Arc::new(opened),
             config: Arc::new(config.clone()),
             tunnel,
             graph: Arc::default(),
-        })
+            schema: Arc::new(Mutex::new(config.options.schema.clone())),
+            read_only: Arc::default(),
+            startup: Arc::default(),
+            initial_database: None,
+            initial_schema: None,
+            initial_path: None,
+            after_startup_path: None,
+            per_membership: Arc::default(),
+        };
+        if connection.postgres() {
+            let session = connection.internal_query(
+                "SELECT pg_catalog.current_database(), pg_catalog.current_schema(), pg_catalog.current_setting('search_path')"
+            )?;
+            let row = session
+                .rows
+                .first()
+                .ok_or_else(|| failure("PostgreSQL did not identify its session.".into()))?;
+            if let Some(expected) = config.options.database.as_deref()
+                && row.get(0) != Some(expected)
+            {
+                return Err(failure(
+                    "The ODBC driver opened a different database. The connection was closed."
+                        .into(),
+                ));
+            }
+            connection.initial_database = row.get(0).map(str::to_owned);
+            connection.initial_schema = row.get(1).map(str::to_owned);
+            connection.initial_path = row.get(2).map(str::to_owned);
+            if config.options.schema.is_some() {
+                connection.apply_schema()?;
+            }
+        } else if config.options.database.is_some() || config.options.schema.is_some() {
+            return Err(failure(
+                "This ODBC driver did not identify a PostgreSQL database.".into(),
+            ));
+        }
+        if let Some(zone) = config.options.time_zone.as_deref() {
+            super::check_time_zone(zone).map_err(failure)?;
+            if let Some(statement) = super::time_zone_statement(config.speaks, zone) {
+                connection.internal_query(&statement)?;
+            }
+        }
+        Ok(connection)
     }
 
     pub(super) fn opened(&self) -> &Opened {
@@ -297,11 +545,8 @@ impl Connection {
         self.opened.stops_early
     }
 
-    /// Runs one statement as typed, keeping at most `fetch.limit` rows. Past
-    /// the limit the plugin is told to `stop`: it sends no more rows and
-    /// either ends the statement, when `eligible` and provably safe, or drains
-    /// it on its own side. A plugin that dies on the way is a reset, and
-    /// nothing here sends the statement again.
+    /// Runs SQL as typed. QuerySets enforces a limit per set. Older plugins
+    /// receive Stop at the first cap. Never replay a query after a reset.
     ///
     /// Every statement queues on the one process, so `cancel` is what tells
     /// this statement from the ones beside it: a Cancel under it that came
@@ -317,6 +562,9 @@ impl Connection {
             let _session = self.host.session();
             self.read_held(sql, cancel, fetch)?
         };
+        if fetch.skip_edit_target {
+            return Ok(read.0);
+        }
         Ok(self.editable(sql, read))
     }
 
@@ -330,16 +578,180 @@ impl Connection {
         cancel: &CancelToken,
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
-        match plugin_writes(self.config.speaks, sql)? {
-            Some(statements) => self.write(statements, cancel),
-            None => self.query(sql, cancel, fetch),
+        if let Some(statements) = plugin_writes(self.config.speaks, sql)? {
+            return self.write(statements, cancel);
         }
+        let engine = self.config.speaks;
+        if self.config.plugin.id == "odbc"
+            && self
+                .opened
+                .dbms_name
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Oracle"))
+            && let Some(catalog) = oracle::catalog(engine, sql)
+        {
+            let _session = self.host.session();
+            // A driver or account without dictionary access should still
+            // browse ordinary tables. A lost or cancelled run ends here.
+            let projection = match self.query_held(&catalog, cancel, Fetch::default()) {
+                Err(error) if self.is_lost() || cancel.is_asked() || error.message == CANCELLED => {
+                    return Err(error);
+                }
+                Err(_) => None,
+                Ok(columns) => oracle::project(engine, sql, &columns.rows)?,
+            };
+            if let Some(projected) = projection {
+                // Never infer an edit target from the original wildcard:
+                // projected spatial values are display text only.
+                let mut result = self.query_held(&projected, cancel, fetch)?;
+                result.read_only_reason = Some(
+                    "Oracle ODBC cannot return SDO_GEOMETRY values, so this preview is read-only."
+                        .into(),
+                );
+                return Ok(result);
+            }
+        }
+        self.query(sql, cancel, fetch)
     }
 
     /// Whether the plugin runs DBDelve's writes, all or none, through its
     /// driver's own transaction: only then are its rows offered for editing.
     fn writes(&self) -> bool {
         self.offers(WRITE)
+    }
+
+    fn transaction(&self, action: Transaction) -> Result<QueryResult, DbError> {
+        if !self.offers(TRANSACTIONS) || !self.writes() {
+            return Err(failure(
+                "This ODBC driver cannot provide a transaction for this operation.".into(),
+            ));
+        }
+        if matches!(action, Transaction::Verify | Transaction::Begin)
+            && self.host.in_transaction.load(Ordering::Relaxed)
+        {
+            return Err(failure(
+                "Commit or roll back the open transaction first.".into(),
+            ));
+        }
+        let answer = self.call_held(
+            Request::Transaction { action },
+            "transaction",
+            catalog_deadline(self.config.statement_timeout),
+        )?;
+        self.transaction_answer(action, answer)
+    }
+
+    fn transaction_answer(
+        &self,
+        action: Transaction,
+        answer: Response,
+    ) -> Result<QueryResult, DbError> {
+        match (action, answer) {
+            (Transaction::Begin | Transaction::Verify, Response::End { rows: 0, .. }) => {}
+            (
+                Transaction::Commit | Transaction::Rollback,
+                Response::TransactionEnded { committed, lost },
+            ) if committed == (action == Transaction::Commit) => {
+                // The driver confirmed the outcome before attempting to
+                // restore autocommit and isolation. Never invite a retry.
+                if lost {
+                    self.host.lose_session();
+                }
+            }
+            _ => return Err(self.host.violated("unexpected transaction response", true)),
+        }
+        Ok(QueryResult::default())
+    }
+
+    /// Only called on a dedicated session for an already reviewed role
+    /// or grant change. Repeat the gate here and let the driver enclose
+    /// the whole submission, including multi-statement batches.
+    pub(super) fn access_change(
+        &self,
+        sql: &str,
+        cancel: &CancelToken,
+    ) -> Result<QueryResult, DbError> {
+        if !self.postgres()
+            || !(sql::is_generated_role_change(self.speaks(), sql)
+                || sql::is_generated_grant_change(self.speaks(), sql))
+        {
+            return Err(failure("DBDelve refused this access change.".into()));
+        }
+        let _session = self.host.session();
+        self.transaction(Transaction::Begin)?;
+        match self.query_held(sql, cancel, Fetch::default()) {
+            Ok(result) if !cancel.is_asked() => {
+                self.transaction(Transaction::Commit)?;
+                Ok(result)
+            }
+            answer => {
+                self.transaction(Transaction::Rollback)?;
+                answer.and_then(|_| Err(failure(CANCELLED.into())))
+            }
+        }
+    }
+
+    /// The dedicated import session never shares a transaction with a grid.
+    /// Import chunks may insert many rows. Grid writes must still count one.
+    pub(super) fn import(&self, sql: &str, cancel: &CancelToken) -> Result<QueryResult, DbError> {
+        let _session = self.host.session();
+        let engine = self.speaks();
+        if !self.is_odbc() || !writes_rows(engine) || !sql::is_generated_write_on(engine, sql) {
+            return Err(failure("DBDelve refused this import statement.".into()));
+        }
+        match sql {
+            "BEGIN" => self.transaction(Transaction::Begin),
+            "COMMIT" => self.transaction(Transaction::Commit),
+            "ROLLBACK" => self.transaction(Transaction::Rollback),
+            _ if sql.starts_with("INSERT INTO ")
+                && matches!(sql::generated_writes(engine, sql).as_deref(), Some([one]) if one == sql.trim_end_matches(';')) =>
+            {
+                self.query_held(sql, cancel, Fetch::default())
+            }
+            _ => Err(failure("DBDelve refused this import statement.".into())),
+        }
+    }
+
+    pub(super) fn apply_verified(
+        &self,
+        steps: &[super::VerifiedStep],
+        cancel: &CancelToken,
+        proceed: &dyn Fn() -> bool,
+    ) -> super::ApplyOutcome {
+        use super::Sending;
+        let _session = self.host.session();
+        let mut send = |sql: &str, sending: Sending| match sending {
+            Sending::Open if self.is_odbc() && writes_rows(self.speaks()) => {
+                self.transaction(Transaction::Verify)
+            }
+            Sending::Open => Err(failure("This connection cannot verify edits.".into())),
+            Sending::Bracket if sql == "COMMIT" => self.transaction(Transaction::Commit),
+            Sending::Bracket => self.transaction(Transaction::Rollback),
+            Sending::Abandon => {
+                self.host.lose_session();
+                Ok(QueryResult::default())
+            }
+            Sending::Read | Sending::Catalog => self.query_held(sql, cancel, Fetch::default()),
+            Sending::Write(_) => self
+                .send(
+                    Request::Change { sql: sql.into() },
+                    None,
+                    false,
+                    cancel,
+                    Fetch::default(),
+                    Instant::now(),
+                )
+                .map(|(result, _)| result),
+        };
+        super::run_verified(
+            self.speaks(),
+            steps,
+            &mut send,
+            proceed,
+            &|_| false,
+            &|_| self.is_lost(),
+        )
     }
 
     fn offers(&self, message: &str) -> bool {
@@ -353,9 +765,9 @@ impl Connection {
         self.offers(GRAPH)
     }
 
-    /// One schema's tables and keys, in one `graph` request the plugin
-    /// answers with as many driver calls as it needs. Refused unsent when the
-    /// plugin did not offer `graph`.
+    /// The tables and keys of `schemas`, in one `graph` request per schema,
+    /// one after another, that the plugin answers with as many driver calls
+    /// as it needs. Refused unsent when the plugin did not offer `graph`.
     ///
     /// Read as a query is, not as a catalog request: no deadline, since a
     /// driver that reads keys a table at a time takes as long as the schema
@@ -363,8 +775,8 @@ impl Connection {
     /// own deadline behind it. The read is no run's, and runs alone on a
     /// connection of its own ([`Self::apart`]), so a Cancel here is for it,
     /// even one that comes before the request goes out, which refuses it
-    /// unsent.
-    pub fn schema_graph(&self, schema: &str) -> Result<SchemaGraph, DbError> {
+    /// unsent: between two schemas' requests, that refuses the next one.
+    pub fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         if !self.draws_diagrams() {
             return Err(failure(format!(
                 "This version of the {} plugin cannot draw diagrams, so nothing was sent.",
@@ -372,6 +784,21 @@ impl Connection {
             )));
         }
         let _session = self.host.session();
+        let read = schemas
+            .iter()
+            .map(|schema| self.graph_request(schema))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|wires| graph_from(schemas, &wires));
+        // A Cancel during the read, its assembly included, was for all of it,
+        // and is spent once it ends.
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*graph, GraphRead::Cancelled) {
+            *graph = GraphRead::Idle;
+        }
+        read
+    }
+
+    fn graph_request(&self, schema: &str) -> Result<WireGraph, DbError> {
         let request = Request::Graph {
             schema: schema.to_owned(),
         };
@@ -386,10 +813,14 @@ impl Connection {
             sent
         };
         let answer = answers.recv();
-        *self.graph.lock().unwrap_or_else(PoisonError::into_inner) = GraphRead::Idle;
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*graph, GraphRead::Sent(_)) {
+            *graph = GraphRead::Idle;
+        }
+        drop(graph);
         drop(in_flight);
         match answer {
-            Ok(Routed::Control(Response::Graph(wire))) => graph_from(schema, wire),
+            Ok(Routed::Control(Response::Graph(wire))) => Ok(wire),
             Ok(Routed::Control(Response::Error {
                 kind,
                 message,
@@ -448,6 +879,11 @@ impl Connection {
         if result.columns.is_empty() {
             return result;
         }
+        if !result.rest.is_empty() {
+            result.read_only_reason =
+                Some("A query with multiple result sets cannot be edited.".into());
+            return result;
+        }
         let speaks = self.config.speaks;
         if let Some(reason) = unwritable(speaks) {
             result.read_only_reason = Some(reason);
@@ -460,9 +896,22 @@ impl Connection {
             ));
             return result;
         }
+        if self.is_odbc() && !self.offers(TRANSACTIONS) {
+            result.read_only_reason = Some(
+                "This ODBC bridge cannot verify edits. Update the bridge to edit these rows."
+                    .into(),
+            );
+            return result;
+        }
         let describe = |schema: &str, relation: &str| self.described(schema, relation);
-        (result.edit, result.read_only_reason) =
-            edit::target(speaks, sql, &result.columns, &said, describe);
+        (result.edit, result.read_only_reason) = edit::target(
+            speaks,
+            sql,
+            &result.columns,
+            &said,
+            self.postgres() && self.offers(TRANSACTIONS),
+            describe,
+        );
         result
     }
 
@@ -487,9 +936,16 @@ impl Connection {
         let _held = fetch.hold()?;
         let started = Instant::now();
         let eligible = fetch.reads_only && fetch.limit.is_some() && self.opened.stops_early;
-        let query = Request::Query {
-            sql: sql.to_owned(),
-            eligible,
+        let query = if self.offers(dbdelve_plugin_protocol::RESULT_SETS) {
+            Request::QuerySets {
+                sql: sql.to_owned(),
+                limit: fetch.limit.map(|limit| limit as u64),
+            }
+        } else {
+            Request::Query {
+                sql: sql.to_owned(),
+                eligible,
+            }
         };
         let leaves = sql::leaves(self.config.speaks, sql).transaction;
         let uncertain = sql::transaction_uncertain(self.config.speaks, sql);
@@ -509,6 +965,7 @@ impl Connection {
         fetch: Fetch,
         started: Instant,
     ) -> Result<(QueryResult, Vec<Said>), DbError> {
+        let multiple = matches!(request, Request::QuerySets { .. });
         let eligible = matches!(request, Request::Query { eligible: true, .. });
         // Sent and claimed under the run's lock, so a Cancel either finds the
         // run asked before anything went out, or finds the id with its request
@@ -526,18 +983,19 @@ impl Connection {
             if leaves == Some(true) || uncertain {
                 self.host.in_transaction.store(true, Ordering::Relaxed);
             }
-            run.handles.push(sent.0.id.to_string());
+            run.plugin_requests.push((self.clone(), sent.0.id));
             sent
         };
         let _claim = Claim {
             cancel,
-            handle: in_flight.id.to_string(),
+            host: &self.host,
+            id: in_flight.id,
         };
         let ends = leaves == Some(false);
         self.read(
             in_flight.id,
             &answers,
-            Read::new(fetch, eligible, started),
+            Read::new(fetch, eligible, started, multiple),
             ends,
             ends && !uncertain,
         )
@@ -551,18 +1009,23 @@ impl Connection {
     pub fn cancel(&self, cancel: &CancelToken) -> Result<(), DbError> {
         let mut run = claims(cancel);
         run.asked = true;
-        for id in run.handles.iter().filter_map(|handle| handle.parse().ok()) {
+        for (connection, id) in &run.plugin_requests {
+            connection.host.cancel(*id);
+        }
+        // Marked whatever it reached: one that lands as a request is answered
+        // reaches nothing, and the read's next request must not go out.
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if let GraphRead::Sent(id) = *graph {
             self.host.cancel(id);
         }
-        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
-        match *graph {
-            GraphRead::Sent(id) => self.host.cancel(id),
-            GraphRead::Idle | GraphRead::Cancelled => *graph = GraphRead::Cancelled,
-        }
+        *graph = GraphRead::Cancelled;
         Ok(())
     }
 
     pub fn catalog(&self) -> Result<Catalog, DbError> {
+        if self.postgres() {
+            return self.pg()?.catalog();
+        }
         let Response::Catalog { schemas } = self.call(Request::Catalog)? else {
             return Err(self
                 .host
@@ -585,6 +1048,7 @@ impl Connection {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     })
                     .collect(),
                 routines: Vec::new(),
@@ -599,7 +1063,68 @@ impl Connection {
     }
 
     pub fn structure(&self, schema: &str, relation: &str) -> Result<Structure, DbError> {
+        if self.postgres() {
+            return self.pg()?.structure(schema, relation);
+        }
         self.described(schema, relation).map(structure_from)
+    }
+
+    /// Standard ODBC exposes no view body or complete constraint definitions.
+    /// The clipboard must say exactly what this reconstruction leaves out.
+    pub(super) fn ddl(
+        &self,
+        schema: &str,
+        relation: &str,
+        kind: RelationKind,
+    ) -> Result<String, DbError> {
+        if self.postgres() {
+            return self.pg()?.ddl(schema, relation, kind);
+        }
+        if self.config.plugin.id != "odbc" || kind != RelationKind::Table {
+            return Err(failure(
+                "This ODBC driver does not expose the object's definition.".into(),
+            ));
+        }
+        let table = self.described(schema, relation)?;
+        if table.columns.is_empty() {
+            return Err(failure(
+                "The driver returned no columns for this table.".into(),
+            ));
+        }
+        let engine = self.speaks();
+        let mut fields = table
+            .columns
+            .iter()
+            .map(|column| {
+                let mut field = format!(
+                    "{} {}",
+                    engine.quote_identifier(&column.name),
+                    column.data_type
+                );
+                if let Some(value) = column.default.as_deref().filter(|value| !value.is_empty()) {
+                    field.push_str(" DEFAULT ");
+                    field.push_str(value);
+                }
+                if !column.nullable {
+                    field.push_str(" NOT NULL");
+                }
+                field
+            })
+            .collect::<Vec<_>>();
+        if !table.primary_key.is_empty() {
+            let names = table
+                .primary_key
+                .iter()
+                .map(|key| engine.quote_identifier(key))
+                .collect::<Vec<_>>()
+                .join(", ");
+            fields.push(format!("PRIMARY KEY ({names})"));
+        }
+        Ok(format!(
+            "-- Reconstructed from ODBC metadata. Verify types and defaults.\n-- Indexes and constraints other than the primary key are omitted.\nCREATE TABLE {} (\n    {}\n);",
+            odbc_table_name(engine, schema, relation),
+            fields.join(",\n    ")
+        ))
     }
 
     /// The plugin's own answer to `structure`, its key's names as the
@@ -619,7 +1144,10 @@ impl Connection {
 
     /// Empty when the plugin did not offer `references`: nothing is sent it
     /// never listed.
-    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<Reference>, DbError> {
+    pub fn references(&self, schema: &str, relation: &str) -> Result<Vec<IncomingKey>, DbError> {
+        if self.postgres() {
+            return self.pg()?.references(schema, relation);
+        }
         if !self.opened.optional.iter().any(|name| name == REFERENCES) {
             return Ok(Vec::new());
         }
@@ -630,11 +1158,11 @@ impl Connection {
         match self.call(request)? {
             Response::References { references } => Ok(references
                 .into_iter()
-                .map(|wire| Reference {
+                .map(|wire| IncomingKey {
                     schema: wire.schema,
                     table: wire.table,
-                    column: wire.column,
-                    referenced_column: wire.referenced_column,
+                    columns: vec![wire.column],
+                    referenced_columns: vec![wire.referenced_column],
                 })
                 .collect()),
             _ => Err(self
@@ -666,6 +1194,15 @@ impl Connection {
                 self.host.plugin.name
             )));
         };
+        self.call_held(request, what, deadline)
+    }
+
+    fn call_held(
+        &self,
+        request: Request,
+        what: &str,
+        deadline: Duration,
+    ) -> Result<Response, DbError> {
         let (_in_flight, answers) = self.host.request(request)?;
         match answers.recv_timeout(deadline) {
             Ok(Routed::Control(Response::Error {
@@ -771,7 +1308,14 @@ impl Connection {
                     if fails_ended && kind == ErrorKind::Server && !lost {
                         self.host.in_transaction.store(false, Ordering::Relaxed);
                     }
-                    return Err(self.plugin_error(kind, message, position, lost));
+                    let error = self.plugin_error(kind, message, position, lost);
+                    // The driver's connection failed (SQLSTATE class `08`)
+                    // under a statement, rather than the server answering:
+                    // the statement may have run.
+                    return Err(match lost && kind != ErrorKind::Cancelled {
+                        true => super::lost_reply(&error.message),
+                        false => error,
+                    });
                 }
                 Routed::Control(_) => {
                     return Err(self.host.violated(
@@ -785,73 +1329,97 @@ impl Connection {
     }
 }
 
-/// The plugin's graph through the same assembly every built-in's catalog rows
-/// go through, in the shapes [`assemble_schema_graph`] names.
-fn graph_from(schema: &str, wire: WireGraph) -> Result<SchemaGraph, DbError> {
+/// The plugin's graphs, one per schema of `schemas` in order, through the same
+/// assembly every built-in's catalog rows go through, in the shapes
+/// [`assemble_schema_graph`] names.
+fn graph_from(schemas: &[String], wires: &[WireGraph]) -> Result<SchemaGraph, DbError> {
     let mut columns = Vec::new();
-    for table in &wire.tables {
-        let name = Some(table.name.as_str());
-        if table.columns.is_empty() {
-            columns.push(vec![name, None, None, None]);
-        }
-        for column in &table.columns {
-            let nullable = match column.nullable {
-                true => "yes",
-                false => "no",
-            };
-            columns.push(vec![
-                name,
-                Some(column.name.as_str()),
-                Some(column.data_type.as_str()),
-                Some(nullable),
-            ]);
-        }
-    }
+    let mut unique_keys = Vec::new();
+    let mut foreign_keys = Vec::new();
     // Grouped by position, not name: a driver may name a constraint and an
     // index alike (Db2 names a primary key after another column's unique
-    // index), and only the flags a key sets are kept.
-    let positions: Vec<String> = (0..wire.unique_keys.len())
-        .map(|at| at.to_string())
-        .collect();
-    let unique_keys = wire
-        .unique_keys
-        .iter()
-        .zip(&positions)
-        .flat_map(|(key, at)| {
+    // index). The diagram uses the columns of each key without its name.
+    let most = wires.iter().map(|wire| wire.unique_keys.len()).max();
+    let positions: Vec<String> = (0..most.unwrap_or(0)).map(|at| at.to_string()).collect();
+    for (schema, wire) in schemas.iter().zip(wires) {
+        let schema = Some(schema.as_str());
+        for table in &wire.tables {
+            let name = Some(table.name.as_str());
+            if table.columns.is_empty() {
+                columns.push(vec![schema, name, None, None, None]);
+            }
+            for column in &table.columns {
+                let nullable = match column.nullable {
+                    true => "yes",
+                    false => "no",
+                };
+                columns.push(vec![
+                    schema,
+                    name,
+                    Some(column.name.as_str()),
+                    Some(column.data_type.as_str()),
+                    Some(nullable),
+                ]);
+            }
+        }
+        for (key, at) in wire.unique_keys.iter().zip(&positions) {
             let kind = match key.primary {
                 true => "primary",
                 false => "unique",
             };
-            key.columns
-                .iter()
-                .map(move |column| [&key.table, at, column, kind].map(Some).to_vec())
-        });
-    let foreign_keys = wire.foreign_keys.iter().flat_map(|key| {
-        let pairs = key.columns.iter().zip(&key.referenced_columns);
-        pairs.map(|(column, referenced)| {
-            let row = [
-                &key.table,
-                &key.name,
-                column,
-                &key.referenced_schema,
-                &key.referenced_table,
-                referenced,
-            ];
-            row.map(|cell| Some(cell.as_str())).to_vec()
-        })
-    });
+            for column in &key.columns {
+                unique_keys.push(vec![
+                    schema,
+                    Some(key.table.as_str()),
+                    Some(at.as_str()),
+                    Some(column.as_str()),
+                    Some(kind),
+                ]);
+            }
+        }
+        for key in &wire.foreign_keys {
+            for (column, referenced) in key.columns.iter().zip(&key.referenced_columns) {
+                let row = [
+                    &key.table,
+                    &key.name,
+                    column,
+                    &key.referenced_schema,
+                    &key.referenced_table,
+                    referenced,
+                ];
+                foreign_keys.push(
+                    std::iter::once(schema)
+                        .chain(row.map(|cell| Some(cell.as_str())))
+                        .collect(),
+                );
+            }
+        }
+    }
     assemble_schema_graph(
-        schema,
+        schemas,
         &named(
-            &["table_name", "column_name", "data_type", "nullable"],
+            &[
+                "table_schema",
+                "table_name",
+                "column_name",
+                "data_type",
+                "nullable",
+            ],
             columns,
         )?,
         &named(
-            &["table_name", "constraint_name", "column_name", "key_kind"],
+            &[
+                "table_schema",
+                "table_name",
+                "constraint_name",
+                "column_name",
+                "key_kind",
+            ],
             unique_keys,
         )?,
         &named(
             &[
+                "table_schema",
                 "table_name",
                 "constraint_name",
                 "column_name",
@@ -864,29 +1432,18 @@ fn graph_from(schema: &str, wire: WireGraph) -> Result<SchemaGraph, DbError> {
     )
 }
 
-fn named<'a>(
-    names: &[&str],
-    rows: impl IntoIterator<Item = Vec<Option<&'a str>>>,
-) -> Result<QueryResult, DbError> {
-    Ok(QueryResult {
-        columns: names
-            .iter()
-            .map(|name| Column {
-                name: (*name).to_owned(),
-                ..Column::default()
-            })
-            .collect(),
-        rows: rows.into_iter().map(Row::new).collect::<Result<_, _>>()?,
-        ..QueryResult::default()
-    })
-}
-
 /// The string the plugin is to dial: the user's own without a tunnel, and with
 /// one the same string pointed at `forward`, checked to name nothing else.
 fn dialled(config: &ExternalConfig, forward: Option<SocketAddr>) -> Result<String, DbError> {
+    let address = match &config.options.database {
+        Some(database) => {
+            odbc_string::postgres_database(&config.connection, database).map_err(refused)?
+        }
+        None => config.connection.clone(),
+    };
     match forward {
-        None => Ok(config.connection.clone()),
-        Some(local) => odbc_string::through_tunnel(&config.connection, local).map_err(refused),
+        None => Ok(address),
+        Some(local) => odbc_string::through_tunnel(&address, local).map_err(refused),
     }
 }
 
@@ -902,14 +1459,25 @@ fn claims(cancel: &CancelToken) -> MutexGuard<'_, Cancelling> {
 /// included.
 struct Claim<'a> {
     cancel: &'a CancelToken,
-    handle: String,
+    host: &'a Arc<Host>,
+    id: u64,
 }
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         claims(self.cancel)
-            .handles
-            .retain(|handle| *handle != self.handle);
+            .plugin_requests
+            .retain(|(connection, id)| *id != self.id || !Arc::ptr_eq(&connection.host, self.host));
+    }
+}
+
+/// A driver without schemas returns an empty TABLE_SCHEM. An empty
+/// quoted identifier in its place would produce unusable CREATE TABLE SQL.
+fn odbc_table_name(engine: Engine, schema: &str, table: &str) -> String {
+    if schema.is_empty() {
+        engine.quote_identifier(table)
+    } else {
+        engine.qualified(schema, table)
     }
 }
 
@@ -931,10 +1499,12 @@ fn structure_from(wire: WireStructure) -> Structure {
             .columns
             .into_iter()
             .map(|column| ColumnDefinition {
+                choices: Vec::new(),
                 name: column.name,
                 data_type: column.data_type,
                 nullable: column.nullable,
                 default: column.default,
+                comment: column.comment,
             })
             .collect(),
         indexes: wire
@@ -994,10 +1564,12 @@ struct Read<'a> {
     /// When the kept rows reached the limit.
     filled: Option<Duration>,
     stop_sent: bool,
+    multiple: bool,
+    completed: Vec<QueryResult>,
 }
 
 impl<'a> Read<'a> {
-    fn new(fetch: Fetch<'a>, eligible: bool, started: Instant) -> Self {
+    fn new(fetch: Fetch<'a>, eligible: bool, started: Instant, multiple: bool) -> Self {
         Self {
             fetch,
             eligible,
@@ -1008,12 +1580,33 @@ impl<'a> Read<'a> {
             seen: 0,
             filled: None,
             stop_sent: false,
+            multiple,
+            completed: vec![],
         }
     }
 
     /// One data frame: the result set's schema, then its batches. `Err` is
     /// the violation in it.
     fn data(&mut self, payload: &[u8]) -> Result<(), String> {
+        if self.multiple
+            && let Some(count) = dbdelve_plugin_protocol::preceding_rows(payload)
+        {
+            if self.set.is_none()
+                || self.completed.len() + 1 >= dbdelve_plugin_protocol::MAX_RESULT_SETS
+            {
+                return Err("unexpected result set boundary".into());
+            }
+            self.finish_rows(count, false)?;
+            self.completed.push(std::mem::take(&mut self.result));
+            // The live feed belongs to the first grid. Subsequent sets
+            // live in QueryResult::rest, just like the native drivers.
+            self.fetch.feed = None;
+            self.set = None;
+            self.kept = 0;
+            self.seen = 0;
+            self.filled = None;
+            return Ok(());
+        }
         let Some((schema, rows)) = &mut self.set else {
             let schema = decode_schema(payload).map_err(|violation| violation.to_string())?;
             let rows = Rows::new(&schema);
@@ -1060,12 +1653,35 @@ impl<'a> Read<'a> {
         Ok(())
     }
 
-    /// Whether `stop` is to be sent now: once, for every capped query, as
-    /// soon as the limit's rows are kept.
+    /// Legacy queries use a single Stop message. QuerySets applies the
+    /// cap independently to each set in the bridge.
     fn stop_due(&mut self) -> bool {
-        let due = !self.stop_sent && self.fetch.limit.is_some_and(|limit| self.kept >= limit);
+        let due = !self.multiple
+            && !self.stop_sent
+            && self.fetch.limit.is_some_and(|limit| self.kept >= limit);
         self.stop_sent |= due;
         due
+    }
+
+    fn finish_rows(&mut self, rows: u64, stopped: bool) -> Result<(), String> {
+        // Short of the limit every row the statement made has arrived, so the
+        // count must match exactly; past it, rows were dropped unread and it
+        // can only be larger. Trusting it otherwise shows a cut result whole.
+        let reached = self.fetch.limit.is_some_and(|limit| self.kept >= limit);
+        if rows < self.seen || (!reached && rows > self.seen) {
+            return Err(format!(
+                "`end` counting {} rows where {} arrived",
+                rows, self.seen
+            ));
+        }
+        let capped = !stopped && reached && rows > self.kept as u64;
+        self.result.capped_from = capped.then(|| usize::try_from(rows).unwrap_or(usize::MAX));
+        self.result.stopped = stopped.then_some(Stopped::AtLimit);
+        self.result.elapsed = match self.filled {
+            Some(filled) if capped || stopped => filled,
+            _ => self.started.elapsed(),
+        };
+        Ok(())
     }
 
     /// The result, timed as Postgres's is: to the last kept row when rows
@@ -1075,34 +1691,29 @@ impl<'a> Read<'a> {
         if end.stopped && !(self.eligible && self.stop_sent) {
             return Err("`end` saying it stopped a statement it was not asked to stop".into());
         }
-        // Short of the limit every row the statement made has arrived, so the
-        // count must match exactly; past it, rows were dropped unread and it
-        // can only be larger. Trusting it otherwise shows a cut result whole.
-        let reached = self.fetch.limit.is_some_and(|limit| self.kept >= limit);
-        if end.rows < self.seen || (!reached && end.rows > self.seen) {
-            return Err(format!(
-                "`end` counting {} rows where {} arrived",
-                end.rows, self.seen
-            ));
+        self.finish_rows(end.rows, end.stopped)?;
+        if !self.completed.is_empty() {
+            if self.set.is_none() {
+                return Err("missing schema after a result set boundary".into());
+            }
+            self.completed.push(self.result);
+            let mut sets = self.completed.into_iter();
+            self.result = sets.next().expect("there is a completed result");
+            self.result.rest = sets.collect();
+            self.set = None;
         }
-        let capped = !end.stopped && reached && end.rows > self.kept as u64;
-        self.result.capped_from = capped.then(|| usize::try_from(end.rows).unwrap_or(usize::MAX));
-        self.result.stopped = end.stopped.then_some(Stopped::AtLimit);
-        self.result.elapsed = match self.filled {
-            Some(filled) if capped || end.stopped => filled,
-            _ => self.started.elapsed(),
-        };
         self.result.rows_affected = end.rows_affected;
         self.result.messages = end.messages;
-        // ponytail: only the first result set crosses protocol 1; a later
-        // protocol carries the rest as `QueryResult::rest`.
-        if end.more_sets > 0 {
+        // Legacy plugins and a query over the set cap report omissions.
+        if self.multiple && end.more_sets > 0 {
+            self.result.note_result_set_limit(end.more_sets as usize);
+        } else if end.more_sets > 0 {
             let sets = match end.more_sets {
                 1 => "set",
                 _ => "sets",
             };
             self.result.messages.push(format!(
-                "{} more result {sets} followed, which DBDelve does not show through a plugin.",
+                "{} more result {sets} followed, which the plugin did not send.",
                 end.more_sets
             ));
         }
@@ -1186,8 +1797,22 @@ mod tests {
     use super::*;
     use crate::db::Feed;
 
+    #[test]
+    fn odbc_copy_ddl_omits_an_absent_schema_and_quotes_each_name() {
+        assert_eq!(
+            odbc_table_name(Engine::Generic, "", "shipping"),
+            r#""shipping""#
+        );
+        assert_eq!(odbc_table_name(Engine::Generic, "", "a\"b"), r#""a""b""#);
+        assert_eq!(
+            odbc_table_name(Engine::Generic, "warehouse", "shipping"),
+            r#""warehouse"."shipping""#
+        );
+    }
+
     fn config() -> ExternalConfig {
         ExternalConfig {
+            options: Default::default(),
             plugin: echo::plugin(),
             speaks: Engine::Postgres,
             connection: "DSN=echo".to_owned(),
@@ -1195,6 +1820,8 @@ mod tests {
             password: String::new(),
             statement_timeout: 0,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
             ssh: None,
         }
     }
@@ -1964,11 +2591,13 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            error.message.starts_with("The Echo plugin stopped ("),
+            error.message.contains("The Echo plugin stopped ("),
             "{}",
             error.message
         );
         assert!(error.message.ends_with("committed is unknown."));
+        // Gone mid-statement: the reply was lost, not refused.
+        assert!(error.lost_reply(), "{}", error.message);
         assert!(connection.is_lost());
         let again = connection.catalog().unwrap_err();
         assert!(again.message.contains("The connection was reset"));
@@ -1982,7 +2611,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            error.message.starts_with("The Echo plugin stopped ("),
+            error.message.contains("The Echo plugin stopped ("),
             "{}",
             error.message
         );
@@ -2196,6 +2825,37 @@ mod tests {
     }
 
     #[test]
+    fn odbc_confirmed_commit_or_rollback_survives_a_failed_session_reset() {
+        for action in [Transaction::Commit, Transaction::Rollback] {
+            let connection = Connection::open(&config()).unwrap();
+            let profile = crate::db::Connection::External(connection.clone());
+            assert!(!profile.lost_after_query(false, false));
+            connection
+                .transaction_answer(
+                    action,
+                    Response::TransactionEnded {
+                        committed: action == Transaction::Commit,
+                        lost: true,
+                    },
+                )
+                .expect("the driver confirmed the transaction outcome");
+            assert!(profile.lost_after_query(false, false));
+            assert!(connection.internal_query("rows 1").is_err());
+        }
+        let connection = Connection::open(&config()).unwrap();
+        let rolled_back = Response::TransactionEnded {
+            committed: false,
+            lost: false,
+        };
+        assert!(
+            connection
+                .transaction_answer(Transaction::Commit, rolled_back)
+                .is_err()
+        );
+        assert!(connection.is_lost());
+    }
+
+    #[test]
     fn a_server_error_is_the_statements_and_lost_marks_the_connection() {
         let connection = Connection::open(&config()).unwrap();
         let error = connection
@@ -2203,12 +2863,15 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.message, "echo failed, as asked");
+        assert!(!error.lost_reply());
         assert!(!connection.is_lost());
 
-        connection
+        let lost = connection
             .query("lost", &CancelToken::default(), Fetch::default())
             .err()
             .unwrap();
+        // A class-08 failure is the connection's, so the outcome is unknown.
+        assert!(lost.lost_reply(), "{}", lost.message);
         assert!(connection.is_lost());
         for refused in [
             connection
@@ -2235,7 +2898,7 @@ mod tests {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(
             result.messages,
-            ["2 more result sets followed, which DBDelve does not show through a plugin."]
+            ["2 more result sets followed, which the plugin did not send."]
         );
     }
 
@@ -2376,7 +3039,7 @@ mod tests {
         let (error, took) = cancelled(&connection, "hang", Duration::from_millis(200));
         assert!(took < CANCEL_DEADLINE + Duration::from_secs(1), "{took:?}");
         assert!(
-            error.message.starts_with(
+            error.message.contains(
                 "The Echo plugin did not answer a cancel within 5 s and was stopped. The \
                  connection was reset"
             ),
@@ -2384,6 +3047,7 @@ mod tests {
             error.message
         );
         assert!(error.message.ends_with("committed is unknown."));
+        assert!(error.lost_reply(), "{}", error.message);
         assert!(connection.is_lost());
         assert!(gone_within(pid, Duration::from_secs(1)));
     }
@@ -2482,6 +3146,7 @@ mod tests {
         let wire = WireStructure {
             columns: ["a, b"]
                 .map(|name| dbdelve_plugin_protocol::Column {
+                    comment: None,
                     name: name.into(),
                     data_type: "int".into(),
                     nullable: false,
@@ -2510,7 +3175,7 @@ mod tests {
     fn a_graph_reads_through_the_shared_assembly() {
         let connection = open_with(&[]).unwrap();
         assert!(connection.draws_diagrams());
-        let graph = connection.schema_graph("main").unwrap();
+        let graph = connection.schema_graph(&["main".into()]).unwrap();
         crate::db::graph::seed::assert_keys_read_back(&graph);
         let names: Vec<_> = graph
             .tables
@@ -2528,7 +3193,38 @@ mod tests {
             }
         );
         assert_eq!(
-            connection.schema_graph("fail").unwrap_err().message,
+            connection
+                .schema_graph(&["fail".into()])
+                .unwrap_err()
+                .message,
+            "no such schema"
+        );
+    }
+
+    /// Each schema is its own request, and the echo plugin answers every one
+    /// with the same tables, whose keys name `main`: read together, each
+    /// schema keeps its own tables, and `other`'s keys resolve across into
+    /// `main`'s. A request that fails fails the read.
+    #[test]
+    fn a_graph_of_two_schemas_asks_for_each_and_keeps_them_apart() {
+        let connection = open_with(&[]).unwrap();
+        let one = connection.schema_graph(&["main".into()]).unwrap();
+        let two = (connection.schema_graph(&["main".into(), "other".into()])).unwrap();
+        let (at, keys) = (one.tables.len(), one.keys.len());
+        let schemas: Vec<_> = two.tables.iter().map(|t| t.schema.as_ref()).collect();
+        assert_eq!(schemas, [["main"; 4], ["other"; 4]].concat());
+        assert_eq!(two.keys[..keys], one.keys[..]);
+        let moved: Vec<_> = (one.keys.iter().cloned())
+            .map(|mut key| {
+                key.table += at as u32;
+                key
+            })
+            .collect();
+        assert_eq!(two.keys[keys..], moved[..]);
+        assert_eq!(
+            (connection.schema_graph(&["main".into(), "fail".into()]))
+                .unwrap_err()
+                .message,
             "no such schema"
         );
     }
@@ -2541,6 +3237,7 @@ mod tests {
 
         let column = |name: &str| Column {
             name: name.to_string(),
+            comment: None,
             data_type: "BIGINT".to_string(),
             nullable: false,
             default: None,
@@ -2559,7 +3256,7 @@ mod tests {
             unique_keys: vec![key("id", true), key("external_id", false)],
             foreign_keys: Vec::new(),
         };
-        let graph = graph_from("S", wire).unwrap();
+        let graph = graph_from(&["S".into()], &[wire]).unwrap();
         let [id, external_id] = &graph.tables[0].columns[..] else {
             panic!("two columns");
         };
@@ -2578,7 +3275,7 @@ mod tests {
             driver: crate::db::Driver::Plugin(echo::plugin()),
         };
         assert!(!profile.draws_diagrams(target));
-        let error = plain.schema_graph("main").unwrap_err();
+        let error = plain.schema_graph(&["main".into()]).unwrap_err();
         assert_eq!(
             error.message,
             "This version of the Echo plugin cannot draw diagrams, so nothing was sent."
@@ -2607,7 +3304,7 @@ mod tests {
             }
             canceller.cancel(&CancelToken::default()).unwrap();
         });
-        let error = connection.schema_graph("sleep").unwrap_err();
+        let error = connection.schema_graph(&["sleep".into()]).unwrap_err();
         assert_eq!(error.message, CANCELLED);
         assert!(
             started.elapsed() < CANCEL_DEADLINE,
@@ -2615,7 +3312,39 @@ mod tests {
             started.elapsed()
         );
         assert!(!connection.is_lost());
-        assert!(connection.schema_graph("main").is_ok());
+        assert!(connection.schema_graph(&["main".into()]).is_ok());
+    }
+
+    /// A Cancel that lands as one schema's request is answered reaches no
+    /// running request, so it stops the read's next one; the read after it
+    /// starts clean.
+    #[test]
+    fn a_cancel_as_one_schema_is_answered_stops_the_rest_of_the_read() {
+        let connection = open_with(&[]).unwrap();
+        let canceller = connection.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            while !matches!(*canceller.graph.lock().unwrap(), GraphRead::Sent(_)) {
+                assert!(started.elapsed() < CANCEL_DEADLINE, "never sent");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            canceller.cancel(&CancelToken::default()).unwrap();
+        });
+        let error = (connection.schema_graph(&["late".into(), "main".into()])).unwrap_err();
+        assert_eq!(error.message, "Cancelled before it was sent.");
+        assert!(connection.schema_graph(&["main".into()]).is_ok());
+    }
+
+    /// No schemas is an empty graph, asked of nothing, so a Cancel waiting
+    /// for the read is still there for it.
+    #[test]
+    fn a_graph_of_no_schemas_sends_nothing_and_keeps_a_pending_cancel() {
+        let connection = open_with(&[]).unwrap();
+        let profile = crate::db::Connection::External(connection.clone());
+        connection.cancel(&CancelToken::default()).unwrap();
+        assert_eq!(profile.schema_graph(&[]).unwrap(), SchemaGraph::default());
+        let error = profile.schema_graph(&["main".into()]).unwrap_err();
+        assert_eq!(error.message, "Cancelled before it was sent.");
     }
 
     /// The window between a diagram's connection opening and its read going
@@ -2626,11 +3355,14 @@ mod tests {
         let connection = open_with(&[]).unwrap();
         connection.cancel(&CancelToken::default()).unwrap();
         let started = Instant::now();
-        let error = connection.schema_graph("sleep").unwrap_err();
+        let error = connection.schema_graph(&["sleep".into()]).unwrap_err();
         assert_eq!(error.message, "Cancelled before it was sent.");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!connection.is_lost());
-        assert!(connection.schema_graph("main").is_ok(), "kept for one read");
+        assert!(
+            connection.schema_graph(&["main".into()]).is_ok(),
+            "kept for one read"
+        );
     }
 
     #[test]

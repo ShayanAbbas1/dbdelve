@@ -227,9 +227,14 @@ impl Host {
         // to credit.
         let query = matches!(
             request,
-            Request::Query { .. } | Request::Write { .. } | Request::Graph { .. }
+            Request::Query { .. }
+                | Request::QuerySets { .. }
+                | Request::Write { .. }
+                | Request::Graph { .. }
+                | Request::Change { .. }
         );
-        let credit = matches!(request, Request::Query { .. }).then_some(WINDOW as i64);
+        let credit = matches!(request, Request::Query { .. } | Request::QuerySets { .. })
+            .then_some(WINDOW as i64);
         {
             let mut routing = lock(&self.shared.routing);
             if let Some(cause) = &routing.reset {
@@ -698,10 +703,15 @@ fn reset_error(cause: &str, running_query: bool) -> DbError {
         true => " Whether the statement that was running committed is unknown.",
         false => "",
     };
-    failure(format!(
+    let message = format!(
         "{cause} The connection was reset: any open transaction, temporary tables and session \
          settings are gone.{unknown}"
-    ))
+    );
+    // A plugin gone mid-statement took the reply with it.
+    match running_query {
+        true => crate::db::lost_reply(&message),
+        false => failure(message),
+    }
 }
 
 pub(super) fn failure(message: String) -> DbError {

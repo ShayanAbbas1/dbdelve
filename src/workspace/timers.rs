@@ -200,7 +200,7 @@ impl Workspace {
     /// Whether the profile has something unfinished that closing would lose or
     /// roll back, front or not. Asked at the deadline, so none of it is watched
     /// for in between.
-    fn idle_blocked(&self, index: usize, cx: &App) -> bool {
+    pub(super) fn idle_blocked(&self, index: usize, cx: &App) -> bool {
         let Some(profile) = self.profiles.get(index) else {
             return false;
         };
@@ -222,6 +222,15 @@ impl Workspace {
                 .any(|tab| session.running(Tab::Object(tab.id)))
             || self.running_import_into(&profile.id).is_some()
             || session.exporting.is_some()
+            || self.profiles.iter().any(|source| {
+                source
+                    .session
+                    .schema_export
+                    .as_ref()
+                    .and_then(|dialog| dialog.copy_destination())
+                    .is_some_and(|destination| source.id == profile.id || destination == profile.id)
+            })
+            || session.native_job.is_some()
             || (session.apply_review.as_ref())
                 .and_then(|review| review.grants.as_ref())
                 .is_some_and(|run| run.running.is_some())
@@ -243,13 +252,24 @@ impl Workspace {
         // As a disconnect does: a schema graph read still running holds a
         // session the close would otherwise leave open.
         self.cancel_diagram_reads(index, cx);
-        self.close_sessions(index, cx);
+        self.expire_ssh_visibility(index, cx);
+        self.close_sessions(index);
         let Some(profile) = self.profiles.get_mut(index) else {
             return;
         };
-        profile.session.notice = Some(format!(
-            "Disconnected after {minutes} {} without use.",
-            if minutes == 1 { "minute" } else { "minutes" }
+        profile.session.notice = Some(crate::i18n::tf(
+            "timers.disconnected_after_without_use",
+            &[
+                ("minutes", &minutes),
+                (
+                    "value1",
+                    &(if minutes == 1 {
+                        crate::i18n::t("timers.minute")
+                    } else {
+                        crate::i18n::t("timers.minutes")
+                    }),
+                ),
+            ],
         ));
         self.rebuild_connections(cx);
         cx.notify();

@@ -5,10 +5,35 @@
 
 use super::*;
 use crate::actions::{
-    CopyDiagnostics, FocusSidebar, OpenLogsFolder, ToggleResults, ToggleResultsFocus,
+    About, CheckForUpdates, CopyDiagnostics, FocusSidebar, HidePane, OpenLogsFolder, SplitDown,
+    SplitLeft, SplitRight, SplitUp, ToggleResults, ToggleResultsFocus, ToggleSplit,
 };
+use crate::channel::{self, Channel};
 use crate::keybindings;
+use crate::palette::{K8sChoice, K8sPicker};
 use crate::ui::Status;
+
+pub(super) fn checking_text() -> &'static str {
+    crate::i18n::t("about.checking_for_updates")
+}
+
+/// Where a check's "Checking" line went up: a connection's status bar, by
+/// its id, the connection form opened at that instant, or the welcome
+/// surface.
+pub(super) enum Posted {
+    Profile(String),
+    Form(std::time::Instant),
+    Welcome,
+}
+
+/// A found update as the status bar says it, in the pill's words for the
+/// state it is in.
+fn found_note(update: &update::Update) -> String {
+    match update.state {
+        update::State::Running(_) => installing_note(&update.release.version),
+        _ => format!("{}.", update_label(update)),
+    }
+}
 
 impl Workspace {
     /// Help > Open Logs Folder: the diagnostic log and `panic.log`, in the
@@ -22,7 +47,7 @@ impl Workspace {
         let Some(directory) = crate::logging::directory() else {
             self.help_notice(
                 Status::Failed,
-                "There is no logs folder: the home directory is not set.".into(),
+                crate::i18n::t("commands.there_is_no_logs_folder_the_home").into(),
                 cx,
             );
             return;
@@ -33,7 +58,10 @@ impl Workspace {
             Ok(()) => cx.open_with_system(&directory),
             Err(error) => self.help_notice(
                 Status::Failed,
-                format!("Could not open {}: {error}", directory.display()),
+                crate::i18n::tf(
+                    "commands.could_not_open",
+                    &[("directory", &(directory.display())), ("error", &error)],
+                ),
                 cx,
             ),
         }
@@ -47,20 +75,140 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.write_to_clipboard(ClipboardItem::new_string(crate::logging::diagnostics(
-            &self.plugins,
-        )));
+        views::copy_to_clipboard(
+            ClipboardItem::new_string(crate::logging::diagnostics(&self.plugins)),
+            cx,
+        );
         self.help_notice(
             Status::Idle,
-            "Diagnostics copied. Remove anything sensitive before posting.".into(),
+            crate::i18n::t("commands.diagnostics_copied_remove_anything_sensitive_before_posting")
+                .into(),
             cx,
         );
     }
 
-    /// The Help commands answer from the connection form too, which hides the
-    /// status bar `note` writes to, so there the answer goes in the form's
-    /// footer for a few seconds instead.
-    fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
+    /// Help > Check for Updates: the launch check's question, asked now and
+    /// answered whatever it finds, the Check for updates setting aside. A
+    /// second ask while one is out is the same question, so it waits on that.
+    pub(crate) fn check_now(
+        &mut self,
+        _: &CheckForUpdates,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.manual_check.is_some() {
+            return;
+        }
+        let posted = match &mut self.about {
+            Some(about) => {
+                about.answer = None;
+                cx.notify();
+                None
+            }
+            None => Some(self.post_checking(cx)),
+        };
+        self.manual_check = Some(cx.spawn(async move |workspace, cx| {
+            let check = spawn_blocking(cx.background_executor(), update::newer_release).await;
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.manual_check = None;
+                let name = Channel::current().display_name();
+                let answer = match check {
+                    update::Check::Newer(found) => {
+                        workspace.offer_update(found, cx);
+                        None
+                    }
+                    update::Check::UpToDate => Some((
+                        Status::Connected,
+                        crate::i18n::tf(
+                            "commands.is_up_to_date",
+                            &[("name", &name), ("channel_version", &(channel::VERSION))],
+                        ),
+                    )),
+                    update::Check::Failed => Some((
+                        Status::Failed,
+                        crate::i18n::t("commands.could_not_check_for_updates_check_your")
+                            .to_string(),
+                    )),
+                };
+                workspace.answer_check(answer, posted, cx);
+            });
+        }));
+    }
+
+    /// The "Checking" line, with no timer on it: a check can take longer than
+    /// a confirmation's few seconds, and while it runs another is refused, so
+    /// the line stays until the answer takes it down.
+    pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) -> Posted {
+        if let Some(form) = &mut self.form {
+            form.notice = Some((Status::Idle, checking_text().into()));
+            cx.notify();
+            return Posted::Form(form.opened);
+        }
+        self.note(checking_text().into(), cx);
+        match self.profile() {
+            Some(profile) => Posted::Profile(profile.id.clone()),
+            None => Posted::Welcome,
+        }
+    }
+
+    /// Where a check's answer goes: the About dialog, when it is the one that
+    /// asked or is up by the time the answer is in, else the status bar. None
+    /// is a found update, which the dialog reads off `update` as it changes.
+    pub(super) fn answer_check(
+        &mut self,
+        answer: Option<(Status, String)>,
+        posted: Option<Posted>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(posted) = posted {
+            self.take_down_checking(posted);
+        }
+        if let Some(about) = &mut self.about {
+            about.answer = answer;
+            cx.notify();
+            return;
+        }
+        let answer = answer.or_else(|| Some((Status::Idle, found_note(self.update.as_ref()?))));
+        if let Some((status, message)) = answer {
+            self.help_notice(status, message, cx);
+        }
+    }
+
+    /// The "Checking" line, where it went up rather than what is in front
+    /// now: no timer takes it down, and an answer that goes to the About
+    /// dialog or another connection would leave it there.
+    fn take_down_checking(&mut self, posted: Posted) {
+        let checking = |notice: Option<&str>| notice == Some(checking_text());
+        match posted {
+            // By id alone: a reconnect moves the generation but keeps the
+            // status bar's notice.
+            Posted::Profile(id) => {
+                if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id)
+                    && checking(profile.session.notice.as_deref())
+                {
+                    profile.session.notice = None;
+                }
+            }
+            Posted::Form(opened) => {
+                if let Some(form) = &mut self.form
+                    && form.opened == opened
+                    && checking(form.notice.as_ref().map(|(_, notice)| notice.as_str()))
+                {
+                    form.notice = None;
+                }
+            }
+            Posted::Welcome => {
+                if checking(self.welcome_notice.as_deref()) {
+                    self.welcome_notice = None;
+                }
+            }
+        }
+    }
+
+    /// The Help commands answer from the connection form too, as does work
+    /// that finishes behind it, which hides the status bar `note` writes to,
+    /// so there the answer goes in the form's footer for a few seconds instead.
+    pub(super) fn help_notice(&mut self, status: Status, message: String, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else {
             if status == Status::Failed {
                 self.note(message, cx);
@@ -131,6 +279,9 @@ impl Workspace {
         // be left focused on nothing, with no path for the chord back.
         if let Some(session) = self.profile_mut().map(|profile| &mut profile.session) {
             session.reveal_results(session.active);
+            if let Some(views) = session.result_views_mut(session.active) {
+                views.shown = crate::session::ResultView::Table;
+            }
         }
         let focused = results.update(cx, |table, cx| {
             crate::result_grid::reveal_column(table, col, window, cx)
@@ -223,7 +374,13 @@ impl Workspace {
             .and_then(|profile| profile.session.active_results())
             .and_then(|results| results.read(cx).delegate().column_named(name))
         else {
-            self.note(format!("The rows on screen have no column {name}."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "commands.the_rows_on_screen_have_no_column",
+                    &[("name", &name)],
+                ),
+                cx,
+            );
             return;
         };
         self.reveal_column(col, window, cx);
@@ -255,6 +412,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.crumb_picker = None;
         // With no connection in front, the palette opens only on what the
         // welcome surface can use, and on the connections to pick from or,
         // those this build cannot open, to remove.
@@ -268,16 +426,7 @@ impl Workspace {
         // project it picked be renamed or deleted under it. Its own rows for
         // these are left out meanwhile (`palette::waits_for_import`); this
         // stops the keystrokes and menus that open them directly.
-        let names_projects = matches!(
-            mode,
-            PaletteMode::NameProject(_)
-                | PaletteMode::Projects(_)
-                | PaletteMode::MoveToProject(_)
-                | PaletteMode::ConnectionActions(_)
-                | PaletteMode::ProjectActions(_)
-                | PaletteMode::Confirm(_)
-        );
-        if names_projects && self.pending_import.is_some() {
+        if mode.blocked_by_import() && self.pending_import.is_some() {
             return;
         }
         let stroke = self
@@ -322,7 +471,14 @@ impl Workspace {
         let first = match mode {
             PaletteMode::Theme(side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
-                crate::palette::listed_themes(side).position(|candidate| candidate.name == picked)
+                // Match system colors leads the list.
+                if self.matches_system_colors() {
+                    Some(0)
+                } else {
+                    crate::palette::listed_themes(side)
+                        .position(|candidate| candidate.name == picked)
+                        .map(|index| index + 1)
+                }
             }
             PaletteMode::ImportTheme(source, side) => {
                 let picked = crate::palette::picked_theme(self, side, cx);
@@ -335,6 +491,7 @@ impl Workspace {
             PaletteMode::MoveToProject(index) => self.profiles.get(index).and_then(|profile| {
                 crate::palette::current_project_row(index, &profile.id, &self.projects)
             }),
+            PaletteMode::NestProject(at) => crate::palette::current_parent_row(at, &self.projects),
             PaletteMode::Database => self.profile().and_then(|profile| {
                 let databases = &profile.databases;
                 databases
@@ -343,6 +500,7 @@ impl Workspace {
                     .position(|name| Some(name) == databases.current.as_ref())
             }),
             PaletteMode::Engine => crate::palette::active_engine_row(self),
+            PaletteMode::K8s(picker) => crate::palette::active_k8s_row(self, picker, cx),
             PaletteMode::RowLimit => self
                 .profile()
                 .and_then(crate::palette::active_row_limit_row),
@@ -361,7 +519,8 @@ impl Workspace {
         // it would take the first key typed after it closes.
         self.cancel_rebind(cx);
         if let Some(current) = self.current_group().map(str::to_string) {
-            self.collapsed_projects.remove(&current);
+            self.collapsed_projects
+                .retain(|folded| *folded != current && !projects::within(&current, folded));
         }
         let handle = cx.weak_entity();
         let palette = cx.new(|cx| Palette::new(mode, self, handle, window, cx));
@@ -371,6 +530,7 @@ impl Workspace {
         cx.subscribe_in(&palette, window, Self::on_palette_event)
             .detach();
         self.palette = Some(palette);
+        self.refresh_system_color_watch(window, cx);
         cx.notify();
     }
 
@@ -395,7 +555,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let finding = format!("Finding {} themes…", source.name());
+        let finding = crate::i18n::tf(
+            "commands.finding_themes",
+            &[("source_name", &(source.name()))],
+        );
         self.note(finding.clone(), cx);
         let found = spawn_blocking(cx.background_executor(), move || source.found());
         cx.spawn_in(window, async move |workspace, cx| {
@@ -444,6 +607,10 @@ impl Workspace {
         }
         let searching = matches!(palette.read(cx).mode(), PaletteMode::Search(_));
         let (command, scope) = match event {
+            PaletteEvent::Back => {
+                self.back_from_picker(window, cx);
+                return;
+            }
             PaletteEvent::Dismiss => {
                 self.close_palette(window, cx);
                 return;
@@ -468,15 +635,92 @@ impl Workspace {
         // The palette leaves out these rows while an import asks, but this
         // one may have opened before the import began asking.
         if self.pending_import.is_some() && palette::waits_for_import(scope, &command) {
-            self.note("Choose where the imported connections go first.".into(), cx);
+            self.note(
+                crate::i18n::t("palette.choose_where_the_imported_connections_go_first").into(),
+                cx,
+            );
             return;
         }
-        self.palette_from_settings = from_settings;
-        self.run_command(command, window, cx);
+        // A workspace command must reveal its target. Theme and font pickers
+        // stay over Settings and hand focus back to its search.
+        if from_settings
+            && searching
+            && !matches!(
+                command,
+                Command::OpenSettings | Command::SelectTheme | Command::PickFont(_)
+            )
+        {
+            self.drop_settings(window, cx);
+            // Focus commands run before dialog_layer draws again. Only an
+            // agent approval can sit beneath Settings, and it still owns focus.
+            if self.dialog_in_front.get() == Some("settings") && self.front_approval_id().is_none()
+            {
+                self.dialog_in_front.set(None);
+            }
+        }
+        self.palette_from_settings = from_settings && self.settings_open;
+        let from_search = searching && self.form.is_none();
+        if let Command::DuplicateConnection(index) = command {
+            // The form is created only after the background Keychain read.
+            self.duplicate_profile(index, from_search.then(|| palette.clone()), window, cx);
+        } else {
+            self.run_command(command, window, cx);
+        }
+        if from_search && let Some(form) = &mut self.form {
+            // Keep the search, selection and scroll only for the lifetime of this form.
+            form.return_palette = Some(palette.clone());
+        }
         // Kept only for a list the command put up in the palette's place.
-        if self.palette.is_none() {
+        if let Some(child) = &self.palette {
+            child.update(cx, |child, cx| child.opened_from(palette.clone(), cx));
+        } else {
             self.palette_from_settings = false;
         }
+    }
+
+    /// Restore a suspended palette if the workspace state it was built against
+    /// still matches, refreshing its catalog objects if they landed meanwhile.
+    pub(super) fn resume_palette(
+        &mut self,
+        palette: Entity<Palette>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !palette.read(cx).can_resume(self) {
+            return false;
+        }
+        if let Some(profile) = self.profile() {
+            palette.update(cx, |palette, cx| palette.catalog_changed(profile, cx));
+        }
+        self.palette = Some(palette);
+        true
+    }
+
+    pub(super) fn back_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(parent) = self
+            .palette
+            .as_ref()
+            .and_then(|child| child.read(cx).parent.clone())
+        else {
+            return false;
+        };
+        if !self.resume_palette(parent.clone(), cx) {
+            return self.close_palette(window, cx);
+        }
+        self.end_theme_preview(window, cx);
+        if matches!(
+            parent.read(cx).mode(),
+            PaletteMode::Theme(_) | PaletteMode::ImportTheme(..)
+        ) {
+            let base = *theme(cx);
+            self.theme_before_preview = Some(base);
+            let system = self.system_colors_preview(base);
+            parent.update(cx, |palette, cx| {
+                palette.set_theme_previews(base, system, window, cx)
+            });
+        }
+        self.refresh_system_color_watch(window, cx);
+        cx.notify();
+        true
     }
 
     /// Take the palette down and hand the keyboard back.
@@ -506,11 +750,18 @@ impl Workspace {
         let Some(palette) = self.palette.take() else {
             return false;
         };
+        // Once the confirmed row has run, which may be what keeps the watch.
+        cx.defer_in(window, |workspace, window, cx| {
+            workspace.refresh_system_color_watch(window, cx);
+        });
+        let mode = palette.read(cx).mode();
         let picks_setting = matches!(
-            palette.read(cx).mode(),
+            mode,
             PaletteMode::Theme(_)
-                | PaletteMode::Language
                 | PaletteMode::ImportTheme(..)
+                | PaletteMode::NameTheme(_)
+                | PaletteMode::LinkPalette
+                | PaletteMode::Language
                 | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
@@ -518,7 +769,18 @@ impl Workspace {
             && self.settings_open
             && (picks_setting || !confirmed);
         if let Some(form) = self.form.as_mut() {
-            form.needs_focus = Some(form.lead_field());
+            form.needs_focus = Some(match mode {
+                PaletteMode::K8s(K8sPicker::Context) => form.k8s_context.clone(),
+                PaletteMode::K8s(K8sPicker::Namespace) => form.k8s_namespace.clone(),
+                PaletteMode::K8s(K8sPicker::Resource) => {
+                    if confirmed {
+                        form.k8s_port.clone()
+                    } else {
+                        form.k8s_resource.clone()
+                    }
+                }
+                _ => form.lead_field(),
+            });
         } else if to_settings {
             self.settings_search_needs_focus = true;
         } else {
@@ -549,19 +811,15 @@ impl Workspace {
             self.opacity_input
                 .update(cx, |input, cx| input.set_value(percent, window, cx));
             self.settings_open = true;
+        } else {
+            self.settings_search_needs_focus = true;
         }
-        self.settings_search_needs_focus = true;
         cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.settings_open {
             return false;
-        }
-        // Left alone when the panel never had it: `cmd+,` from the explorer's
-        // filter puts the panel away without moving the caret out of it.
-        if self.settings_focus.contains_focused(window, cx) {
-            self.refocus_front();
         }
         self.drop_settings(window, cx);
         cx.notify();
@@ -579,6 +837,8 @@ impl Workspace {
         let percent = opacity_percent(theme::theme(cx).opacity).to_string();
         self.opacity_input
             .update(cx, |input, cx| input.set_value(percent, window, cx));
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
         self.settings_open = false;
         self.settings_search_needs_focus = false;
         self.rebinding = None;
@@ -597,7 +857,9 @@ impl Workspace {
         self.settings_tab = tab;
         self.rebinding = None;
         self.clear_settings_search(window, cx);
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -613,7 +875,9 @@ impl Workspace {
             self.settings_search
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_matches = None;
-            crate::scroller::scroll_to("settings-body", "", 0, cx);
+            self.shortcut_cursor = None;
+            self.shortcut_error = None;
+            self.settings_list.reset(0);
             cx.notify();
         }
         typed
@@ -624,7 +888,9 @@ impl Workspace {
     pub(crate) fn search_settings(&mut self, cx: &mut Context<Self>) {
         self.refilter_settings(cx);
         self.rebinding = None;
-        crate::scroller::scroll_to("settings-body", "", 0, cx);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.settings_list.reset(0);
         cx.notify();
     }
 
@@ -649,7 +915,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rebinding = Some(id);
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        self.rebinding = Some(Rebinding {
+            id,
+            prefix: String::new(),
+            held_key: None,
+        });
         self.settings_focus.focus(window, cx);
         cx.notify();
     }
@@ -669,36 +941,104 @@ impl Workspace {
         let context = keybindings::available_registry()
             .find(|spec| spec.id == id)
             .and_then(|spec| spec.context);
-        if let Some(owner) =
-            keybindings::conflict(&chord, context, id, &self.settings.custom_keybindings)
-        {
-            self.note(format!("\"{chord}\" is already bound to {owner}."), cx);
+        if !self.save_keybinding(id, Some(&chord), context, cx) {
             return;
         }
-        self.settings
-            .custom_keybindings
-            .insert(id.to_string(), chord.clone());
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
-        self.note(
-            format!("Bound to {chord}. Restart dbdelve for it to take effect."),
-            cx,
-        );
-        cx.notify();
+        let bindings = &self.settings.custom_keybindings;
+        let shorter = chord.match_indices(' ').find_map(|(end, _)| {
+            let prefix = &chord[..end];
+            keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
+        });
+        let message = if let Some((prefix, owner)) = shorter {
+            crate::i18n::tf(
+                "commands.bound_to_uses_and_may_block_this",
+                &[("chord", &chord), ("owner", &owner), ("prefix", &prefix)],
+            )
+        } else if keybindings::is_prefix(&chord, bindings) {
+            crate::i18n::tf(
+                "commands.bound_to_this_may_block_longer_shortcuts",
+                &[("chord", &chord)],
+            )
+        } else {
+            crate::i18n::tf("commands.bound_to", &[("chord", &chord)])
+        };
+        self.note(message, cx);
     }
 
     /// Drop `id`'s override and fall back to its shipped default(s).
     pub(crate) fn reset_keybinding(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        if self.settings.custom_keybindings.remove(id).is_none() {
-            return;
+        if self.settings.custom_keybindings.contains_key(id)
+            && self.save_keybinding(id, None, None, cx)
+        {
+            self.note(crate::i18n::t("commands.reset_to_default").into(), cx);
         }
-        self.refilter_settings(cx);
-        self.remember_profiles(cx);
-        self.note(
-            "Reset to default. Restart dbdelve for it to take effect.".into(),
+    }
+
+    fn save_keybinding(
+        &mut self,
+        id: &str,
+        chord: Option<&str>,
+        context: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        fn save_failed() -> &'static str {
+            crate::i18n::t("commands.save_failed")
+        }
+        // A protected profile store skips writes. Never advertise a shortcut
+        // that will silently revert on the next launch.
+        if self.store_unreadable {
+            self.shortcut_error =
+                Some(crate::i18n::t("commands.cannot_save_shortcuts_in_this_session").into());
+            self.note(
+                crate::i18n::t("commands.could_not_save_the_shortcut_because_profiles").into(),
+                cx,
+            );
+            return false;
+        }
+        // Another process may have edited or reset an unrelated shortcut
+        // since launch. Check conflicts and edit one action under the same
+        // lock as the write, then activate exactly the map that was saved.
+        let mut conflict = None;
+        let result = self.remember_profiles_after(
+            |_, bindings| {
+                if let Some(chord) = chord {
+                    if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
+                        conflict = Some(owner);
+                        return Err(crate::i18n::tf(
+                            "commands.is_already_bound_to",
+                            &[("chord", &chord), ("owner", &owner)],
+                        ));
+                    }
+                    bindings.insert(id.to_owned(), chord.to_owned());
+                } else {
+                    bindings.remove(id);
+                }
+                Ok(bindings.clone())
+            },
             cx,
         );
+        self.settings.custom_keybindings = match result {
+            Ok(bindings) => bindings,
+            Err(message) => {
+                // The workspace notice can sit behind Settings.
+                self.shortcut_error = Some(match conflict {
+                    Some(owner) => {
+                        crate::i18n::tf("commands.already_used_by", &[("owner", &owner)])
+                    }
+                    None => save_failed().into(),
+                });
+                self.note(message, cx);
+                return false;
+            }
+        };
+        self.shortcut_cursor = None;
+        self.shortcut_error = None;
+        keybindings::rebind(&self.settings.custom_keybindings, cx);
+        // AppKit reads key equivalents when the menu is installed.
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        self.refilter_settings(cx);
         cx.notify();
+        true
     }
 
     /// Every row runs through the method its button or keystroke already calls.
@@ -716,8 +1056,21 @@ impl Workspace {
             Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
+            Command::ServerReport {
+                profile,
+                generation,
+                report,
+            } => {
+                if self.profile().is_some_and(|current| {
+                    current.id == profile && current.generation == generation
+                }) {
+                    self.open_server_report(&profile, report, window, cx);
+                }
+            }
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
             Command::ExplainQuery(mode) => self.explain_query(&ExplainQuery { mode }, window, cx),
+            Command::NewDashboard => self.open_board(String::new(), window, cx),
+            Command::SavedDashboards => self.open_board_library(window, cx),
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
@@ -727,8 +1080,9 @@ impl Workspace {
             Command::QueryHistory => {
                 self.open_palette(PaletteMode::Search(Scope::History), window, cx)
             }
-            Command::RecallStatement(sql) => self.recall_statement(sql, window, cx),
+            Command::RecallStatement(sql) => self.recall_statement(sql.to_string(), window, cx),
             Command::ShowStructure(structure) => self.show_structure(structure, window, cx),
+            Command::ToggleKeyTree(enabled) => self.toggle_key_tree(enabled, window, cx),
             Command::ShowDiagram {
                 database,
                 schema,
@@ -750,45 +1104,91 @@ impl Workspace {
             Command::SetNull => self.set_null(&SetNull, window, cx),
             Command::SetEmpty => self.set_empty(&SetEmpty, window, cx),
             Command::SetDefault => self.set_default(&SetDefault, window, cx),
+            Command::RevertCell => self.revert_cell(&RevertCell, window, cx),
             Command::DeleteRow => self.delete_row(&DeleteRow, window, cx),
             Command::ApplyEdits => self.apply_edits(&ApplyEdits, window, cx),
             Command::DiscardEdits => self.discard_edits(&DiscardEdits, window, cx),
             Command::NextEdit => self.next_edit(&NextEdit, window, cx),
             Command::PreviousEdit => self.previous_edit(&PreviousEdit, window, cx),
-            Command::ExportResults(format) => self.export_results(format, cx),
+            Command::ExportResults => {
+                let format = self.effective_export_format(cx);
+                self.export_results(format, cx)
+            }
+            Command::SetExportFormat(format) => self.set_export_format(format, cx),
+            Command::CsvExportOptions => self.open_csv_options(window, cx),
             Command::ExportDiagram(file) => self.export_front_diagram(file, cx),
             Command::CopyDiagramMermaid => self.copy_front_diagram_mermaid(cx),
             Command::CancelExport => self.cancel_export(cx),
             Command::CopyRow => self.copy_row(&CopyRow, window, cx),
-            Command::CopyResults(format) => self.copy_results_as(format, cx),
+            Command::CopyResults(format) => {
+                let format = format.unwrap_or_else(|| self.export_format());
+                self.copy_results_as(format, cx)
+            }
             Command::SwitchProfile(index) => self.activate(index, cx),
             Command::SwitchConnection => self.open_connections(window, cx),
+            Command::ShowSsmCleanup => self.show_pending_cleanup(window, cx),
             Command::Disconnect => self.disconnect(&Disconnect, window, cx),
-            Command::ConnectionActions(index) => {
-                self.open_palette(PaletteMode::ConnectionActions(index), window, cx)
-            }
             Command::ToggleProject(at) => self.toggle_project(at, cx),
-            Command::ProjectActions(at) => {
-                self.open_palette(PaletteMode::ProjectActions(at), window, cx)
-            }
             Command::SetProjectViewMode(at, mode) => self.set_project_view_mode(at, mode, cx),
             Command::SetProjectListing(at, scope) => self.set_project_listing(at, scope, cx),
             Command::EditConnection(index) => self.edit_profile(index, window, cx),
-            Command::DuplicateConnection(index) => self.duplicate_profile(index, window, cx),
+            Command::DuplicateConnection(index) => self.duplicate_profile(index, None, window, cx),
+            Command::ShowToAgents(index) => self.open_agent_visibility(index, cx),
+            Command::HideFromAgents(index) => {
+                // Resolved to the id before anything else, as the dialog does.
+                if let Some(id) = self.profiles.get(index).map(|profile| profile.id.clone()) {
+                    self.set_agent_visible(&id, false, cx);
+                }
+            }
+            Command::TurnOnAgentAccess => self.turn_on_agent_access(cx),
+            Command::DisconnectAgents => self.disconnect_agents(cx),
+            Command::CopyAgentRegistration => match std::env::current_exe() {
+                Ok(executable) => match crate::agent::shim::registration_line(
+                    &executable,
+                    crate::agent::shim::appimage_path().as_deref(),
+                    std::env::var("DBDELVE_VARIANT").ok().as_deref(),
+                ) {
+                    Some(line) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        self.note(
+                            crate::i18n::t("commands.copied_the_claude_code_registration_line")
+                                .into(),
+                            cx,
+                        );
+                    }
+                    None => self.note(
+                        crate::i18n::t("commands.the_path_of_this_dbdelve_is_not").into(),
+                        cx,
+                    ),
+                },
+                Err(error) => self.note(
+                    crate::i18n::tf(
+                        "commands.the_path_of_this_dbdelve_could_not",
+                        &[("error", &error)],
+                    ),
+                    cx,
+                ),
+            },
             Command::ChooseProject(index) => {
                 self.open_palette(PaletteMode::MoveToProject(index), window, cx)
             }
             Command::MoveToProject(index, project) => {
                 self.move_to_project(index, project.as_deref(), cx)
             }
+            Command::ChooseParentProject(at) => {
+                self.open_palette(PaletteMode::NestProject(at), window, cx)
+            }
             Command::Confirm(target) => self.open_palette(PaletteMode::Confirm(target), window, cx),
-            Command::RemoveConnection(index) => self.remove_profile(index, cx),
+            Command::RemoveConnection(index) => self.remove_profile(index, window, cx),
             Command::RemoveUnavailable(at) => self.remove_unavailable(at, cx),
             Command::NewConnectionIn(project) => self.new_connection_in(project, window, cx),
             Command::PickProject(verb) => {
                 self.open_palette(PaletteMode::Projects(verb), window, cx)
             }
             Command::NameProject(at) => self.open_palette(PaletteMode::NameProject(at), window, cx),
+            Command::NameProjectIn(at) => {
+                self.open_palette(PaletteMode::NameProjectIn(at), window, cx)
+            }
             Command::CreateProject(name) => self.create_project(name, cx),
             Command::RenameProject(old, name) => self.rename_project(&old, name, cx),
             Command::DeleteProject(name) => self.remove_project(&name, cx),
@@ -809,7 +1209,7 @@ impl Workspace {
             }
             Command::SelectTheme => self.select_theme(&SelectTheme, window, cx),
             Command::SelectLanguage => self.open_palette(PaletteMode::Language, window, cx),
-            Command::SetLanguage(language) => self.set_language(language, cx),
+            Command::SetLanguage(language) => self.set_language(language, window, cx),
             Command::SelectDatabase => self.select_database(&SelectDatabase, window, cx),
             Command::FilterDatabases => {
                 if let Some(profile) = self.profile().map(|profile| profile.id.clone()) {
@@ -831,10 +1231,19 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            Command::SetK8s(choice) => match choice {
+                K8sChoice::Context(context) => self.pick_k8s_context(context, window, cx),
+                K8sChoice::Namespace(namespace) => self.pick_k8s_namespace(namespace, window, cx),
+                K8sChoice::Resource { name, port } => {
+                    self.pick_k8s_resource(name, port, window, cx)
+                }
+            },
             Command::SelectSchema => self.select_schema(window, cx),
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
+            Command::DatabaseTool(tool) => self.run_database_tool(tool, None, window, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(database, name) => self.open_schema_export(database, name, cx),
+            Command::MatchSystemColors => self.match_system_colors(window, cx),
             // The row holds the theme as the list opened on it; a file
             // rewritten since must not be put back on screen and kept there.
             Command::SetTheme(side, theme) => {
@@ -843,10 +1252,12 @@ impl Workspace {
                     // Its file changed side since the list opened: filed
                     // under this one it would be worn on the wrong side.
                     Some(side) => self.note(
-                        format!(
-                            "{} is no longer a {}.",
-                            theme.name,
-                            side.theme_label().to_lowercase()
+                        crate::i18n::tf(
+                            "commands.is_no_longer_a",
+                            &[
+                                ("theme_name", &theme.name),
+                                ("value2", &(side.theme_label().to_lowercase())),
+                            ],
                         ),
                         cx,
                     ),
@@ -856,12 +1267,27 @@ impl Workspace {
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }
+            Command::NameTheme(file) => {
+                self.open_palette(PaletteMode::NameTheme(file.name), window, cx);
+                if let Some(palette) = &self.palette {
+                    palette.update(cx, |palette, _| palette.rename_file = Some(file));
+                }
+            }
+            Command::RenameTheme(file, name) => self.rename_theme(file, name, window, cx),
+            Command::LinkPalette => self.open_palette(PaletteMode::LinkPalette, window, cx),
+            Command::OpenThemesFolder => match theme::user::directory() {
+                Ok(path) => cx.open_with_system(&path),
+                Err(message) => self.note(message, cx),
+            },
+            Command::AddTheme(how) => self.add_theme(how, window, cx),
+            Command::RemoveTheme(file) => self.remove_theme(file, window, cx),
             Command::ImportTheme(source, index, side) => {
                 self.import_theme(source, index, side, window, cx)
             }
             Command::PickFont(slot) => self.open_palette(PaletteMode::Font(slot), window, cx),
             Command::SetFont(slot, family) => self.set_font(slot, family, cx),
             Command::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            Command::ToggleAgentPanel => self.toggle_chat(&ToggleAgentPanel, window, cx),
             Command::FocusSidebar => self.focus_sidebar(&FocusSidebar, window, cx),
             Command::ExpandAllSchemas => self.expand_all_schemas(&ExpandAllSchemas, window, cx),
             Command::CollapseAllSchemas => {
@@ -870,9 +1296,17 @@ impl Workspace {
             Command::ToggleResultsFocus => {
                 self.toggle_results_focus(&ToggleResultsFocus, window, cx)
             }
+            Command::ToggleSplit => self.toggle_split(&ToggleSplit, window, cx),
+            Command::SplitRight => self.split_right(&SplitRight, window, cx),
+            Command::SplitLeft => self.split_left(&SplitLeft, window, cx),
+            Command::SplitUp => self.split_up(&SplitUp, window, cx),
+            Command::SplitDown => self.split_down(&SplitDown, window, cx),
+            Command::FocusPane(side) => self.focus_direction(side, window, cx),
+            Command::HidePane => self.hide_pane(&HidePane, window, cx),
             Command::ToggleResults => self.toggle_results(&ToggleResults, window, cx),
             Command::ToggleRowPanel => self.toggle_row_panel(&ToggleRowPanel, window, cx),
             Command::ToggleRowEdit => self.toggle_row_edit(&ToggleRowEdit, window, cx),
+            Command::ShowResults(view) => self.set_result_view(view, window, cx),
             // Explicit, because the palette still holds focus here and would
             // read as the chrome.
             Command::ResetEditorZoom => self.set_zoom(FontSlot::Editor, 100, cx),
@@ -889,6 +1323,8 @@ impl Workspace {
             }
             Command::OpenLogsFolder => self.open_logs_folder(&OpenLogsFolder, window, cx),
             Command::CopyDiagnostics => self.copy_diagnostics(&CopyDiagnostics, window, cx),
+            Command::CheckForUpdates => self.check_now(&CheckForUpdates, window, cx),
+            Command::About => self.show_about(&About, window, cx),
             Command::HideColumn => self.hide_column(&HideColumn, window, cx),
             Command::TogglePinColumn => self.toggle_pin_column(&TogglePinColumn, window, cx),
             Command::ShowAllColumns => self.show_all_columns(&ShowAllColumns, window, cx),
@@ -911,7 +1347,9 @@ impl Workspace {
                     self.copy_ddl(database, schema, relation, kind, cx);
                 }
             }
-            Command::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Command::CopyText(text) => {
+                views::copy_to_clipboard(ClipboardItem::new_string(text), cx)
+            }
             Command::NodeAction(node, action) => self.run_node_action(&node, action, window, cx),
             Command::SelectionAction(action) => self.run_selection_action(action, window, cx),
             Command::SetViewSorting(client) => self.set_view_sorting(client, window, cx),
@@ -944,6 +1382,9 @@ impl Workspace {
                     Some((LimitTarget::Relation(_), _)) => {
                         self.set_row_limit(&SetRowLimit { rows }, window, cx)
                     }
+                    Some((LimitTarget::Board(revision), _)) => {
+                        self.choose_board_limit(revision, rows, cx)
+                    }
                     Some((LimitTarget::Default, _)) | None => {}
                 }
             }
@@ -967,6 +1408,16 @@ impl Workspace {
             Command::RestartIntoUpdate(installed) => {
                 self.leave(Leaving::Restart(Some(installed)), cx)
             }
+        }
+    }
+
+    pub(crate) fn refresh_k8s_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.clone() else {
+            return;
+        };
+        let is_k8s = matches!(palette.read(cx).mode(), PaletteMode::K8s(_));
+        if is_k8s {
+            palette.update(cx, |palette, cx| palette.k8s_changed(self, cx));
         }
     }
 }

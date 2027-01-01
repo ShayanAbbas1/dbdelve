@@ -98,7 +98,10 @@ impl Workspace {
         };
         let Some(begin) = engine.begins_transaction() else {
             self.note(
-                format!("{} has no transaction to hold open.", engine.label()),
+                crate::i18n::tf(
+                    "transactions.has_no_transaction_to_hold_open",
+                    &[("engine_label", &(engine.label()))],
+                ),
                 cx,
             );
             return;
@@ -132,7 +135,10 @@ impl Workspace {
         let sent = open || self.run_in_buffer(begin.to_string(), window, cx);
         if !sent {
             self.note(
-                format!("The {begin} was not sent, so auto-commit is still on."),
+                crate::i18n::tf(
+                    "transactions.the_was_not_sent_so_auto_commit",
+                    &[("begin", &begin)],
+                ),
                 cx,
             );
             return;
@@ -193,7 +199,10 @@ impl Workspace {
             )
         })?;
         if !open {
-            self.note("No transaction is open on this connection.".into(), cx);
+            self.note(
+                crate::i18n::t("transactions.no_transaction_is_open_on_this_connection").into(),
+                cx,
+            );
             return None;
         }
         // The server would roll it back and answer as if it had committed.
@@ -203,7 +212,7 @@ impl Workspace {
                 .is_some_and(crate::session::Profile::transaction_failed)
         {
             self.note(
-                "A statement failed inside the transaction, so it can only be rolled back.".into(),
+                crate::i18n::t("transactions.a_statement_failed_inside_the_transaction_so").into(),
                 cx,
             );
             return None;
@@ -216,9 +225,9 @@ impl Workspace {
         // that transaction is what ran in it.
         if begin.is_some() && self.profile().is_some_and(Profile::own_session_running) {
             self.note(
-                format!(
-                    "A statement is still running on this connection, so the {verb} was not \
-                     sent. Wait for it to finish, or cancel it, then try again."
+                crate::i18n::tf(
+                    "transactions.a_statement_is_still_running_on_this",
+                    &[("verb", &verb)],
                 ),
                 cx,
             );
@@ -267,7 +276,10 @@ impl Workspace {
         };
         if !sent {
             self.note(
-                format!("The {verb} was not sent, so auto-commit is still off."),
+                crate::i18n::tf(
+                    "transactions.the_was_not_sent_so_auto_commit_2",
+                    &[("verb", &verb)],
+                ),
                 cx,
             );
             return;
@@ -318,12 +330,26 @@ impl Workspace {
     /// Whether the app may go now: nothing a quit would roll back is open, or
     /// the user was asked and asked again. Otherwise the question goes up.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.session.native_job.is_some())
+        {
+            self.note(
+                crate::i18n::tf(
+                    "transactions.wait_for_the_backup_or_restore_on",
+                    &[("profile_name", &profile.name)],
+                ),
+                cx,
+            );
+            return false;
+        }
         if self.open_transactions().is_empty() {
             self.quit_prompt = false;
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         if self.quit_prompt {
-            return true;
+            return !self.hold_boards(boards::Exit::Quit, cx);
         }
         self.quit_prompt = true;
         cx.notify();
@@ -341,8 +367,13 @@ impl Workspace {
 
     /// The quit question's Quit.
     pub(crate) fn confirm_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.may_quit(cx) {
+            return;
+        }
         self.quit_prompt = true;
-        std::mem::take(&mut self.leaving).go(cx);
+        if !self.hold_boards(boards::Exit::Quit, cx) {
+            std::mem::take(&mut self.leaving).go(cx);
+        }
     }
 
     /// Close the quit question and keep going.
@@ -395,7 +426,7 @@ impl Workspace {
                 .is_some_and(|profile| profile.session.running(Tab::Query(id)))
         };
         let was_running = running(self);
-        let text = editor.read(cx).value().to_string();
+        let text = editor.read(cx).text().to_string();
         let appended = appended_statement(self.engine(), &text, &statement);
         let line = appended
             .lines()

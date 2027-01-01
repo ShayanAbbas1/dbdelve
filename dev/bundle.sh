@@ -73,6 +73,9 @@ FEATURES=()
 if [[ -n "${DBDELVE_FEATURES:-}" ]]; then
   FEATURES=(--features "$DBDELVE_FEATURES")
 fi
+if [[ "$CHANNEL" == release || "$CHANNEL" == nightly ]]; then
+  FEATURES+=(--no-default-features --features desktop)
+fi
 cargo build --release ${FEATURES[@]+"${FEATURES[@]}"}
 # Builds the ODBC bridge, which links unixODBC statically on macOS, and stages
 # it under target/release/plugins/odbc.
@@ -135,6 +138,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>12.0</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 	<key>NSHighResolutionCapable</key><true/>${ENVIRONMENT}
+$(cat assets/macos/document-types.plist)
 </dict>
 </plist>
 PLIST

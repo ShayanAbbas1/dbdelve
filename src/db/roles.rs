@@ -93,15 +93,15 @@ impl Roles {
     /// another role than the one checked.
     pub fn refuses_membership(&self, name: &str) -> Option<String> {
         if name.len() > ROLE_NAME_BYTES {
-            return Some(format!(
-                "{name} is longer than the {ROLE_NAME_BYTES} bytes the server keeps of a \
-                 role's name, which would make it another role's."
+            return Some(crate::i18n::tf(
+                "db.roles.is_longer_than_the_bytes_the_server",
+                &[("name", &name), ("ROLE_NAME_BYTES", &ROLE_NAME_BYTES)],
             ));
         }
         if !name.starts_with("pg_") && self.role(name).is_none() {
-            return Some(format!(
-                "{name} is not a role the server listed; a role made here is a member only of \
-                 one it did."
+            return Some(crate::i18n::tf(
+                "db.roles.is_not_a_role_the_server_listed",
+                &[("name", &name)],
             ));
         }
         let mut seen = vec![name];
@@ -109,7 +109,7 @@ impl Roles {
         while let Some(&role) = seen.get(index) {
             index += 1;
             let reason = match self.role(role) {
-                _ if privileged_name(role) => "a privileged role",
+                _ if privileged_name(role) => crate::i18n::t("db.roles.a_privileged_role"),
                 Some(found) if found.superuser => "a superuser",
                 _ => {
                     for (member, of) in &self.memberships {
@@ -121,9 +121,13 @@ impl Roles {
                 }
             };
             return Some(match role == name {
-                true => format!("{name} is {reason}; a role made here is never a member of one."),
-                false => format!(
-                    "{name} belongs to {role}, {reason}; a role made here is never a member of one."
+                true => crate::i18n::tf(
+                    "db.roles.is_a_role_made_here_is_never",
+                    &[("name", &name), ("reason", &reason)],
+                ),
+                false => crate::i18n::tf(
+                    "db.roles.belongs_to_a_role_made_here_is",
+                    &[("name", &name), ("role", &role), ("reason", &reason)],
                 ),
             });
         }
@@ -230,7 +234,7 @@ impl Source {
             Self::Via(role) => format!("through {role}"),
             Self::Public => "PUBLIC".into(),
             Self::Predefined(roles) => roles.clone(),
-            Self::Implicit => "database owner or a predefined role".into(),
+            Self::Implicit => crate::i18n::t("db.roles.database_owner_or_a_predefined_role").into(),
         }
     }
 
@@ -1449,6 +1453,18 @@ pub(super) fn assemble_reports(
         ));
     }
     let logins = || roles.roles.iter().filter(|role| role.login);
+    // Walk backwards so the first entry wins, as in Roles::role. Only the
+    // deactivated names need space, often none at all.
+    let mut deactivated = std::collections::HashSet::new();
+    if !unused.rows.is_empty() {
+        for role in roles.roles.iter().rev() {
+            if role.deactivated() {
+                deactivated.insert(role.name.as_str());
+            } else {
+                deactivated.remove(role.name.as_str());
+            }
+        }
+    }
     Ok(Reports {
         superusers: (roles.roles.iter())
             .filter(|role| role.superuser)
@@ -1463,7 +1479,7 @@ pub(super) fn assemble_reports(
         // A login turned off is a login, not a role nobody uses.
         unused_roles: names(unused, "name")?
             .into_iter()
-            .filter(|name| !roles.role(name).is_some_and(Role::deactivated))
+            .filter(|name| !deactivated.contains(name.as_str()))
             .collect(),
         sessions: by_login,
     })
@@ -1798,6 +1814,30 @@ mod tests {
                 .collect(),
             ..QueryResult::default()
         }
+    }
+
+    #[test]
+    fn unused_roles_keep_the_servers_order_and_skip_only_known_deactivated_logins() {
+        let locked = Role {
+            login: false,
+            has_password: Some(true),
+            ..plain_role("locked", false)
+        };
+        let roles = Roles {
+            roles: vec![
+                locked,
+                plain_role("locked", false),
+                plain_role("active", false),
+            ],
+            ..Roles::default()
+        };
+        let unused = table(
+            &["name"],
+            &[&[Some("unknown")], &[Some("locked")], &[Some("active")]],
+        );
+        let empty = QueryResult::default();
+        let reports = assemble_reports(&roles, &empty, &unused, &empty).unwrap();
+        assert_eq!(reports.unused_roles, ["unknown", "active"]);
     }
 
     const ACCESS_COLUMNS: [&str; 10] = [

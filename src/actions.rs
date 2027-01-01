@@ -8,8 +8,18 @@ use gpui::{Action, actions};
 use serde::Deserialize;
 
 use crate::{
-    db::ExplainMode, export::RowsAs, filter::Operator, import::Source, session::EditMode, sql::Mode,
+    db::ExplainMode, export::FixedCopy, filter::Operator, import::Source, session::EditMode,
+    sql::Mode,
 };
+
+/// Close a group relative to the active tab, in strip order.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) enum CloseRelative {
+    Others,
+    Left,
+    Right,
+}
 
 /// A header click. The column is the one in the grid; which statement it
 /// belongs to is whatever surface is in front, because that is the grid the
@@ -70,7 +80,7 @@ pub(crate) struct RemoveFilter {
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CopyRows {
-    pub(crate) kind: RowsAs,
+    pub(crate) kind: FixedCopy,
 }
 
 /// The arrow on a key cell: find which relations hold rows that reference the
@@ -97,12 +107,21 @@ pub(crate) struct SetRowLimit {
 }
 
 /// Whose row limit a control sets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LimitTarget {
-    Query(u64),
+    Query(gpui::EntityId),
     Relation(u64),
+    Board(u64),
     /// The Settings row limit every new tab starts from.
     Default,
+}
+
+/// A menu can still be open after switching tabs or revising a SQL review.
+#[derive(Clone, PartialEq, Eq, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct SetBoardLimit {
+    pub(crate) revision: u64,
+    pub(crate) rows: Option<usize>,
 }
 
 /// The Settings row limit, `None` for no limit.
@@ -113,10 +132,25 @@ pub(crate) struct SetDefaultRowLimit {
 }
 
 /// Swap a row-limit menu for a field to type a number of one's own into.
-#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[derive(Clone, PartialEq, Eq, Action)]
 #[action(namespace = dbdelve, no_json)]
 pub(crate) struct CustomRowLimit {
     pub(crate) target: LimitTarget,
+}
+
+/// A popover can outlive a pane switch. The editor entity identifies its
+/// owner even across connections with matching numeric tab ids.
+#[derive(Clone, PartialEq, Eq, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct QueryMenu {
+    pub(crate) editor: gpui::EntityId,
+    pub(crate) choice: QueryChoice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryChoice {
+    Explain(ExplainMode),
+    Limit(Option<usize>),
 }
 
 /// How many rows a query tab keeps of what its statements return, `None` for
@@ -219,6 +253,9 @@ actions!(
         SetNull,
         SetEmpty,
         SetDefault,
+        // Drops the active cell's staged edit alone, back to the value the
+        // server sent; the row's other edits stay.
+        RevertCell,
         RequestWriteMode,
         // Dispatched by the grid when a step key finds no cell to step to and an
         // input is open; no key binds it. The grid does not know the view's edit
@@ -252,9 +289,24 @@ actions!(
         CloseTab,
         CloseAllTabs,
         ToggleSidebar,
+        ToggleAgentPanel,
+        DisconnectAgents,
+        ShowAgentActivity,
         ToggleResults,
+        ToggleSplit,
+        SplitRight,
+        SplitLeft,
+        SplitUp,
+        SplitDown,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusPaneUp,
+        FocusPaneDown,
+        HidePane,
         ToggleRowPanel,
         ToggleRowEdit,
+        ToggleJsonResults,
+        ToggleMapResults,
         ToggleStructure,
         ToggleResultsFocus,
         FocusSidebar,
@@ -266,9 +318,14 @@ actions!(
         ResetConfirmations,
         OpenLogsFolder,
         CopyDiagnostics,
+        CheckForUpdates,
+        About,
         SubmitConnection,
         Quit,
         Minimize,
+        Hide,
+        HideOthers,
+        ShowAll,
         OpenDiagramTable,
         OpenDiagramStructure,
         FindInDiagram,

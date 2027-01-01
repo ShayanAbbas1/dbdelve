@@ -146,6 +146,40 @@ pub fn info_u32(connection: &handles::Connection, info: InfoType) -> Option<u32>
     succeeded(result).then_some(value)
 }
 
+/// Drivers may substitute a weaker level with SUCCESS_WITH_INFO. Only
+/// trust the level and autocommit mode read back from the handle.
+pub fn connection_setting(
+    connection: &handles::Connection,
+    attribute: ConnectionAttribute,
+) -> Option<u32> {
+    let mut value = 0u32;
+    // SAFETY: Both attributes used here return one SQLUINTEGER, and
+    // StringLengthPtr is optional for fixed-size numeric attributes.
+    let result = unsafe {
+        odbc_api::sys::SQLGetConnectAttrW(
+            connection.as_sys(),
+            attribute,
+            (&mut value as *mut u32).cast(),
+            4,
+            std::ptr::null_mut(),
+        )
+    };
+    succeeded(result).then_some(value)
+}
+
+pub fn isolation(connection: &handles::Connection, level: u32) -> bool {
+    // SAFETY: The live handle is borrowed and the numeric attribute takes
+    // the level by value in the pointer argument.
+    succeeded(unsafe {
+        SQLSetConnectAttrW(
+            connection.as_sys(),
+            ConnectionAttribute::TXN_ISOLATION,
+            level as usize as Pointer,
+            0,
+        )
+    }) && connection_setting(connection, ConnectionAttribute::TXN_ISOLATION) == Some(level)
+}
+
 /// The driver runs statements in transactions it is told to end:
 /// `SQL_TXN_CAPABLE` is other than `SQL_TC_NONE`. `false` when it cannot say.
 pub fn transactions(connection: &handles::Connection) -> bool {

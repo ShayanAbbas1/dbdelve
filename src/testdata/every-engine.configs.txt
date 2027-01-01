@@ -11,15 +11,21 @@ legacy Postgres(
             password_command: None,
             sslmode: Prefer,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: None,
     },
@@ -39,6 +45,8 @@ pg Postgres(
             root_certificate: Some(
                 "/certs/ca.pem",
             ),
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 30,
             ssh: Some(
                 SshTunnel {
@@ -55,6 +63,9 @@ pg Postgres(
                 },
             ),
             ssm: None,
+            proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             schema: Some(
                 "billing",
             ),
@@ -63,6 +74,7 @@ pg Postgres(
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: None,
     },
@@ -78,15 +90,21 @@ alias Postgres(
             password_command: None,
             sslmode: Prefer,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         service: Some(
             "reports",
@@ -105,15 +123,21 @@ mysql MySql(
         password_command: None,
         sslmode: Require,
         root_certificate: None,
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 maria MariaDb(
@@ -128,15 +152,21 @@ maria MariaDb(
         password_command: None,
         sslmode: Prefer,
         root_certificate: None,
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 lite Sqlite {
@@ -188,9 +218,14 @@ mssql SqlServer(
         root_certificate: Some(
             "/certs/mssql.pem",
         ),
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         schema: Some(
             "dbo",
         ),
@@ -199,6 +234,7 @@ mssql SqlServer(
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 mongo MongoDb(
@@ -212,21 +248,29 @@ mongo MongoDb(
             password_command: None,
             sslmode: Require,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             statement_timeout: 0,
             ssh: None,
             ssm: None,
+            proxy: None,
+            kubernetes: None,
+            cloud_sql: None,
             schema: None,
             time_zone: None,
             properties: Properties {
                 application_name: None,
                 connect_timeout: None,
             },
+            read_only: false,
         },
         srv: true,
         options: "retryWrites=true&w=majority",
         login_database: Some(
             "admin",
         ),
+        aws_profile: "",
+        aws_region: "",
     },
 )
 redis Redis(
@@ -241,15 +285,21 @@ redis Redis(
         password_command: None,
         sslmode: Disable,
         root_certificate: None,
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 0,
         ssh: None,
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
     },
 )
 clk ClickHouse(
@@ -266,6 +316,8 @@ clk ClickHouse(
         root_certificate: Some(
             "/certs/ch.pem",
         ),
+        client_certificate: None,
+        client_key: None,
         statement_timeout: 45,
         ssh: Some(
             SshTunnel {
@@ -278,11 +330,52 @@ clk ClickHouse(
             },
         ),
         ssm: None,
+        proxy: None,
+        kubernetes: None,
+        cloud_sql: None,
         schema: None,
         time_zone: None,
         properties: Properties {
             application_name: None,
             connect_timeout: None,
         },
+        read_only: false,
+    },
+)
+proxied MySql(
+    ServerConfig {
+        host: "db.internal",
+        port: Some(
+            3306,
+        ),
+        database: "app",
+        user: "app",
+        password: "",
+        password_command: None,
+        sslmode: Prefer,
+        root_certificate: None,
+        client_certificate: None,
+        client_key: None,
+        statement_timeout: 0,
+        ssh: None,
+        ssm: None,
+        proxy: Some(
+            Proxy {
+                kind: HttpConnect,
+                host: "proxy.example.test",
+                port: 3128,
+                user: "relay",
+                ..
+            },
+        ),
+        kubernetes: None,
+        cloud_sql: None,
+        schema: None,
+        time_zone: None,
+        properties: Properties {
+            application_name: None,
+            connect_timeout: None,
+        },
+        read_only: false,
     },
 )

@@ -1,0 +1,14 @@
+# Bundled DuckDB is the only C++ in the build, and it links the system's
+# MSVCP140.dll. MSVC's STL from Visual Studio 17.10 on makes `std::mutex`'s
+# constructor constexpr, and a runtime older than 14.40 (still common in
+# System32) faults on the first lock of a mutex built that way, so the app
+# dies at launch (#368). Microsoft's escape hatch keeps the old constructor,
+# which every 14.x runtime handles. Needed for as long as the installer
+# relies on whatever runtime the machine already has.
+#
+# The hyphenated spelling, because `cc` joins it with the underscored one,
+# `TARGET_CXXFLAGS` and `CXXFLAGS`: a builder's own flags in any of those add
+# to the define instead of displacing it, as an `[env]` entry would.
+[env]
+"CXXFLAGS_x86_64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"
+"CXXFLAGS_aarch64-pc-windows-msvc" = "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR"

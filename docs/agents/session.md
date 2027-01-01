@@ -11,7 +11,21 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   front (`Workspace::current_group`), never stored: it is what the titlebar
   names and what All in the palette and next/previous connection keep to.
   Tabs, saved queries and history stay per profile, which is what keeps
-  projects from mixing state. A project may hold no connections. The connection form's Project control
+  projects from mixing state. A project may hold no connections.
+  A project nests by name alone (`projects::within`): `Clients/Acme` sits in
+  `Clients` while there is one, so names stay the only key, two clients can
+  each hold a `Dev`, a cycle cannot be written, and an older build lists the
+  same projects flat and saves them back whole. The list is kept with every
+  project followed by the ones nested in it (`projects::in_tree_order`), which
+  is what every surface draws from: the trees show the last part of a name
+  (`projects::short_name`), a flat list, the titlebar and the agent the whole
+  of it. Renaming one renames what is nested in it, which is also how one is
+  moved (`Mode::NestProject`), and is refused where a project already there
+  would take in part of what moves (`projects::project_name_refusal`);
+  deleting one moves what it held up a level. All
+  in the palette, next/previous connection, `view_mode` and `listing_scope`
+  read the project that holds the connection directly, never one above it.
+  The connection form's Project control
   (`Workspace::project_dropdown`) picks the project, new and edit alike: a new
   connection starts in the project its form was opened for
   (`ConnectionForm::project`), an edited one in its own, and "New project…"
@@ -189,7 +203,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   run reads at once (`ponytail:` upgrade: a session of the tab's own, which
   would also give a tab its own transaction and queue). A bound tab completes
   from the profile's own catalog (`ponytail:` upgrade: a provider per
-  (profile, database) catalog). Exporting every row of a bound tab's result is
+  (profile, database) catalog). A raw filter bar takes its names from there too,
+  but its columns and enum values from its tab's database
+  (`completion::ColumnCaches`), so a relation only that database
+  has gets none. Exporting every row of a bound tab's result is
   refused with a sentence (`Workspace::refetch`): that re-read runs on the
   profile's own session, which is another database's.
 - **An object tab carries its database** (`ObjectTab::database`, stored as
@@ -233,23 +250,62 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   tab, so the gate, the mode and the engine of what runs next are that
   connection's; a middle click or the close button does the same
   (`close_chip`), because a close acts on the front connection and two
-  connections' tab ids collide. Next Tab and Previous Tab walk the whole strip
+  connections' tab ids collide. A right click opens `Workspace::tab_menu`
+  without switching tabs. Its actions target that chip's connection alone.
+  Close Left and Close Right follow the dragged order, empty groups are
+  disabled, and all group closes share Close All's edit and save prompts.
+  Menu hints use `ui::chord_hint` for the full configured chord. Close
+  Others, Close Left and Close Right start unbound. Assigned shortcuts
+  target the focused tab using the same strip order as a right click.
+  Group closes keep running queries open. If activation would resume a
+  parked batch, the menu asks for an explicit connection switch first.
+  Next Tab and Previous Tab walk the whole strip
   and bring a connection forward when they step onto its chip. A coloured
-  connection's chips carry its colour only while `color_titlebar` is on: a bar
-  in its swatch on every chip, the front chip's ground its band (legibility:
-  `a_tinted_tab_chip_reads_in_every_theme`). Only the front connection's chips
-  drag, because the strip's bounds and glide are keyed by `TabKey`, which is
-  per connection (`ponytail:` in `render_tab_strip`: key them by connection and
-  tab to lift it); another connection's chip is reordered after a click.
-- **The titlebar's project and connection open the palette on Connections**
-  (`Workspace::open_connections`, also `SwitchConnection`, no default chord);
-  there is no switcher panel of its own. That scope is a tree
+  connection's chips carry its colour only while `color_titlebar` is on: every
+  chip's icon in its ink, and the rail under the front chip in that ink
+  instead of the accent (legibility: `a_tab_rail_reads_in_every_theme`). No
+  chip has a fill but the one being dragged, so a tab never reads as one more
+  of the pill toggles under the strip. In the flat strip, horizontal reordering uses
+  connection-local keys and is limited to the front connection. Any chip
+  can be dragged to an edge because `DragTab` carries its owner.
+- **Split the active pane** with the split button beside New Query or
+  Cmd/Ctrl+K followed by an arrow. Each leaf of `TabSplit` owns a tab
+  order, selection and focus handle. `Workspace.active_pane` identifies
+  the group. Each `PaneTab` pairs a profile ID with a connection-local
+  tab. Focus sets the front profile and its `Session.active` for the
+  title bar, sidebar and commands without resuming a parked SQL batch.
+  Choosing a connection brings its unplaced tabs into the focused group. Splitting a
+  scratch query copies its SQL, binding and row limit into a fresh query.
+  File and object views share a tab, so only the final close retires it.
+  Cycling and reordering use the full group. Close Others only affects
+  the same connection within that group (`pane_tabs`). The
+  connection still persists one flat list of documents.
+  Drag a tab to an edge to move it into a new group, or to the centre or
+  strip to join a group. `tab_drag::landing` drives both preview and drop.
+  Cmd/Ctrl+K then Shift+Arrow focuses the pane across the middle of
+  that edge using the measured layout. Each direction is rebindable.
+  A conflicting saved shortcut or prefix leaves that default unbound.
+  Hide Pane moves its tabs into a neighbour. Exit split screen restores
+  the connection strip.
+- **The titlebar's All connections button opens the palette on Connections**
+  (`Workspace::open_connections`, also `SwitchConnection`, no default chord).
+  Breadcrumbs use the palette's fuzzy matcher on local rows. A project
+  switches to its first available connection, keeping the current one
+  within its own project. An empty project opens New Connection there.
+  Refresh uses Select Database's list or reloads the catalog without
+  clearing the filter. An empty database list loads on open because the
+  simple sidebar does not request it.
+  A form opened from search keeps the search through the background
+  credential read for a duplicate. Cancelling reconciles the catalog
+  before restoring the list, since it can finish loading behind the form.
+  The Connections scope is a tree
   (`palette::tree`, over the rows `palette::listed_connections` builds): the
   connections in no project first, under No project ("Connections" when
   there are no projects and another group stands beside them), then under
   Projects each project as a row of its own -- folder tile, name, connection
   count, chevron -- with its connections indented beneath it on a hairline
-  guide, then Manage (New connection…, New project…) at the bottom whatever
+  guide and the projects nested in it below those, one guide a level
+  (`Item::depth`), then Manage (New connection…, New project…) at the bottom whatever
   is typed. Connection rows carry their engine's logo (in their colour when
   they have one), a status dot read as the row is drawn, and the one in
   front is marked current; an empty project holds one "New connection in…"
@@ -269,24 +325,22 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   folded is `Workspace::collapsed_projects`, by name, kept for the session,
   starting unfolded, and the project in front is unfolded whenever a palette
   opens. With something typed nothing is folded: a connection that matches
-  brings its project's row above it as context (highlighted only where the
-  project's own name matched), a project that matches brings every
-  connection it holds, the project holding the best match comes first, and
+  brings the row of every project it is in above it as context (highlighted
+  only where the project's own name matched), a project that matches brings
+  everything it holds, the project holding the best match comes first, and
   the list opens on the best match rather than on the context row above it.
   Rows are told apart by what they are (`palette::Group`, and a project's row
   by its command), never by the header's text, so a project called "Manage"
   is its own project. A connection also matches on its host (`Item::also`),
   scored apart so a match never runs from its name into it, but highlights
   only in its name. Under All the tree is not drawn: only the other
-  connections in the project in front appear, as a flat group. Whatever is
-  done to one connection or project is a follow-up list, never a panel of
-  its own: `shift-enter` on a connection's row (`palette_row_actions`), its
-  trailing actions button or a right click puts up `Mode::ConnectionActions`
-  (switch, edit, duplicate, move to a project, leave its project, remove,
-  and its project's new connection, rename and delete), the same on a
-  project's row puts up `Mode::ProjectActions` (new connection in it,
-  rename, delete), and the Commands scope offers the same for the connection
-  in front plus Rename/Delete project over `Mode::Projects`. On a row with no
+  connections in the project in front appear, as a flat group.
+  `shift-enter` (`palette_row_actions`), the trailing actions button and a
+  right click open a `PopupMenu` beside a connection, project or custom theme.
+  Anchor the menu outside the row's layout so opening it keeps the list and
+  search in place. Dismissal returns focus to the search field. The Commands
+  scope offers the actions for the connection in front plus Rename/Delete
+  project over `Mode::Projects`. On a row with no
   actions `shift-enter` is `enter`. Removing a connection or deleting a
   project goes through a one-row `Mode::Confirm`, which is the only arming
   they get: it opens with nothing selected, and a click there only selects,
@@ -298,6 +352,184 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   rename to the name it has). File → New Project (`NewProject`, no default
   chord) opens that, or the welcome surface's name field while no
   connection is in front.
+- **A profile is hidden from agents until its owner says otherwise.**
+  `Profile::agent_visible` is false for every profile, including each one
+  written before the flag existed. The dedicated Chat files connection
+  becomes visible only after the user confirms the selected files and
+  whether to remember them, or approves an agent's `open_files`, which
+  remembers them. Apply that change under the profile save lock,
+  invalidate old agent calls and capture the exact file identities in chat.
+  File grants never imply consent to save or replay past messages.
+  For existing profiles, `Command::ShowToAgents` opens the
+  `agent-visibility` dialog. Its `Make visible` is the only caller that
+  passes `true` to `Workspace::set_agent_visible`. It opens with
+  the ring on Cancel (`first_choice`), so an `enter` held or repeated from the
+  palette row that raised it cancels instead of grants, and it states the
+  engine's server-side hold while the profile is Read-only
+  (`Engine::read_only_hold`) and that rows an agent reads leave the machine --
+  static facts, so opening it connects to nothing. Hiding is one action with no
+  dialog (`Command::HideFromAgents`), because narrowing needs no consent.
+  Neither command is remembered under Recent. A visible profile carries a bot
+  marker on its palette rows and beside its name in the titlebar; a hidden one
+  is drawn as it always was. The agent-side lookup filters to visible profiles
+  before it compares names (`Workspace::agent_profile`), so a hidden profile and
+  a missing one answer alike. The one other route to a change is a save in
+  `save_profile` that changes where the profile connects
+  (`ConnectionConfig::needs_reconnect`, an engine change included). That save
+  hides a visible profile and says so, because the dialog's consent and facts
+  were about the old target. A restore (`restore_profile`) that reads a visible
+  profile as Postgres, because this build cannot read its engine, hides it for
+  the same reason; `Workspace::new` saves that hide once every profile and
+  project is in, so it waits in `AgentState::visibility_choices` until then.
+  Ordinary saves write the window’s whole list of profiles. A window's
+  flags are the file's
+  (`Workspace::adopt_saved_visibility`, on every save and every agent call)
+  except where it made a choice of its own that no save has written yet
+  (`AgentState::visibility_choices`): a grant made in one window's dialog, or a
+  hide, is neither undone by another window's save nor missed by the window
+  serving agents.
+- **Connection removal starts from the saved list.** Under the profile
+  lock, verify the selected entry, target and number of owners before
+  removing it. Restore can move an unsupported transport to the unavailable
+  list, so a displayed index alone cannot identify an entry on disk.
+  `save_removal` also commits pending policy choices and deferred view
+  changes for matching owners. Only after the save succeeds may the last
+  owner’s local files be deleted and keychain cleanup queued. Never schedule
+  a second whole-list save just because a split pane closed.
+- **An agent's call reaches the window only through the pump, and ends
+  through one of three doors.** The socket's threads send `Inbound` messages
+  on a channel and a foreground task hands each to
+  `Workspace::on_agent_message`; a call is addressed by its `CallId`, never by
+  its place in a list. A read that ran ends with its own result, through
+  `land_agent_read` into `finish_read`; an approved write ends with its own
+  result alone, through `finish_write`, which finds it by its bridge session
+  as well as its id, since a write outlives its bridge; and everything from
+  outside the call (a denial, an expiry, a hangup, a deadline, the kill
+  switch) ends it through `finish_call`, which reaches a lane's read through
+  `finish_read` too and only notes a hangup on a running write. Each removes
+  the call by id before it replies, so a call ended by two things at once
+  answers at most once, and each writes the call's one log line, so a hangup
+  that arrives after the answer adds nothing; a change to what a call's end
+  replies or audits has to be made on all three. A statement
+  that waits for a person is drawn in the approval dialog
+  (`agent-approval`): the first entry of every `dialog_layer` list, so it is
+  drawn behind every dialog the user is already answering, and below the
+  titlebar. Deny is its one ring stop and Approve is a single mouse click that
+  works only after it has been on screen for `ARM_DELAY`, uncovered by another
+  dialog or the palette, counted afresh each time it is shown again; every key
+  denies, so no keystroke already in flight can approve what the person has
+  not read.
+  Two records are kept of a call, for two readers. The Agent activity dialog
+  reads the in-memory log (`AgentState::log`, at most `AUDIT_CAP`), this
+  session's own: names, a code, a time, the statement cut at `AUDIT_SQL_CAP`
+  and never a row, and an approved call is labelled as one. What outlives the
+  window is `agent-audit.jsonl`, beside `profiles.toml` and one per storage
+  variant. Unix uses `0600` and Windows inherits the profile directory ACL.
+  DBDelve appends an `outcome` line for every call and a `started` line for
+  each call about to be sent to the server, a catalog listing's included, with
+  no statement (`AgentState::record`, `note_started`). An approved read's is
+  written at Approve, before it waits its turn on the lane, so one that a hide
+  or the kill switch ends while it waits has a `started` line and was never
+  sent. The two
+  are paired by `(session, id)` and appended in the order the window handled
+  them, never sorted by time. A statement a person approved is kept whole and
+  its `started` line is written before anything is opened, and a write that
+  cannot be recorded is not run; a plain read's statement is cut as it is in
+  memory and its `started` line is best effort. If appending the outcome
+  fails, Agent activity shows an audit warning alongside the original status.
+  For a dispatched write the window also shows a notice and warns the caller
+  against retrying, preserving the database status even if the file has only
+  the `started` line. No line holds a row value: a
+  failed call keeps only the first line of the server's error, scrubbed and cut
+  where it starts to quote or bracket something (`agent::audited_error`), since
+  that is where a server puts the value it names, Postgres's `DETAIL` a line
+  later. The agent's answer keeps the whole scrubbed error. A value a server
+  writes unquoted in its own words is the one thing the cut cannot tell apart.
+  `store::AuditLog` counts the lines once and keeps the count, and past
+  `AUDIT_SLACK` lines rewrites the file to its newest `AUDIT_KEEP`, verbatim;
+  the cut is by count, so a call that runs across it can keep its `outcome` and
+  lose its `started` line.
+  A line a crash left without its end is ended before the next is written. A
+  hangup withdraws a call that is still waiting for approval, and an approved
+  write that is already running finishes. Quitting does not wait for one, and
+  its `started` line is the trace it leaves. Hiding or removing a profile
+  rejects the calls waiting on it, and the kill switch answers every pending
+  call before it drops the bridge, so a waiting client reads a whole answer and
+  not a bare end. The bridge, and the serving lock with it, goes only once
+  `agent_access = false` is saved; a save that fails keeps both, refuses every
+  call that arrives, and says so, and the kill switch retries the save. A read
+  waiting its turn on a lane is checked again when it is about to start
+  (`start_next`): one whose profile was hidden, here or in another window's
+  saved file, one admitted for a target the profile no longer reaches, and one
+  whose gate verdict changed with the mode are answered and never sent; a
+  running read is left to finish. Wire version 8 nests each call’s
+  arguments under `args` as `CallArgs`. The chat shim tags every request,
+  including every member of a schema batch, with the private chat session.
+  Only an active turn may use it. Ending the turn withdraws pending approvals,
+  queued actions and reads from that turn and prevents late dashboard edits
+  from landing. Already dispatched writes still finish and are audited.
+  Standalone MCP calls are independent. Restart older shims after updating
+  because the bridge refuses older wire versions. AI Features is gated by `Settings::ai_features` (default false, with
+  no migration from `agent_access`) and configured in Settings tab "05 · AI
+  FEATURES" (master switch, MCP server On/Off button pair mapping to
+  `agent_access`, reachable connections with per-connection switch/remove/add,
+  and the agent registration snippet with Copy for Claude Code, Codex,
+  Antigravity CLI and Antigravity App). Policy lives in `Settings::agent_policy`
+  (`agent::policy::AgentPolicy`) as one row per kind of call, never per tool,
+  because a person decides how far to trust an agent by what a call can do:
+  Schema and plans (every catalog tool, `explain_query` and `list_tabs`) and
+  `execute_sql` reads default to `Auto`; `execute_sql` writes, Read query tabs
+  and Open tabs (`open_query_tab`, `open_table`, `render_dashboard`,
+  `update_dashboard`) default to `Ask`
+  (`execute_sql` writes switching to `Auto` asks in `agent-writes-auto` with
+  Cancel default); and `execute_sql` sensitive reads default to `Deny`
+  (offering `Deny` and `Ask` only). Missing or unknown entries fall back to
+  each row's default, never more permissive. Every workspace tool filters
+  strictly through `agent_reachable_profiles` (never disclosing hidden
+  profiles) and never modifies an existing user SQL buffer (`open_query_tab`
+  opens a new untitled tab without executing it). There is no tool that
+  closes, switches, disconnects or rearranges what the user has open: an agent
+  that needs one of those asks the user. An approved write that lands reads the
+  profile's catalog again if it is connected, so the sidebar shows what the
+  agent created. Window-requiring workspace actions queue onto
+  `AgentState::pending_ui_actions`,
+  drained via `window_handle.update` and `Workspace::render` (and swept on hangup,
+  hide or kill switch). A denied tool or class is answered `refused_by_policy` and audited
+  before anything is sent, `list_tools` in the shim reads `[settings.agent_policy]`
+  from `profiles.toml` to omit denied tools, and an `Ask` tool
+  waits in `agent-approval` showing the tool name and its arguments.
+  For listing, inspecting and updating live dashboards, the user grants
+  access explicitly per tab. A Deny on schema, ordinary reads or Open tabs
+  still wins. Creating a Luau dashboard always needs Open dashboard.
+  The titlebar
+  mark has three states and is the same in all three titlebars: nothing while
+  `ai_features` is off or no bridge runs, the MCP logo dim while one listens
+  alone, and lit with the count of waiting calls once a shim is attached or a
+  call waits. Hovering the mark shows a compact preview; clicking toggles the MCP
+  popover (`render_agent_popover`, dismissed by Escape in `tabs.rs` returning
+  focus) with status, waiting calls and Review, the policy rows, the registration
+  command, Activity log, AI settings and Disconnect agents. Nothing in it
+  animates. The approval dialog starts below the titlebar, so while one waits the
+  mark and its popover can still be clicked; the popover pauses Approve arming
+  while covering the dialog, and the keyboard stays with the dialog, where every
+  key denies.
+- **One window serves agents, and the lock beside the socket says which.** The
+  window that binds on Unix holds an exclusive `flock` on `agent/s.lock` for as long as
+  it serves, and the kernel lets go of it if the process dies. A window that
+  cannot take it is told another one serves; one that takes it owns the path,
+  so a socket already there is a crash's leftover and is replaced, and the
+  socket it removes on stopping is its own. A connect is never what decides
+  this: a socket with a full backlog refuses a connect as a stale one does. A
+  Windows listener holds an exclusive file lock and publishes a fresh local
+  pipe name beside it, so a stale name cannot route a call to another variant
+  or a previous session. While holding the lock it can reclaim a leftover
+  32-digit hex ID or an empty or zero-filled discovery file up to 32 bytes.
+  It leaves the file alone if it is a reparse point or has unrecognized
+  content. The pipe DACL
+  grants only the current user access, and
+  the shim checks the pipe owner before sending SQL. On every platform a
+  connection's first frame must arrive whole within its time, not each read
+  within it, so a peer sending a byte at a time is closed as a silent one is.
 - **No connection is a state, not a prompt.** With no profile in front
   (`Workspace::active` is `None`) and no form open, the window is the welcome
   surface (`Workspace::render_welcome`): New project, New connection, each
@@ -308,6 +540,8 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   them (No project, then each project with its own hung beneath it), each
   row the palette's (logo in its colour, name, endpoint, a status dot while
   it is open in the background), and a click or `enter` on one activates it.
+  An agent's approval and the visibility dialog a row opens are drawn there
+  too, since the connections they are about are listed.
   ⌘⇧P there opens Commands on the surface's own verbs
   (`palette::welcome_items`: new connection, data file, project, imports,
   themes, fonts, Settings), plus the connections, and nothing that needs a
@@ -416,8 +650,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   gate judges it when it runs; a connect that fails drops it and the text stays
   in its tab. A relation tab visited on it (`load_relation`) and a tree expand
   connect it too, and the status bar offers Reconnect as it does for a failed
-  connection. An explain, a refresh or an edit's read-back is not parked: on an
-  idle profile it fails with `The connection is not open.`.
+  connection. A confirmed Refresh of restored rows parks the saved read and
+  its result slot on `refresh_on_connect`. A different chip may be in front
+  by the time it lands, so it rechecks the original grid, statement, binding
+  and pending edits before going through the mode gate. Other refreshes,
+  Explain and an edit's read-back still need an open connection.
 - **A dialog's keyboard is its ring** (`Workspace::dialog_layer`): the layer
   holds focus, and `left`/`right`/`tab` step a ring across its buttons and
   then its one other control, the "Don't ask again" box (`enter` or `space`
@@ -436,7 +673,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   After a run fails, `Connection::is_lost` asks the driver whether the
   session survived (Postgres's closed flag, MySQL/MariaDB's `COM_PING`; the
   other engines redial on their own and answer `false`). A lost one sets
-  `ProfileState::Failed`. A failed profile offers `ui::reconnect_button`
+  `ProfileState::Failed`. With Auto-reconnect enabled, a lost primary session
+  gets one fresh connection after the failed run lands and its queue stops.
+  The startup script runs as on a manual connect. Never replay the failed
+  statement (its effects may have committed) or reload a preview into a retry
+  loop. A transaction, manual commit or unfinished work (`idle_blocked`) leaves
+  recovery to the user. A lost bound session still reopens on its next use.
+  A failed profile offers `ui::reconnect_button`
   (dispatching `RefreshConnection`) beside the status bar's message and under
   a query's error, where the failure is already being read. `ui::status_dot` draws a
   profile's state the same way in the status bar and on each connection row in
@@ -521,11 +764,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   once.** `sql::queued_statements` splits it and `Queue` on
   the tab is the queue: `remaining` is what has not gone out, `done` holds a
   `Finished` per result kept, and `showing` says which of them the tab's one
-  `query`/`results` pair is displaying. That is one per statement on four
-  engines, where a submission holds one statement; on SQL Server the unit is
-  the batch, so one submission can land several (see the SQL Server batch-results bullet in
-  `docs/agents/engines.md`). Every statement has a chip from the moment Run is
-  pressed: those not yet sent read "queued" and cannot be selected. Each
+  `query`/`results` pair is displaying. A SQL Server batch or a MySQL or
+  MariaDB `CALL` can land several sets from one submission. Every statement
+  in a multi-statement run has a chip from the moment Run is pressed. Those
+  not yet sent read "queued" and cannot be selected. Each
   statement goes out through
   `execute_sql` separately, so `sql::classify` and `sql::gate` answer for each
   one on its own and a statement the gate stops parks a `PendingRun` the rest
@@ -631,10 +873,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   starts, not per statement, and is read through `messages_shown`, so a flag
   left on over a run that said nothing falls back to the result. While shown it
   stands in for the result, so `query_insert_target` yields nothing.
-- **`write_grids` saves a column-less statement when it has messages**
-  (`StoredGrid::messages`, `serde(default)` for older snapshots), so what the
-  server said survives a restart; otherwise a statement with no columns writes
-  no snapshot.
+- **An empty MongoDB result survives a restart.** `StoredGrid::empty_document_rows`
+  identifies a document result even when it has no fields to infer columns
+  from. Explain can save a plan before the first read, and server messages
+  can survive on their own. Neither supplies a query for Refresh. A fresh command
+  with no results or messages removes the previous result's snapshot.
 - **`Queue::awaiting` is load-bearing.** A finished queue stays on the tab so
   its results can still be switched between, and every completion on that tab
   reaches `advance_queue`. Without the flag an ordinary Run, a header sort or
@@ -671,13 +914,13 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`Target::edits_relations()`, `views::view_edit_mode`). Row is among its
   modes only where `Target::keeps_edits()` holds (`EditMode::on` turns Row
   into Draft anywhere else, and `EditMode::offered` is what it leaves):
-  Postgres, MySQL, MariaDB, SQLite, DuckDB, SQL Server and a MongoDB
+  Postgres, MySQL, MariaDB, SQLite files, Turso, DuckDB, SQL Server and a MongoDB
   collection (the verified send is one `updateOne` re-read by its `_id`,
   `sql::row_read`'s MongoDB arm). Every target that offers Row verifies its
   applies, so a Row send has one path: a `Refresh::Row` with no
   `Verification` is refused in `execute_unchecked` and nothing is sent. A
-  Snowflake or Turso table has no menu, for the reason in the next bullet, and
-  neither has a MongoDB query tab, which never offers Row. A profile saved
+  Snowflake table has no menu because its keys are unenforced. A MongoDB
+  query tab never offers Row. A profile saved
   onto another target puts each open table in a mode that target offers
   (`Workspace::save_profile`). Staged edits are never turned into Row sends by
   a switch: a switch into Row is refused while the grid holds edits, so a
@@ -732,6 +975,18 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`ResultGrid::send_failure`, drawn on its number), the ring goes back to it
   (`result_grid::snap_back`) unless the user has moved on, and Esc puts the row
   back as fetched (`Workspace::revert_active_row`).
+
+  Revert Cell (`Workspace::revert_cell`, the cell menu and the palette; no
+  key, since Ctrl+Alt+Backspace ends an X11 session where that is enabled)
+  drops one staged cell and leaves the row's other
+  edits, in every edit mode and on a query tab alike, since they share the
+  grid's pending set. It asks what staging asks (`may_stage_into`): a batch
+  already on screen was generated from that set. It never touches an added
+  row's cell, which has no fetched value to return to, nor a cell out in a Row
+  send (`ResultGrid::can_revert`). A refused row keeps its mark until its last
+  edit goes (`discard_cell`), since the message says why the server refused
+  what is still staged. It changes the grid only: SQL an Apply already
+  appended to a query tab's buffer is the user's text and stays.
 
   Every action that would replace or leave the rows saves the dirty row first
   and goes ahead only when that save lands: a page turn, row limit, sort,
@@ -853,14 +1108,11 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   applies, sent through the same verified apply (the manifest is built from the
   query's projection by real column name); nothing is appended to the buffer and
   the history leaves out that generated run, where a recalled copy would run
-  unverified. On every other target (ClickHouse, Redis, Generic SQL, a plugin,
-  Snowflake, Turso) an edit send clears the grid as it starts and a failure
+  unverified. On every other target (ClickHouse, Databricks, Redis, Generic SQL, a plugin,
+  Snowflake) an edit send clears the grid as it starts and a failure
   is `QueryState::Failed`: a batch with no transaction that failed part way has
   already applied some of a draft, and keeping it would send those rows again.
   MongoDB's is the exception the bullet above describes.
-  Snowflake and Turso are out of the Row-mode set (no Draft or Row control on
-  their tables) because their results are never editable: Snowflake's keys are
-  not enforced, and Turso's driver names no column's table.
 - **A grant review is over the tab, not run by it.** Show Grants' Review
   changes… (`Workspace::review_grant_changes`) puts an `ApplyReview` whose
   `grants` is set over whatever tab is in front, since a Show Grants opened
@@ -1242,17 +1494,27 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   a restored grid asks first, because its rows may be stale. A queue's results
   are snapshotted too, one key each (`store::queued_grid_key`), each carrying
   its own statement as the snapshot's `last_query` -- which is what a restored
-  chip is labelled from, so there is no second metadata file. How many there
+  chip is labelled from. Refresh requires a grid result and a single plain
+  read, and keeps the saved rows if that read fails. An unfinished entry
+  removes the old snapshot at its position unless its grid still holds
+  restored rows. How many there
   are is `StoredQueryTab::queued_results`, without which a tab that ran five
   statements and later two would restore three results it no longer has:
   the later run overwrites the first two files and leaves the rest. The count
   is also what keeps the startup prune off them. `hydrate_tab` rebuilds the
   strip, which is why it takes a `&mut Window`: a grid per result cannot be
-  built without one. A query tab's plan rides in its own snapshot
+  built without one. The final result's chip and the tab's primary slot share
+  their grid, so a refresh there is also visible after switching Plan to Data.
+  A save while another batch is running can leave the old primary snapshot
+  in place. A shared grid requires the same saved batch and result.
+  A query tab's plan rides in its own snapshot
   (`StoredGrid::plan`) as the rows it was parsed from, never the parsed tree,
   and is parsed again on restore: a typed `EXPLAIN`'s are the snapshot's own
   rows, the Explain command's are kept beside the grid's, which still hold the
   last real run. Whether the pane was showing it comes back too.
+  `store::write_grid` streams JSON to a buffered staging file. The row cap
+  does not bound the size of a single cell. Flush before installing the file
+  so a failed write leaves the previous snapshot intact.
 - **A diagram tab comes back as it was left, and its arrangement lives
   beside `profiles.toml`.** The tab is a `StoredObject` with `diagram = true`
   and a `diagram_view` table (view, centre, Keys only, zoom and pan); the cards
@@ -1312,7 +1574,7 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   under its columns, never an entry per cell, so a rectangle down half a
   million rows is one entry.
 
-  A copy (`cmd+c`, Copy Rows As) takes the values where the covered rows and
+  A copy (`cmd+c`, in the tab's export format; Copy Rows As, in its own) takes the values where the covered rows and
   columns cross (`ResultGrid::covered`). The rows are each row with a picked
   cell, or every row once a column is picked. The columns are each shown
   column with a picked cell or picked whole. INSERT SQL keeps its rows
@@ -1331,6 +1593,107 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   (`result_grid::ring_to_library`) and step from it. `left`, `right` and
   `tab` drop the picks and leave the ring's row selected, as `up` and `down`
   do; rows the gutter picked stay picked.
+- **One export format per tab, and one serializer behind every copy and
+  export.** `ExportFormat` (`src/export/format.rs`) is the only list of
+  formats. The status bar's "Export as" selector sets it on the tab
+  (`QueryTab::export_format`, and the object tab's), not persisted, and kept
+  across runs in that tab like its sorting. The Export menu's Copy to
+  Clipboard and Export to File, the explorer's Export submenu, `cmd+c` and the
+  palette all write it, so a new format is one variant, never a new menu entry
+  per action. TSV is the default because a spreadsheet splits it into cells on
+  paste.
+
+  HTML is the one format a copy offers as more than text: the same markup
+  goes on the clipboard as HTML and as text (`views::put_on_clipboard`),
+  because a mail or a document only makes a table of what the clipboard says
+  is HTML, while a text editor pastes the markup the user chose, as a file
+  export writes it. GPUI's clipboard cannot say "HTML", so that copy goes
+  through `arboard` and every other copy stays on GPUI's. On Wayland arboard
+  writes through the data-control protocol, or through XWayland's X11
+  clipboard where the compositor has none; only where neither takes it does
+  the markup go through GPUI as text alone, and the status line says so. The
+  system clipboard has no room for `CopiedRows` beside the HTML, so DBDelve
+  keeps the rows of the last copy as HTML itself, and a paste back takes them
+  while the clipboard still holds that markup (`views::read_clipboard`), as it
+  takes the rows of every other format's copy.
+  Like the other tables, a copy past 16 MiB is refused.
+  The table spells out only what a default gets wrong (`export::html::row`):
+  a `<td>` is left-aligned already, so only numbers say `align="right"`.
+
+  INSERTs are the engine's own: `INSERT` on SQL, `insertOne`/`insertMany` on
+  MongoDB, and the command that adds a row on a browsed Redis key. A result
+  with nowhere to insert (a Redis `KEYS *`) greys it out and is written as
+  TSV (`ExportFormat::effective`), without changing the tab's choice. One-Row
+  spells each value as an INSERT would (`insert_literal`) on one line, so it
+  pastes into `WHERE … IN (…)`. Values are joined as the engine joins
+  arguments: with commas on SQL and with spaces on Redis. A line break in a
+  value never ends the line. It is spelled as an escape where the literal has
+  one, and otherwise pieced together with the engine's function
+  (`BreakText`), as `chr(10)` is on Postgres and on a plugin's generic dialect.
+
+  Of the fixed keybindings, `copy_rows_*` keep one format each (`FixedCopy`),
+  because the ids are a contract in users' keymaps, so what they write is
+  byte-identical to what it was before the selector. Text stays literal, where
+  TSV escapes, and INSERT SQL ends on no line break, where an export ends each
+  statement on one. `copy` follows the selector, and a single cell still
+  copies its raw value without waiting on anything.
+
+  The Export menu's Copy to Clipboard takes the rows or cells picked in the
+  grid, and the whole result when none are picked or another view hides the
+  grid. The palette's Copy Results and the `copy_results` binding always take
+  the whole result. A whole result that fell short (the row limit, a cancel, a
+  snapshot) is never copied short unasked: the dialog Export to File uses asks
+  first (`ExportTo::Clipboard`). It offers only the rows shown, because every
+  row on the clipboard would be held in memory past the row limit. The dialog
+  answers only for the rows it was asked over (`PendingExport::rows_id`), since
+  a batch can bring another result to the front under it. A whole column picked
+  while rows are arriving is refused, and picked rows or cells copy. Picking an
+  "Export as" format moves the keyboard to the grid only while rows are picked
+  there, so `cmd+c` copies them and nobody typing in the editor is interrupted.
+
+  A copy as INSERTs of a table needs what the server fills of it, which one
+  read on a session of its own tells (`knowing_the_table_then`). Three things
+  about that wait are easy to break:
+  - The selection is taken before the wait, and the copy is dropped if its
+    grid is replaced meanwhile. A rerun or a sort changes what an index in the
+    selection names, so a copy written after it would hold other rows.
+  - The copy is also dropped if anything else was put on the clipboard while
+    it waited. Not every writer counts copies, and a slow lookup landing last
+    would overwrite the newer text.
+  - A failed read is remembered as knowing nothing, so one table the server
+    will not describe costs one lookup. On ODBC each lookup starts a process.
+
+  A file is written in the selected format whatever its name says. An
+  extension that names another known format asks first
+  (`ExportFormat::extension_conflict`), and "Go back" asks for a path again in
+  the folder the user had picked. The warning lives on the profile that
+  asked (`pending_extension`), because the save panel is modeless and another
+  profile can be in front by the time it closes. An unknown extension is the
+  user's choice. Markdown streams without padding, and HTML row by row. The
+  Unicode and ASCII tables pad each column to its widest cell, unknown until
+  the last row, so an export of every row spools the rows beside the file
+  while measuring and writes the table from the spool (`Writer::spooling_in`). The 16 MiB limit is
+  the clipboard's only. A cancelled or failed export leaves no `.partial` file
+  and no spool, and nothing under the name the user chose.
+
+  CSV Options (delimiter, header, NULL text, quoting, line ending) are
+  app-wide (`Settings.csv_export`, saved as `[settings.csv_export]` with only
+  the fields that differ from the default, and not at all while none do).
+  They apply to every Export to File in CSV and TSV, TSV keeping its tab
+  (`Delimited::for_format`), through `Writer::delimited` in `file_writer`,
+  snapshotted when the write starts: options applied meanwhile are the next
+  export's. They never reach the clipboard or `copy_rows_*`, because a paste
+  into the grid and users' keymaps read those bytes. The delimited header is
+  written with the first row, or at `finish`, so the options can still turn
+  it off. Text that reads as the NULL word (trimmed, as Import Rows matches
+  it) is quoted, so it reads back as text. `Delimited::check` refuses options
+  Import Rows could not read back, and the dialog's Apply waits on it.
+
+  An export of every row shows its progress at the right end of the notice
+  line, above the Export buttons, and a click on it cancels the export. A
+  notice shows beside it, so a refusal made while the export runs is read at
+  once. The outcome then takes the line, so the start, the count and the
+  result are read in one place.
 - **Parse As draws a binary column's bytes and reads an edit of them; nothing
   else reads it.** A
   column the engine types as bytes (`Engine::is_binary_type`, by the column's
@@ -1373,6 +1736,18 @@ keywords that carry a statement's shape, and the dialect's built-in functions
 and values. It is a `CompletionProvider` implementation and nothing else: the
 popup, its scroll and its keys all belong to gpui-component.
 
+The query editor also offers common table definition words and column types.
+These suggestions stay out of raw filters and the lexer's list of keywords,
+since a name like `text` can still refer to a relation or alias.
+
+`catalog_matches` scores borrowed names and materializes at most `MAX_ITEMS`
+per group, preserving catalog order on ties. Declared joins still look at the
+full catalog because they can outrank every ordinary suggestion. The final
+ranking merges the groups with columns, keywords and joins. Where the bytes
+before the caret rule out a name and a column's value
+(`sql_completion_possible`), the provider clears the menu without copying the
+editor buffer.
+
 The built-ins are data, one table per dialect under `src/db/builtins/` read
 through `Engine::builtins`, offered wherever keywords are and never where a
 relation belongs; a keyword spelled like one is offered once, as the built-in,
@@ -1385,7 +1760,8 @@ connection and duplicated into the provider's snapshot, all paid before anyone
 has asked a question. A relation's columns are fetched when a statement first
 names it, through `Connection::structure`, which the Structure tab already
 runs; so completion adds no SQL of its own to any engine. `Session::completion_columns`
-is the cache, cleared whenever the catalog reloads, and a miss is marked
+holds the cache, one per database, dropped whenever that database's catalog
+reloads (all of them with the connection's own), and a miss is marked
 `Loading` before the request so a relation is asked about once rather than once
 per keystroke. A name the catalog does not list is never fetched at all,
 otherwise a typo puts a describe on the wire for as long as it is on screen.
@@ -1419,7 +1795,57 @@ parse error by definition, and `SELECT * FROM ` is both the text a user most
 wants completed and the text the grammar returns an `ERROR` node for. And **it
 must offer nothing inside a string literal or a comment**, which a token scan
 cannot do by itself and is the one place accepting a row rewrites data rather
-than a query.
+than a query. The one literal it does complete is an enum column's value.
+
+An enum column's values (`ColumnDefinition::choices`, carried in `Described`, so
+they cost no query) are offered after `<col> =`, `<>` or `!=`, a `SET`'s
+included, and in an `IN` list. They are offered before a quote is typed, and
+there alone nothing typed is a question, because the list is short and the user
+would otherwise have to know the column is an enum to ask for it. They lead the
+columns and keywords, which stay. Before a quote the edit ends at the caret, so
+the next token must leave room for the value. Skip comments and check for
+a boundary or a following clause, since even a space can precede a value
+already there (`SET status =  DEFAULT`). Straight behind a
+list's parenthesis or comma typing opens nothing until the next keystroke:
+Enter breaks the line there, and an open menu would take it. Show Completions
+(`ctrl-space`) asks outright and is offered them there too. The decisions behind
+them:
+
+- **The edit covers the whole literal**, quotes included, spelled by
+  `Engine::quote_literal`. So its end has to be right, and the next quote may be
+  the one that opens another literal (`status = 'dr AND name = 'x'`).
+  `literal_extent` says which it is, and where it cannot tell, nothing is
+  offered: a wrong end takes part of the statement with it.
+- **The column is found as the server finds it** (`scopes`): in the innermost
+  query around the caret that has one, and for a raw filter last in the tab's
+  relation. A relation not in the catalog, one written with a database that is
+  not the columns' own, a CTE or one whose columns have not landed may be the
+  one that has it, and two that have it may not hold the same values; each of
+  those offers nothing. A table function can return different columns from a
+  table of the same name, so it too offers nothing, as does a source whose
+  alias renames its columns. The same holds for a
+  name an outer query has too where the two differ in case or quotes: the
+  engines fold differently. So does a name without its schema where the table
+  meant may not be shown: the table filter hides one so called, or the bar is on
+  another database, whose tables the catalog does not list. `sources` skips a
+  comma's second relation, a subquery and a quoted name with a space, which is
+  harmless when it only costs a column and not here, so `spelled_out` puts
+  something in the place of each first.
+- **Literals and comments are read by the engine's rules** (`literal_end`,
+  `enclosing`, `code`): its backslash, a prefix that moves a literal's end
+  (`E'…'`, `r'…'`, `q'[…]'`), `"…"` where that is a string, `#` where that opens
+  a comment, and nested block comments, with a quoted name read whole. Or on
+  MySQL a `'it\'s'` or a `"it's"` earlier in the statement turns the rest of it
+  inside out. Dollar-quoted strings end at the identical delimiter. A body
+  introduced by `DO` or `AS` retains name completion, but its contents cannot
+  supply an enum value site or a table to the surrounding statement.
+- **What is typed inside a literal is matched as it stands** (`Query::literal`).
+  The palette's `$`, `!`, `^` and `'` are characters of a value there, and read
+  as operators they hide the value being typed.
+- **The menu is closed by hand once the caret is past the literal**
+  (`close_past_literal`). Typing over the quote the editor closed by itself
+  edits nothing, so the input asks no provider, and the next Enter would replace
+  the finished literal instead of breaking the line or applying the filter.
 
 A Redis buffer offers command names only, in the first word of a line, from
 `redis_cmd::names` (the classify tables, less the refused commands), tagged
@@ -1438,8 +1864,9 @@ The provider is a snapshot, replaced whole when the catalog reloads
 the visible one.
 
 A raw filter bar completes too, through `FilterCompletions`: a `WHERE` names no
-relation, so the tab's schema and relation are handed to the same provider as
-its scope, whose columns lead the list. The name is never written into the text
+relation, so the tab's schema and relation are handed to the same provider (on
+another database's tab, a copy over that database's columns) as its
+scope, whose columns lead the list. The name is never written into the text
 the scan reads, where a `'`, a `--` or a space in it would read as a literal, a
 comment or two names. On MongoDB the text is read inside `db.c.find(`, since a
 document is only one inside a call, and the ranges are shifted back. A Redis
@@ -1447,6 +1874,44 @@ filter is a `MATCH` glob and completes nothing. `install_completions` reaches
 every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
+
+A column's bar on an enum column completes `ColumnDefinition::choices` through
+`ValueCompletions`: the whole box under `=`, `!=` and the substring operators,
+the item under the caret of an `IN` list (less the values it already names, and
+any holding a comma, which the list would split), and nothing under an order, a
+range or a pattern. A value the box cannot hold as written is offered nowhere:
+one edged with spaces, which the bar trims, or holding a line break, which its
+one row would hide. Values go in unquoted, as the bar quotes what it holds, so
+the predicate and its gate are what they were. The provider looks its bar up as
+it is asked rather than holding the values: a restored bar is built before its
+structure lands, and a cancelled change puts the old column and operator back
+under the same box. Switching a bar between a column and raw SQL gives it a new
+box (`Workspace::switch_filter_shape`), so that a cancelled switch brings back
+the old one with its text, highlighting and completions. Enter goes to an open
+popup first, so typing opens none over an emptied box, an item deleted from a
+list, an item that already is a value or any text under a substring operator,
+where a fragment is the point; `ctrl-space` still does. Over any other text
+Escape closes it and Enter then applies what was typed. Picking the column, or
+one of `=`, `!=`, `IN` and `NOT IN` over it, opens the values and moves the
+caret into the box (`Workspace::show_filter_choices`), but only while the box
+is empty and holds no applied value, and only once the change has gone ahead: a
+bar restored, put back or waiting on the tab's edits opens nothing.
+
+- **Ctrl-click (Cmd-click on macOS) on a relation's name opens it.** It is the
+  editor's own Go to Definition (`RelationLinks`, installed beside the
+  completion provider on every query buffer): holding the modifier underlines
+  a name the catalog lists, and the click opens it through
+  `open_explorer_target`, as the explorer and Go to Object do, so it runs
+  nothing but that tab's preview and never touches the buffer. The name is
+  read from the dialect's parsed statement (`sql::name_at`) so a column or
+  CTE with the same spelling does not open a table. A bound tab links only
+  inside its database's loaded catalog. A bare name matches in any
+  case and a quoted one exactly, and one listed in several schemas resolves to
+  the session's schema (`Profile::schema_in`) or to nothing, never a guess.
+  Anything else is an ordinary click. The link carries the byte range and
+  hex-encoded names in a `dbdelve:relation/` URI. The editor is mid-update
+  when its handler runs, so the deferred open resolves the range again to
+  reject a stale hover after an edit.
 
 ## Storage and platforms
 
@@ -1480,18 +1945,50 @@ one waiting on a column ignores whatever is typed into it.
   unknown guard shapes remain unavailable. The guard is derived from `ssm`
   on every serialization, including held-back profiles, so earlier development
   profiles gain protection on save. Direct and SSH profiles keep their format.
+  A proxied profile has a guard of its own (`engine = { proxy = { … } }`),
+  for the reasons in `ssh-tunnels.md`'s Proxy section.
+- **The window's frame** is `window.toml` beside `profiles.toml`
+  (`store::window`): GPUI's `window_bounds()` and the display's UUID,
+  tracked by `observe_window_bounds` and written on quit and window close.
+  Launch passes them back to `open_window`; with the display gone, the size
+  is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
-  macOS, Secret Service on Linux, Credential Manager on Windows. So does an
-  SSH key's passphrase, as an item per profile in a service of its own.
+  macOS, Secret Service on Linux, Credential Manager on Windows. So do an
+  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  item per profile in a service of its own.
+- **An edit form never holds a saved secret.** It says which are saved
+  (`saved_secrets`, a background read whose values are dropped on its
+  thread, then `ConnectionForm::show_saved`), so a saved one is the
+  placeholder "Saved" over an empty field: the eye toggle has nothing to
+  reveal to whoever sits at an unlocked machine. Leaving the field empty
+  keeps it, as an edit always has; typing replaces it; the button at the
+  field's end marks it "Removed on save", and back (`removed`,
+  `Workspace::forget_secrets`), which a Test honours too. Secrets are read
+  for use only at Connect and Test. The read is matched to the form by when
+  it opened, so a slow answer never lands in a later one.
 - **Keybindings** are spelled `secondary-`, which GPUI reads as Cmd on macOS and
   Ctrl elsewhere. Never `cmd-`: on Linux that is Super, which the window manager
   takes first. Every binding is rebindable from Settings (`keybindings.rs`), and
-  a rebind takes effect on the next launch.
-  Minimize is macOS-only; its Cmd-M default yields to any valid override
-  starting with Cmd-M, including a multi-stroke chord.
+  a rebind or reset takes effect as soon as the profile write succeeds.
+  A failed save leaves the previous shortcut and menus in place and shows
+  an error in Settings. Each edit checks the saved overrides under the
+  profiles lock and changes just one action. Other saves carry the file's
+  overrides forward, including on quit. `keybindings::rebind` preserves
+  the widgets' bindings ahead of the registry's and the workspace reinstalls
+  the menu bar so AppKit picks up the new shortcuts. The recorder intercepts keys
+  before GPUI can assemble a chord, so it waits for another stroke when
+  the keys so far start a longer binding. It ignores repeats until the
+  prefix key is released or the window loses focus. Enter saves just
+  the prefix. Saving warns if either shortcut may block the other.
+  Escape cancels. Linux XKB reports shifted punctuation as the resulting
+  symbol, so Previous Connection uses Ctrl+~ there and yields to an existing
+  override starting with that stroke.
+  Minimize, Hide and Hide Others are macOS-only (`@macos`); each such default
+  (Cmd-M, Cmd-H, Opt-Cmd-H) yields to any valid override starting with that
+  chord, including a multi-stroke one.
   Collision checks compare parsed keystrokes (`secondary-m` and `cmd-m` are
   equivalent there), and Settings reads the same effective chords as startup,
-  so a suppressed Minimize default is shown as unbound, not as a conflict.
+  so a suppressed macOS default is shown as unbound, not as a conflict.
   `secondary-s` is Save in the query editor (`Editor > Input`) and Apply Edits
   everywhere else. Apply Edits is scoped to the workspace's root
   (`Workspace`) rather than left global, because a global binding outranks
@@ -1499,6 +1996,99 @@ one waiting on a column ignores whatever is typed into it.
   treats `Workspace` as on every path and lists the pair in `INERT_IN`. Save
   As has no default chord, since `secondary-shift-s` is Toggle Sidebar's;
   Open SQL File is `secondary-o`.
+
+## Opening a database file from the desktop
+
+A SQLite or DuckDB file handed over by the desktop (a double-click, Open With,
+a path on the command line, Finder sending one on macOS, or one dropped on the
+window) connects at once (`workspace::launch`). Each path is decided by
+`launch::opening` and nowhere else:
+
+- **A saved profile on the same file is reused**, matched by canonical path
+  (`sql_file::canonical`, with `~/` expanded), whatever its engine. It keeps
+  its own mode and settings, so one the user put in Full opens in Full.
+- **Otherwise a profile is made and saved**, named after the file's stem, in
+  Read-only like every new connection, holding the absolute path the desktop
+  gave. The engine comes from the file's first bytes (SQLite's 16-byte header,
+  DuckDB's `DUCK` after its checksum), never from the extension alone: `.db`
+  is DuckDB's as often as SQLite's, and `Thumbs.db` is neither. An empty file
+  is SQLite's only when named as one, since SQLite makes a database in it and
+  DuckDB refuses it. A DuckDB path with spaces at either end is refused too,
+  since DuckDB trims what it opens and would open another file.
+- **Anything else is refused** with "`name` is not a database file DBDelve
+  can open." and makes no profile: a missing file, a directory, or a file of
+  any other kind. A file that is a database and then fails to open is a
+  connection failure, shown as any other is.
+
+A drop is sorted by extension alone (`launch::named_as_database`), since it is
+sorted on the window's thread: a dropped database without one of the
+extensions goes to the data files and is refused there, and a dropped `.db`
+that is no database is refused by its bytes as above. What `opening` needs
+from the disk, the paths and every saved profile's file resolved, is read by
+`launch::resolve` on the blocking pool (`Workspace::open_sorted`), so a stalled
+mount never holds the window, and apart from the drop's SQL files, so a stalled
+one of those holds no database back; only at launch, with nothing on screen
+yet, is it read in place. A profile made since that read began, by a drop that
+overlapped it, is matched by the path as written (the `ponytail:` on
+`launch::opening`). The databases are
+opened before the drop's SQL and data files, which then open in front of them,
+and what any of them refused is said once, after all have opened, since each
+new tab clears the notice.
+
+Several paths at once are each found or made, and the last comes to the front.
+At launch it replaces the profile the last session was left on, after the
+`PG*` environment's, before anything connects, and the tabs restored for every
+profile stay as they were. On macOS that takes the files Finder sends before
+the window exists (`Opener::take_waiting`), since AppKit sends them before
+launch finishes; opened later, they would connect after the restored profile
+already had.
+
+**One DBDelve per variant.** Two processes on one support directory each save
+`profiles.toml` and their tabs' buffers whole, and the last to save drops the
+other's. On Linux and Windows, where the desktop starts a process per Open
+With (on Windows per selected file), `crate::instance` makes the first launch
+hold `<support directory>.instance.lock` and listen on a loopback port it
+writes, with a random token, to `<support directory>.instance`, both beside
+the directory a Nightly import moves aside; a later launch hands it the paths (none brings the
+window forward, and a path that is not Unicode goes as the OS spells it) and
+exits before touching the data directory. If no answer
+comes within five seconds it runs alone, as before. macOS needs none of it:
+AppKit keeps one app per bundle and sends a running one the files.
+`launch::Opener` takes both and holds anything that comes before the window
+exists.
+
+## Optional native drivers
+
+An optional native driver keeps its original engine and profile format.
+`Target::driver_id` only names a download when this build needs it. A plugin
+speaking that dialect still uses its own executable. A missing native driver
+never puts a profile into the unavailable-profile fallback. It stays editable
+and idle, and `begin_connect` stops before reading secrets or opening tunnels.
+The connection form also gates Test and Connect while an installation is
+missing. Saving a profile, new or existing, remains possible.
+
+The in-app updater prepares installed drivers for the new app release.
+After an external upgrade the workspace checks the installed inventory
+against the running release at launch, even for drivers without saved
+profiles. Only working installations participate in this background pass.
+It never opens a connection. A missing or damaged installation is handled
+by saved-profile migration or explicit repair.
+
+On first launch with an extracted engine, capture only its previously
+saved native profiles before environment or file opens. The per-variant
+`driver-migrations.json` records the original profile IDs while setup is
+pending. It also records completed and deliberately removed engines.
+The profile lock protects that small read-modify-write. Downloads run in
+the background under a separate lock. A failed download can retry on the
+next launch for those same profiles. New profiles and imports do not
+become background download requests.
+
+The setup prompt groups missing drivers. Dismissing it is stored as
+`driver_setup_dismissed`. The active profile can still install its own
+driver. Only an explicit Install and connect or the original startup
+connection blocked on migration may resume after setup. Check the profile
+identity, generation and target again at completion. Installing in Settings
+or the connection form alone never starts a session.
 
 ## The connection form
 
@@ -1514,6 +2104,19 @@ the form first, finds no handler there and lets it through
 (`keybindings::INERT_IN` is what tells the conflict check so). **Test** opens
 the connection the way **Connect** would (keychain password, Read-only hold)
 and throws it away, so a profile can be checked before it is saved.
+**Save**, on a new connection, checks the form and writes the profile as
+**Connect** does and leaves it idle: what was in front stays there, the
+welcome surface included, which lists the new profile to open later. It needs
+no driver, and it is refused when a load or restore failure disables profile writes
+for the session
+(`Workspace::store_unreadable`), where Connect opens the profile for the
+session alone.
+**Tunnel** picks one way in, `Transport`: None, SSH, AWS SSM
+(`Target::takes_ssm_tunnel`), Proxy (`Target::takes_proxy`), Kubernetes
+(`Target::takes_k8s_tunnel`) or Cloud SQL (`Target::takes_cloud_sql`). One selector
+rather than a switch each, so a profile saved from the form never names two
+(`tunnel::selected` refuses one that does); the fields of the transports not
+picked keep what was typed, unread, and only the picked one is saved.
 Where `Target::takes_password_command`, Password command and Expires after
 sit under Password, always drawn for those engines so neither leaves the screen
 holding focus. While the command holds anything, Password is disabled with
@@ -1531,10 +2134,10 @@ paging and the Read-only hold. There is no URL row and no host or database of
 DBDelve's to draw: the address is the driver's, inside the string. Picking the
 tile again keeps the dialect picked under it. Save refuses a string
 `odbc_string::storable` refuses, so no secret reaches `profiles.toml`; the
-password goes in its own field. With the SSH switch on, the line under
-Connection says what the tunnel will forward to and which keys it points at
-it, or why it cannot, from the same parser `open` uses, and Save refuses what
-it refuses. Test reports what the driver reached ("Connected to DB2/LINUXX8664
+password goes in its own field. With SSH, AWS SSM or a proxy picked under
+Tunnel, the line under Connection says what the forward will reach and which
+keys it points at it, or why it cannot, from the same parser `open` uses, and
+Save refuses what it refuses. Test reports what the driver reached ("Connected to DB2/LINUXX8664
 through …") and, when that names a built-in dialect other than the one picked,
 offers it in one click, never switching unasked. An unnamed profile is called
 "ODBC (Generic SQL)", since the string can carry nothing safe to name it by.
