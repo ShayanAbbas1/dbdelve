@@ -1262,6 +1262,7 @@
   "form.user": "User",
   "form.warehouse": "Warehouse",
   "forms.1_file": "1 file",
+  "forms.a_text_editor_holds_unsaved_text_on_quitting": "A text editor holds unsaved text on {names}. Quitting discards it.",
   "forms.a_transaction_is_open_on_quitting_ends": "A transaction is open on {open_join}. Quitting ends it, and the server rolls back everything it ran.",
   "forms.a_transaction_is_open_on_this_connection": "A transaction is open on this connection's own session. Turning auto-commit on ends it: commit what it ran, or roll it back.",
   "forms.a_user_and_password_or_whatever_mechanism": "A user and password, or whatever mechanism Options names.",

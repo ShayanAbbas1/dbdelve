@@ -2389,7 +2389,9 @@ impl Render for Workspace {
         // returns before painting the panel, so one left open would come back
         // when the form closes, a capture in progress still listening.
         // Dropped rather than closed: the form takes the keyboard.
-        if self.form.is_some() && self.settings_open {
+        // The text editor draws above the panel, and Escape meant for the panel
+        // would close the editor and drop its text.
+        if self.settings_open && (self.form.is_some() || self.text_editor_in_front().is_some()) {
             self.drop_settings(window, cx);
         }
         // The CSV options are not drawn over the form either, and would come

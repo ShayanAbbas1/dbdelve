@@ -505,11 +505,13 @@ fn keys_pressed_in_the_editor_do_not_reach_what_it_covers(cx: &mut TestAppContex
             "secondary-p",
             "secondary-shift-p",
             "secondary-f",
+            "secondary-,",
         ] {
             press(cx, keys);
             assert_eq!(front_dialog(&workspace, cx), EDITOR, "{keys}");
             workspace.read_with(cx, |workspace, _| {
                 assert!(workspace.palette.is_none(), "{keys}");
+                assert!(!workspace.settings_open, "{keys}");
             });
         }
         cx.dispatch_action(ImportRows);
@@ -661,6 +663,15 @@ fn two_tabs_keep_their_text_and_a_close_asks_first(cx: &mut TestAppContext) {
         workspace.read_with(cx, |workspace, _| assert!(workspace.palette.is_some()));
         front(cx, second);
         workspace.read_with(cx, |workspace, _| assert!(workspace.palette.is_none()));
+        assert_eq!(text(&workspace, cx), "text of b");
+
+        // Nor do the settings, which would be left open behind it.
+        cx.dispatch_action(crate::actions::NewQuery);
+        settle(cx);
+        press(cx, "secondary-,");
+        workspace.read_with(cx, |workspace, _| assert!(workspace.settings_open));
+        front(cx, second);
+        workspace.read_with(cx, |workspace, _| assert!(!workspace.settings_open));
         assert_eq!(text(&workspace, cx), "text of b");
 
         // Cancelled, nothing is lost.
@@ -986,6 +997,72 @@ fn unsaved_text_holds_off_a_read_nobody_asked_for(cx: &mut TestAppContext) {
         assert_eq!(text(&workspace, cx), "late");
         assert_eq!(pending(&grid, cx), 0);
         assert!(shown_notice(&workspace, cx).unwrap().contains("not saved"));
+        quit(workspace, cx);
+    });
+}
+
+/// A quit takes the text of every tab of every connection with it, in front or
+/// not, whether it is Quit or the one window closing.
+#[gpui::test]
+fn leaving_the_app_asks_about_unsaved_text(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let other = store::dbdelve_directory().unwrap().join("other.duckdb");
+        let (workspace, cx) = launch_duckdb_seeded(
+            cx,
+            "",
+            &format!(
+                "mode = \"read-write\"\n[[profiles]]\nid = \"other\"\nname = \"Other\"\n\
+                 host = \"\"\ndatabase = \"\"\nuser = \"\"\nengine = \"duckdb\"\npath = {:?}\n",
+                other.display().to_string()
+            ),
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body VARCHAR); \
+             INSERT INTO notes VALUES (1, 'a');",
+            "CREATE TABLE u (id INTEGER);",
+        );
+        let app_quit = app_quit_reached(cx);
+        let grid = open_notes(&workspace, cx);
+        let tab = workspace.read_with(cx, |workspace, _| {
+            workspace.profile().unwrap().session.active
+        });
+        on_cell(&grid, cx, (0, 1), EditText);
+        assert!(cx.simulate_close(), "nothing typed, nothing to ask");
+        retype(cx, "draft");
+
+        let asks_and_cancels = |cx: &mut VisualTestContext| {
+            press(cx, "secondary-q");
+            assert!(!app_quit.get(), "the app did not quit");
+            assert_eq!(front_dialog(&workspace, cx), Some("quit"));
+            press(cx, "escape");
+            assert_ne!(front_dialog(&workspace, cx), Some("quit"));
+            assert!(!cx.simulate_close());
+            settle(cx);
+            assert_eq!(front_dialog(&workspace, cx), Some("quit"));
+            press(cx, "escape");
+            assert_ne!(front_dialog(&workspace, cx), Some("quit"));
+        };
+        asks_and_cancels(cx);
+        cx.simulate_input("ed");
+        settle(cx);
+        assert_eq!(text(&workspace, cx), "drafted", "still being edited");
+
+        // On a tab in the background, then on a connection in the background.
+        cx.dispatch_action(crate::actions::NewQuery);
+        settle(cx);
+        asks_and_cancels(cx);
+        workspace.update(cx, |workspace, cx| workspace.activate(1, cx));
+        settle(cx);
+        asks_and_cancels(cx);
+
+        workspace.update(cx, |workspace, cx| workspace.activate(0, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_tab(tab, window, cx)
+        });
+        settle(cx);
+        assert_eq!(text(&workspace, cx), "drafted");
+
+        assert!(!cx.simulate_close());
+        settle(cx);
+        assert!(cx.simulate_close(), "asked and asked again, it goes");
         quit(workspace, cx);
     });
 }

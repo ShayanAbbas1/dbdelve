@@ -295,11 +295,12 @@ refuses it), and stepping onto such a cell from another's input only moves the
 ring there. The row panel and the New row form have inputs of several lines.
 
 Each tab has its own editor, hidden while another tab is in front, and closing
-the tab asks before unsaved text goes (`Workspace::would_lose_on_close`). While
-the editor is in front, the covered tab's shortcuts, the palette and Import Rows
-are off. What can still change the rows under it was started elsewhere: a
-reconnect, a Row send or an import landing. Unsaved text
-therefore holds off every read of the rows nobody asked for
+the tab asks before unsaved text goes (`Workspace::would_lose_on_close`), as
+quitting does for every tab of every connection (`Workspace::may_quit`). While
+the editor is in front, the covered tab's shortcuts, the palette, the settings
+and Import Rows are off. What can still change the rows under it was started
+elsewhere: a reconnect, a Row send, an import or a Commit or Roll Back landing.
+Unsaved text therefore holds off every read of the rows nobody asked for
 (`Workspace::keeps_rows`), the idle close and a database switch. A read already
 out that kept its rows on screen leaves them there when text was typed
 meanwhile, and the tab is still owed it. An editor

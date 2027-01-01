@@ -4239,23 +4239,35 @@ impl Workspace {
         )
     }
 
-    /// What Quit asks while a transaction is open: quitting ends every
-    /// session, and the server rolls back what an open transaction ran.
+    /// What Quit asks while a transaction is open or a text editor holds
+    /// unsaved text: quitting ends every session, the server rolls back what
+    /// an open transaction ran, and the text is kept nowhere.
     pub(crate) fn render_quit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_prompt {
             return None;
         }
         let open = self.open_transactions();
-        if open.is_empty() {
+        let unsaved = self.unsaved_text(cx);
+        let mut said = Vec::new();
+        if !open.is_empty() {
+            said.push(crate::i18n::tf(
+                "forms.a_transaction_is_open_on_quitting_ends",
+                &[("open_join", &(open.join(", ")))],
+            ));
+        }
+        if !unsaved.is_empty() {
+            said.push(crate::i18n::tf(
+                "forms.a_text_editor_holds_unsaved_text_on_quitting",
+                &[("names", &(unsaved.join(", ")))],
+            ));
+        }
+        if said.is_empty() {
             return None;
         }
         Some(self.question(
             "quit",
             crate::i18n::t("forms.quit"),
-            crate::i18n::tf(
-                "forms.a_transaction_is_open_on_quitting_ends",
-                &[("open_join", &(open.join(", ")))],
-            ),
+            said.join(" "),
             [
                 (
                     "cancel-quit",
