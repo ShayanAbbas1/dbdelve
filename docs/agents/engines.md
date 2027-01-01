@@ -342,8 +342,11 @@ Decided, and not to be re-litigated:
   and region, only while that tunnel is picked, and an RDS host's own region
   before the tunnel's. While the form stays open it follows those fields until
   the user edits it (`ConnectionForm::auto_password_command`). A pasted URL
-  that brings a password clears one that is exactly a preset's, which would
-  otherwise send the last server's token to the new one.
+  that brings a password clears one that is exactly what a preset writes from
+  the fields, as they are now or were when the form opened, which would
+  otherwise send the last server's token to the new one. One saved after its
+  fields had moved on, such as an RDS command with an old region, no longer
+  counts and stays, as the user's own text does.
 - **A password command is run at every login, inside `src/db/`**
   (`ServerConfig::login_password`, `password_command.rs`), never once at
   connect: an IAM token lasts minutes, and a side session, MySQL's `KILL QUERY`
