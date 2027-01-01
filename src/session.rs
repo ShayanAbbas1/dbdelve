@@ -1313,10 +1313,7 @@ impl Profile {
             ConnectionConfig::Databricks(config) => Some(config),
             _ => None,
         };
-        let snowflake = match &self.config {
-            ConnectionConfig::Snowflake(account) => Some(account),
-            _ => None,
-        };
+        let snowflake = self.config.snowflake();
         let mongo = match &self.config {
             ConnectionConfig::MongoDb(mongo) => Some(mongo),
             _ => None,

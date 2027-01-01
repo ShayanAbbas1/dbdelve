@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::{SnowflakeConfig, spelled};
+use super::{EncryptedPrivateKeyInfoRef, SnowflakeConfig, spelled};
 #[cfg(test)]
-use super::{account_identifier, mock, normalize_host};
+use super::{account_identifier, key_der, mock, normalize_host};
 use crate::db::{
     CancelToken, Cancelling, Catalog, Column, Databases, DbError, Engine, Fetch, ForeignKey,
     NamedDefinition, QueryResult, RelationKind, Row, RowBuilder, SchemaGraph, Stopped, Structure,
@@ -25,54 +25,29 @@ const TOKEN_LIFETIME: u64 = 59 * 60;
 
 /// The private key a profile names, read fresh each time so replacing the file
 /// takes effect without a reconnect.
-///
-/// An encrypted key is refused by name rather than prompted for.
-///
-/// ponytail: `ring` does not decrypt PKCS#8, and doing it means a PBES2
-/// implementation, a KDF and AES beside it. The ceiling is an account whose
-/// policy requires a passphrase; the upgrade path is the `pkcs8` crate's
-/// `encryption` feature and a Keychain item for the passphrase.
 fn key_pair(config: &SnowflakeConfig) -> Result<RsaKeyPair, DbError> {
-    let path = &config.private_key;
-    let text = std::fs::read_to_string(crate::store::home_expanded(path)).map_err(|error| {
-        plain_error(format!("The private key at {path} was not read: {error}."))
-    })?;
-    let source = format!("The private key at {path}");
-    // PKCS#8's own header, and PKCS#1's `Proc-Type: 4,ENCRYPTED` -- the
-    // scheme `openssl genrsa -aes256 -traditional` writes, which a PEM this
-    // narrow otherwise waves through as DER and fails to parse unhelpfully.
-    if text.contains("ENCRYPTED PRIVATE KEY") || text.contains("Proc-Type: 4,ENCRYPTED") {
-        return Err(plain_error(format!("{source} is encrypted.")));
-    }
-
-    let der =
-        key_der(&text).ok_or_else(|| plain_error(format!("{source} is not a private key.")))?;
-    // PKCS#8 is what Snowflake's instructions produce; PKCS#1 is what
-    // `BEGIN RSA PRIVATE KEY` holds, and `ring` reads either.
-    RsaKeyPair::from_pkcs8(&der)
-        .or_else(|_| RsaKeyPair::from_der(&der))
+    let source = format!("The private key at {}", config.private_key);
+    let der = config.read_key()?;
+    // Detect the envelope after decoding so a base64-wrapped key works too.
+    let decrypted;
+    let bytes = if let Ok(encrypted) = EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) {
+        if config.passphrase.is_empty() {
+            return Err(plain_error(format!(
+                "{source} is encrypted. Enter its passphrase."
+            )));
+        }
+        decrypted = encrypted.decrypt(&config.passphrase).map_err(|_| {
+            plain_error(format!(
+                "{source} could not be decrypted. Check the passphrase and key format."
+            ))
+        })?;
+        decrypted.as_bytes()
+    } else {
+        der.as_slice()
+    };
+    RsaKeyPair::from_pkcs8(bytes)
+        .or_else(|_| RsaKeyPair::from_der(bytes))
         .map_err(|error| plain_error(format!("{source} is not an RSA key: {error}.")))
-}
-
-/// The DER inside a key file however the key was written to it: as PEM, as
-/// its base64 body alone, or as the whole PEM base64-encoded once more, which
-/// is how a key comes out of an environment variable or a secrets store.
-///
-/// A PEM reader would refuse two of those three, and all three are the same
-/// bytes. So the armour lines are dropped, what is left is decoded, and a
-/// result that turns out to be PEM itself goes round once more.
-fn key_der(text: &str) -> Option<Vec<u8>> {
-    let body: String = text
-        .split("-----")
-        .filter(|part| !part.contains("PRIVATE KEY"))
-        .flat_map(str::chars)
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    let decoded = STANDARD.decode(body).ok()?;
-    match std::str::from_utf8(&decoded) {
-        Ok(inner) if inner.contains("-----BEGIN") => key_der(inner),
-        _ => Some(decoded),
-    }
 }
 
 /// A DER length: one byte up to 127, and above that a count of the bytes that
@@ -569,15 +544,23 @@ impl Connection {
         format!("https://{host}/api/v2/statements{path}")
     }
 
-    /// One exchange: a fresh token, the request, and the body as JSON whatever
-    /// the status was.
-    fn exchange(&self, url: &str, body: Option<&Value>) -> Result<(u16, Value), DbError> {
+    /// Sign before sending. A key error means no request left this machine.
+    fn authorization(&self) -> Result<String, DbError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        let authorization = format!("Bearer {}", token(&self.config, now)?);
+        Ok(format!("Bearer {}", token(&self.config, now)?))
+    }
+
+    /// Send the request and read the body as JSON whatever the status was.
+    fn exchange(
+        &self,
+        url: &str,
+        body: Option<&Value>,
+        authorization: &str,
+    ) -> Result<(u16, Value), DbError> {
         let headers = [
-            ("Authorization", authorization.as_str()),
+            ("Authorization", authorization),
             ("X-Snowflake-Authorization-Token-Type", "KEYPAIR_JWT"),
             ("Accept", "application/json"),
         ];
@@ -633,7 +616,7 @@ impl Connection {
     fn fetch(&self, url: &str) -> Result<(u16, Value), DbError> {
         let mut pause = RETRY_PAUSE;
         for _ in 0..RETRIES {
-            match self.exchange(url, None) {
+            match self.exchange(url, None, &self.authorization()?) {
                 Ok((status, _)) if transient(status) => {}
                 Err(_) => {}
                 answer => return answer,
@@ -641,13 +624,13 @@ impl Connection {
             std::thread::sleep(pause);
             pause *= 2;
         }
-        self.exchange(url, None)
+        self.exchange(url, None, &self.authorization()?)
     }
 
     /// Ask the server to stop one statement.
     fn stop(&self, handle: &str) -> Result<(), DbError> {
         let url = self.url(&format!("/{handle}/cancel"));
-        let (status, body) = self.exchange(&url, Some(&json!({})))?;
+        let (status, body) = self.exchange(&url, Some(&json!({})), &self.authorization()?)?;
         reply(&self.config.host(), status, &body).map(|_| ())
     }
 
@@ -770,10 +753,11 @@ impl Connection {
             Cancellable::Yes(_) => self.url("?async=true"),
             Cancellable::No => self.url(""),
         };
+        let authorization = self.authorization()?;
         // A submit with no answer may still have reached the server, which
         // cannot be told from one that did not: the outcome is not known.
         let (status, accepted) = self
-            .exchange(&url, Some(&body))
+            .exchange(&url, Some(&body), &authorization)
             .map_err(|error| crate::db::lost_reply(&error.message))?;
         let mut answer = reply(&host, status, &accepted)?;
         let handle = accepted["statementHandle"].as_str().unwrap_or_default();
@@ -1713,20 +1697,49 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_key_is_refused_by_name() {
-        let error = token(&config("test-key-encrypted.p8"), 0).expect_err("refused");
-        assert!(error.message.ends_with("is encrypted."), "{error}");
-        assert!(error.message.contains("test-key-encrypted.p8"), "{error}");
+    fn an_encrypted_key_signs_the_same_token_and_only_the_token_leaves_the_driver() {
+        let mock = Mock::start();
+        let mut account = mock.config();
+        let plain = token(&account, 0).expect("plain key signs");
+        assert!(!account.needs_passphrase());
+        account.private_key = test_key("test-key-encrypted.p8");
+        assert!(account.needs_passphrase());
+
+        let missing = Connection::open(&account)
+            .err()
+            .expect("missing passphrase");
+        assert!(!missing.lost_reply(), "{missing}");
+        assert!(
+            missing.message.contains("Enter its passphrase"),
+            "{missing}"
+        );
+        assert!(
+            missing.message.contains("test-key-encrypted.p8"),
+            "{missing}"
+        );
+        account.passphrase = "wrong passphrase".into();
+        let wrong = Connection::open(&account).err().expect("wrong passphrase");
+        assert!(!wrong.lost_reply(), "{wrong}");
+        assert!(wrong.message.contains("could not be decrypted"), "{wrong}");
+        assert!(!wrong.message.contains(&account.passphrase));
+        assert!(mock.requests().is_empty());
+
+        account.passphrase = " snowflake test ".into();
+        assert_eq!(token(&account, 0).expect("unlocked key signs"), plain);
+        Connection::open(&account).expect("connects with an encrypted key");
+        let requests = mock.requests();
+        assert!(!requests.is_empty());
+        assert!(!format!("{requests:?}").contains(&account.passphrase));
     }
 
     #[test]
-    fn an_encrypted_traditional_key_is_refused_by_name_too() {
+    fn an_encrypted_traditional_key_points_to_pkcs8() {
         // `BEGIN RSA PRIVATE KEY` with `Proc-Type: 4,ENCRYPTED` -- the PKCS#1
         // shape `openssl genrsa -aes256 -traditional` writes, not PKCS#8's own
         // `ENCRYPTED PRIVATE KEY` header. Left undetected it reads as DER,
         // fails to parse, and says "is not a private key" instead.
         let error = token(&config("test-key-encrypted-pkcs1.p8"), 0).expect_err("refused");
-        assert!(error.message.ends_with("is encrypted."), "{error}");
+        assert!(error.message.contains("encrypted PKCS#8"), "{error}");
         assert!(
             error.message.contains("test-key-encrypted-pkcs1.p8"),
             "{error}"

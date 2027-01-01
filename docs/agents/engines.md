@@ -535,10 +535,10 @@ Decided, and not to be re-litigated:
   withholds its handle for up to 45 seconds and the handle is what Cancel needs.
 - **Snowflake signs in with a key pair and nothing else.** An RS256 token per
   request, signed with `ring` from the key file the profile points at by
-  absolute path; nothing goes to the Keychain, so `ConnectionConfig::server`
-  answers `None` for it and nothing prompts on its behalf. An encrypted key is refused by name (`ring` does not
-  decrypt PKCS#8). Password, OAuth, browser SSO and access tokens are not
-  implemented. There is no `sslmode` to honour or weaken: the API is HTTPS and
+  absolute path. The optional passphrase unlocks encrypted PKCS#8 in memory
+  before signing. It has its own Keychain entry so switching engines cannot
+  send it as a server password. Account passwords, OAuth, browser SSO and
+  access tokens are not implemented. There is no `sslmode` to honour or weaken: the API is HTTPS and
   always verified against `webpki-roots`.
 - **An engine's own statements are submitted synchronously; the user's are
   not.** The asynchronous submit exists so Cancel has a handle from the first

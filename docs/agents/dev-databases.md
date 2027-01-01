@@ -35,7 +35,8 @@ sequences, error statuses and truncated or stalled bodies for the failure
 paths. A test build alone accepts an `http://` host, which is how a
 connection reaches it; everywhere else the API is HTTPS. Its live tests are
 `#[ignore]`d and read `DBDELVE_SNOWFLAKE_ACCOUNT`, `_USER`, `_PRIVATE_KEY` (an
-absolute path) and `_DATABASE`, plus `_WAREHOUSE`, `_ROLE` and `_HOST` when set,
+absolute path) and `_DATABASE`, plus `_PRIVATE_KEY_PASSPHRASE`, `_WAREHOUSE`, `_ROLE`
+and `_HOST` when set,
 run with `cargo test snowflake -- --ignored`. The catalog test replaces and
 drops a `DBDELVE_TEST` schema, and creates and drops a `DBDELVE_TEST_ARCHIVE`
 schema beside it with plain `CREATE SCHEMA`, so an archive already in the

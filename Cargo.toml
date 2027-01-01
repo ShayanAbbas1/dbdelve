@@ -223,6 +223,9 @@ ureq = { version = "=3.4.2", default-features = false, features = [
 # to the locked versions so naming them adds nothing to the build.
 ring = "=0.17.14"
 base64 = "=0.22.1"
+# Snowflake unlocks PKCS#8 locally before signing with ring. Snowflake also
+# documents OpenSSL’s -v2 des3 for existing encrypted keys.
+pkcs8 = { version = "=0.11.0", features = ["encryption", "3des"] }
 
 # Importing DBeaver's connections. It saves credentials as AES-128-CBC under a
 # key hard-coded in its own source, so reading them is a decrypt `ring` has no

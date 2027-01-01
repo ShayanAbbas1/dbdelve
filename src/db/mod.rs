@@ -2189,6 +2189,13 @@ impl ConnectionConfig {
         }
     }
 
+    pub(crate) fn snowflake(&self) -> Option<&SnowflakeConfig> {
+        match self {
+            Self::Snowflake(config) => Some(config),
+            _ => None,
+        }
+    }
+
     /// The workspace a Databricks token belongs to in the Keychain.
     pub fn databricks_workspace(&self) -> Option<&str> {
         match self {
@@ -2556,6 +2563,7 @@ impl ConnectionConfig {
                 found.name(&account.host());
                 found.name(&account.user);
                 found.path(&account.private_key);
+                found.name(&account.passphrase);
             }
             Self::External(external) => {
                 found.name(&external.connection);
@@ -2616,6 +2624,11 @@ impl ConnectionConfig {
             && edited.password().is_some_and(str::is_empty)
         {
             password.clear();
+        }
+        if let (Self::Snowflake(account), Self::Snowflake(edited)) = (&mut current, edited)
+            && edited.passphrase.is_empty()
+        {
+            account.passphrase.clear();
         }
         if let Some(ssh) = current.ssh_mut()
             && let Some(edited) = edited.ssh()
@@ -10735,8 +10748,6 @@ mod tests {
 
     #[test]
     fn a_snowflake_config_has_no_server_half() {
-        // No password, so nothing for the credential fields or the Keychain
-        // to be asked about.
         let mut account = SnowflakeConfig {
             account: "myorg-myaccount".into(),
             database: "ANALYTICS".into(),
