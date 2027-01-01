@@ -179,8 +179,10 @@ unasked. The changes, each marked `dbdelve patch`, re-applied by hand on a bump:
   `oracledb`. Other dependencies can bring it in.
 - Login with the 10G password verifier (`0x939`), which accounts keep when
   their password was last set on an old server; upstream refuses it. It adds the
-  `des` dependency, because the verifier is DES. Oracle 23ai, the dev database,
-  dropped these verifiers, so only the unit tests cover it here.
+  `des` dependency, because the verifier is DES. Only the PBKDF2 exchange is
+  written: a server without it predates 12.1, which the driver refuses at
+  connect. Oracle 23ai, the dev database, dropped these verifiers, so the live
+  test needs an older server (`docs/agents/dev-databases.md`).
 - `Connection::interrupt_handle()` and `InterruptHandle::interrupt()`: the crate
   has no way to stop a call from another thread. Plain TCP uses urgent data
   when the listener negotiated it, otherwise an in-band interrupt marker.

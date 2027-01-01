@@ -261,16 +261,7 @@ impl AuthMessage {
         self.add_pair_binary("AUTH_SESSKEY", &session_key, 1);
 
         // generate combo key
-        // dbdelve patch: a server without PBKDF2 sends no salt, and 10G then
-        // hashes the 16 bytes on their own.
-        let combo_key = if is_10g
-            && !self.session_data.contains_key("AUTH_PBKDF2_CSK_SALT")
-        {
-            let mixed: Vec<u8> = (16..32)
-                .map(|i| session_key_part_a[i] ^ session_key_part_b[i])
-                .collect();
-            md5::Md5::digest(&mixed).to_vec()
-        } else if session_key_len == 48 {
+        let combo_key = if session_key_len == 48 {
             let mut buf = [0u8; 24];
             for i in 16..40 {
                 buf[i - 16] = session_key_part_a[i] ^ session_key_part_b[i];
@@ -424,8 +415,7 @@ impl AuthMessage {
         if self.verifier_type == constants::VERIFIER_TYPE_12C {
             count("AUTH_PBKDF2_VGEN_COUNT")?;
         }
-        let has_salt = self.session_data.contains_key("AUTH_PBKDF2_CSK_SALT");
-        if length != 48 && (!is_10g || has_salt) {
+        if length != 48 {
             count("AUTH_PBKDF2_SDER_COUNT")?;
             hex_len("AUTH_PBKDF2_CSK_SALT")?;
         }
@@ -734,22 +724,39 @@ fn verifier_10g_matches_known_hashes() {
     }
 }
 
-// dbdelve patch: a 10G challenge has no verifier data, and no salt either on
-// a server without PBKDF2.
+// dbdelve patch: a 10G challenge has no verifier data, but it does carry the
+// PBKDF2 fields: every server the driver accepts sends them.
 #[test]
 fn first_reply_admits_a_10g_challenge() {
     let mut reply = AuthMessage::new();
     reply.verifier_type = constants::VERIFIER_TYPE_10G;
     reply.session_data.insert("AUTH_VFR_DATA".into(), String::new());
     reply.session_data.insert("AUTH_SESSKEY".into(), "00".repeat(32));
+    assert!(reply.validate_challenge().is_err());
+    reply.session_data.extend([
+        ("AUTH_PBKDF2_SDER_COUNT".into(), "1".into()),
+        ("AUTH_PBKDF2_CSK_SALT".into(), "00".repeat(16)),
+    ]);
     assert!(reply.validate_challenge().is_ok());
     for bad in ["GG", "0"] {
         reply.session_data.insert("AUTH_VFR_DATA".into(), bad.into());
         assert!(reply.validate_challenge().is_err());
     }
-    reply.session_data.insert("AUTH_VFR_DATA".into(), String::new());
-    reply.session_data.insert("AUTH_PBKDF2_CSK_SALT".into(), "00".repeat(16));
-    assert!(reply.validate_challenge().is_err());
-    reply.session_data.insert("AUTH_PBKDF2_SDER_COUNT".into(), "1".into());
-    assert!(reply.validate_challenge().is_ok());
+}
+
+// dbdelve patch: a whole 10G login against a real server. The account has to
+// hold only that verifier: ALTER USER .. IDENTIFIED BY VALUES '<16 hex>'.
+#[test]
+#[ignore]
+fn live_a_10g_account_logs_in_and_queries() {
+    let var = |name| std::env::var(name).unwrap();
+    let config = crate::config::Config::default()
+        .set_user(&var("dbdelve_ORACLE_10G_USER"))
+        .set_password(&var("dbdelve_ORACLE_10G_PASSWORD"))
+        .set_connect_string(&var("dbdelve_ORACLE_10G_CONNECT"))
+        .unwrap();
+    let connection = crate::connect(config).unwrap();
+    let row = connection.query_row("SELECT USER FROM dual", &[]).unwrap();
+    let user: String = row.get(0).unwrap();
+    assert!(user.eq_ignore_ascii_case(&var("dbdelve_ORACLE_10G_USER")));
 }
