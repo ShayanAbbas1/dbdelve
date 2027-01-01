@@ -34,11 +34,14 @@ fn language(tag: &str, body: &str) -> (String, &'static str) {
                 .strip_prefix("result_id:")
                 .and_then(|s| s.split_once('\n'))
                 .map_or(body, |(_, layout)| layout);
-            return ("Dashboard".into(), ui::dashboard_grammar(layout.chars()));
+            return (
+                crate::i18n::t("chat.answer.dashboard").into(),
+                ui::dashboard_grammar(layout.chars()),
+            );
         }
-        "dbdelve-chart" => ("Chart", Language::Json),
+        "dbdelve-chart" => (crate::i18n::t("session.chart"), Language::Json),
         "py" | "python" => ("Python", Language::from_str("python")),
-        "text" | "plaintext" | "plain" => ("Text", Language::Plain),
+        "text" | "plaintext" | "plain" => (crate::i18n::t("export.format.text"), Language::Plain),
         _ if !tag.is_empty()
             && tag.len() <= 32
             && tag
@@ -47,7 +50,7 @@ fn language(tag: &str, body: &str) -> (String, &'static str) {
         {
             return (tag, Language::Plain.name());
         }
-        _ => ("Code", Language::Plain),
+        _ => (crate::i18n::t("chat.answer.code"), Language::Plain),
     };
     (label.into(), grammar.name())
 }
@@ -114,9 +117,9 @@ fn code_block(id: &str, node: &MarkdownNode, cx: &App) -> gpui::Div {
             let snippet = node.clone();
             let selector = format!("copy-{id}-{start}");
             let label = if example.language == Language::Sql.name() {
-                "Copy SQL"
+                crate::i18n::t("chat.answer.copy_sql")
             } else {
-                "Copy code"
+                crate::i18n::t("chat.answer.copy_code")
             };
             row.child(
                 div()
@@ -229,7 +232,9 @@ pub(super) fn render(id: String, text: &str, t: Theme, cx: &App) -> gpui::Div {
                     // resources or pass file and application URLs to the OS.
                     .image_source(|_| {
                         gpui::ImageSource::Custom(Arc::new(|_, _| {
-                            Some(Err(gpui::ImageCacheError::Asset("Image not loaded".into())))
+                            Some(Err(gpui::ImageCacheError::Asset(
+                                crate::i18n::t("chat.answer.image_not_loaded").into(),
+                            )))
                         }))
                     })
                     .on_link_click(|url, _, _, cx| {

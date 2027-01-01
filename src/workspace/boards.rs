@@ -50,7 +50,10 @@ fn summarize_rows(rows: usize, count: usize) -> String {
     if count == 1 {
         label
     } else {
-        format!("{label} across {count} datasets")
+        crate::i18n::tf(
+            "boards.across_datasets",
+            &[("label", &label), ("count", &count)],
+        )
     }
 }
 
@@ -60,16 +63,28 @@ fn coverage(data: &db::QueryResult, visible: usize) -> String {
         .capped_from
         .filter(|n| data.stopped.is_none() && *n > total)
     {
-        format!("{} loaded", row_readout(total, n))
+        crate::i18n::tf(
+            "boards.loaded",
+            &[("row_readout_total_n", &(row_readout(total, n)))],
+        )
     } else if data.stopped.is_some() || data.capped_from.is_some() {
-        format!("{} loaded · Partial result", rows_label(total))
+        crate::i18n::tf(
+            "boards.loaded_partial_result",
+            &[("rows_label_total", &(rows_label(total)))],
+        )
     } else {
         return row_readout(visible, total);
     };
     if visible == total {
         loaded
     } else {
-        format!("{} shown · {loaded}", group_thousands(visible as u64))
+        crate::i18n::tf(
+            "boards.shown",
+            &[
+                ("value1", &(group_thousands(visible as u64))),
+                ("loaded", &loaded),
+            ],
+        )
     }
 }
 
@@ -351,13 +366,13 @@ struct View {
 
 fn caption(data: &db::QueryResult, card: &Card) -> String {
     let mut caption = match card.aggregate {
-        Aggregate::Count => "Row count",
-        Aggregate::Ratio => "Ratio",
-        Aggregate::Sum => "Sum",
-        Aggregate::Avg => "Average",
-        Aggregate::Min => "Minimum",
-        Aggregate::Max => "Maximum",
-        Aggregate::None => "Values",
+        Aggregate::Count => crate::i18n::t("boards.row_count"),
+        Aggregate::Ratio => crate::i18n::t("boards.ratio"),
+        Aggregate::Sum => crate::i18n::t("boards.sum"),
+        Aggregate::Avg => crate::i18n::t("boards.average"),
+        Aggregate::Min => crate::i18n::t("boards.minimum"),
+        Aggregate::Max => crate::i18n::t("boards.maximum"),
+        Aggregate::None => crate::i18n::t("boards.values"),
     }
     .to_owned();
     if let Some(y) = card.y {
@@ -435,7 +450,7 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
     let content = if card.kind == Kind::Kpi {
         let total = &totals[0];
         if aggregate == Aggregate::Ratio && total.count != 0 && total.denominator() == 0. {
-            caption.push_str(" · Zero denominator");
+            caption.push_str(crate::i18n::t("boards.zero_denominator"));
         }
         kpi(card, total.result(card))
     } else if card.kind == Kind::Ranking {
@@ -477,7 +492,10 @@ fn project(data: &db::QueryResult, card: &Card, rows: &[usize]) -> View {
             }
         }
         if omitted > 0 {
-            caption.push_str(&format!(" · {omitted} points omitted"));
+            caption.push_str(&crate::i18n::tf(
+                "boards.series.points_omitted",
+                &[("omitted", &omitted)],
+            ));
         }
         let kind = match card.kind {
             Kind::Bar => chart::Kind::Bar,
@@ -604,7 +622,7 @@ impl Studio {
         match (&self.canvas, &self.reopen) {
             (Some(canvas), _) => &canvas.spec.title,
             (None, Some(reopen)) => &reopen.name,
-            (None, None) => "Saved boards",
+            (None, None) => crate::i18n::t("boards.saved_boards"),
         }
     }
 
@@ -707,9 +725,12 @@ impl Studio {
     }
 
     fn board_to_save(&self, linked: bool) -> Result<Board, String> {
-        let canvas = self.canvas.as_ref().ok_or("Dashboard closed.")?;
+        let canvas = self
+            .canvas
+            .as_ref()
+            .ok_or(crate::i18n::t("boards.dashboard_closed"))?;
         if !canvas.program.ready() {
-            return Err("Wait for a successful dashboard run before saving.".into());
+            return Err(crate::i18n::t("boards.wait_for_a_successful_dashboard_run_before").into());
         }
         let mut board = canvas.board.clone();
         if !linked {
@@ -736,7 +757,7 @@ impl Studio {
         self.checkpoint();
         self.editor = None;
         self.page = Page::View;
-        self.feedback = Some(Ok("Saved locally".into()));
+        self.feedback = Some(Ok(crate::i18n::t("boards.saved_locally").into()));
         self.invalidate_review();
     }
 }
@@ -833,17 +854,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.adopt_saved_visibility_for_read(cx) || self.agent_mark_state().is_none() {
-            return Err("Database access changed. Start a new chat.".into());
+            return Err(crate::i18n::t("boards.database_access_changed_start_a_new_chat").into());
         }
         let Some((&result, rest)) = results.split_first() else {
-            return Err("Choose at least one result.".into());
+            return Err(crate::i18n::t("boards.choose_at_least_one_result").into());
         };
         let Some(profile) = self.profile().filter(|p| {
             results.len() <= visual::MAX_DATASETS
                 && results.iter().all(|r| r.matches(p))
                 && self.sole_profile(&p.id).is_some()
         }) else {
-            return Err("Select the original shared connection to open this board.".into());
+            return Err(
+                crate::i18n::t("boards.select_the_original_shared_connection_to_open").into(),
+            );
         };
         // The receipt already passed board_data::bounded on the query worker.
         let mut refresh = Source::from_agent(profile, result);
@@ -889,7 +912,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Some(profile) = self.profile() else {
-            return Err("Choose a connection before opening a board.".into());
+            return Err(crate::i18n::t("boards.choose_a_connection_before_opening_a_board").into());
         };
         // An agent can finish while the user is editing a row. Its tab
         // opening must not trigger a save or dismiss a pending decision.
@@ -909,16 +932,18 @@ impl Workspace {
             || (profile.session.edit_mode(front) == EditMode::Row
                 && self.would_lose_on_close(front, cx))
         {
-            return Err("Finish the current edit or dialog before opening a dashboard.".into());
+            return Err(crate::i18n::t("boards.finish_the_current_edit_or_dialog_before").into());
         }
         // A split shares the inspector. If it refuses to stage an invalid
         // draft, switch_view would leave a newly registered tab hidden.
         if self.split.is_some() && self.stage_row_inputs(cx).1 {
-            return Err("Finish the row edit before opening a dashboard.".into());
+            return Err(crate::i18n::t("boards.finish_the_row_edit_before_opening_a").into());
         }
         studio.mount_range(cx);
         let Some(profile) = self.profile_mut() else {
-            return Err("The connection closed before the dashboard could open.".into());
+            return Err(
+                crate::i18n::t("boards.the_connection_closed_before_the_dashboard_could").into(),
+            );
         };
         let schema = profile.active_schema().unwrap_or_default().to_owned();
         let session = &mut profile.session;
@@ -1036,7 +1061,7 @@ impl Workspace {
     ) -> Result<Option<gpui::Task<Result<visual::Evaluated, String>>>, String> {
         let studio = self
             .refreshing_studio(revision)
-            .ok_or("Dashboard closed.")?;
+            .ok_or(crate::i18n::t("boards.dashboard_closed"))?;
         if !studio.canvas.as_ref().is_some_and(|c| c.program.active) {
             return Ok(None);
         }
@@ -1059,16 +1084,19 @@ impl Workspace {
         let job = self
             .refreshing_studio(revision)
             .and_then(|s| s.pending.as_mut())
-            .ok_or("Dashboard closed.")?;
+            .ok_or(crate::i18n::t("boards.dashboard_closed"))?;
         if job.cancel.is_asked() {
-            return Err(board_data::CANCELLED.into());
+            return Err(board_data::cancelled_message().into());
         }
         if let Some(error) = output.errors.iter().flatten().next() {
-            return Err(format!("Refresh stopped. Kept the previous rows. {error}"));
+            return Err(crate::i18n::tf(
+                "boards.refresh_stopped_kept_the_previous_rows",
+                &[("error", &error)],
+            ));
         }
         job.staged
             .as_mut()
-            .ok_or("Dashboard closed.")?
+            .ok_or(crate::i18n::t("boards.dashboard_closed"))?
             .accept(output)
     }
 
@@ -1084,7 +1112,7 @@ impl Workspace {
         let mut job = studio.pending.take().unwrap();
         studio.feedback = Some(data.and_then(|rows| {
             if job.cancel.is_asked() {
-                return Err(board_data::CANCELLED.into());
+                return Err(board_data::cancelled_message().into());
             }
             if let Some(next) = job.staged.take() {
                 studio.install_refresh(next)
@@ -1201,7 +1229,12 @@ impl Workspace {
             let work = spawn_blocking(cx.background_executor(), move || {
                 Library::open(&id, &config)
                     .and_then(|library| library.load_named(&name))
-                    .map_err(|error| format!("Couldn’t reopen this dashboard. {error}"))
+                    .map_err(|error| {
+                        crate::i18n::tf(
+                            "boards.couldn_t_reopen_this_dashboard",
+                            &[("error", &(error))],
+                        )
+                    })
             });
             self.land_board(owner, action, work, cx);
             return;
@@ -1339,7 +1372,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open script".into()),
+            prompt: Some(crate::i18n::t("boards.open_script").into()),
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let path = match picked.await {
@@ -1369,7 +1402,10 @@ impl Workspace {
                         super::queries::replace_range(editor, whole, &text, window, cx);
                         editor.focus_handle(cx).focus(window, cx);
                     });
-                    format!("Opened {name}. Choose Apply changes to run it.")
+                    crate::i18n::tf(
+                        "boards.opened_choose_apply_changes_to_run_it",
+                        &[("name", &name)],
+                    )
                 }));
                 cx.notify();
             });
@@ -1481,7 +1517,7 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         visual::LUA_EXAMPLE.to_owned(),
                     ));
-                    studio.feedback = Some(Ok("Luau example copied".into()));
+                    studio.feedback = Some(Ok(crate::i18n::t("boards.luau_example_copied").into()));
                 }
                 Action::Columns(dataset, page) => {
                     if let Some(set) = studio
@@ -1573,12 +1609,15 @@ impl Studio {
 fn read_script(path: &std::path::Path) -> Result<(String, String), String> {
     let name = crate::sql_file::file_name(path);
     let text = crate::sql_file::read(path)?
-        .ok_or_else(|| format!("{name} is no longer there."))?
+        .ok_or_else(|| crate::i18n::tf("boards.is_no_longer_there", &[("name", &name)]))?
         .text;
     if text.len() > visual::MAX_SOURCE {
-        return Err(format!(
-            "{name} is more than the {} KB a dashboard script can hold.",
-            visual::MAX_SOURCE >> 10
+        return Err(crate::i18n::tf(
+            "boards.is_more_than_the_kb_a_dashboard",
+            &[
+                ("name", &name),
+                ("visual_max_source_10", &(visual::MAX_SOURCE >> 10)),
+            ],
         ));
     }
     Ok((name, text))
@@ -1674,7 +1713,7 @@ impl Canvas {
             i != dataset && set.data.columns.iter().any(|other| other.name == *column)
         });
         if shared {
-            format!("Dataset {dataset} · {name}")
+            crate::i18n::tf("boards.dataset", &[("dataset", &dataset), ("name", &name)])
         } else {
             name
         }
@@ -1707,14 +1746,20 @@ impl Canvas {
             row = row
                 .child(line(self.filter_label(dataset, column)).font_weight(FontWeight::MEDIUM))
                 .child(
-                    choice_button(("board-filter-all", dataset), "All", all, t, cx)
-                        .debug_selector(move || control_id("board-filter-all", dataset))
-                        .disabled(busy)
-                        .on_click(cx.listener(move |w, _, _, cx| {
-                            if !all {
-                                w.change_board_filter(&generation, dataset, column, None, cx);
-                            }
-                        })),
+                    choice_button(
+                        ("board-filter-all", dataset),
+                        crate::i18n::t("palette.scope.all"),
+                        all,
+                        t,
+                        cx,
+                    )
+                    .debug_selector(move || control_id("board-filter-all", dataset))
+                    .disabled(busy)
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        if !all {
+                            w.change_board_filter(&generation, dataset, column, None, cx);
+                        }
+                    })),
                 );
             // Keep common choices inline. Every other value remains in More.
             for (i, category) in set.filters.iter().take(5).enumerate() {
@@ -1757,9 +1802,9 @@ impl Canvas {
                 shown.extend(set.checked.iter().map(|&(_, index)| index));
                 let hidden = checked.iter().filter(|&&i| i >= 5).count();
                 let label = if hidden > 0 {
-                    format!("More ({hidden})  ▾")
+                    crate::i18n::tf("boards.more", &[("hidden", &hidden)])
                 } else {
-                    "More  ▾".into()
+                    crate::i18n::t("boards.more_2").into()
                 };
                 row = row.child(category_menu(
                     ("search-filter", dataset),
@@ -1992,18 +2037,29 @@ impl Canvas {
         let offset = self.board.page_offset?;
         let count = self.board.data.rows.len();
         if count == 0 {
-            return Some("Empty grid page".into());
+            return Some(crate::i18n::t("boards.empty_grid_page").into());
         }
         if count == 1 {
-            return Some(format!(
-                "Grid row {}",
-                group_thousands(offset.saturating_add(1) as u64)
+            return Some(crate::i18n::tf(
+                "boards.grid_row",
+                &[(
+                    "value1",
+                    &(group_thousands(offset.saturating_add(1) as u64)),
+                )],
             ));
         }
-        Some(format!(
-            "Grid rows {}–{}",
-            group_thousands(offset.saturating_add(1) as u64),
-            group_thousands(offset.saturating_add(count) as u64)
+        Some(crate::i18n::tf(
+            "boards.grid_rows",
+            &[
+                (
+                    "value1",
+                    &(group_thousands(offset.saturating_add(1) as u64)),
+                ),
+                (
+                    "value2",
+                    &(group_thousands(offset.saturating_add(count) as u64)),
+                ),
+            ],
         ))
     }
 
@@ -2027,11 +2083,20 @@ impl Canvas {
             .sets
             .iter()
             .any(|s| s.data.capped_from.is_some() || s.data.stopped.is_some());
-        format!(
-            "{} across {} datasets{}",
-            row_readout(visible, total),
-            self.sets.len(),
-            if partial { " · Partial result" } else { "" }
+        crate::i18n::tf(
+            "boards.across_datasets_2",
+            &[
+                ("row_readout_visible_total", &(row_readout(visible, total))),
+                ("self_sets_len", &(self.sets.len())),
+                (
+                    "value3",
+                    &(if partial {
+                        crate::i18n::t("boards.partial_result")
+                    } else {
+                        ""
+                    }),
+                ),
+            ],
         )
     }
 
@@ -2052,10 +2117,19 @@ impl Canvas {
             Content::Prose | Content::Error(_) => return None,
             Content::Drawing(..) => {
                 let n = self.sets.iter().map(|s| s.rows.len()).sum::<usize>();
-                return Some(format!(
-                    "{} script input {}",
-                    group_thousands(n as u64),
-                    if n == 1 { "row" } else { "rows" }
+                return Some(crate::i18n::tf(
+                    "boards.script_input",
+                    &[
+                        ("group_thousands_n_as_u64", &(group_thousands(n as u64))),
+                        (
+                            "if_n_1_row_else_rows",
+                            &(if n == 1 {
+                                crate::i18n::t("palette.row")
+                            } else {
+                                crate::i18n::t("palette.rows_2")
+                            }),
+                        ),
+                    ],
                 ));
             }
             Content::Plot(plot, _) => Some(plot.points.len()),
@@ -2068,31 +2142,59 @@ impl Canvas {
         let loaded = set.data.rows.len();
         let visible = set.rows.len();
         let n = group_thousands(loaded as u64);
-        let unit = if loaded == 1 { "row" } else { "rows" };
+        let unit = if loaded == 1 {
+            crate::i18n::t("palette.row")
+        } else {
+            crate::i18n::t("palette.rows_2")
+        };
         let mut label = if card.dataset >= self.sets.len() {
             format!("{n} {unit}")
         } else if let Some(page) = self.page_label(card.dataset) {
             if visible == loaded {
                 page
             } else {
-                format!("{page} · {} shown", group_thousands(visible as u64))
+                crate::i18n::tf(
+                    "boards.shown_2",
+                    &[
+                        ("page", &page),
+                        ("value1", &(group_thousands(visible as u64))),
+                    ],
+                )
             }
         } else if set.data.capped_from.is_some() || set.data.stopped.is_some() {
             if visible == loaded {
-                format!("First {n} {unit}")
+                crate::i18n::tf("boards.first", &[("n", &n), ("unit", &unit)])
             } else {
-                format!("{} of first {n} {unit}", group_thousands(visible as u64))
+                crate::i18n::tf(
+                    "boards.of_first",
+                    &[
+                        ("value1", &(group_thousands(visible as u64))),
+                        ("n", &n),
+                        ("unit", &unit),
+                    ],
+                )
             }
         } else if visible == loaded {
-            format!("{n} query {unit}")
+            crate::i18n::tf("boards.query", &[("n", &n), ("unit", &unit)])
         } else {
-            format!("{} of {n} {unit}", group_thousands(visible as u64))
+            crate::i18n::tf(
+                "boards.of",
+                &[
+                    ("value1", &(group_thousands(visible as u64))),
+                    ("n", &n),
+                    ("unit", &unit),
+                ],
+            )
         };
         if let Some(count) = points.filter(|&count| count != visible) {
             label.push_str(&format!(
                 " · {} {}",
                 group_thousands(count as u64),
-                if count == 1 { "point" } else { "points" }
+                if count == 1 {
+                    crate::i18n::t("units.point")
+                } else {
+                    crate::i18n::t("units.points")
+                }
             ));
         }
         Some(label)
@@ -2109,13 +2211,16 @@ impl Canvas {
         });
         let mut warnings = Vec::new();
         if partial {
-            warnings.push("Partial data".to_owned());
+            warnings.push(crate::i18n::t("boards.partial_data").to_owned());
         }
         if view.skipped > 0 {
-            warnings.push(format!("{} skipped", view.skipped));
+            warnings.push(crate::i18n::tf(
+                "boards.skipped",
+                &[("view_skipped", &view.skipped)],
+            ));
         }
         if self.program.invalid_number {
-            warnings.push("Invalid numeric input".to_owned());
+            warnings.push(crate::i18n::t("boards.invalid_numeric_input").to_owned());
         }
         (!warnings.is_empty()).then(|| warnings.join(" · "))
     }
@@ -2210,9 +2315,18 @@ impl Canvas {
         if let Some(choices) = choices.filter(|c| !c.is_empty()) {
             let menu = category_menu(
                 ("search-drill", i),
-                choice_button(("board-drill", i), "Drill down  ▾", false, t, cx)
-                    .accessibility_label(format!("Drill down in {}", card.title))
-                    .debug_selector(move || format!("board-drill-{i}")),
+                choice_button(
+                    ("board-drill", i),
+                    crate::i18n::t("boards.drill_down"),
+                    false,
+                    t,
+                    cx,
+                )
+                .accessibility_label(crate::i18n::tf(
+                    "boards.drill_down_in",
+                    &[("card_title", &card.title)],
+                ))
+                .debug_selector(move || format!("board-drill-{i}")),
                 &choices,
                 &self.generation,
                 None,
@@ -2319,7 +2433,10 @@ impl Studio {
         self.install_refresh(next)
     }
     fn refreshed(&self, rows: Vec<Arc<db::QueryResult>>) -> Result<Canvas, String> {
-        let canvas = self.canvas.as_ref().ok_or("Dashboard closed.")?;
+        let canvas = self
+            .canvas
+            .as_ref()
+            .ok_or(crate::i18n::t("boards.dashboard_closed"))?;
         let board = canvas.updated(rows)?;
         board.validate_local()?;
         // updated() checked every column. Bind controls before scheduling
@@ -2335,9 +2452,9 @@ impl Studio {
         self.canvas = Some(next);
         if self.live_editing() {
             self.revoke_live_editing();
-            Ok("Refreshed · Live editing is off. Enable it again to share the new rows.".into())
+            Ok(crate::i18n::t("boards.refreshed_live_editing_is_off_enable_it").into())
         } else {
-            Ok("Refreshed · Save to keep the updated rows".into())
+            Ok(crate::i18n::t("boards.refreshed_save_to_keep_the_updated_rows").into())
         }
     }
 
@@ -2415,17 +2532,17 @@ impl Studio {
         if library.entries().next().is_none() {
             body = body.child(
                 panel(t)
-                    .child(title("No saved boards"))
-                    .child("Choose New board in a chart to get started."),
+                    .child(title(crate::i18n::t("boards.no_saved_boards")))
+                    .child(crate::i18n::t("boards.choose_new_board_in_a_chart_to")),
             );
         }
         for (i, board) in library.entries().enumerate() {
             let remove = self.still_in_front();
             let load = self.still_in_front();
             let source = if board.linked {
-                "Refreshable"
+                crate::i18n::t("boards.refreshable")
             } else {
-                "Snapshot"
+                crate::i18n::t("boards.snapshot")
             };
             body = body.child(
                 panel(t).mb(px(12.)).child(
@@ -2438,7 +2555,8 @@ impl Studio {
                                 .child(title(board.name.clone()))
                                 .child(
                                     line(if board.damaged {
-                                        "Cannot read the saved file.".to_owned()
+                                        crate::i18n::t("boards.cannot_read_the_saved_file")
+                                            .to_owned()
                                     } else {
                                         format!(
                                             "{source}   ·   {}",
@@ -2451,7 +2569,7 @@ impl Studio {
                         .child(
                             button(
                                 ("remove-board", i),
-                                "Remove…",
+                                crate::i18n::t("palette.remove_4"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -2469,7 +2587,7 @@ impl Studio {
                             el.child(
                                 button(
                                     ("board-load", i),
-                                    "Open",
+                                    crate::i18n::t("palette.verb.open"),
                                     Tone::Primary,
                                     Control::Standard,
                                     t,
@@ -2499,9 +2617,12 @@ impl Studio {
         for (dataset, data) in canvas.board.datasets().enumerate() {
             if canvas.sets.len() > 1 {
                 columns = columns.child(
-                    line(format!(
-                        "Dataset {dataset}  ·  {}",
-                        rows_label(data.rows.len())
+                    line(crate::i18n::tf(
+                        "boards.dataset_2",
+                        &[
+                            ("dataset", &dataset),
+                            ("rows_label_data_rows_len", &(rows_label(data.rows.len()))),
+                        ],
                     ))
                     .font_weight(FontWeight::SEMIBOLD)
                     .py(px(6.))
@@ -2523,10 +2644,10 @@ impl Studio {
             .child(
                 strip()
                     .flex_wrap()
-                    .child(title("JSON or Luau").flex_1())
+                    .child(title(crate::i18n::t("boards.json_or_luau")).flex_1())
                     .child(self.action(
                         "board-open-script",
-                        "Open script…",
+                        crate::i18n::t("boards.open_script_2"),
                         Tone::Quiet,
                         |w, window, cx| w.pick_board_script(window, cx),
                         t,
@@ -2534,7 +2655,7 @@ impl Studio {
                     ))
                     .child(self.action(
                         "board-apply",
-                        "Apply changes",
+                        crate::i18n::t("boards.apply_changes"),
                         Tone::Primary,
                         |w, window, cx| w.board_action(Action::Apply, window, cx),
                         t,
@@ -2553,7 +2674,7 @@ impl Studio {
                             .bordered(false)
                             .font_family(fonts(cx).editor.clone())
                             .text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .aria_label("Board source"),
+                            .aria_label(crate::i18n::t("boards.board_source")),
                     ),
             );
         let guide = panel(t)
@@ -2561,18 +2682,41 @@ impl Studio {
             .w(px(290.))
             .max_w(gpui::relative(0.42))
             .overflow_y_scroll()
-            .child(title("Columns").flex_shrink_0())
+            .child(title(crate::i18n::t("palette.columns")).flex_shrink_0())
             .child(columns)
-            .when(canvas.sets.len() > 1, |d| d.child("Set dataset on each card. Filters link unique, matching column names across reads."))
-            .child("Use exact column names or zero-based indexes. A range follows result order. A heatmap needs group. Change the title to save a separate board.")
-            .child("1–36 cards · kpi, bar, line, area, scatter, map, ranking, heatmap, table, section, text and Luau draw")
-            .child("Set span to 1–12 grid columns and height to 96–800 pixels. Group bars with group and an aggregate, then set stacked to true to stack them.")
-            .child("Luau rows(0) reads the filtered result. Row positions start at 1. Use num(row.amount) for calculations and data=series(columns, values) for computed rows.")
-            .child("Set group on lines for separate series. Maps take x as WKT, or x as longitude and y as latitude.")
-            .child("Board and card tones · accent, positive, warning, danger")
-            .child("Aggregates · sum, avg, count, min, max, none. For KPI, ranking and heatmap, ratio divides the sum of y by the sum of denominator using complete pairs.")
-            .child("KPI, ranking and heatmap formats · number, usd, eur, gbp, compact, percent")
-            .child(self.action("board-example", "Copy Luau example", Tone::Quiet, |w, window, cx| w.board_action(Action::Sample, window, cx), t, cx));
+            .when(canvas.sets.len() > 1, |d| {
+                d.child(crate::i18n::t(
+                    "boards.set_dataset_on_each_card_filters_link",
+                ))
+            })
+            .child(crate::i18n::t(
+                "boards.use_exact_column_names_or_zero_based",
+            ))
+            .child(crate::i18n::t("boards.1_36_cards_kpi_bar_line_area"))
+            .child(crate::i18n::t("boards.set_span_to_1_12_grid_columns"))
+            .child(crate::i18n::t(
+                "boards.luau_rows_0_reads_the_filtered_result",
+            ))
+            .child(crate::i18n::t(
+                "boards.set_group_on_lines_for_separate_series",
+            ))
+            .child(crate::i18n::t(
+                "boards.board_and_card_tones_accent_positive_warning",
+            ))
+            .child(crate::i18n::t(
+                "boards.aggregates_sum_avg_count_min_max_none",
+            ))
+            .child(crate::i18n::t(
+                "boards.kpi_ranking_and_heatmap_formats_number_usd",
+            ))
+            .child(self.action(
+                "board-example",
+                crate::i18n::t("boards.copy_luau_example"),
+                Tone::Quiet,
+                |w, window, cx| w.board_action(Action::Sample, window, cx),
+                t,
+                cx,
+            ));
         div()
             .flex()
             .flex_1()
@@ -2619,10 +2763,10 @@ impl Studio {
             .map_or(app, |c| c.spec.tone.apply(app));
         let name = match self.page {
             Page::Library => self.title(),
-            Page::Remove(_) => "Remove board",
-            Page::Edit => "Edit board",
-            Page::Refresh(_) => "Review refresh",
-            Page::Save => "Save board",
+            Page::Remove(_) => crate::i18n::t("boards.remove_board"),
+            Page::Edit => crate::i18n::t("boards.edit_board"),
+            Page::Refresh(_) => crate::i18n::t("boards.review_refresh"),
+            Page::Save => crate::i18n::t("boards.save_board"),
             Page::View => current?.spec.title.as_str(),
         };
         // A separate status item can push toolbar buttons onto another row,
@@ -2634,7 +2778,11 @@ impl Studio {
             .min_w(px(100.))
             .child(title(name.to_owned()))
             .when(calculating, |heading| {
-                heading.child(line("Calculating…").flex_none().text_color(t.text_muted))
+                heading.child(
+                    line(crate::i18n::t("boards.calculating"))
+                        .flex_none()
+                        .text_color(t.text_muted),
+                )
             });
         let mut header = strip()
             .flex_wrap()
@@ -2669,13 +2817,13 @@ impl Studio {
                 (
                     "board-back",
                     icon::CHEVRON_LEFT,
-                    "Previous filters and controls",
+                    crate::i18n::t("boards.previous_filters_and_controls"),
                     false,
                 ),
                 (
                     "board-forward",
                     icon::CHEVRON_RIGHT,
-                    "Next filters and controls",
+                    crate::i18n::t("boards.next_filters_and_controls"),
                     true,
                 ),
             ] {
@@ -2695,7 +2843,7 @@ impl Studio {
                 filter_button(
                     "board-clear",
                     icon::CLEAR_FILTERS,
-                    "Clear filters and reset controls to defaults",
+                    crate::i18n::t("boards.clear_filters_and_reset_controls_to_defaults"),
                     canvas.has_filters(),
                 )
                 .on_click(cx.listener(move |w, _, _, cx| {
@@ -2709,15 +2857,30 @@ impl Studio {
                 .children(self.edit_controls(live_available, t, cx))
                 .child(canvas.export_menu(busy, t, cx));
             for (id, path, label, page) in [
-                ("board-library", icon::FOLDER, "Saved boards", Page::Library),
-                ("board-edit", icon::EDIT, "Edit", Page::Edit),
+                (
+                    "board-library",
+                    icon::FOLDER,
+                    crate::i18n::t("boards.saved_boards"),
+                    Page::Library,
+                ),
+                (
+                    "board-edit",
+                    icon::EDIT,
+                    crate::i18n::t("settings.keyboard.edit"),
+                    Page::Edit,
+                ),
                 (
                     "board-refresh",
                     icon::REFRESH,
-                    "Refresh",
+                    crate::i18n::t("sidebar.refresh"),
                     Page::Refresh(None),
                 ),
-                ("board-save", icon::SAVE, "Save", Page::Save),
+                (
+                    "board-save",
+                    icon::SAVE,
+                    crate::i18n::t("toolbar.save"),
+                    Page::Save,
+                ),
             ] {
                 let in_front = self.still_in_front();
                 if matches!(page, Page::Refresh(_)) {
@@ -2752,7 +2915,8 @@ impl Studio {
                     }
                 }));
                 if matches!(page, Page::Refresh(_)) && !linked {
-                    control = control.tooltip("This snapshot has no refresh query");
+                    control = control
+                        .tooltip(crate::i18n::t("boards.this_snapshot_has_no_refresh_query"));
                 }
                 header = header.child(control);
             }
@@ -2776,9 +2940,9 @@ impl Studio {
             .debug_selector(|| "board-close".into())
             .disabled(self.storage.is_some() && self.page == Page::Save)
             .tooltip(if self.can_go_back() {
-                "Back"
+                crate::i18n::t("palette.back")
             } else {
-                "Close tab"
+                crate::i18n::t("palette.close_tab")
             })
             .on_click(cx.listener(move |w, _, window, cx| {
                 if in_front(w) {
@@ -2803,9 +2967,9 @@ impl Studio {
                 div()
                     .text_color(t.text_muted)
                     .child(if self.page == Page::Save {
-                        "Saving dashboard…"
+                        crate::i18n::t("boards.departure.saving_dashboard")
                     } else {
-                        "Opening dashboard…"
+                        crate::i18n::t("boards.opening_dashboard")
                     }),
             );
         }
@@ -2822,14 +2986,14 @@ impl Studio {
             body = body.child(
                 strip()
                     .child(if stopping {
-                        "Cancelling refresh…"
+                        crate::i18n::t("boards.cancelling_refresh")
                     } else {
-                        "Refreshing rows…"
+                        crate::i18n::t("boards.refreshing_rows")
                     })
                     .child(
                         self.action(
                             "board-cancel-refresh",
-                            "Cancel",
+                            crate::i18n::t("menu.cancel"),
                             Tone::Quiet,
                             move |w, _, cx| {
                                 if let Some(studio) =
@@ -2859,11 +3023,26 @@ impl Studio {
                     && (canvas.program.failure.is_some()
                         || canvas.program.errors.iter().any(Option::is_some))
                 {
-                    body = body.child(strip().flex_wrap()
-                        .child(self.action("board-ask-fix", "Ask agent to fix", Tone::Quiet,
-                            |w, window, cx| w.draft_dashboard_fix(window, cx), t, cx))
-                        .child(div().text_color(t.text_muted).text_size(px(layout::chrome(layout::TEXT_SM)))
-                            .child("Review before sending. Error text can include data values.")));
+                    body = body.child(
+                        strip()
+                            .flex_wrap()
+                            .child(self.action(
+                                "board-ask-fix",
+                                crate::i18n::t("boards.ask_agent_to_fix"),
+                                Tone::Quiet,
+                                |w, window, cx| w.draft_dashboard_fix(window, cx),
+                                t,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_color(t.text_muted)
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .child(crate::i18n::t(
+                                        "boards.review_before_sending_error_text_can_include",
+                                    )),
+                            ),
+                    );
                 }
                 body = body.child(
                     div()
@@ -2885,15 +3064,18 @@ impl Studio {
                 {
                     let text = match limit {
                         Some(1) if shrinking => {
-                            "Refresh keeps only the first row per query.".into()
+                            crate::i18n::t("boards.refresh_keeps_only_the_first_row_per").into()
                         }
-                        Some(n) if shrinking => format!(
-                            "Refresh replaces larger results with at most the first {} per query.",
-                            rows_label(n)
+                        Some(n) if shrinking => crate::i18n::tf(
+                            "boards.refresh_replaces_larger_results_with_at_most",
+                            &[("rows_label_n", &(rows_label(n)))],
                         ),
-                        Some(n) => format!("Refresh loads up to {} per query.", rows_label(n)),
+                        Some(n) => crate::i18n::tf(
+                            "boards.refresh_loads_up_to_per_query",
+                            &[("rows_label_n", &(rows_label(n)))],
+                        ),
                         None => {
-                            "No row limit on refresh. The current result is partial.".to_owned()
+                            crate::i18n::t("boards.no_row_limit_on_refresh_the_current").to_owned()
                         }
                     };
                     body = body.child(
@@ -2910,7 +3092,7 @@ impl Studio {
                 .when(self.storage.is_none(), |el| {
                     el.child(self.action(
                         "board-reopen-library",
-                        "Saved boards",
+                        crate::i18n::t("boards.saved_boards"),
                         Tone::Quiet,
                         |w, window, cx| w.open_board_library(window, cx),
                         t,
@@ -2921,10 +3103,12 @@ impl Studio {
             Page::Library => self.library(self.library.as_ref()?, t, cx),
             Page::Remove(i) => panel(t)
                 .child(title(self.library.as_ref()?.entries().nth(i)?.name))
-                .child("Remove this board and its saved rows from this connection?")
+                .child(crate::i18n::t(
+                    "boards.remove_this_board_and_its_saved_rows",
+                ))
                 .child(strip().child(self.action(
                     "board-remove-confirm",
-                    "Remove",
+                    crate::i18n::t("palette.verb.remove"),
                     Tone::Danger,
                     move |w, window, cx| w.board_action(Action::Remove(i), window, cx),
                     t,
@@ -2945,19 +3129,21 @@ impl Studio {
                         .entries()
                         .any(|b| b.name == board.name)
                     {
-                        review = review.child(div().text_color(t.danger).child(
-                            "This replaces the saved board with the same name. Edit the title to keep both.",
-                        ));
+                        review = review.child(div().text_color(t.danger).child(crate::i18n::t(
+                            "boards.this_replaces_the_saved_board_with_the",
+                        )));
                     }
-                    review = review.child(format!(
-                        "Save the definition and {} locally on this connection, including filtered-out rows.",
-                        dataset_summary(board)
+                    review = review.child(crate::i18n::tf(
+                        "boards.save_the_definition_and_locally_on_this",
+                        &[("dataset_summary_board", &(dataset_summary(board)))],
                     ));
                     if board.refresh.is_some() {
-                        review=review.child("Saving with refresh also stores this SQL locally. Check for sensitive values.");
+                        review = review.child(crate::i18n::t(
+                            "boards.saving_with_refresh_also_stores_this_sql",
+                        ));
                         actions = actions.child(self.action(
                             "board-save-snapshot",
-                            "Save without SQL",
+                            crate::i18n::t("boards.save_without_sql"),
                             Tone::Quiet,
                             |w, window, cx| w.board_action(Action::Save(false), window, cx),
                             t,
@@ -2967,9 +3153,9 @@ impl Studio {
                     actions = actions.child(self.action(
                         "board-save-confirm",
                         if board.refresh.is_some() {
-                            "Save with refresh"
+                            crate::i18n::t("boards.save_with_refresh")
                         } else {
-                            "Save locally"
+                            crate::i18n::t("boards.save_locally")
                         },
                         Tone::Primary,
                         |w, window, cx| w.board_action(Action::Save(true), window, cx),
@@ -2979,17 +3165,36 @@ impl Studio {
                 } else if let Page::Refresh(interval) = self.page {
                     let count = board.extra.len() + 1;
                     let queries = if count == 1 {
-                        "this query".into()
+                        crate::i18n::t("boards.this_query").into()
                     } else {
-                        format!("{count} queries")
+                        crate::i18n::tf("boards.queries", &[("count", &count)])
                     };
-                    review = review.child(format!("Run {queries} on {connection}. Replace rows only if all reads succeed. Matching filters stay. Live editing turns off."));
+                    review = review.child(crate::i18n::tf(
+                        "boards.run_on_replace_rows_only_if_all",
+                        &[("queries", &queries), ("connection", &connection)],
+                    ));
                     if board.page_offset.is_some() {
-                        review=review.child("This grid snapshot is a page. Refresh starts from the first row of the query below.");
+                        review = review.child(crate::i18n::t(
+                            "boards.this_grid_snapshot_is_a_page_refresh",
+                        ));
                     }
                     let warning = match board.row_limit {
-                        None => Some("No limit loads every row returned by each query. Memory use can be high. Consider grouping in SQL.".to_owned()),
-                        Some(n) if n>board_data::LIMIT => Some(format!("Up to {} rows per query. Estimated working memory ~{} MiB. Group in SQL to reduce memory use.",group_thousands(n as u64),group_thousands(preview::estimate_mib(n).saturating_mul(count as u64)))),
+                        None => Some(
+                            crate::i18n::t("boards.no_limit_loads_every_row_returned_by")
+                                .to_owned(),
+                        ),
+                        Some(n) if n > board_data::LIMIT => Some(crate::i18n::tf(
+                            "boards.up_to_rows_per_query_estimated_working",
+                            &[
+                                ("group_thousands_n_as_u64", &(group_thousands(n as u64))),
+                                (
+                                    "value2",
+                                    &(group_thousands(
+                                        preview::estimate_mib(n).saturating_mul(count as u64),
+                                    )),
+                                ),
+                            ],
+                        )),
                         _ => None,
                     };
                     if let Some(text) = warning {
@@ -3000,20 +3205,21 @@ impl Studio {
                         );
                     }
                     if interval.is_some() {
-                        review = review.child("Run now, then repeat while this tab is active. Editing or a failed refresh stops the timer. The schedule is never saved.");
+                        review = review
+                            .child(crate::i18n::t("boards.run_now_then_repeat_while_this_tab"));
                     }
                     actions = actions
-                        .child("Row limit")
+                        .child(crate::i18n::t("settings.row.row_limit.title"))
                         .children(self.limit_control(custom_limit, t))
                         .child(self.repeat_menu(interval, t, cx))
                         .child(self.action(
                             "board-refresh-confirm",
                             if interval.is_some() {
-                                "Start auto-refresh"
+                                crate::i18n::t("boards.start_auto_refresh")
                             } else if board.extra.is_empty() {
-                                "Run query"
+                                crate::i18n::t("palette.run_query")
                             } else {
-                                "Run all queries"
+                                crate::i18n::t("boards.run_all_queries")
                             },
                             Tone::Primary,
                             |w, _, cx| w.start_board_refresh(cx),
@@ -3034,7 +3240,7 @@ impl Studio {
                 for (index, sql) in self.queries.iter().enumerate() {
                     if self.queries.len() > 1 {
                         queries = queries.child(
-                            line(format!("Dataset {index}"))
+                            line(crate::i18n::tf("boards.dataset_3", &[("index", &index)]))
                                 .flex_shrink_0()
                                 .font_weight(FontWeight::MEDIUM),
                         );
@@ -3052,7 +3258,7 @@ impl Studio {
                                     .readonly(true)
                                     .h(gpui::relative(1.))
                                     .appearance(false)
-                                    .aria_label("Refresh SQL"),
+                                    .aria_label(crate::i18n::t("boards.refresh_sql")),
                             ),
                     );
                 }

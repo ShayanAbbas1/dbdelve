@@ -40,11 +40,17 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// What a DuckDB database holds after its first block's 8-byte checksum.
 const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
 
+enum FileError {
+    NotRegular,
+    Missing,
+    Inaccessible,
+}
+
 /// A path handed over, with what the file system says about it.
 pub(crate) struct Handed {
     path: PathBuf,
     /// Keep the reason for refusal so the window need not check the path again.
-    file: Result<PathBuf, &'static str>,
+    file: Result<PathBuf, FileError>,
     engine: Option<Engine>,
 }
 
@@ -74,9 +80,11 @@ pub(crate) fn resolve(paths: Vec<PathBuf>, saved: Vec<String>) -> Resolved {
             // Only a file's header is read: a pipe would never answer.
             let file = match path.metadata() {
                 Ok(metadata) if metadata.is_file() => Ok(canonical(&path)),
-                Ok(_) => Err("is not a regular file."),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("was not found."),
-                Err(_) => Err("could not be accessed."),
+                Ok(_) => Err(FileError::NotRegular),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Err(FileError::Missing)
+                }
+                Err(_) => Err(FileError::Inaccessible),
             };
             let engine = file.as_ref().ok().and_then(|_| engine_of(&path));
             Handed { path, file, engine }
@@ -102,13 +110,32 @@ pub(crate) fn opening<'a>(
     saved: &HashMap<String, PathBuf>,
 ) -> Opening {
     let path = &handed.path;
-    let refused = |reason: &str| Opening::Refuse(format!("{} {reason}", file_name(path)));
     let wanted = match &handed.file {
         Ok(file) => file,
-        Err(reason) => return refused(reason),
+        Err(FileError::NotRegular) => {
+            return Opening::Refuse(crate::i18n::tf(
+                "launch.not_regular",
+                &[("name", &file_name(path))],
+            ));
+        }
+        Err(FileError::Missing) => {
+            return Opening::Refuse(crate::i18n::tf(
+                "launch.missing",
+                &[("name", &file_name(path))],
+            ));
+        }
+        Err(FileError::Inaccessible) => {
+            return Opening::Refuse(crate::i18n::tf(
+                "launch.inaccessible",
+                &[("name", &file_name(path))],
+            ));
+        }
     };
     let Some(spelled) = path.to_str() else {
-        return refused("has a path that is not valid Unicode.");
+        return Opening::Refuse(crate::i18n::tf(
+            "launch.invalid_unicode",
+            &[("name", &file_name(path))],
+        ));
     };
     let found = profiles.into_iter().position(|config| {
         config.file().is_some_and(|file| match saved.get(file) {
@@ -132,7 +159,10 @@ pub(crate) fn opening<'a>(
         // Only regular files, after saved profiles and database signatures:
         // a database can have any suffix, and a pipe would stall the reader.
         None if data_file::reader(path).is_some() => Opening::Data,
-        _ => refused("is not a supported database or data file."),
+        _ => Opening::Refuse(crate::i18n::tf(
+            "launch.unsupported",
+            &[("name", &file_name(path))],
+        )),
     }
 }
 
@@ -332,9 +362,9 @@ impl Workspace {
                 _ => retry.push(file_name(&handed.path)),
             }
         }
-        refused.push(format!(
-            "Finish editing the row, then reopen {} and any accompanying scripts or data files.",
-            retry.join(", ")
+        refused.push(crate::i18n::tf(
+            "launch.reopen_after_edit",
+            &[("files", &retry.join(", "))],
         ));
         refused
     }

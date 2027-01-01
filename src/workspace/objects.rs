@@ -534,14 +534,15 @@ impl Workspace {
             if matches!(structure, StructureState::Loading) {
                 if *offset != new_offset {
                     self.note(
-                        "Wait for the table structure before changing pages.".into(),
+                        crate::i18n::t("objects.wait_for_the_table_structure_before_changing")
+                            .into(),
                         cx,
                     );
                 }
                 return;
             }
             *stale = false;
-            let message = "Could not load the table key. Refresh the structure or choose a server sort before changing pages.";
+            let message = crate::i18n::t("objects.could_not_load_the_table_key_refresh");
             match refuse(query, message) {
                 Some(note) => self.note(note, cx),
                 None => cx.notify(),
@@ -614,8 +615,8 @@ impl Workspace {
             // a filter refused every time.
             *stale = false;
             let refusal = match filter.is_empty() {
-                true => "dbdelve cannot read its own query for this table, so it will not run it.",
-                false => "dbdelve will not run a filter it cannot read as one query.",
+                true => crate::i18n::t("objects.dbdelve_cannot_read_its_own_query_for"),
+                false => crate::i18n::t("objects.dbdelve_will_not_run_a_filter_it"),
             };
             match refuse(query, refusal) {
                 Some(note) => self.note(note, cx),
@@ -676,7 +677,10 @@ impl Workspace {
         };
         let routed = profile.connection_for(Tab::Object(id));
         if !routed.is_available() {
-            self.note("The connection is not open.".into(), cx);
+            self.note(
+                crate::i18n::t("session.the_connection_is_not_open").into(),
+                cx,
+            );
             return;
         }
         let (profile_id, generation, mode) = (profile.id.clone(), profile.generation, profile.mode);
@@ -694,9 +698,7 @@ impl Workspace {
         let sql = explorer::count_sql(engine, &schema, &relation, filter);
         if sql.is_empty() {
             self.note(
-                "The server has no count for this filter: only reading every row it matches \
-                 would give one."
-                    .into(),
+                crate::i18n::t("objects.the_server_has_no_count_for_this").into(),
                 cx,
             );
             return;
@@ -705,7 +707,7 @@ impl Workspace {
             || sql::gate(&sql::classify(engine, &sql), mode, &confirmed).is_some()
         {
             self.note(
-                "dbdelve will not count rows under a filter it cannot run unprompted.".into(),
+                crate::i18n::t("objects.dbdelve_will_not_count_rows_under_a").into(),
                 cx,
             );
             return;
@@ -783,12 +785,16 @@ impl Workspace {
                     match rows {
                         Ok(Some(_)) => {}
                         Ok(None) => {
-                            profile.session.notice =
-                                Some("The count came back without a number.".into());
+                            profile.session.notice = Some(
+                                crate::i18n::t("objects.the_count_came_back_without_a_number")
+                                    .into(),
+                            );
                         }
                         Err(error) => {
-                            profile.session.notice =
-                                Some(format!("The count failed: {}", error.message));
+                            profile.session.notice = Some(crate::i18n::tf(
+                                "objects.the_count_failed",
+                                &[("error_message", &error.message)],
+                            ));
                         }
                     }
                 }
@@ -1001,7 +1007,7 @@ impl Workspace {
                 Some((listed, name, kind)) if listed == schema && name == node.name && kind == node.kind)
         {
             self.note(
-                "The table, connection or access mode changed. Choose the table again.".into(),
+                crate::i18n::t("objects.the_table_connection_or_access_mode_changed").into(),
                 cx,
             );
             return;
@@ -1081,7 +1087,7 @@ impl Workspace {
             NodeAction::ShowGrants => {
                 let kind = match node.kind {
                     NodeKind::Relation(kind) => relation_kind_label(kind),
-                    NodeKind::Sequence => "sequence",
+                    NodeKind::Sequence => crate::i18n::t("noun.sequence"),
                     _ => return,
                 };
                 self.show_object_grants(node, kind, window, cx);
@@ -1355,7 +1361,7 @@ impl Workspace {
                 // A routine's definition is its tab, which `run_node_action`
                 // opens; nothing asks for one here.
                 ObjectKind::Routine(_) => Err(DbError {
-                    message: "A routine's definition is shown in its own tab.".into(),
+                    message: crate::i18n::t("objects.a_routine_s_definition_is_shown_in").into(),
                     position: None,
                 }),
             },
@@ -1405,15 +1411,18 @@ impl Workspace {
                             })
                             .unwrap_or(false);
                         match answer {
-                            _ if !current => {
-                                Err("The connection was closed before the definition arrived."
-                                    .to_string())
-                            }
+                            _ if !current => Err(crate::i18n::t(
+                                "objects.the_connection_was_closed_before_the_definition",
+                            )
+                            .to_string()),
                             Ok(ddl) => Ok(ddl),
-                            Err(error) => Err(format!("Could not read the definition: {error}")),
+                            Err(error) => Err(crate::i18n::tf(
+                                "objects.could_not_read_the_definition",
+                                &[("error", &error)],
+                            )),
                         }
                     }
-                    None => Err("The connection is not open.".to_string()),
+                    None => Err(crate::i18n::t("session.the_connection_is_not_open").to_string()),
                 };
                 match workspace.update(cx, |workspace, cx| each(workspace, index, &result, cx)) {
                     Ok(true) => results.push(result),
@@ -1451,8 +1460,8 @@ impl Workspace {
                 } else if !superseded {
                     workspace.confirm(
                         match copied {
-                            1 => "Copied the CREATE statement.".to_string(),
-                            n => format!("Copied {n} CREATE statements."),
+                            1 => crate::i18n::t("objects.copied_the_create_statement").to_string(),
+                            n => crate::i18n::tf("objects.copied_create_statements", &[("n", &n)]),
                         },
                         cx,
                     );
@@ -1568,12 +1577,16 @@ impl Workspace {
                     match result {
                         Ok(ddl) => {
                             if copy(ddl, cx) {
-                                workspace.confirm("Copied the CREATE statement.".into(), cx);
+                                workspace.confirm(
+                                    crate::i18n::t("objects.copied_the_create_statement").into(),
+                                    cx,
+                                );
                             }
                         }
-                        Err(error) => {
-                            workspace.note(format!("Could not read the DDL: {error}"), cx)
-                        }
+                        Err(error) => workspace.note(
+                            crate::i18n::tf("objects.could_not_read_the_ddl", &[("error", &error)]),
+                            cx,
+                        ),
                     }
                 })
                 .ok();
@@ -1611,7 +1624,13 @@ impl Workspace {
             Some(definition) => self.copy_routine_definition(&node.name, definition, cx),
             None => {
                 self.clear_notice();
-                self.note(format!("{} is no longer in the catalog.", node.name), cx);
+                self.note(
+                    crate::i18n::tf(
+                        "objects.is_no_longer_in_the_catalog",
+                        &[("node_name", &node.name)],
+                    ),
+                    cx,
+                );
             }
         }
     }
@@ -1626,11 +1645,17 @@ impl Workspace {
     ) {
         self.clear_notice();
         if definition.is_empty() {
-            self.note(format!("The server returned no definition for {name}."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "forms.the_server_returned_no_definition_for",
+                    &[("name", &name)],
+                ),
+                cx,
+            );
             return;
         }
         views::copy_to_clipboard(ClipboardItem::new_string(definition), cx);
-        self.confirm("Copied the definition.".into(), cx);
+        self.confirm(crate::i18n::t("objects.copied_the_definition").into(), cx);
     }
 
     /// Open the `Show DDL` dialog over `schema.relation` of `database` (`None`
@@ -1686,9 +1711,10 @@ impl Workspace {
                     };
                     view.sections[0].text = match result {
                         Ok(ddl) => DdlText::Ready(ddl),
-                        Err(error) => {
-                            DdlText::Failed(format!("Could not read the definition: {error}"))
-                        }
+                        Err(error) => DdlText::Failed(crate::i18n::tf(
+                            "objects.could_not_read_the_definition",
+                            &[("error", &error)],
+                        )),
                     };
                     cx.notify();
                 })
@@ -1738,7 +1764,10 @@ impl Workspace {
             return;
         }
         views::copy_to_clipboard(ClipboardItem::new_string(ready.join("\n\n")), cx);
-        self.confirm("Copied the CREATE statement.".into(), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_create_statement").into(),
+            cx,
+        );
     }
 
     /// Put one of the listed definitions on the clipboard.
@@ -1754,7 +1783,10 @@ impl Workspace {
             return;
         }
         views::copy_to_clipboard(ClipboardItem::new_string(text.clone()), cx);
-        self.confirm("Copied the CREATE statement.".into(), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_create_statement").into(),
+            cx,
+        );
     }
 
     /// Read the whole statement of the routine the tab `id` shows. Asked for
@@ -1808,9 +1840,10 @@ impl Workspace {
                     if let Some(ObjectBody::Routine(open)) = tab.map(|tab| &mut tab.body) {
                         open.definition = match result {
                             Ok(ddl) => DdlText::Ready(ddl),
-                            Err(error) => {
-                                DdlText::Failed(format!("Could not read the definition: {error}"))
-                            }
+                            Err(error) => DdlText::Failed(crate::i18n::tf(
+                                "objects.could_not_read_the_definition",
+                                &[("error", &error)],
+                            )),
                         };
                         cx.notify();
                     }
@@ -2002,11 +2035,11 @@ impl Workspace {
                             workspace.keep_session(&id, generation, database, held, connection, cx)
                         })
                         .map_err(|_| DbError {
-                            message: "The window is closing.".into(),
+                            message: crate::i18n::t("objects.the_window_is_closing").into(),
                             position: None,
                         })?
                         .ok_or_else(|| DbError {
-                            message: Self::SESSION_OUTLIVED.into(),
+                            message: Self::session_outlived().into(),
                             position: None,
                         })?;
                     (session.connection.clone(), Some(session))
@@ -2170,7 +2203,10 @@ impl Workspace {
             });
             match opened {
                 Some(statement) => self.run_in_new_query(statement, binding, rows, window, cx),
-                None => self.note("There is no read for this row's type.".into(), cx),
+                None => self.note(
+                    crate::i18n::t("objects.there_is_no_read_for_this_row").into(),
+                    cx,
+                ),
             }
             return;
         };
@@ -2618,7 +2654,10 @@ impl Workspace {
         };
         match opened {
             Some(statement) => self.run_in_new_query(statement, binding, rows, window, cx),
-            None => self.note("There is no read for this row's type.".into(), cx),
+            None => self.note(
+                crate::i18n::t("objects.there_is_no_read_for_this_row").into(),
+                cx,
+            ),
         }
     }
 
@@ -2663,7 +2702,7 @@ impl Workspace {
     ) {
         if self.reference_source(cx).as_ref() != Some(source) {
             self.note(
-                "The key these references were listed for is no longer in front.".into(),
+                crate::i18n::t("objects.the_key_these_references_were_listed_for").into(),
                 cx,
             );
             return;
@@ -2764,9 +2803,10 @@ impl Workspace {
                                     .generated(&sql, &CancelToken::default(), None, None)
                                     .map(|result| !result.rows.is_empty())
                                     .map_err(|error| error.message),
-                                None => Err("dbdelve will not run a check it cannot read as a \
-                                     single read."
-                                    .into()),
+                                None => {
+                                    Err(crate::i18n::t("objects.dbdelve_will_not_run_a_check_it")
+                                        .into())
+                                }
                             };
                             (index, label, answer)
                         })
@@ -2819,7 +2859,10 @@ impl Workspace {
                 if listed && workspace.palette.is_none() {
                     workspace.open_palette(PaletteMode::References, window, cx);
                 } else if !listed {
-                    workspace.note("No rows reference this key.".into(), cx);
+                    workspace.note(
+                        crate::i18n::t("forms.no_rows_reference_this_key").into(),
+                        cx,
+                    );
                 }
                 workspace.reference_popup = None;
             });
@@ -3109,12 +3152,18 @@ impl Workspace {
                 .iter()
                 .any(|column| engine.generates(column))
             {
-                self.note("The server fills every column here.".into(), cx);
+                self.note(
+                    crate::i18n::t("objects.the_server_fills_every_column_here").into(),
+                    cx,
+                );
             }
             return;
         };
         views::copy_to_clipboard(ClipboardItem::new_string(sql), cx);
-        self.confirm("Copied the INSERT template.".into(), cx);
+        self.confirm(
+            crate::i18n::t("objects.copied_the_insert_template").into(),
+            cx,
+        );
     }
 
     pub(crate) fn show_structure_section(
@@ -3913,11 +3962,11 @@ fn loaded(result: Result<Structure, DbError>) -> StructureState {
 /// What Show Grants calls a relation of `kind` under its title.
 fn relation_kind_label(kind: RelationKind) -> &'static str {
     match kind {
-        RelationKind::Table | RelationKind::PartitionedTable => "table",
-        RelationKind::View => "view",
-        RelationKind::MaterializedView => "materialized view",
-        RelationKind::ForeignTable => "foreign table",
-        RelationKind::Dictionary => "dictionary",
+        RelationKind::Table | RelationKind::PartitionedTable => crate::i18n::t("noun.table"),
+        RelationKind::View => crate::i18n::t("noun.view"),
+        RelationKind::MaterializedView => crate::i18n::t("palette.materialized_view"),
+        RelationKind::ForeignTable => crate::i18n::t("palette.foreign_table"),
+        RelationKind::Dictionary => crate::i18n::t("noun.dictionary"),
     }
 }
 

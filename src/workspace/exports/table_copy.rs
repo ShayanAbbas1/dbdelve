@@ -42,9 +42,9 @@ struct Review(Vec<u8>);
 impl io::Write for Review {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > REVIEW_LIMIT - self.0.len() {
-            return Err(io::Error::other(
-                "The SQL exceeds the 2 MiB editor preview. Copy just the structure and use Export All Rows to stream rows to a file.",
-            ));
+            return Err(io::Error::other(crate::i18n::t(
+                "exports.table_copy.the_sql_exceeds_the_2_mib_editor",
+            )));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -77,14 +77,18 @@ impl CopyRequest {
         } = self;
         if let Some(name) = name {
             if name.len() > REVIEW_LIMIT {
-                return Err(Ended::Failed("The new table name is too long.".into()));
+                return Err(Ended::Failed(
+                    crate::i18n::t("exports.table_copy.the_new_table_name_is_too_long").into(),
+                ));
             }
             return target
                 .duplicate_table_sql(&connection, &schema, &table, &name, rows)
                 .map_err(Ended::Failed);
         }
         if target.copy_names_database() && database.is_none() {
-            return Err(Ended::Failed("Select a destination database.".into()));
+            return Err(Ended::Failed(
+                crate::i18n::t("exports.table_copy.select_a_destination_database").into(),
+            ));
         }
         let mut review = Review::default();
         write_schema(
@@ -101,11 +105,14 @@ impl CopyRequest {
             Output::Review(&mut review, database.as_deref()),
             progress,
         )?;
-        let draft = String::from_utf8(review.0)
-            .map_err(|_| Ended::Failed("Invalid SQL encoding.".into()))?;
+        let draft = String::from_utf8(review.0).map_err(|_| {
+            Ended::Failed(crate::i18n::t("exports.table_copy.invalid_sql_encoding").into())
+        })?;
         let statements = sql::queued_statements(target.engine, &draft, None);
         if statements.is_empty() || statements.len() > 128 {
-            return Err(Ended::Failed("This copy exceeds the editor limit of 128 statements. Copy just the structure or export the rows to a file.".into()));
+            return Err(Ended::Failed(
+                crate::i18n::t("exports.table_copy.this_copy_exceeds_the_editor_limit_of").into(),
+            ));
         }
         if target.copy_names_database()
             && statements.len()
@@ -115,7 +122,7 @@ impl CopyRequest {
                     .div_ceil(crate::export::TABLE_COPY_BATCH)
         {
             return Err(Ended::Failed(
-                "The editor cannot separate this table's statements safely.".into(),
+                crate::i18n::t("exports.table_copy.the_editor_cannot_separate_this_table_s").into(),
             ));
         }
         Ok(draft)
@@ -126,7 +133,9 @@ impl CopyRequest {
             || !destination.config.target().copies_table()
             || destination.connection().is_none()
         {
-            return Err("Open a destination connection using the same engine.");
+            return Err(crate::i18n::t(
+                "exports.table_copy.open_a_destination_connection_using_the_same",
+            ));
         }
         let name = self.name.as_deref().unwrap_or(&self.table);
         if self.name.is_some() {
@@ -152,9 +161,9 @@ impl CopyRequest {
                 .target()
                 .copy_name_taken(catalog, &schema, name)
         }) {
-            return Err(
-                "This name already exists at the destination. Choose a different name or connection.",
-            );
+            return Err(crate::i18n::t(
+                "exports.table_copy.this_name_already_exists_at_the_destination",
+            ));
         }
         Ok(())
     }
@@ -188,14 +197,15 @@ impl Workspace {
                 })
         {
             self.note(
-                "Choose a plain table on the active database of an open connection.".into(),
+                crate::i18n::t("exports.table_copy.choose_a_plain_table_on_the_active").into(),
                 cx,
             );
             return;
         }
         let name = duplicate.then(|| {
             cx.new(|cx| {
-                let mut input = InputState::new(window, cx).placeholder("New table name");
+                let mut input = InputState::new(window, cx)
+                    .placeholder(crate::i18n::t("exports.table_copy.new_table_name"));
                 input.set_value(format!("{}_copy", node.name), window, cx);
                 input
             })
@@ -230,9 +240,9 @@ impl Workspace {
             .child(section_label(
                 t,
                 if duplicate {
-                    "Duplicate Table"
+                    crate::i18n::t("exports.table_copy.duplicate_table")
                 } else {
-                    "Copy Table To"
+                    crate::i18n::t("exports.table_copy.copy_table_to")
                 },
             ))
             .child(format!(
@@ -240,7 +250,9 @@ impl Workspace {
                 source.name, open.schema, open.tables[0].0
             ));
         if copy.reading.is_some() {
-            panel = panel.child("Preparing SQL for review…");
+            panel = panel.child(crate::i18n::t(
+                "exports.table_copy.preparing_sql_for_review",
+            ));
         } else {
             let hint = match &copy.name {
                 Some(input) => {
@@ -248,13 +260,13 @@ impl Workspace {
                     source.config.target().duplicate_table_note()
                 }
                 None => {
-                    "Choose an open connection using the same engine. The table keeps its name. The destination tab saves the SQL and data. Triggers and separate indexes may be omitted. Above 2 MiB or 128 statements, copy structure only and export rows to a file."
+                    crate::i18n::t("exports.table_copy.choose_an_open_connection_using_the_same")
                 }
             };
             panel = panel
                 .child(checkbox(
                     "copy-rows",
-                    "Include all rows",
+                    crate::i18n::t("exports.table_copy.include_all_rows"),
                     open.rows,
                     |dialog, rows| dialog.rows = rows,
                     cx,
@@ -265,9 +277,9 @@ impl Workspace {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .child(hint),
                 )
-                .child(
-                    "Review the SQL in a new tab. Select all and Run to execute the full script.",
-                );
+                .child(crate::i18n::t(
+                    "exports.table_copy.review_the_sql_in_a_new_tab",
+                ));
             let mut choices = div()
                 .id("table-copy-targets")
                 .flex()
@@ -287,15 +299,20 @@ impl Workspace {
                 let id = profile.id.clone();
                 let generation = profile.generation;
                 let label = if duplicate {
-                    "Review SQL".to_owned()
+                    crate::i18n::t("db.review_sql").to_owned()
                 } else {
-                    format!(
-                        "Review on {}{}",
-                        profile.name,
-                        profile
-                            .active_database()
-                            .map(|name| format!(" · {name}"))
-                            .unwrap_or_default()
+                    crate::i18n::tf(
+                        "exports.table_copy.review_on",
+                        &[
+                            ("profile_name", &profile.name),
+                            (
+                                "value2",
+                                &(profile
+                                    .active_database()
+                                    .map(|name| format!(" · {name}"))
+                                    .unwrap_or_default()),
+                            ),
+                        ],
                     )
                 };
                 let choice = button(
@@ -320,7 +337,9 @@ impl Workspace {
                 count += 1usize;
             }
             if count == 0 {
-                panel = panel.child("No compatible destination is open.");
+                panel = panel.child(crate::i18n::t(
+                    "exports.table_copy.no_compatible_destination_is_open",
+                ));
             } else {
                 panel = panel.child(choices);
             }
@@ -331,7 +350,7 @@ impl Workspace {
         panel = panel.child(
             button(
                 "cancel-table-copy",
-                "Cancel",
+                crate::i18n::t("menu.cancel"),
                 Tone::Quiet,
                 Control::Standard,
                 t,
@@ -385,20 +404,20 @@ impl Workspace {
         };
         let checked = (|| {
             if issued != profile.generation || (source == id) != request.name.is_some() {
-                return Err("The source changed. Reopen this dialog.");
+                return Err(crate::i18n::t(
+                    "exports.table_copy.the_source_changed_reopen_this_dialog",
+                ));
             }
             let destination = self
                 .profiles
                 .iter()
                 .find(|p| p.id == id && p.generation == generation)
-                .ok_or("The destination changed.")?;
+                .ok_or(crate::i18n::t("exports.table_copy.the_destination_changed"))?;
             request.validate(destination)?;
             if request.name.is_none() && request.target.copy_names_database() {
-                request.database = Some(
-                    destination
-                        .active_database()
-                        .ok_or("Select a database on the destination first.")?,
-                );
+                request.database = Some(destination.active_database().ok_or(crate::i18n::t(
+                    "exports.table_copy.select_a_database_on_the_destination_first",
+                ))?);
             }
             if request.rows && request.name.is_none() {
                 self.cleared(relation_refetch(
@@ -416,7 +435,9 @@ impl Workspace {
                 None,
             );
             Ok((
-                profile.connection().ok_or("The connection is closed.")?,
+                profile.connection().ok_or(crate::i18n::t(
+                    "exports.table_copy.the_connection_is_closed",
+                ))?,
                 binding,
             ))
         })();
@@ -476,7 +497,13 @@ impl Workspace {
                         .is_some_and(|profile| profile.connection().is_some())
                     || !workspace.make_front(&id, cx)
                 {
-                    workspace.note("The connection changed. No copy was opened.".into(), cx);
+                    workspace.note(
+                        crate::i18n::t(
+                            "exports.table_copy.the_connection_changed_no_copy_was_opened",
+                        )
+                        .into(),
+                        cx,
+                    );
                     return;
                 }
                 if let Some(tab) = workspace.create_query_tab(binding, sql, window, cx) {

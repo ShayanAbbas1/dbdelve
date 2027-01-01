@@ -48,54 +48,54 @@ impl Adapter {
             program: "codex-acp",
             guide: "https://developers.openai.com/codex/cli/",
             args: &[],
-            missing: "DBDelve couldn’t find Codex. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.codex",
             sign_in_command: "codex-acp cli login",
-            sign_in: "Sign in to Codex with “codex-acp cli login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.codex",
         },
         Self {
             label: "Claude Code",
             program: "claude-agent-acp",
             guide: "https://code.claude.com/docs/en/setup",
             args: &[],
-            missing: "DBDelve couldn’t find Claude Code. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.claude_code",
             sign_in_command: "claude-agent-acp --cli auth login",
-            sign_in: "Sign in to Claude Code with “claude-agent-acp --cli auth login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.claude_code",
         },
         Self {
             label: "OpenCode",
             program: "opencode",
             guide: "https://opencode.ai/docs/",
             args: &["acp"],
-            missing: "DBDelve couldn’t find OpenCode. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.opencode",
             sign_in_command: "opencode auth login",
-            sign_in: "Run “opencode auth login” in a terminal to connect OpenCode to a provider, then start a new chat.",
+            sign_in: "acp.setup.sign_in.opencode",
         },
         Self {
             label: "Antigravity",
             program: "agy",
             guide: "https://antigravity.google/docs/cli/overview",
             args: &["acp", "--process-per-session"],
-            missing: "DBDelve couldn’t find the Antigravity CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.antigravity",
             sign_in_command: "agy acp --login",
-            sign_in: "Sign in to Antigravity with “agy acp --login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.antigravity",
         },
         Self {
             label: "Cursor",
             program: "cursor-agent",
             guide: "https://cursor.com/docs/cli/installation",
             args: &["--trust", "acp"],
-            missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.cursor",
             sign_in_command: "cursor-agent login",
-            sign_in: "Sign in to Cursor with “cursor-agent login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.cursor",
         },
         Self {
             label: "GitHub Copilot",
             program: "copilot",
             guide: "https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli",
             args: &["--acp"],
-            missing: "DBDelve couldn’t find GitHub Copilot CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.github_copilot",
             sign_in_command: "copilot login",
-            sign_in: "Sign in to GitHub Copilot with “copilot login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.github_copilot",
         },
     ];
 
@@ -113,6 +113,16 @@ impl Adapter {
         self.command_in(&search_dirs())
             .ok()
             .map(|_| Source::External)
+    }
+
+    /// Keep setup errors identifiable across language switches. Other errors
+    /// already carry their text from the adapter.
+    pub(super) fn display_error(self, message: &'static str) -> &'static str {
+        if message == self.missing || message == self.sign_in {
+            crate::i18n::t(message)
+        } else {
+            message
+        }
     }
 
     pub(super) fn is_missing(self, message: &str) -> bool {
@@ -133,9 +143,9 @@ impl Adapter {
         match kind {
             std::io::ErrorKind::NotFound => self.missing,
             std::io::ErrorKind::PermissionDenied => {
-                "DBDelve cannot run the adapter. Check its executable permissions and start a new chat."
+                crate::i18n::t("acp.dbdelve_cannot_run_the_adapter_check_its")
             }
-            _ => "Could not start the adapter. Check that its command runs in a terminal.",
+            _ => crate::i18n::t("acp.could_not_start_the_adapter_check_that"),
         }
     }
 }
@@ -261,7 +271,7 @@ pub(super) fn session_key() -> Reply<String> {
     let mut key = [0u8; 16];
     SystemRandom::new()
         .fill(&mut key)
-        .map_err(|_| "Cannot create a private MCP session.")?;
+        .map_err(|_| crate::i18n::t("acp.cannot_create_a_private_mcp_session"))?;
     Ok(hex::encode(key))
 }
 
@@ -284,7 +294,7 @@ pub(super) struct Launch {
 
 pub(super) fn connect(launch: Launch) -> Reply<Connection> {
     if launch.model.as_deref().is_some_and(|id| !valid_model(id)) {
-        return Err("Invalid model ID. Choose another model.");
+        return Err(crate::i18n::t("acp.invalid_model_id_choose_another_model"));
     }
     let (prompts, requests) = mpsc::channel(1);
     let (events, rx) = mpsc::channel(32);
@@ -295,7 +305,9 @@ pub(super) fn connect(launch: Launch) -> Reply<Connection> {
                 .enable_all()
                 .build()
             else {
-                _ = events.blocking_send(Event::Failed("Could not start the ACP runtime."));
+                _ = events.blocking_send(Event::Failed(crate::i18n::t(
+                    "acp.could_not_start_the_acp_runtime",
+                )));
                 return;
             };
             runtime.block_on(async {
@@ -308,19 +320,26 @@ pub(super) fn connect(launch: Launch) -> Reply<Connection> {
                 }
             });
         })
-        .map_err(|_| "Could not start the ACP worker.")?;
+        .map_err(|_| crate::i18n::t("acp.could_not_start_the_acp_worker"))?;
     Ok(Connection {
         prompts,
         events: rx,
     })
 }
 
-const ENDED: &str = "Adapter stopped. Check its installation and sign-in, then start a new chat.";
-const INVALID: &str = "Invalid or oversized agent message.";
+fn ended_message() -> &'static str {
+    crate::i18n::t("acp.adapter_stopped_check_its_installation_and_sign")
+}
+fn invalid_message() -> &'static str {
+    crate::i18n::t("acp.invalid_or_oversized_agent_message")
+}
 const IO_LIMIT: Duration = Duration::from_secs(5 * 60);
-const STALLED_READ: &str = "No complete agent message arrived for five minutes. Start a new chat.";
-const STALLED_WRITE: &str =
-    "The adapter stopped accepting messages for five minutes. Start a new chat.";
+fn stalled_read_message() -> &'static str {
+    crate::i18n::t("acp.no_complete_agent_message_arrived_for_five")
+}
+fn stalled_write_message() -> &'static str {
+    crate::i18n::t("acp.the_adapter_stopped_accepting_messages_for_five")
+}
 type Reply<T> = Result<T, &'static str>;
 
 // The adapter can leave a CLI and an MCP shim holding pipes open. Keep the
@@ -340,11 +359,12 @@ impl Drop for Group {
 #[cfg(windows)]
 fn process_job(child: &tokio::process::Child) -> Reply<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::BorrowedHandle;
-    let handle = child.raw_handle().ok_or(ENDED)?;
+    let handle = child.raw_handle().ok_or(ended_message())?;
     // SAFETY: child owns the handle until we wait on it. The borrowed handle
     // lives only for the assignment and the job owns its own handle.
     let process = unsafe { BorrowedHandle::borrow_raw(handle) };
-    crate::db::kill_on_close_job(&process).map_err(|_| "Could not supervise the agent process.")
+    crate::db::kill_on_close_job(&process)
+        .map_err(|_| crate::i18n::t("acp.could_not_supervise_the_agent_process"))
 }
 
 fn private_directory() -> tempfile::Builder<'static, 'static> {
@@ -361,7 +381,7 @@ fn private_directory() -> tempfile::Builder<'static, 'static> {
 fn working_directory() -> Reply<tempfile::TempDir> {
     private_directory()
         .tempdir()
-        .map_err(|_| "Cannot create a private working directory.")
+        .map_err(|_| crate::i18n::t("acp.cannot_create_a_private_working_directory"))
 }
 
 async fn run(
@@ -399,7 +419,7 @@ async fn run_agent(
         model,
     } = launch;
     let dir = working_directory()?;
-    let cwd = dir.path().canonicalize().map_err(|_| ENDED)?;
+    let cwd = dir.path().canonicalize().map_err(|_| ended_message())?;
     let dirs = search_dirs();
     let mut command = match source {
         Source::Codex | Source::CodexApiKey => adapter.codex_command(&dirs)?,
@@ -433,12 +453,12 @@ async fn run_agent(
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .filter(|id| *id > 1)
-            .ok_or(ENDED)?,
+            .ok_or(ended_message())?,
     );
     let mut peer = Peer::new(
         adapter,
-        child.stdin.take().ok_or(ENDED)?,
-        BufReader::new(child.stdout.take().ok_or(ENDED)?),
+        child.stdin.take().ok_or(ended_message())?,
+        BufReader::new(child.stdout.take().ok_or(ended_message())?),
         events,
     );
     peer.model = model;
@@ -474,7 +494,7 @@ fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_exe().ok())
-            .ok_or(ENDED)?;
+            .ok_or(ended_message())?;
         // Some harnesses filter inherited environment variables. Pass only
         // this shim's session key and the app data location used by store.
         // Neither the agent process environment nor a prompt needs the key.
@@ -491,15 +511,17 @@ fn session_params(cwd: &std::path::Path, mcp: Option<&str>) -> Reply<Value> {
             "USERPROFILE",
         ] {
             if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-                let value = value.to_str().ok_or("MCP requires UTF-8 data paths.")?;
+                let value = value
+                    .to_str()
+                    .ok_or(crate::i18n::t("acp.mcp_requires_utf_8_data_paths"))?;
                 env.push(json!({"name":name,"value":value}));
             }
         }
         servers.push(
-            json!({"name":"dbdelve","command":exe.to_str().ok_or(ENDED)?,"args":["mcp"],"env":env}),
+            json!({"name":"dbdelve","command":exe.to_str().ok_or(ended_message())?,"args":["mcp"],"env":env}),
         );
     }
-    Ok(json!({"cwd":cwd.to_str().ok_or(ENDED)?,"mcpServers":servers}))
+    Ok(json!({"cwd":cwd.to_str().ok_or(ended_message())?,"mcpServers":servers}))
 }
 
 // Codex ACP can ask for MCP approval with only the tool call ID. Retain
@@ -595,7 +617,9 @@ impl AnnouncedTools {
     }
 }
 
-const MODEL_REJECTED: &str = "The agent couldn’t select that model. Start a new chat and choose a supported model ID or the default.";
+fn model_rejected_message() -> &'static str {
+    crate::i18n::t("acp.the_agent_couldn_t_select_that_model")
+}
 
 fn model_option(setup: &Value) -> Option<&Value> {
     setup["configOptions"].as_array()?.iter().find(|option| {
@@ -611,7 +635,7 @@ fn model_request(setup: &Value, session: &str, model: &str) -> Reply<(&'static s
         let id = config["id"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or(MODEL_REJECTED)?;
+            .ok_or(model_rejected_message())?;
         let offered = config["options"].as_array().is_some_and(|items| {
             items.iter().any(|item| {
                 item["value"] == model
@@ -637,7 +661,7 @@ fn model_request(setup: &Value, session: &str, model: &str) -> Reply<(&'static s
             json!({"sessionId":session, "modelId":model}),
         ));
     }
-    Err(MODEL_REJECTED)
+    Err(model_rejected_message())
 }
 
 struct Peer<'a, W, R> {
@@ -683,16 +707,18 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                 )
                 .await?;
             if init["protocolVersion"] != 1 {
-                return Err("This adapter needs a different ACP protocol version.");
+                return Err(crate::i18n::t(
+                    "acp.this_adapter_needs_a_different_acp_protocol",
+                ));
             }
             self.call(2, "session/new", session_params(cwd, mcp)?).await
         })
         .await
-        .map_err(|_| "Adapter did not start within a minute. Check its sign-in.")??;
+        .map_err(|_| crate::i18n::t("acp.adapter_did_not_start_within_a_minute"))??;
         let session = setup["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
-            .ok_or(INVALID)?;
+            .ok_or(invalid_message())?;
         let mut id = 2;
         if let Some(model) = self.model.take() {
             id += 1;
@@ -701,7 +727,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             if method == "session/set_config_option"
                 && model_option(&response).is_none_or(|config| config["currentValue"] != model)
             {
-                return Err(MODEL_REJECTED);
+                return Err(model_rejected_message());
             }
         } else {
             let current = model_option(&setup)
@@ -716,7 +742,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             self.events
                 .send(Event::Done(result["stopReason"] == "end_turn"))
                 .await
-                .map_err(|_| ENDED)?;
+                .map_err(|_| ended_message())?;
         }
         Ok(())
     }
@@ -728,7 +754,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             self.events
                 .send(Event::Model(id.to_owned()))
                 .await
-                .map_err(|_| ENDED)?;
+                .map_err(|_| ended_message())?;
         }
         Ok(())
     }
@@ -739,8 +765,8 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
             self.input.write_all(format!("{msg}\n").as_bytes()),
         )
         .await
-        .map_err(|_| STALLED_WRITE)?
-        .map_err(|_| ENDED)
+        .map_err(|_| stalled_write_message())?
+        .map_err(|_| ended_message())
     }
 
     async fn read_frame(&mut self, budget: &mut usize) -> Reply<Value> {
@@ -754,22 +780,22 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                 .read_until(b'\n', &mut line),
         )
         .await
-        .map_err(|_| STALLED_READ)?
-        .map_err(|_| ENDED)?;
+        .map_err(|_| stalled_read_message())?
+        .map_err(|_| ended_message())?;
         if line.is_empty() {
-            return Err(ENDED);
+            return Err(ended_message());
         }
         if !line.ends_with(b"\n") {
-            return Err(INVALID);
+            return Err(invalid_message());
         }
-        *budget = budget.checked_sub(line.len()).ok_or(INVALID)?;
-        serde_json::from_slice(&line).map_err(|_| INVALID)
+        *budget = budget.checked_sub(line.len()).ok_or(invalid_message())?;
+        serde_json::from_slice(&line).map_err(|_| invalid_message())
     }
 
     async fn read(&mut self, budget: &mut usize) -> Reply<Value> {
         let msg = self.read_frame(budget).await?;
         if msg["jsonrpc"] != "2.0" {
-            return Err(INVALID);
+            return Err(invalid_message());
         }
         Ok(msg)
     }
@@ -798,19 +824,24 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                     }
                     let event = match update["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") if update["content"]["type"] == "text" => {
-                            Event::Text(update["content"]["text"].as_str().ok_or(INVALID)?.into())
+                            Event::Text(
+                                update["content"]["text"]
+                                    .as_str()
+                                    .ok_or(invalid_message())?
+                                    .into(),
+                            )
                         }
                         Some("tool_call") => Event::Tool(
                             update["title"]
                                 .as_str()
-                                .unwrap_or("Tool call")
+                                .unwrap_or(crate::i18n::t("acp.tool_call"))
                                 .chars()
                                 .take(256)
                                 .collect(),
                         ),
                         _ => continue,
                     };
-                    self.events.send(event).await.map_err(|_| ENDED)?;
+                    self.events.send(event).await.map_err(|_| ended_message())?;
                 }
                 Some("session/request_permission") if !msg["id"].is_null() => {
                     let selected = if active {
@@ -840,29 +871,29 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                         // Do not echo stderr or RPC errors, which may include
                         // credentials, query text or tool results.
                         return Err(match method {
-                            "initialize" => {
-                                "The adapter rejected ACP initialization. Check that it supports ACP v1."
-                            }
+                            "initialize" => crate::i18n::t(
+                                "acp.the_adapter_rejected_acp_initialization_check_that",
+                            ),
                             "session/new"
                                 if self.adapter.program == "cursor-agent"
                                     && error["code"] == -32600
                                     && error["message"] == "Workspace Trust Required" =>
                             {
-                                "Cursor requires workspace trust for this chat. Update the Cursor CLI and start a new chat."
+                                crate::i18n::t("acp.cursor_requires_workspace_trust_for_this_chat")
                             }
                             "session/new" if with_mcp => {
-                                "The adapter rejected session setup. Check sign-in or start a new chat and turn off database tools."
+                                crate::i18n::t("acp.the_adapter_rejected_session_setup_check_sign")
                             }
-                            "session/new" => {
-                                "The adapter rejected session setup. Check sign-in and the agent configuration."
+                            "session/new" => crate::i18n::t(
+                                "acp.the_adapter_rejected_session_setup_check_sign_2",
+                            ),
+                            "session/set_model" | "session/set_config_option" => {
+                                model_rejected_message()
                             }
-                            "session/set_model" | "session/set_config_option" => MODEL_REJECTED,
-                            _ => {
-                                "The agent rejected this prompt. Check your model and usage limits before starting a new chat."
-                            }
+                            _ => crate::i18n::t("acp.the_agent_rejected_this_prompt_check_your"),
                         });
                     }
-                    return msg.get("result").cloned().ok_or(INVALID);
+                    return msg.get("result").cloned().ok_or(invalid_message());
                 }
                 _ => {}
             }
@@ -890,12 +921,12 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         let (answer, reply) = oneshot::channel();
         self.events
             .send(Event::DbDelve(Permission {
-                scope: "Allow this DBDelve tool call".into(),
+                scope: crate::i18n::t("acp.allow_this_dbdelve_tool_call").into(),
                 details,
                 answer,
             }))
             .await
-            .map_err(|_| ENDED)?;
+            .map_err(|_| ended_message())?;
         Ok(reply.await.unwrap_or(false))
     }
 
@@ -925,7 +956,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         // the precise scope offered, rather than inferring it from the kind.
         let scope = choice["name"]
             .as_str()
-            .unwrap_or("Allow this request")
+            .unwrap_or(crate::i18n::t("acp.allow_this_request"))
             .trim();
         let tool = &params["toolCall"];
         let mcp = params["_meta"]["is_mcp_tool_approval"] == true
@@ -942,10 +973,10 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
         {
             self.events
                 .send(Event::Tool(
-                    "Permission denied. The request could not be displayed in full.".into(),
+                    crate::i18n::t("acp.permission_denied_the_request_could_not_be").into(),
                 ))
                 .await
-                .map_err(|_| ENDED)?;
+                .map_err(|_| ended_message())?;
             return Ok(None);
         }
         let (answer, rx) = oneshot::channel();
@@ -956,7 +987,7 @@ impl<'a, W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin> Peer<'a, W, R> {
                 answer,
             }))
             .await
-            .map_err(|_| ENDED)?;
+            .map_err(|_| ended_message())?;
         // Copilot can end the turn silently on cancellation. Distinguish a
         // user's Deny from a closed review, never choosing a persistent rule.
         Ok(match rx.await {
@@ -1081,7 +1112,7 @@ mod tests {
         );
         assert_eq!(
             model_request(&setup, "ours", "unknown"),
-            Err(MODEL_REJECTED)
+            Err(model_rejected_message())
         );
         for selected in ["v/small", "other"] {
             let wire = [
@@ -1115,7 +1146,7 @@ mod tests {
                 if selected == "v/small" {
                     Ok(())
                 } else {
-                    Err(MODEL_REJECTED)
+                    Err(model_rejected_message())
                 }
             );
         }
@@ -1188,8 +1219,8 @@ mod tests {
                 format!("{program} {}", args.join(" ")).trim()
             );
             let missing = adapter.launch_error(std::io::ErrorKind::NotFound);
-            assert!(adapter.is_missing(missing) && missing.contains(label));
-            assert!(missing.contains("setup"));
+            assert!(adapter.is_missing(missing) && adapter.display_error(missing).contains(label));
+            assert!(adapter.display_error(missing).contains("setup"));
             assert_ne!(
                 missing,
                 adapter.launch_error(std::io::ErrorKind::PermissionDenied)
@@ -1575,8 +1606,16 @@ mod tests {
                     peer.call(2, "session/new", json!({})).await,
                     Err(adapter.sign_in)
                 );
-                assert!(adapter.sign_in.contains(adapter.label()));
-                assert!(adapter.sign_in.contains(adapter.sign_in_command));
+                assert!(
+                    adapter
+                        .display_error(adapter.sign_in)
+                        .contains(adapter.label())
+                );
+                assert!(
+                    adapter
+                        .display_error(adapter.sign_in)
+                        .contains(adapter.sign_in_command)
+                );
             }
         }
     }
@@ -1615,8 +1654,11 @@ mod tests {
         let mut peer = Peer::new(Adapter::default(), writer, BufReader::new(reader), &events);
         peer.io_limit = Duration::from_millis(10);
         remote.write_all(b"{").await.unwrap();
-        assert_eq!(peer.read(&mut 100).await, Err(STALLED_READ));
-        assert_eq!(peer.write(json!({"id":1})).await, Err(STALLED_WRITE));
+        assert_eq!(peer.read(&mut 100).await, Err(stalled_read_message()));
+        assert_eq!(
+            peer.write(json!({"id":1})).await,
+            Err(stalled_write_message())
+        );
     }
 
     #[tokio::test]
@@ -1655,7 +1697,7 @@ mod tests {
             (b"{\"jsonrpc\":\"2.0\"}\n", 5),
         ] {
             let mut peer = Peer::new(Adapter::default(), tokio::io::sink(), line, &events);
-            assert_eq!(peer.read(&mut budget).await, Err(INVALID));
+            assert_eq!(peer.read(&mut budget).await, Err(invalid_message()));
         }
     }
 }

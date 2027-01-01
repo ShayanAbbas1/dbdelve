@@ -179,7 +179,9 @@ impl Data {
         if self.marks.is_empty() {
             return div()
                 .text_color(t.text_muted)
-                .child("No numeric points to plot.")
+                .child(crate::i18n::t(
+                    "result_chart.points.no_numeric_points_to_plot",
+                ))
                 .into_any_element();
         }
         let y = self.y_domain(bars.as_deref());

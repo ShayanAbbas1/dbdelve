@@ -25,8 +25,11 @@ pub(super) fn map(data: &db::QueryResult, card: &Card) -> View {
             y: card.y,
         }),
         caption: match card.y {
-            Some(y) => format!("Longitude · {}   Latitude · {}", name(x), name(y)),
-            None => format!("Geometry · {}", name(x)),
+            Some(y) => crate::i18n::tf(
+                "boards.geography.longitude_latitude",
+                &[("name_x", &(name(x))), ("name_y", &(name(y)))],
+            ),
+            None => crate::i18n::tf("boards.geography.geometry", &[("name_x", &(name(x)))]),
         },
     }
 }
@@ -114,12 +117,16 @@ impl RenderOnce for MapCard {
         );
         let view = state.read(cx).view.clone();
         let label = match state.read(cx).drawn {
-            None => "Projecting map…".to_owned(),
-            Some(0) if total == 0 => "No rows to display".to_owned(),
-            Some(0) => "No valid coordinates or geometries".to_owned(),
-            Some(drawn) => format!(
-                "{} · Drag to pan · Double-click to fit",
-                row_readout(drawn, total)
+            None => crate::i18n::t("boards.geography.projecting_map").to_owned(),
+            Some(0) if total == 0 => {
+                crate::i18n::t("boards.geography.no_rows_to_display").to_owned()
+            }
+            Some(0) => {
+                crate::i18n::t("boards.geography.no_valid_coordinates_or_geometries").to_owned()
+            }
+            Some(drawn) => crate::i18n::tf(
+                "boards.geography.drag_to_pan_double_click_to_fit",
+                &[("row_readout_drawn_total", &(row_readout(drawn, total)))],
             ),
         };
         if let Some(map) = &view {

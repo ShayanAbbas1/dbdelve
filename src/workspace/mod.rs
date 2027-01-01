@@ -187,6 +187,7 @@ pub(crate) struct Settings {
     pub(crate) ai_features: bool,
     /// Per-tool and per-class policy for agent calls.
     pub(crate) agent_policy: crate::agent::policy::AgentPolicy,
+    pub(crate) language: crate::i18n::Language,
 }
 
 impl Settings {
@@ -239,6 +240,7 @@ impl Default for Settings {
             csv_export: Delimited::default(),
             ai_features: false,
             agent_policy: crate::agent::policy::AgentPolicy::default(),
+            language: crate::i18n::Language::default(),
         }
     }
 }
@@ -683,7 +685,7 @@ impl Workspace {
     ) -> Self {
         let row_panel_search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter columns and values…")
+                .placeholder(crate::i18n::t("row_panel.filter_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe(
@@ -699,8 +701,10 @@ impl Workspace {
             },
         )
         .detach();
-        let settings_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("settings.search_input_placeholder"))
+        });
         cx.subscribe(&settings_search, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.search_settings(cx);
@@ -719,7 +723,7 @@ impl Workspace {
         .detach();
         let welcome_url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste a connection URL")
+                .placeholder(crate::i18n::t("form.url_placeholder"))
                 .clean_on_escape()
         });
         cx.subscribe_in(
@@ -1071,6 +1075,9 @@ impl Workspace {
                 workspace
                     .tiles
                     .update(cx, |tiles, _| tiles.restore(consent));
+                workspace.settings.language =
+                    crate::i18n::Language::from_slug(stored_settings.language.as_deref());
+                crate::i18n::set_language(workspace.settings.language);
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -1412,7 +1419,9 @@ impl Workspace {
     /// Said over restored rows while their refresh is in flight, and taken
     /// down by that refresh landing -- only if it is still what the status bar
     /// says.
-    pub(crate) const REFRESHING: &str = "These rows are being refreshed.";
+    pub(crate) fn refreshing() -> &'static str {
+        crate::i18n::t("mod.refreshing")
+    }
 
     /// Hands focus back to what is in front once whatever held it has gone:
     /// the tab, or the welcome surface when there is no connection. A field
@@ -1811,22 +1820,29 @@ impl Workspace {
         let url = update.release.url.clone();
         let menu: Rc<dyn Fn(PopupMenu) -> PopupMenu> = match &update.state {
             update::State::Link => Rc::new(move |menu| {
-                menu.label("Update it with your package manager,")
-                    .label("or download it from GitHub.")
-                    .separator()
-                    .link(format!("Download {version}"), url.clone())
+                menu.label(crate::i18n::t(
+                    "workspace.update_it_with_your_package_manager",
+                ))
+                .label(crate::i18n::t("workspace.or_download_it_from_github"))
+                .separator()
+                .link(
+                    crate::i18n::tf("workspace.download", &[("version", &version)]),
+                    url.clone(),
+                )
             }),
             update::State::Ready(_) => {
                 let workspace = cx.weak_entity();
                 Rc::new(move |menu| {
                     let workspace = workspace.clone();
                     menu.item(
-                        PopupMenuItem::new("Update and restart").on_click(move |_, _, cx| {
-                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
-                        }),
+                        PopupMenuItem::new(crate::i18n::t("workspace.update_and_restart"))
+                            .on_click(move |_, _, cx| {
+                                _ = workspace
+                                    .update(cx, |workspace, cx| workspace.install_update(cx));
+                            }),
                     )
                     .separator()
-                    .link("Release notes", url.clone())
+                    .link(crate::i18n::t("about.release_notes"), url.clone())
                 })
             }
             update::State::Running(_) => {
@@ -1834,7 +1850,7 @@ impl Workspace {
                 Rc::new(move |menu| {
                     menu.label(status.clone())
                         .separator()
-                        .link("Release notes", url.clone())
+                        .link(crate::i18n::t("about.release_notes"), url.clone())
                 })
             }
             &update::State::Failed(reason, _) => {
@@ -1842,11 +1858,19 @@ impl Workspace {
                 Rc::new(move |menu| {
                     let workspace = workspace.clone();
                     menu.label(reason)
-                        .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                            _ = workspace.update(cx, |workspace, cx| workspace.install_update(cx));
-                        }))
+                        .item(
+                            PopupMenuItem::new(crate::i18n::t("workspace.try_again")).on_click(
+                                move |_, _, cx| {
+                                    _ = workspace
+                                        .update(cx, |workspace, cx| workspace.install_update(cx));
+                                },
+                            ),
+                        )
                         .separator()
-                        .link(format!("Download {version}"), url.clone())
+                        .link(
+                            crate::i18n::tf("workspace.download", &[("version", &version)]),
+                            url.clone(),
+                        )
                 })
             }
             update::State::Superseded(installed) => {
@@ -1855,16 +1879,22 @@ impl Workspace {
                 Rc::new(move |menu| {
                     let installed = installed.clone();
                     let workspace = workspace.clone();
-                    menu.label(format!("{name} was updated since it started."))
-                        .item(PopupMenuItem::new(format!("Restart {name}")).on_click(
-                            move |_, _, cx| {
-                                let leaving = Leaving::Restart(Some(installed.clone()));
-                                _ = workspace
-                                    .update(cx, |workspace, cx| workspace.leave(leaving, cx));
-                            },
+                    menu.label(crate::i18n::tf(
+                        "workspace.was_updated_since_it_started",
+                        &[("name", &name)],
+                    ))
+                    .item(
+                        PopupMenuItem::new(crate::i18n::tf(
+                            "workspace.restart",
+                            &[("name", &name)],
                         ))
-                        .separator()
-                        .link("Release notes", url.clone())
+                        .on_click(move |_, _, cx| {
+                            let leaving = Leaving::Restart(Some(installed.clone()));
+                            _ = workspace.update(cx, |workspace, cx| workspace.leave(leaving, cx));
+                        }),
+                    )
+                    .separator()
+                    .link(crate::i18n::t("about.release_notes"), url.clone())
                 })
             }
         };
@@ -1904,6 +1934,48 @@ impl Workspace {
             return;
         }
         self.settings.client_sort = client;
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        language: crate::i18n::Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        crate::i18n::set_language(language);
+        for (input, text) in [
+            (
+                &self.settings_search,
+                crate::i18n::t("settings.search_input_placeholder"),
+            ),
+            (&self.welcome_url, crate::i18n::t("form.url_placeholder")),
+            (
+                &self.row_panel.search,
+                crate::i18n::t("row_panel.filter_placeholder"),
+            ),
+        ] {
+            input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
+        for profile in &self.profiles {
+            profile.session.explorer_filter.update(cx, |input, cx| {
+                input.set_placeholder(crate::i18n::t("session.filter"), window, cx);
+            });
+            let syntax = profile.config.engine().syntax();
+            for tab in &profile.session.queries {
+                tab.editor.update(cx, |editor, cx| {
+                    editor.set_placeholder(syntax.placeholder(), window, cx);
+                });
+            }
+        }
+        self.search_settings(cx);
+        cx.set_menus(crate::app_menus(self.menu_imports_rows));
+        self.refresh_explorer_labels(cx);
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -2098,22 +2170,32 @@ impl Workspace {
         let tools = self.settings.agent_policy.listed_tool_count();
         let summary = self.settings.agent_policy.summary();
         let status = match mark {
-            ui::AgentMark::Listening => "MCP server listening".to_string(),
-            ui::AgentMark::Connected { waiting: 0 } => "Agent attached".to_string(),
+            ui::AgentMark::Listening => crate::i18n::t("forms.mcp_server_listening").to_string(),
+            ui::AgentMark::Connected { waiting: 0 } => {
+                crate::i18n::t("workspace.agent_attached").to_string()
+            }
             ui::AgentMark::Connected { waiting: 1 } => {
-                "Agent attached \u{b7} 1 call waiting".to_string()
+                crate::i18n::t("workspace.agent_attached_1_call_waiting").to_string()
             }
-            ui::AgentMark::Connected { waiting } => {
-                format!("Agent attached \u{b7} {waiting} calls waiting")
-            }
+            ui::AgentMark::Connected { waiting } => crate::i18n::tf(
+                "workspace.agent_attached_calls_waiting",
+                &[("waiting", &(waiting))],
+            ),
         };
         let shared_label = if shared == 1 {
-            "1 connection shared".to_string()
+            crate::i18n::t("workspace.1_connection_shared").to_string()
         } else {
-            format!("{shared} connections shared")
+            crate::i18n::tf("workspace.connections_shared", &[("shared", &shared)])
         };
-        let preview =
-            format!("{status}\n{shared_label} \u{b7} {tools} tools\n{summary} Click to change.");
+        let preview = crate::i18n::tf(
+            "workspace.tools_click_to_change",
+            &[
+                ("status", &(status)),
+                ("shared_label", &(shared_label)),
+                ("tools", &(tools)),
+                ("summary", &(summary)),
+            ],
+        );
         // Deferred, so it paints above the blocker a dialog puts over the
         // titlebar: the mark is the way to cut an agent off, and an agent's
         // approval is the dialog that is open when that is wanted.
@@ -2138,20 +2220,28 @@ impl Workspace {
 /// connection of DBDelve's.
 fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
     let age = ui::relative_age(now.saturating_sub(entry.at) / 1000);
-    let mut line = format!("{age} ago \u{b7} {}", entry.tool.title());
+    let mut line = crate::i18n::tf(
+        "workspace.ago",
+        &[("age", &(age)), ("entry_tool_title", &(entry.tool.title()))],
+    );
     match (&entry.resolved, &entry.asked) {
         (Some(name), _) => line.push_str(&format!(" \u{b7} {name}")),
-        (None, Some(asked)) => line.push_str(&format!(" \u{b7} asked for \"{asked}\"")),
+        (None, Some(asked)) => line.push_str(&crate::i18n::tf(
+            "workspace.asked_for",
+            &[("asked", &(asked))],
+        )),
         (None, None) => {}
     }
     if entry.decision == Some(agent::Decision::Approved) {
-        line.push_str(" \u{b7} you approved");
+        line.push_str(crate::i18n::t("workspace.you_approved"));
     }
     line.push_str(&format!(" \u{b7} {}", entry.status.label()));
     match (entry.status, entry.shown, &entry.error) {
-        (crate::agent::Status::Executed, Some(1), _) => line.push_str(", 1 row"),
+        (crate::agent::Status::Executed, Some(1), _) => {
+            line.push_str(crate::i18n::t("workspace.1_row"))
+        }
         (crate::agent::Status::Executed, Some(shown), _) => {
-            line.push_str(&format!(", {shown} rows"))
+            line.push_str(&crate::i18n::tf("workspace.rows", &[("shown", &shown)]))
         }
         (crate::agent::Status::Failed, _, Some(error)) => {
             const SHOWN: usize = 60;
@@ -2167,7 +2257,7 @@ fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
         _ => {}
     }
     if entry.requester_gone {
-        line.push_str(" \u{b7} the agent had left");
+        line.push_str(crate::i18n::t("workspace.the_agent_had_left"));
     }
     line
 }
@@ -2178,9 +2268,9 @@ impl Workspace {
         self.settings.ai_features.then(|| {
             let pending = self.hidden_chat_permission();
             let label = if pending {
-                "Review agent permission request"
+                crate::i18n::t("workspace.review_agent_permission_request")
             } else {
-                "Toggle Agent Panel"
+                crate::i18n::t("menu.toggle_agent_panel")
             };
             icon_button(
                 "agent-chat",
@@ -2716,11 +2806,12 @@ impl Render for Workspace {
         let needs_driver =
             (idle || failed) && self.missing_driver(profile.config.target()).is_some();
         let status = match &profile.state {
-            _ if needs_driver => "Driver required".to_string(),
-            ProfileState::Idle => "Connection is idle.".to_string(),
-            ProfileState::Connecting { .. } => {
-                format!("Connecting to {}…", profile.config.endpoint())
-            }
+            _ if needs_driver => crate::i18n::t("workspace.driver_required").to_string(),
+            ProfileState::Idle => crate::i18n::t("workspace.connection_is_idle").to_string(),
+            ProfileState::Connecting { .. } => crate::i18n::tf(
+                "workspace.connecting_to",
+                &[("profile_config_endpoint", &(profile.config.endpoint()))],
+            ),
             // Connected is the one state worth spending on decoration: every
             // other one is news, and news beats where the connection points.
             // Its name is already on the switcher in the titlebar.
@@ -2840,17 +2931,23 @@ impl Render for Workspace {
                             .gap(px(layout::SPACE_SM))
                             .child(div().whitespace_nowrap().text_color(t.text_faint).child(
                                 match cancelling {
-                                    true => "Cancelling count…",
-                                    false => "Counting rows…",
+                                    true => crate::i18n::t("workspace.cancelling_count"),
+                                    false => crate::i18n::t("workspace.counting_rows"),
                                 },
                             ))
                             .children((!cancelling).then(|| {
-                                button("cancel-count", "Cancel", Tone::Quiet, Control::Compact, t)
-                                    .on_click(move |_, _, cx| {
-                                        _ = workspace.update(cx, |workspace, cx| {
-                                            workspace.cancel_count(id, cx);
-                                        });
-                                    })
+                                button(
+                                    "cancel-count",
+                                    crate::i18n::t("menu.cancel"),
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.cancel_count(id, cx);
+                                    });
+                                })
                             }))
                             .into_any_element(),
                     ),
@@ -2858,14 +2955,20 @@ impl Render for Workspace {
                     _ => {
                         let sql = explorer::count_sql(engine, &tab.schema, &tab.name, filter);
                         Some(
-                            button("count-rows", "Count", Tone::Quiet, Control::Compact, t)
-                                .tooltip(sql)
-                                .on_click(move |_, _, cx| {
-                                    _ = workspace.update(cx, |workspace, cx| {
-                                        workspace.count_rows(id, cx);
-                                    });
-                                })
-                                .into_any_element(),
+                            button(
+                                "count-rows",
+                                crate::i18n::t("workspace.count"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .tooltip(sql)
+                            .on_click(move |_, _, cx| {
+                                _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.count_rows(id, cx);
+                                });
+                            })
+                            .into_any_element(),
                         )
                     }
                 }
@@ -2893,7 +2996,7 @@ impl Render for Workspace {
                 .child(
                     button("cancel-export", label, Tone::Primary, Control::Compact, t)
                         .debug_selector(|| "cancel-export".to_string())
-                        .tooltip("Click to cancel")
+                        .tooltip(crate::i18n::t("workspace.click_to_cancel"))
                         .disabled(cancelling)
                         .on_click(move |_, _, cx| {
                             _ = workspace.update(cx, |workspace, cx| workspace.cancel_export(cx));
@@ -2903,11 +3006,11 @@ impl Render for Workspace {
         let native_status = profile.session.native_job.as_ref().map(|job| {
             let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
             let label = if cancelling {
-                "Cancelling…"
+                crate::i18n::t("views.cancelling")
             } else if job.tool == db::NativeTool::Restore {
-                "Restoring · Cancel"
+                crate::i18n::t("workspace.restoring_cancel")
             } else {
-                "Backing up · Cancel"
+                crate::i18n::t("workspace.backing_up_cancel")
             };
             let cancel = job.cancel.clone();
             button("cancel-native", label, Tone::Primary, Control::Compact, t)
@@ -2929,8 +3032,12 @@ impl Render for Workspace {
                 let count = relation_rows.is_none().then(|| {
                     let count = row_readout(showing.unwrap_or(*rows), *rows);
                     match stopped {
-                        Some(db::Stopped::Cancelled) => format!("{count}, cancelled"),
-                        Some(db::Stopped::AtLimit) => format!("{count}, stopped at limit"),
+                        Some(db::Stopped::Cancelled) => {
+                            crate::i18n::tf("workspace.cancelled", &[("count", &count)])
+                        }
+                        Some(db::Stopped::AtLimit) => {
+                            crate::i18n::tf("workspace.stopped_at_limit", &[("count", &count)])
+                        }
                         None => count,
                     }
                 });
@@ -2945,8 +3052,13 @@ impl Render for Workspace {
                 // buffer's statement is the user's to run again, and nothing
                 // else would tell them the rows are waiting on it.
                 Some(match snapshot_age {
-                    Some(age) if stale_buffer => joined(format!("from {age} ago")),
-                    Some(age) => joined(format!("snapshot from {age} ago")),
+                    Some(age) if stale_buffer => {
+                        joined(crate::i18n::tf("workspace.from_ago", &[("age", &age)]))
+                    }
+                    Some(age) => joined(crate::i18n::tf(
+                        "workspace.snapshot_from_ago",
+                        &[("age", &age)],
+                    )),
                     None => joined(format!(
                         "{} \u{b7} {elapsed:.1?}",
                         human_bytes(*bytes as u64)
@@ -2967,7 +3079,11 @@ impl Render for Workspace {
             column_count.filter(|columns| *columns > 0).map(|columns| {
                 format!(
                     "{columns} {}",
-                    if columns == 1 { "column" } else { "columns" }
+                    if columns == 1 {
+                        crate::i18n::t("views.column_2")
+                    } else {
+                        crate::i18n::t("views.columns")
+                    }
                 )
             }),
         ]
@@ -3032,10 +3148,10 @@ impl Render for Workspace {
         let update_pill = self.render_update_pill(cx);
         let pending_count = self.pending_edit_count(cx);
         let pending_noun = match (self.draft_holds_rows(cx), pending_count) {
-            (false, 1) => "edit",
-            (false, _) => "edits",
-            (true, 1) => "change",
-            (true, _) => "changes",
+            (false, 1) => crate::i18n::t("units.edit"),
+            (false, _) => crate::i18n::t("units.edits"),
+            (true, 1) => crate::i18n::t("units.change"),
+            (true, _) => crate::i18n::t("units.changes"),
         };
         let has_pending = pending_count > 0;
         let has_results = self.has_results(cx);
@@ -3264,7 +3380,7 @@ impl Render for Workspace {
                         .children(refreshable_snapshot.then(|| {
                             button(
                                 "refresh-snapshot",
-                                "Refresh…",
+                                crate::i18n::t("workspace.refresh"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -3276,18 +3392,30 @@ impl Render for Workspace {
                             })
                         }))
                         .children(import_menu.map(|grid| {
-                            button("import-rows", "Import", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "import-rows".into())
-                                .child(
-                                    icon(icon::CHEVRON_DOWN)
-                                        .size(px(layout::chrome(layout::ICON_SIZE)))
-                                        .text_color(t.text_faint),
-                                )
-                                .dropdown_menu(move |menu, _, _| {
-                                    menu.action_context(grid.clone())
-                                        .menu("From Clipboard", Box::new(ImportRowsFromClipboard))
-                                        .menu("From File…", Box::new(ImportRows))
-                                })
+                            button(
+                                "import-rows",
+                                crate::i18n::t("settings.button.import"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "import-rows".into())
+                            .child(
+                                icon(icon::CHEVRON_DOWN)
+                                    .size(px(layout::chrome(layout::ICON_SIZE)))
+                                    .text_color(t.text_faint),
+                            )
+                            .dropdown_menu(move |menu, _, _| {
+                                menu.action_context(grid.clone())
+                                    .menu(
+                                        crate::i18n::t("workspace.from_clipboard"),
+                                        Box::new(ImportRowsFromClipboard),
+                                    )
+                                    .menu(
+                                        crate::i18n::t("workspace.from_file"),
+                                        Box::new(ImportRows),
+                                    )
+                            })
                         }))
                         // Not beside pending edits: these write the rows as
                         // fetched, not the values on screen, and the review
@@ -3313,7 +3441,7 @@ impl Render for Workspace {
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Export format")
+                                    .tooltip(crate::i18n::t("workspace.export_format"))
                                     .debug_selector(|| "export-format".into())
                                     .child(
                                         icon(icon::CHEVRON_DOWN)
@@ -3325,7 +3453,7 @@ impl Render for Workspace {
                                 .child(
                                     button(
                                         "export-results",
-                                        "Export",
+                                        crate::i18n::t("diagram_view.export"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -3349,7 +3477,7 @@ impl Render for Workspace {
                                 .children(ddl.map(|(schema, relation, kind, database)| {
                                     button(
                                         "copy-create",
-                                        "Copy CREATE",
+                                        crate::i18n::t("workspace.copy_create"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -3371,7 +3499,7 @@ impl Render for Workspace {
                                 .children(insert.then(|| {
                                     button(
                                         "copy-insert",
-                                        "Copy INSERT",
+                                        crate::i18n::t("workspace.copy_insert"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -3394,7 +3522,13 @@ impl Render for Workspace {
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .text_color(t.text_muted)
-                                .child(format!("{pending_count} pending {pending_noun}"));
+                                .child(crate::i18n::tf(
+                                    "workspace.pending",
+                                    &[
+                                        ("pending_count", &pending_count),
+                                        ("pending_noun", &pending_noun),
+                                    ],
+                                ));
                             div()
                                 .min_w_0()
                                 .flex()
@@ -3407,7 +3541,7 @@ impl Render for Workspace {
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Previous edit")
+                                    .tooltip(crate::i18n::t("palette.previous_edit"))
                                     .on_click(
                                         move |_, window, cx| {
                                             _ = previous_workspace.update(cx, |workspace, cx| {
@@ -3425,7 +3559,7 @@ impl Render for Workspace {
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Next edit")
+                                    .tooltip(crate::i18n::t("palette.next_edit"))
                                     .on_click(
                                         move |_, window, cx| {
                                             _ = next_workspace.update(cx, |workspace, cx| {
@@ -3448,13 +3582,19 @@ impl Render for Workspace {
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .child(
-                            button("discard-edits", "Discard", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "discard-edits".into())
-                                .on_click(move |_, window, cx| {
-                                    _ = discard_workspace.update(cx, |workspace, cx| {
-                                        workspace.discard_edits(&DiscardEdits, window, cx);
-                                    });
-                                }),
+                            button(
+                                "discard-edits",
+                                crate::i18n::t("toolbar.discard"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "discard-edits".into())
+                            .on_click(move |_, window, cx| {
+                                _ = discard_workspace.update(cx, |workspace, cx| {
+                                    workspace.discard_edits(&DiscardEdits, window, cx);
+                                });
+                            }),
                         )
                         .child(
                             button(
@@ -3762,7 +3902,11 @@ impl Render for Workspace {
                                 .confirmed
                                 .iter()
                                 .map(|kind| kind.label())
-                                .chain(profile.confirmed_stale.then_some("stale rows"))
+                                .chain(
+                                    profile
+                                        .confirmed_stale
+                                        .then_some(crate::i18n::t("palette.stale_rows")),
+                                )
                                 .collect::<Vec<_>>();
                             let failed = profile.mode_hold_failed();
                             ui::mode_pill(t, (!failed).then_some(mode))
@@ -3783,9 +3927,9 @@ impl Render for Workspace {
                                         menu
                                     } else {
                                         menu.separator().menu(
-                                            format!(
-                                                "Reset silenced confirmations ({})",
-                                                silenced.join(", ")
+                                            crate::i18n::tf(
+                                                "palette.reset_silenced_confirmations",
+                                                &[("silenced_join", &(silenced.join(", ")))],
                                             ),
                                             Box::new(ResetConfirmations),
                                         )
@@ -3795,7 +3939,7 @@ impl Render for Workspace {
                         })
                         .chain(Some(
                             icon_button("dashboard", icon::CHART, Tone::Quiet, Control::Compact, t)
-                                .tooltip("Dashboard")
+                                .tooltip(crate::i18n::t("chat.answer.dashboard"))
                                 .debug_selector(|| "dashboard".into())
                                 .on_click(
                                     cx.listener(|w, _, window, cx| w.dashboard(None, window, cx)),
@@ -3827,8 +3971,8 @@ impl Render for Workspace {
                                 t,
                             )
                             .debug_selector(|| "all-connections".into())
-                            .accessibility_label("All connections")
-                            .tooltip("All connections")
+                            .accessibility_label(crate::i18n::t("workspace.all_connections"))
+                            .tooltip(crate::i18n::t("workspace.all_connections"))
                             .on_click(cx.listener(|workspace, _, window, cx| {
                                 workspace.open_connections(window, cx)
                             }))
@@ -3846,7 +3990,7 @@ impl Render for Workspace {
                                 Control::Compact,
                                 t,
                             )
-                            .tooltip("Settings")
+                            .tooltip(crate::i18n::t("welcome.settings"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(OpenSettings), cx);
                             })
@@ -3930,7 +4074,10 @@ impl DdlView {
     pub(crate) fn heading(&self) -> String {
         match self.sections.as_slice() {
             [only] => only.title.clone(),
-            sections => format!("{} definitions", sections.len()),
+            sections => crate::i18n::tf(
+                "workspace.definitions",
+                &[("sections_len", &(sections.len()))],
+            ),
         }
     }
 }
@@ -3996,12 +4143,18 @@ pub(crate) fn update_label(update: &update::Update) -> String {
     // A nightly's version is mostly a date stamp, too long for the titlebar
     // beside the name, which already says nightly.
     let available = || match channel {
-        Channel::Stable => format!("{name} {} available", update.release.version),
-        Channel::Nightly => "New nightly available".to_string(),
+        Channel::Stable => crate::i18n::tf(
+            "workspace.available",
+            &[
+                ("name", &name),
+                ("update_release_version", &update.release.version),
+            ],
+        ),
+        Channel::Nightly => crate::i18n::t("workspace.new_nightly_available").to_string(),
     };
     match &update.state {
         update::State::Running(progress) => progress.label(),
-        update::State::Superseded(_) => "Restart to update".into(),
+        update::State::Superseded(_) => crate::i18n::t("workspace.restart_to_update").into(),
         update::State::Link | update::State::Ready(_) | update::State::Failed(..) => available(),
     }
 }
@@ -4009,11 +4162,16 @@ pub(crate) fn update_label(update: &update::Update) -> String {
 /// What the pill's menu says while the update to `version` installs.
 pub(crate) fn installing_note(version: &str) -> String {
     match Channel::current() {
-        Channel::Stable => format!(
-            "{} {version} opens once it is installed.",
-            Channel::current().display_name()
+        Channel::Stable => crate::i18n::tf(
+            "workspace.opens_once_it_is_installed",
+            &[
+                ("value1", &(Channel::current().display_name())),
+                ("version", &version),
+            ],
         ),
-        Channel::Nightly => "The new nightly opens once it is installed.".to_string(),
+        Channel::Nightly => {
+            crate::i18n::t("workspace.the_new_nightly_opens_once_it_is").to_string()
+        }
     }
 }
 
@@ -4271,11 +4429,14 @@ pub(crate) fn read_csv_export(
     if restored.check().is_err() {
         return (
             default,
-            Some("csv export options in profiles.toml were invalid; using defaults"),
+            Some(crate::i18n::t(
+                "workspace.csv_export_options_in_profiles_toml_were",
+            )),
         );
     }
-    let lost =
-        dropped.then_some("a csv export option in profiles.toml was invalid; using its default");
+    let lost = dropped.then_some(crate::i18n::t(
+        "workspace.a_csv_export_option_in_profiles_toml",
+    ));
     (restored, lost)
 }
 
@@ -4611,12 +4772,24 @@ mod tests {
 /// What the notice line says while an export of every row runs.
 fn export_status_label(format: ExportFormat, rows: usize, cancelling: bool) -> String {
     match cancelling {
-        true => format!("Cancelling the export as {}\u{2026}", format.label()),
-        false => format!(
-            "Exporting as {}\u{2026} {} {}",
-            format.label(),
-            group_thousands(rows as u64),
-            if rows == 1 { "row" } else { "rows" }
+        true => crate::i18n::tf(
+            "workspace.cancelling_the_export_as",
+            &[("format_label", &(format.label()))],
+        ),
+        false => crate::i18n::tf(
+            "workspace.exporting_as",
+            &[
+                ("format_label", &(format.label())),
+                ("value2", &(group_thousands(rows as u64))),
+                (
+                    "if_rows_1_row_else_rows",
+                    &(if rows == 1 {
+                        crate::i18n::t("palette.row")
+                    } else {
+                        crate::i18n::t("palette.rows_2")
+                    }),
+                ),
+            ],
         ),
     }
 }

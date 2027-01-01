@@ -343,17 +343,25 @@ fn environment(
                 Value::String(s) => match names.get(&*s.to_str()?) {
                     Some(Some(i)) => *i,
                     Some(None) => {
-                        return Err(Error::runtime(
-                            "Ambiguous column name. Use row[1] or another one-based index.",
-                        ));
+                        return Err(Error::runtime(crate::i18n::t(
+                            "visual.script.ambiguous_column_name_use_row_1_or",
+                        )));
                     }
-                    None => return Err(Error::runtime("Unknown column name in row.")),
+                    None => {
+                        return Err(Error::runtime(crate::i18n::t(
+                            "visual.script.unknown_column_name_in_row",
+                        )));
+                    }
                 },
                 _ => key
                     .as_usize()
                     .and_then(|n| n.checked_sub(1))
                     .filter(|&n| n < width)
-                    .ok_or_else(|| Error::runtime("Row columns use one-based indexes."))?,
+                    .ok_or_else(|| {
+                        Error::runtime(crate::i18n::t(
+                            "visual.script.row_columns_use_one_based_indexes",
+                        ))
+                    })?,
             })
         });
         let group_column = column.clone();
@@ -366,7 +374,7 @@ fn environment(
                     .borrow()
                     .get(&(row.to_pointer() as usize))
                     .map(|&(_, index)| index)
-                    .ok_or_else(|| Error::runtime("Unknown row."))?;
+                    .ok_or_else(|| Error::runtime(crate::i18n::t("visual.script.unknown_row")))?;
                 data.rows[index]
                     .get(col)
                     .map(|s| lua.create_string(s))
@@ -379,7 +387,9 @@ fn environment(
         let source = positions.clone();
         let make = move |lua: &Lua, index: usize| -> LuaResult<Table> {
             if index >= count {
-                return Err(Error::runtime("A filtered row is outside the result."));
+                return Err(Error::runtime(crate::i18n::t(
+                    "visual.script.a_filtered_row_is_outside_the_result",
+                )));
             }
             let row = lua.create_table()?;
             row.set_metatable(Some(meta.clone()))?;
@@ -457,7 +467,9 @@ fn environment(
                             check_time(start)?;
                         }
                         let row = data.rows.get(index).ok_or_else(|| {
-                            Error::runtime("A filtered row is outside the result.")
+                            Error::runtime(crate::i18n::t(
+                                "visual.script.a_filtered_row_is_outside_the_result",
+                            ))
                         })?;
                         let at = groups.len() + 1;
                         let group = groups.entry(row.get(key)).or_insert_with(|| Group {
@@ -502,7 +514,11 @@ fn environment(
             id.as_usize()
                 .and_then(|i| datasets.get(i))
                 .cloned()
-                .ok_or_else(|| Error::runtime("Choose a source dataset, starting at rows(0)."))
+                .ok_or_else(|| {
+                    Error::runtime(crate::i18n::t(
+                        "visual.script.choose_a_source_dataset_starting_at_rows",
+                    ))
+                })
         })?,
     )?;
     globals.raw_set(
@@ -536,17 +552,21 @@ pub(super) fn run_with_values(
     values: controls::Values,
 ) -> Result<Output, String> {
     if source.len() > MAX_SOURCE || source.trim().is_empty() || source.contains('\0') {
-        return Err("Use a nonempty Luau dashboard of at most 64 KiB without NUL bytes.".into());
+        return Err(crate::i18n::t("visual.script.use_a_nonempty_luau_dashboard_of_at").into());
     }
     if !(1..=MAX_DATASETS).contains(&inputs.len()) {
-        return Err(format!("Choose 1–{MAX_DATASETS} input datasets."));
+        return Err(crate::i18n::tf(
+            "visual.script.choose_1_input_datasets",
+            &[("MAX_DATASETS", &MAX_DATASETS)],
+        ));
     }
     // Input rows are owned by the local board. Agent receipts are checked
     // before opening. Computed series still have their own sandbox budget.
     if inputs.iter().map(|i| i.data.columns.len()).sum::<usize>() > board_data::MAX_COLUMNS {
-        return Err("Use up to 512 columns across input datasets.".into());
+        return Err(crate::i18n::t("visual.script.use_up_to_512_columns_across_input").into());
     }
-    execute(source, inputs, values).map_err(|e| format!("Luau error · {}", message(&e)))
+    execute(source, inputs, values)
+        .map_err(|e| crate::i18n::tf("visual.script.luau_error", &[("message_e", &(message(&e)))]))
 }
 
 fn message(error: &Error) -> String {
@@ -594,18 +614,25 @@ pub(super) fn array_len(list: &Table, min: usize, max: usize) -> LuaResult<usize
     // masquerade as an empty computed series. Scripts cannot set metatables.
     let len = list.len()? as usize;
     if !(min..=max).contains(&len) {
-        return Err(Error::runtime(format!("Include {min}–{max} entries.")));
+        return Err(Error::runtime(crate::i18n::tf(
+            "visual.script.include_entries",
+            &[("min", &min), ("max", &max)],
+        )));
     }
     let mut count = 0;
     for pair in list.pairs::<Value, Value>() {
         let (key, _) = pair?;
         if key.as_usize().is_none_or(|i| !(1..=len).contains(&i)) {
-            return Err(Error::runtime("Use a consecutive list starting at 1."));
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.script.use_a_consecutive_list_starting_at_1",
+            )));
         }
         count += 1;
     }
     if count != len {
-        return Err(Error::runtime("An array entry is missing."));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.script.an_array_entry_is_missing",
+        )));
     }
     Ok(len)
 }
@@ -628,10 +655,14 @@ fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
     for (i, pair) in table.pairs::<Value, Value>().enumerate() {
         let (key, value) = pair?;
         let Value::String(key) = key else {
-            return Err(Error::runtime("Expected a named field."));
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.script.expected_a_named_field",
+            )));
         };
         if key.as_bytes().len() > 32 || i >= max {
-            return Err(Error::runtime("Unexpected field."));
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.script.unexpected_field",
+            )));
         }
         let key = key.to_str()?;
         match (&kind, &*key) {
@@ -649,8 +680,9 @@ fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
             Value::String(s) if s.as_bytes().len() <= size * 4 => {
                 let text = s.to_str()?;
                 if text.chars().count() > size {
-                    return Err(Error::runtime(format!(
-                        "Use at most {size} characters for {key}."
+                    return Err(Error::runtime(crate::i18n::tf(
+                        "visual.script.use_at_most_characters_for",
+                        &[("size", &(size)), ("key", &(key))],
                     )));
                 }
                 Json::String(text.to_string())
@@ -660,7 +692,12 @@ fn fields(table: &Table, kind: Object) -> LuaResult<Json> {
             Value::Boolean(b) if !matches!(kind, Object::Shape) || key.as_ref() == "fill" => {
                 Json::from(b)
             }
-            _ => return Err(Error::runtime(format!("Invalid value for {key}."))),
+            _ => {
+                return Err(Error::runtime(crate::i18n::tf(
+                    "visual.script.invalid_value_for",
+                    &[("key", &(key))],
+                )));
+            }
         };
         map.insert(key.to_string(), value);
     }
@@ -671,7 +708,9 @@ fn coordinate(value: Value) -> LuaResult<Json> {
     match value {
         Value::Integer(i) => Ok(Json::from(i)),
         Value::Number(n) if n.is_finite() => Ok(Json::from(n)),
-        _ => Err(Error::runtime("Path coordinates must be finite numbers.")),
+        _ => Err(Error::runtime(crate::i18n::t(
+            "visual.script.path_coordinates_must_be_finite_numbers",
+        ))),
     }
 }
 
@@ -735,9 +774,9 @@ fn drawing(list: Table, remaining: &mut usize, start: Instant) -> LuaResult<Json
 
 fn check_source(index: &Json, input_count: usize) -> LuaResult<()> {
     if !index.is_null() && index.as_u64().is_none_or(|i| i >= input_count as u64) {
-        return Err(Error::runtime(
-            "Choose an input dataset starting at 0. Computed series use data.",
-        ));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.script.choose_an_input_dataset_starting_at_0",
+        )));
     }
     Ok(())
 }
@@ -778,13 +817,23 @@ fn extract(
                 card.raw_get::<Option<Table>>("shapes")?,
             ) {
                 (true, Some(shapes)) => item["shapes"] = drawing(shapes, &mut next, start)?,
-                (true, None) => return Err(Error::runtime("A draw card needs shapes.")),
-                (false, Some(_)) => return Err(Error::runtime("Only draw cards accept shapes.")),
+                (true, None) => {
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.a_draw_card_needs_shapes",
+                    )));
+                }
+                (false, Some(_)) => {
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.only_draw_cards_accept_shapes",
+                    )));
+                }
                 (false, None) => {}
             }
             match card.raw_get::<Option<Table>>("data")? {
                 Some(_) if !item["dataset"].is_null() => {
-                    return Err(Error::runtime("Use either data or dataset on a card."));
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.use_either_data_or_dataset_on_a",
+                    )));
                 }
                 Some(data) => {
                     let id = series.add(data, inputs, originals, start)?;
@@ -861,7 +910,9 @@ impl Computed {
             let (name, _) = pair?;
             if !matches!(name, Value::String(ref key) if matches!(&*key.as_bytes(), b"columns" | b"rows"))
             {
-                return Err(Error::runtime("A series contains only columns and rows."));
+                return Err(Error::runtime(crate::i18n::t(
+                    "visual.script.a_series_contains_only_columns_and_rows",
+                )));
             }
         }
         let columns = data.raw_get::<Table>("columns")?;
@@ -875,14 +926,16 @@ impl Computed {
         let mut names = HashSet::new();
         for i in 1..=width {
             let Value::String(name) = columns.raw_get::<Value>(i)? else {
-                return Err(Error::runtime("Use column names for a computed series."));
+                return Err(Error::runtime(crate::i18n::t(
+                    "visual.script.use_column_names_for_a_computed_series",
+                )));
             };
             charge(&mut room, name.as_bytes().len())?;
             let name = name.to_str()?;
             if !super::title_ok(&name) || !names.insert(name.to_string()) {
-                return Err(Error::runtime(
-                    "Use distinct, nonempty column names of up to 100 characters.",
-                ));
+                return Err(Error::runtime(crate::i18n::t(
+                    "visual.script.use_distinct_nonempty_column_names_of_up",
+                )));
             }
             result.columns.push(db::Column {
                 name: name.to_string(),
@@ -904,7 +957,9 @@ impl Computed {
                 .or_else(|| copied.get(&id).map(|&index| &result.rows[index]))
             {
                 if original.len() != width {
-                    return Err(Error::runtime("Use the same width as the source row."));
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.use_the_same_width_as_the_source",
+                    )));
                 }
                 charge(&mut room, original.text_len() + 3 * width)?;
                 result.rows.push(original.clone());
@@ -913,17 +968,17 @@ impl Computed {
             // A lazy dataset has no raw keys. It is a sequence of
             // rows, never an empty row of NULLs.
             if row.metatable().is_some() {
-                return Err(Error::runtime(
-                    "Use a single row from this dataset as a computed record.",
-                ));
+                return Err(Error::runtime(crate::i18n::t(
+                    "visual.script.use_a_single_row_from_this_dataset",
+                )));
             }
             // Check every supplied key before filling gaps as NULL. A huge
             // index or string key must never silently disappear or grow a row.
             for pair in row.pairs::<Value, Value>() {
                 if pair?.0.as_usize().is_none_or(|i| !(1..=width).contains(&i)) {
-                    return Err(Error::runtime(
-                        "Computed row indexes must match the columns.",
-                    ));
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.computed_row_indexes_must_match_the_columns",
+                    )));
                 }
             }
             for column in 1..=width {
@@ -978,9 +1033,9 @@ fn append(builder: &mut db::RowBuilder, value: Value, room: &mut usize) -> LuaRe
         Value::Boolean(true) => Some("true"),
         Value::Boolean(false) => Some("false"),
         _ => {
-            return Err(Error::runtime(
-                "Expected a string, finite number, boolean or nil cell.",
-            ));
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.script.expected_a_string_finite_number_boolean_or",
+            )));
         }
     };
     charge(room, cell.map_or(5, |s| s.len() + 3))?;

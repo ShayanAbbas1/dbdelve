@@ -2,6 +2,8 @@
 
 Thanks for looking at this. Here's how to get set up and what to check before sending a PR.
 
+To translate the app, see [Translating DBDelve](TRANSLATING.md). You can edit a language file without installing Rust.
+
 ## Before a big change
 
 Small fixes, obvious bugs, docs — just open a PR. For anything bigger (a new

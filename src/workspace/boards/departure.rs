@@ -61,7 +61,7 @@ impl Studio {
         cx: &Context<Workspace>,
     ) -> Result<gpui::Task<Result<Board, String>>, String> {
         if self.pending.is_some() || self.edits.pending() || self.storage.is_some() {
-            return Err("Wait for the update to finish.".into());
+            return Err(crate::i18n::t("boards.departure.wait_for_the_update_to_finish").into());
         }
         let mut board = self.board_to_save(false)?;
         let original = board.name.clone();
@@ -176,7 +176,7 @@ impl Workspace {
         };
         if studio.page == Page::Save && studio.storage.is_some() {
             self.note(
-                "A dashboard is still saving. Wait for it to finish before closing.".into(),
+                crate::i18n::t("boards.departure.a_dashboard_is_still_saving_wait_for").into(),
                 cx,
             );
             return true;
@@ -185,21 +185,30 @@ impl Workspace {
         leave.revision = canvas.revision;
         leave.save = !studio.draft(cx) && !matches!(leave.exit, Exit::Remove(_));
         let action = if matches!(leave.exit, Exit::Remove(_)) {
-            "Removing this connection deletes its saved dashboards too. Cancel to keep your work."
+            crate::i18n::t("boards.departure.removing_this_connection_deletes_its_saved_dashboards")
                 .to_string()
         } else if !leave.save {
             if leave.exit == Exit::Editor {
-                "Discard the edits in the source editor?".to_string()
+                crate::i18n::t("boards.departure.discard_the_edits_in_the_source_editor")
+                    .to_string()
             } else {
-                "Closing discards this dashboard’s unsaved changes, including edits in the source editor. Cancel and apply your edits to save them.".to_string()
+                crate::i18n::t("boards.departure.closing_discards_this_dashboard_s_unsaved_changes")
+                    .to_string()
             }
         } else {
-            format!(
-                "Save the layout and {} locally, including filtered-out rows. The refresh query isn’t saved. Existing saves are kept.",
-                dataset_summary(&canvas.board)
+            crate::i18n::tf(
+                "boards.departure.save_the_layout_and_locally_including_filtered",
+                &[("value1", &(dataset_summary(&canvas.board)))],
             )
         };
-        leave.message = format!("“{}” on {}\n\n{action}", studio.title(), profile.name);
+        leave.message = crate::i18n::tf(
+            "boards.departure.on",
+            &[
+                ("studio_title", &(studio.title())),
+                ("profile_name", &profile.name),
+                ("action", &action),
+            ],
+        );
         self.dialog_choice.set(if leave.save { 2 } else { 1 });
         self.board_leave = Some(leave);
         cx.notify();
@@ -252,7 +261,10 @@ impl Workspace {
                 let work = Library::load(profile).and_then(|library| s.save_copy(library, cx));
                 let task = match work {
                     Err(e) => {
-                        leave.message = format!("Couldn’t save this dashboard. {e}");
+                        leave.message = crate::i18n::tf(
+                            "boards.departure.couldn_t_save_this_dashboard",
+                            &[("e", &e)],
+                        );
                         self.board_leave = Some(leave);
                         self.dialog_choice.set(2);
                         return;
@@ -261,7 +273,7 @@ impl Workspace {
                 };
                 let revision = leave.revision;
                 leave.saving = true;
-                leave.message = "Saving dashboard…".into();
+                leave.message = crate::i18n::t("boards.departure.saving_dashboard").into();
                 self.board_leave = Some(leave);
                 cx.spawn_in(window, async move |workspace, cx| {
                     let result = task.await;
@@ -288,7 +300,10 @@ impl Workspace {
                                 w.resume_board_leave(leave, window, cx);
                             }
                             Err(e) => {
-                                leave.message = format!("Couldn’t save this dashboard. {e}");
+                                leave.message = crate::i18n::tf(
+                                    "boards.departure.couldn_t_save_this_dashboard",
+                                    &[("e", &e)],
+                                );
                                 w.board_leave = Some(leave);
                                 w.dialog_choice.set(2);
                             }

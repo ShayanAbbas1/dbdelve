@@ -55,6 +55,7 @@ mod tab_drag;
 mod views;
 mod workspace;
 
+mod i18n;
 mod icons;
 mod keybindings;
 mod logging;
@@ -186,9 +187,9 @@ fn connection_config_from(
     // Destructured rather than unwrapped, so the compiler -- not a list of
     // names twenty lines up -- is what guarantees these are present.
     let (Some(host), Some(database)) = (host, database) else {
-        return Err(format!(
-            "Connection configuration is missing {}.",
-            missing.join(", ")
+        return Err(crate::i18n::tf(
+            "main.connection_configuration_is_missing",
+            &[("missing_join", &(missing.join(", ")))],
         ));
     };
 
@@ -205,7 +206,7 @@ fn connection_config_from(
     let port = port
         .map(|port| {
             port.parse()
-                .map_err(|_| "PGPORT is not a valid port.".to_string())
+                .map_err(|_| crate::i18n::t("main.pgport_is_not_a_valid_port").to_string())
         })
         .transpose()?;
 
@@ -319,8 +320,11 @@ fn main() {
         // here, rather than reused from `Workspace::new`'s own read of the
         // same file: nothing here can wait for a window and an entity to
         // exist first.
-        let overrides = store::peek_profiles(&plugins)
-            .and_then(|list| list.settings)
+        let settings = store::peek_profiles(&plugins).and_then(|list| list.settings);
+        i18n::set_language(i18n::Language::from_slug(
+            settings.as_ref().and_then(|s| s.language.as_deref()),
+        ));
+        let overrides = settings
             .and_then(|settings| settings.custom_keybindings)
             .unwrap_or_default();
         cx.bind_keys(keybindings::build_bindings(&overrides));
@@ -454,14 +458,14 @@ fn main() {
 /// in front, so `Workspace` sets the bar again whenever that flips.
 pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
     let name = channel::Channel::current().display_name();
-    let about = || MenuItem::action(format!("About {name}"), About);
+    let about = || MenuItem::action(i18n::tf("menu.about", &[("app", &name)]), About);
     // A Mac app's About and update check lead its own menu; elsewhere they
     // close the Help menu.
     let (app_about, help_about) = if cfg!(target_os = "macos") {
-        let check = MenuItem::action("Check for Updates…", CheckForUpdates);
+        let check = MenuItem::action(i18n::t("menu.check_for_updates_dialog"), CheckForUpdates);
         (vec![about(), check, MenuItem::separator()], Vec::new())
     } else {
-        let check = MenuItem::action("Check for Updates", CheckForUpdates);
+        let check = MenuItem::action(i18n::t("menu.check_for_updates"), CheckForUpdates);
         (Vec::new(), vec![MenuItem::separator(), check, about()])
     };
     vec![
@@ -471,7 +475,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             items: app_about
                 .into_iter()
                 .chain([
-                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::action(i18n::t("menu.settings"), OpenSettings),
                     MenuItem::separator(),
                 ])
                 // AppKit's standard Hide group. GPUI builds the menu bar from
@@ -480,25 +484,28 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                     cfg!(target_os = "macos")
                         .then(|| {
                             [
-                                MenuItem::action(format!("Hide {name}"), Hide),
-                                MenuItem::action("Hide Others", HideOthers),
-                                MenuItem::action("Show All", ShowAll),
+                                MenuItem::action(i18n::tf("menu.hide", &[("app", &name)]), Hide),
+                                MenuItem::action(i18n::t("menu.hide_others"), HideOthers),
+                                MenuItem::action(i18n::t("menu.show_all"), ShowAll),
                                 MenuItem::separator(),
                             ]
                         })
                         .into_iter()
                         .flatten(),
                 )
-                .chain([MenuItem::action(format!("Quit {name}"), Quit)])
+                .chain([MenuItem::action(
+                    i18n::tf("menu.quit", &[("app", &name)]),
+                    Quit,
+                )])
                 .collect(),
         },
         Menu {
-            name: "File".into(),
+            name: i18n::t("menu.file").into(),
             disabled: false,
             items: [
-                MenuItem::action("New Query", NewQuery),
-                MenuItem::action("New Connection", NewConnection),
-                MenuItem::action("New Project", NewProject),
+                MenuItem::action(i18n::t("menu.new_query"), NewQuery),
+                MenuItem::action(i18n::t("menu.new_connection"), NewConnection),
+                MenuItem::action(i18n::t("menu.new_project"), NewProject),
             ]
             .into_iter()
             .chain({
@@ -507,7 +514,7 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
                     .filter(|source| source.found())
                     .map(|source| {
                         MenuItem::action(
-                            format!("Import from {}…", source.label()),
+                            i18n::tf("menu.import_from", &[("source", &source.label())]),
                             ImportConnections { source },
                         )
                     })
@@ -518,77 +525,80 @@ pub(crate) fn app_menus(imports_rows: bool) -> Vec<Menu> {
             .chain(
                 [
                     MenuItem::separator(),
-                    MenuItem::action("Import Rows…", ImportRows),
-                    MenuItem::action("Import Rows from Clipboard…", MenuImportRowsFromClipboard),
+                    MenuItem::action(i18n::t("menu.import_rows"), ImportRows),
+                    MenuItem::action(
+                        i18n::t("menu.import_rows_clipboard"),
+                        MenuImportRowsFromClipboard,
+                    ),
                 ]
                 .into_iter()
                 .filter(|_| imports_rows),
             )
             .chain([
                 MenuItem::separator(),
-                MenuItem::action("Open SQL File…", OpenSqlFiles),
-                MenuItem::action("Save", SaveQuery),
-                MenuItem::action("Save As…", SaveQueryAs),
+                MenuItem::action(i18n::t("menu.open_sql_file"), OpenSqlFiles),
+                MenuItem::action(i18n::t("menu.save"), SaveQuery),
+                MenuItem::action(i18n::t("menu.save_as"), SaveQueryAs),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseTab),
-                MenuItem::action("Close All Tabs", CloseAllTabs),
+                MenuItem::action(i18n::t("menu.close_tab"), CloseTab),
+                MenuItem::action(i18n::t("menu.close_all_tabs"), CloseAllTabs),
                 MenuItem::separator(),
-                MenuItem::action("Disconnect", Disconnect),
+                MenuItem::action(i18n::t("menu.disconnect"), Disconnect),
             ])
             .collect(),
         },
         Menu {
-            name: "Query".into(),
+            name: i18n::t("menu.query").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Run", RunQuery),
-                MenuItem::action("Cancel", CancelQuery),
+                MenuItem::action(i18n::t("menu.run"), RunQuery),
+                MenuItem::action(i18n::t("menu.cancel"), CancelQuery),
             ],
         },
         Menu {
-            name: "View".into(),
+            name: i18n::t("menu.view").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                MenuItem::action("Toggle Agent Panel", ToggleAgentPanel),
-                MenuItem::action("Split Right", SplitRight),
-                MenuItem::action("Split Left", SplitLeft),
-                MenuItem::action("Split Up", SplitUp),
-                MenuItem::action("Split Down", SplitDown),
-                MenuItem::action("Focus Pane Left", FocusPaneLeft),
-                MenuItem::action("Focus Pane Right", FocusPaneRight),
-                MenuItem::action("Focus Pane Up", FocusPaneUp),
-                MenuItem::action("Focus Pane Down", FocusPaneDown),
-                MenuItem::action("Hide Pane", HidePane),
-                MenuItem::action("Toggle Split Screen", ToggleSplit),
-                MenuItem::action("Toggle Results", ToggleResults),
-                MenuItem::action("Toggle Row Panel", ToggleRowPanel),
-                MenuItem::action("Toggle Row Panel Edit Mode", ToggleRowEdit),
-                MenuItem::action("Toggle Table / JSON", ToggleJsonResults),
-                MenuItem::action("Toggle Table / Map", ToggleMapResults),
-                MenuItem::action("Toggle Data / Structure", ToggleStructure),
+                MenuItem::action(i18n::t("menu.toggle_sidebar"), ToggleSidebar),
+                MenuItem::action(i18n::t("menu.toggle_agent_panel"), ToggleAgentPanel),
+                MenuItem::action(i18n::t("menu.split_right"), SplitRight),
+                MenuItem::action(i18n::t("menu.split_left"), SplitLeft),
+                MenuItem::action(i18n::t("menu.split_up"), SplitUp),
+                MenuItem::action(i18n::t("menu.split_down"), SplitDown),
+                MenuItem::action(i18n::t("menu.focus_pane_left"), FocusPaneLeft),
+                MenuItem::action(i18n::t("menu.focus_pane_right"), FocusPaneRight),
+                MenuItem::action(i18n::t("menu.focus_pane_up"), FocusPaneUp),
+                MenuItem::action(i18n::t("menu.focus_pane_down"), FocusPaneDown),
+                MenuItem::action(i18n::t("menu.hide_pane"), HidePane),
+                MenuItem::action(i18n::t("menu.toggle_split_screen"), ToggleSplit),
+                MenuItem::action(i18n::t("menu.toggle_results"), ToggleResults),
+                MenuItem::action(i18n::t("menu.toggle_row_panel"), ToggleRowPanel),
+                MenuItem::action(i18n::t("menu.toggle_row_panel_edit_mode"), ToggleRowEdit),
+                MenuItem::action(i18n::t("menu.toggle_table_json"), ToggleJsonResults),
+                MenuItem::action(i18n::t("menu.toggle_table_map"), ToggleMapResults),
+                MenuItem::action(i18n::t("menu.toggle_data_structure"), ToggleStructure),
                 MenuItem::separator(),
-                MenuItem::action("Zoom In", ZoomEditorIn),
-                MenuItem::action("Zoom Out", ZoomEditorOut),
-                MenuItem::action("Reset Zoom", ResetEditorZoom),
+                MenuItem::action(i18n::t("menu.zoom_in"), ZoomEditorIn),
+                MenuItem::action(i18n::t("menu.zoom_out"), ZoomEditorOut),
+                MenuItem::action(i18n::t("menu.reset_zoom"), ResetEditorZoom),
                 MenuItem::separator(),
-                MenuItem::action("Select Database…", SelectDatabase),
-                MenuItem::action("Select Theme…", SelectTheme),
+                MenuItem::action(i18n::t("menu.select_database"), SelectDatabase),
+                MenuItem::action(i18n::t("menu.select_theme"), SelectTheme),
             ],
         },
     ]
     .into_iter()
     .chain(cfg!(target_os = "macos").then(|| Menu {
-        name: "Window".into(),
+        name: i18n::t("menu.window").into(),
         disabled: false,
-        items: vec![MenuItem::action("Minimize", Minimize)],
+        items: vec![MenuItem::action(i18n::t("menu.minimize"), Minimize)],
     }))
     .chain([Menu {
-        name: "Help".into(),
+        name: i18n::t("menu.help").into(),
         disabled: false,
         items: [
-            MenuItem::action("Copy Diagnostics", CopyDiagnostics),
-            MenuItem::action("Open Logs Folder", OpenLogsFolder),
+            MenuItem::action(i18n::t("menu.copy_diagnostics"), CopyDiagnostics),
+            MenuItem::action(i18n::t("menu.open_logs_folder"), OpenLogsFolder),
         ]
         .into_iter()
         .chain(help_about)

@@ -54,7 +54,7 @@ impl Canvas {
         visual::check_script(&board.source)?;
         let spec = visual::Board {
             title: if board.name.is_empty() {
-                "Building dashboard…".into()
+                crate::i18n::t("boards.programs.building_dashboard").into()
             } else {
                 board.name.clone()
             },
@@ -104,10 +104,15 @@ impl Canvas {
             if (spec.filter, spec.range, &spec.filters)
                 != (self.spec.filter, self.spec.range, &self.spec.filters)
             {
-                return Err("Keep the same filter and range columns when filtering.".into());
+                return Err(crate::i18n::t(
+                    "boards.programs.keep_the_same_filter_and_range_columns",
+                )
+                .into());
             }
             if !self.program.same_controls(&controls) {
-                return Err("Keep the same control IDs, kinds and order across selections.".into());
+                return Err(
+                    crate::i18n::t("boards.programs.keep_the_same_control_ids_kinds_and").into(),
+                );
             }
             self.spec = spec;
         }
@@ -212,11 +217,16 @@ impl Studio {
                         canvas.program.failure = Some(error.clone());
                         canvas.generation = Rc::new(());
                         if canvas.spec.cards.is_empty() {
-                            canvas.spec.title = "Dashboard error".into();
+                            canvas.spec.title =
+                                crate::i18n::t("boards.programs.dashboard_error").into();
                         }
                         for view in &mut canvas.views {
-                            view.content =
-                                Content::Error("Could not calculate this selection.".into());
+                            view.content = Content::Error(
+                                crate::i18n::t(
+                                    "boards.programs.could_not_calculate_this_selection",
+                                )
+                                .into(),
+                            );
                             view.caption.clear();
                         }
                         studio.schedule = None;

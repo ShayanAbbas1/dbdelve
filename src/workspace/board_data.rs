@@ -10,7 +10,9 @@ use std::path::Path;
 
 mod snapshots;
 use snapshots::Entry;
-const STALE: &str = "Saved boards changed in another tab or window. Reopen the review.";
+fn stale_message() -> &'static str {
+    crate::i18n::t("board_data.saved_boards_changed_in_another_tab_or")
+}
 
 // A one-time agent grant never carries over to a refresh.
 pub(super) use crate::agent::tools::DEFAULT_PREVIEW_ROWS as LIMIT;
@@ -30,17 +32,30 @@ pub(super) const PREVIEW: db::PreviewBudget = db::PreviewBudget {
     columns: MAX_COLUMNS,
     sample_rows: 5,
 };
-pub(super) const CANCELLED: &str = "Refresh cancelled. Kept the previous rows.";
-const MEMORY: &str = "Refresh stopped because available memory is low or could not be measured. Kept the previous rows. Choose a smaller limit or aggregate in SQL.";
-const INVALID: &str = "The saved boards could not be read. The file was left unchanged.";
-const LARGE: &str = "Use up to 100,000 approved rows per dataset and 512 columns and 4 MiB across the board. Aggregate larger results in SQL.";
-const CHANGED: &str =
-    "The connection, database or schema changed. Reopen the original connection to refresh.";
-const NOT_SHARED: &str = "This board's files are no longer shared, or are missing. Share them again in AI Features to refresh.";
-pub(super) const NO_OWNER: &str =
-    "The saved connection is missing, ambiguous or changed. Reopen it before saving or refreshing.";
-const REFUSED: &str =
-    "Each result needs a single verified read to refresh. Run the query in the editor instead.";
+pub(super) fn cancelled_message() -> &'static str {
+    crate::i18n::t("board_data.refresh_cancelled_kept_the_previous_rows")
+}
+fn memory_message() -> &'static str {
+    crate::i18n::t("board_data.refresh_stopped_because_available_memory_is_low")
+}
+fn invalid_message() -> &'static str {
+    crate::i18n::t("board_data.the_saved_boards_could_not_be_read")
+}
+fn large_message() -> &'static str {
+    crate::i18n::t("board_data.use_up_to_100_000_approved_rows")
+}
+fn changed_message() -> &'static str {
+    crate::i18n::t("board_data.the_connection_database_or_schema_changed_reopen")
+}
+fn not_shared_message() -> &'static str {
+    crate::i18n::t("board_data.this_board_s_files_are_no_longer")
+}
+pub(super) fn no_owner_message() -> &'static str {
+    crate::i18n::t("board_data.the_saved_connection_is_missing_ambiguous_or")
+}
+fn refused_message() -> &'static str {
+    crate::i18n::t("board_data.each_result_needs_a_single_verified_read")
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,13 +98,13 @@ impl Board {
             || self.datasets().any(|d| d.columns.is_empty())
             || self.datasets().map(|d| d.columns.len()).sum::<usize>() > MAX_COLUMNS
         {
-            return Err("Use up to eight results with 512 columns across the dashboard.".into());
+            return Err(crate::i18n::t("board_data.use_up_to_eight_results_with_512").into());
         }
         if self
             .row_limit
             .is_some_and(|n| !(1..=explorer::MAX_ROW_LIMIT).contains(&n))
         {
-            return Err("Invalid dashboard row limit.".into());
+            return Err(crate::i18n::t("board_data.invalid_dashboard_row_limit").into());
         }
         Ok(())
     }
@@ -115,16 +130,16 @@ impl Board {
 
     pub(super) fn validate_size(&self) -> Result<(), String> {
         if self.extra.len() >= visual::MAX_DATASETS {
-            return Err(format!(
-                "A board holds up to {} results.",
-                visual::MAX_DATASETS
+            return Err(crate::i18n::tf(
+                "board_data.a_board_holds_up_to_results",
+                &[("visual_max_datasets", &(visual::MAX_DATASETS))],
             ));
         }
         let mut budget = Budget::default();
         self.datasets().enumerate().try_for_each(|(i, data)| {
             budget
                 .include(data)
-                .map_err(|e| format!("Dataset {i} · {e}"))
+                .map_err(|e| crate::i18n::tf("board_data.dataset", &[("i", &(i)), ("e", &(e))]))
         })
     }
 }
@@ -138,7 +153,7 @@ struct Budget {
 impl Budget {
     fn include(&mut self, data: &db::QueryResult) -> Result<(), String> {
         if data.rows.len() > MAX_PREVIEW_ROWS || data.columns.len() > MAX_COLUMNS - self.columns {
-            return Err(LARGE.into());
+            return Err(large_message().into());
         }
         self.charge(data.rows.len(), data.columns.len(), dataset::size(data)?)
     }
@@ -148,7 +163,7 @@ impl Budget {
             || columns > MAX_COLUMNS - self.columns
             || bytes > MAX_DATA - self.bytes
         {
-            return Err(LARGE.into());
+            return Err(large_message().into());
         }
         self.columns += columns;
         self.bytes += bytes;
@@ -167,7 +182,7 @@ pub(super) fn check_combined(
         .try_for_each(|(i, (rows, columns, bytes))| {
             budget
                 .charge(rows, columns, bytes)
-                .map_err(|e| format!("Dataset {i} · {e}"))
+                .map_err(|e| crate::i18n::tf("board_data.dataset", &[("i", &(i)), ("e", &(e))]))
         })
 }
 
@@ -211,7 +226,7 @@ mod dataset {
     impl std::io::Write for Counter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if buf.len() > MAX_DATA - self.0 {
-                return Err(std::io::Error::other(LARGE));
+                return Err(std::io::Error::other(large_message()));
             }
             self.0 += buf.len();
             Ok(buf.len())
@@ -229,7 +244,7 @@ mod dataset {
             || data.columns.len() > MAX_COLUMNS
             || data.rows.iter().any(|row| row.len() != data.columns.len())
         {
-            return Err(LARGE.into());
+            return Err(large_message().into());
         }
         let mut header = sample(data);
         header.rows = &[];
@@ -237,7 +252,7 @@ mod dataset {
             header.capped_from = Some(data.rows.len());
         }
         let mut count = Counter(0);
-        serde_json::to_writer(&mut count, &header).map_err(|_| LARGE)?;
+        serde_json::to_writer(&mut count, &header).map_err(|_| large_message())?;
         for (i, row) in data.rows.iter().enumerate() {
             if i > 0 {
                 count.0 += 1;
@@ -257,10 +272,10 @@ mod dataset {
 
     pub(super) fn size(data: &db::QueryResult) -> Result<usize, String> {
         if data.columns.is_empty() || data.rows.iter().any(|row| row.len() != data.columns.len()) {
-            return Err(LARGE.into());
+            return Err(large_message().into());
         }
         let mut count = Counter(0);
-        serde_json::to_writer(&mut count, &sample(data)).map_err(|_| LARGE)?;
+        serde_json::to_writer(&mut count, &sample(data)).map_err(|_| large_message())?;
         Ok(count.0)
     }
 
@@ -336,7 +351,7 @@ fn sample_into(
         && result.rows.len() < limit
         && (result.capped_from.is_some() || result.stopped.is_some())
     {
-        return Err(LARGE.into());
+        return Err(large_message().into());
     }
     let rows = &result.rows[..result.rows.len().min(limit)];
     let bytes = rows.iter().map(db::Row::text_len).sum::<usize>();
@@ -349,7 +364,7 @@ fn sample_into(
             .sum::<usize>()
             > MAX_DATA
     {
-        return Err(LARGE.into());
+        return Err(large_message().into());
     }
     let data = db::QueryResult {
         columns: result.columns.clone(),
@@ -408,7 +423,9 @@ impl Owner {
     }
 
     pub(super) fn check_saved(&self) -> Result<(), String> {
-        self.saved().then_some(()).ok_or_else(|| NO_OWNER.into())
+        self.saved()
+            .then_some(())
+            .ok_or_else(|| no_owner_message().into())
     }
 
     pub(super) fn lock(&self) -> Result<std::fs::File, String> {
@@ -632,16 +649,16 @@ impl Source {
         // The file is user-editable. Revalidate on the new session just before
         // dispatch, including the server's version-dependent function list.
         if !allowed(config, &self.sql, connection.server_version()) {
-            return Err(REFUSED.into());
+            return Err(refused_message().into());
         }
         let (database, schema) = read_scope(config, connection);
         if database != self.database || schema != self.schema {
-            return Err(CHANGED.into());
+            return Err(changed_message().into());
         }
         let result = self.stream(connection, config.engine(), limit, cancel)?;
         if !self.same_columns(&result) || !result.rest.is_empty() {
             return Err(
-                "The result columns changed. Create a new board from the updated result.".into(),
+                crate::i18n::t("board_data.the_result_columns_changed_create_a_new").into(),
             );
         }
         Ok(Arc::new(result))
@@ -658,10 +675,10 @@ impl Source {
     ) -> Result<db::QueryResult, String> {
         use std::time::{Duration, Instant};
         if cancel.is_asked() {
-            return Err(CANCELLED.into());
+            return Err(cancelled_message().into());
         }
         if preview::low_memory(limit) {
-            return Err(MEMORY.into());
+            return Err(memory_message().into());
         }
         let feed = db::Feed::bounded(1024);
         let mut rows = Vec::new();
@@ -683,7 +700,9 @@ impl Source {
                         },
                     )
                 })
-                .map_err(|_| "Could not start a refresh worker.".to_owned())?;
+                .map_err(|_| {
+                    crate::i18n::t("board_data.could_not_start_a_refresh_worker").to_owned()
+                })?;
             let mut stopper: Option<std::thread::JoinHandle<()>> = None;
             let mut seen = 0usize;
             let mut stopped_at: Option<Instant> = None;
@@ -695,18 +714,20 @@ impl Source {
                     batch.truncate(limit.saturating_sub(rows.len()));
                 }
                 if set > 1 || columns > MAX_COLUMNS {
-                    failure = Some("The result columns changed. Kept the previous rows.");
+                    failure = Some(crate::i18n::t(
+                        "board_data.the_result_columns_changed_kept_the_previous",
+                    ));
                 }
                 if check.elapsed() >= Duration::from_millis(100) || received >= 8 * 1024 * 1024 {
                     if preview::low_memory(limit) {
-                        failure = Some(MEMORY);
+                        failure = Some(memory_message());
                     }
                     check = Instant::now();
                     received = 0;
                 }
                 if failure.is_none() && !cancel.is_asked() && !batch.is_empty() {
                     if rows.try_reserve(batch.len()).is_err() {
-                        failure = Some(MEMORY);
+                        failure = Some(memory_message());
                     } else {
                         received = received.saturating_add(
                             batch
@@ -739,7 +760,7 @@ impl Source {
             }
             let result = query
                 .join()
-                .map_err(|_| "Refresh worker failed.".to_owned())?;
+                .map_err(|_| crate::i18n::t("board_data.refresh_worker_failed").to_owned())?;
             Ok::<_, String>((result, seen))
         })?;
         let (result, seen) = result;
@@ -747,22 +768,25 @@ impl Source {
             return Err(reason.into());
         }
         if cancel.is_asked() {
-            return Err(CANCELLED.into());
+            return Err(cancelled_message().into());
         }
-        let mut result = result.map_err(
-            |_| "Could not refresh this read. Check the query and connection in the editor.",
-        )?;
+        let mut result = result
+            .map_err(|_| crate::i18n::t("board_data.could_not_refresh_this_read_check_the"))?;
         if result.stopped == Some(db::Stopped::Cancelled) {
-            return Err(CANCELLED.into());
+            return Err(cancelled_message().into());
         }
         if !rows.is_empty() {
             if !result.rows.is_empty() {
-                return Err("The query returned more than one result.".into());
+                return Err(
+                    crate::i18n::t("board_data.the_query_returned_more_than_one_result").into(),
+                );
             }
             result.rows = rows;
         }
         if limit.is_none() && (result.stopped.is_some() || result.capped_from.is_some()) {
-            return Err("The driver returned a partial result. Kept the previous rows.".into());
+            return Err(
+                crate::i18n::t("board_data.the_driver_returned_a_partial_result_kept").into(),
+            );
         }
         // Some metadata commands return a complete result without ever
         // consulting Fetch. Enforce the selection on both delivery paths.
@@ -778,7 +802,7 @@ impl Source {
         }
         db::render_fed_spatial(engine, &mut result);
         if preview::low_memory(limit) {
-            return Err(MEMORY.into());
+            return Err(memory_message().into());
         }
         Ok(result)
     }
@@ -796,25 +820,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !(1..=visual::MAX_DATASETS).contains(&sources.len()) {
-            self.board_refreshed(revision, Err(REFUSED.into()), cx);
+            self.board_refreshed(revision, Err(refused_message().into()), cx);
             return;
         }
         let Some(profile) = self
             .profile()
             .filter(|p| sources.iter().all(|s| s.matches(p)))
         else {
-            self.board_refreshed(revision, Err(CHANGED.into()), cx);
+            self.board_refreshed(revision, Err(changed_message().into()), cx);
             return;
         };
         let config = profile.config.clone();
         let owner = Owner::new(&profile.id, &config);
         if !owner.saved() {
-            self.board_refreshed(revision, Err(NO_OWNER.into()), cx);
+            self.board_refreshed(revision, Err(no_owner_message().into()), cx);
             return;
         }
         let version = profile.connection().and_then(|c| c.server_version());
         if !sources.iter().all(|s| allowed(&config, &s.sql, version)) {
-            self.board_refreshed(revision, Err(REFUSED.into()), cx);
+            self.board_refreshed(revision, Err(refused_message().into()), cx);
             return;
         }
         let generation = profile.generation;
@@ -825,7 +849,7 @@ impl Workspace {
         let opening = if files {
             let files: Vec<_> = profile.agent_files().cloned().collect();
             if files.is_empty() {
-                self.board_refreshed(revision, Err(NOT_SHARED.into()), cx);
+                self.board_refreshed(revision, Err(not_shared_message().into()), cx);
                 return;
             }
             // Together, so every dataset is drawn from one reading of a file.
@@ -859,7 +883,8 @@ impl Workspace {
                     if files {
                         error.message
                     } else {
-                        "Could not open a separate read connection for this board.".into()
+                        crate::i18n::t("board_data.could_not_open_a_separate_read_connection")
+                            .into()
                     }
                 })?;
                 let mut lane = Some((connection, config));
@@ -872,36 +897,42 @@ impl Workspace {
                     let result;
                     (lane, result) = spawn_blocking(cx.background_executor(), move || {
                         // Release the driver on this worker, even on error or close.
-                        let (connection, config) = lane.ok_or(CHANGED)?;
+                        let (connection, config) = lane.ok_or(changed_message())?;
                         if !active {
-                            return Err(CHANGED.to_string());
+                            return Err(changed_message().to_string());
                         }
-                        let result = request
-                            .read(&config, &connection, limit, &token)
-                            .map_err(|e| format!("Dataset {index} · {e}"))?;
+                        let result =
+                            request
+                                .read(&config, &connection, limit, &token)
+                                .map_err(|e| {
+                                    crate::i18n::tf(
+                                        "board_data.dataset_2",
+                                        &[("index", &(index)), ("e", &(e))],
+                                    )
+                                })?;
                         Ok((more.then_some((connection, config)), result))
                     })
                     .await?;
                     results.push(result);
                 }
                 if cancel.is_asked() {
-                    return Err(CANCELLED.to_string());
+                    return Err(cancelled_message().to_string());
                 }
                 // Evaluate a refreshed script against the reconciled selection
                 // before making the new snapshot visible or changing grants.
                 let job = workspace
                     .update(cx, |w, cx| {
                         if !current(w) {
-                            return Err(CHANGED.to_string());
+                            return Err(changed_message().to_string());
                         }
                         w.stage_board_script(revision, &results, cx)
                     })
-                    .map_err(|_| CHANGED)??;
+                    .map_err(|_| changed_message())??;
                 if let Some(job) = job {
                     let output = job.await?;
                     workspace
                         .update(cx, |w, _| w.accept_board_script(revision, output))
-                        .map_err(|_| CHANGED)??;
+                        .map_err(|_| changed_message())??;
                 }
                 Ok(results)
             }
@@ -910,7 +941,7 @@ impl Workspace {
                 let result = if current(w) {
                     data
                 } else {
-                    Err(CHANGED.into())
+                    Err(changed_message().into())
                 };
                 w.board_refreshed(revision, result, cx);
             });
@@ -955,11 +986,11 @@ fn read_libraries(path: &Path, legacy: &Path) -> Result<[Option<String>; 2], Str
     // so users can still inspect both versions and remove unwanted boards.
     let read = |path: &Path| {
         if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LIBRARY as u64) {
-            return Err(INVALID.to_owned());
+            return Err(invalid_message().to_owned());
         }
         let text = store::read_file(path)?;
         if text.as_ref().is_some_and(|s| s.len() > MAX_LIBRARY) {
-            return Err(INVALID.to_owned());
+            return Err(invalid_message().to_owned());
         }
         Ok(text)
     };
@@ -994,16 +1025,17 @@ impl Library {
         };
         let current = match &files[0] {
             Some(text) => {
-                let saved: SavedBoards = serde_json::from_str(text).map_err(|_| INVALID)?;
+                let saved: SavedBoards =
+                    serde_json::from_str(text).map_err(|_| invalid_message())?;
                 if saved.version != 2 {
-                    return Err(INVALID.into());
+                    return Err(invalid_message().into());
                 }
                 saved.boards
             }
             None => Vec::new(),
         };
         let legacy: Vec<Board> = match &files[1] {
-            Some(text) => serde_json::from_str(text).map_err(|_| INVALID)?,
+            Some(text) => serde_json::from_str(text).map_err(|_| invalid_message())?,
             None => Vec::new(),
         };
         let mut library = Self {
@@ -1023,7 +1055,7 @@ impl Library {
                     !names.insert(&b.name) || !library.valid(b) || b.validate_size().is_err()
                 })
             {
-                return Err(INVALID.into());
+                return Err(invalid_message().into());
             }
         }
         library.merge(current, legacy);
@@ -1100,7 +1132,7 @@ impl Library {
         if let Some(file) = self.snapshots.get(i) {
             let mut board = file.read()?;
             if !self.valid(&board) {
-                return Err(INVALID.into());
+                return Err(invalid_message().into());
             }
             board.name.clone_from(&self.labels[i].name);
             Ok(board)
@@ -1108,7 +1140,7 @@ impl Library {
             self.boards
                 .get(i - self.snapshots.len())
                 .cloned()
-                .ok_or_else(|| STALE.to_string())
+                .ok_or_else(|| stale_message().to_string())
         }
     }
 
@@ -1116,7 +1148,9 @@ impl Library {
         let i = self
             .entries()
             .position(|board| board.name == name)
-            .ok_or("It is no longer among this connection’s saved boards.")?;
+            .ok_or(crate::i18n::t(
+                "board_data.it_is_no_longer_among_this_connection",
+            ))?;
         self.load_at(i)
     }
 
@@ -1144,7 +1178,7 @@ impl Library {
 
     pub(super) fn save(&mut self, board: Board) -> Result<(), String> {
         if !self.valid(&board) {
-            return Err("Check the board name, source and data size before saving.".into());
+            return Err(crate::i18n::t("board_data.check_the_board_name_source_and_data").into());
         }
         let name = board.name.clone();
         self.replace(&name, Some(board), store::write_file)
@@ -1164,17 +1198,19 @@ impl Library {
         let external = self.labels.iter().position(|b| b.name == name);
         if board.is_some() && external.is_some_and(|i| self.labels[i].damaged) {
             return Err(
-                "Choose another name. A damaged board can only be removed explicitly.".into(),
+                crate::i18n::t("board_data.choose_another_name_a_damaged_board_can").into(),
             );
         }
         let existing = index.is_some() || external.is_some();
         if board.is_none() && !existing {
-            return Err("This board is no longer available.".into());
+            return Err(crate::i18n::t("board_data.this_board_is_no_longer_available").into());
         }
         if board.is_some()
             && self.boards.len() + self.snapshots.len() + usize::from(!existing) > MAX_BOARDS
         {
-            return Err("Remove saved boards to fit this connection’s limit of 24.".into());
+            return Err(
+                crate::i18n::t("board_data.remove_saved_boards_to_fit_this_connection").into(),
+            );
         }
         let separate = external.is_some()
             || board.as_ref().is_some_and(|b| {
@@ -1211,8 +1247,9 @@ impl Library {
             if index.is_some()
                 && let Err(error) = self.replace_small(index, None, previous, write)
             {
-                file.remove()
-                    .map_err(|_| "Both copies may remain. Reopen saved boards.")?;
+                file.remove().map_err(|_| {
+                    crate::i18n::t("board_data.both_copies_may_remain_reopen_saved_boards")
+                })?;
                 return Err(error);
             }
         } else if let Some(i) = external {
@@ -1227,7 +1264,7 @@ impl Library {
     fn checked_files(&self) -> Result<[Option<String>; 2], String> {
         let previous = read_libraries(&self.path, &self.legacy_path)?;
         if revision(&previous) != self.revision || snapshots::list(&self.owner)? != self.snapshots {
-            return Err(STALE.into());
+            return Err(stale_message().into());
         }
         Ok(previous)
     }
@@ -1267,11 +1304,11 @@ impl Library {
         let update = change_current
             .then(|| serde_json::to_string(&saved))
             .transpose()
-            .map_err(|_| "Could not save this board.")?;
+            .map_err(|_| crate::i18n::t("board_data.could_not_save_this_board"))?;
         let update_legacy = change_legacy
             .then(|| serde_json::to_string(&legacy))
             .transpose()
-            .map_err(|_| "Could not save this board.")?;
+            .map_err(|_| crate::i18n::t("board_data.could_not_save_this_board"))?;
 
         let [previous, previous_legacy] = previous;
         let next = [
@@ -1290,10 +1327,7 @@ impl Library {
             }
         }
         if overflow || sizes.iter().any(|&size| size > MAX_LIBRARY) {
-            return Err(
-                "This connection’s boards exceed 16 MiB. Save fewer rows or remove another board."
-                    .into(),
-            );
+            return Err(crate::i18n::t("board_data.this_connection_s_boards_exceed_16_mib").into());
         }
         if let Some(text) = &update {
             write(&self.path, text)?;
@@ -1309,7 +1343,10 @@ impl Library {
                     None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
                 };
                 if undo.is_err() {
-                    return Err("Could not complete or undo the replacement. Both copies may remain. Reopen saved boards.".into());
+                    return Err(crate::i18n::t(
+                        "board_data.could_not_complete_or_undo_the_replacement",
+                    )
+                    .into());
                 }
             }
             return Err(error);
@@ -1814,7 +1851,7 @@ mod tests {
             list.active = None;
             store::save_profiles(&list).unwrap();
             store::delete_queries("shop").unwrap();
-            assert_eq!(library.save(old).unwrap_err(), NO_OWNER);
+            assert_eq!(library.save(old).unwrap_err(), no_owner_message());
             assert!(!library.path.exists() && !library.legacy_path.exists());
             assert!(open().boards.is_empty());
         });
@@ -1855,7 +1892,7 @@ mod tests {
         });
         let result = source.stream(&reader, config.engine(), None, &cancel);
         trigger.join().unwrap();
-        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(result.unwrap_err(), cancelled_message());
         assert!(start.elapsed() < std::time::Duration::from_secs(4));
         source.sql = "SELECT count(*) FROM nums".into();
         let result = source
@@ -1888,7 +1925,7 @@ mod tests {
                 stale
                     .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                     .unwrap_err(),
-                CHANGED
+                changed_message()
             );
         }
         assert_eq!(
@@ -1930,7 +1967,7 @@ mod tests {
                 source
                     .read(&config, &reader, Some(LIMIT), &CancelToken::alongside())
                     .unwrap_err(),
-                REFUSED,
+                refused_message(),
                 "{statement}"
             );
         }
@@ -2082,7 +2119,7 @@ mod tests {
         let escaped = "\n".repeat(MAX_DATA / 2);
         assert_eq!(
             dataset::size(&db::result(&["n"], &[&[Some(&escaped)]])).unwrap_err(),
-            LARGE
+            large_message()
         );
         let raised = [(LIMIT, MAX_COLUMNS / 8, MAX_DATA / 8); 8];
         assert_eq!(check_combined(raised.into_iter()), Ok(()));
@@ -2095,7 +2132,7 @@ mod tests {
             sizes[7] = excess;
             assert_eq!(
                 check_combined(sizes.into_iter()).unwrap_err(),
-                format!("Dataset 7 · {LARGE}")
+                format!("Dataset 7 · {}", large_message())
             );
         }
     }
@@ -2131,14 +2168,14 @@ mod tests {
         b.extra[0].data = bounded(&db::result(&["n"; MAX_COLUMNS], &[])).unwrap();
         assert_eq!(
             b.validate_size().unwrap_err(),
-            format!("Dataset 1 · {LARGE}")
+            format!("Dataset 1 · {}", large_message())
         );
         let large = "x".repeat(MAX_DATA / 2);
         b.data = bounded(&db::result(&["n"], &[&[Some(&large)]])).unwrap();
         b.extra[0].data = b.data.clone();
         assert_eq!(
             b.validate_size().unwrap_err(),
-            format!("Dataset 1 · {LARGE}")
+            format!("Dataset 1 · {}", large_message())
         );
     }
 
