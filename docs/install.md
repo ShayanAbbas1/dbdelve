@@ -247,6 +247,12 @@ specifically. On macOS and Linux, drop delimited `.txt` files on the window
 to avoid assigning all plain text to DBDelve. You can also drop gzip or
 Zstandard compressed text and JSON files such as `events.csv.gz`.
 
+When you open a [CSV file](../assets/screenshots/open-csv.png) and then
+open another file from the desktop, the first tab stays open. Here the
+active tab shows a Parquet file in the same read-only DuckDB connection.
+
+![DBDelve showing four rows from a Parquet file opened from the desktop](../assets/screenshots/open-parquet.png)
+
 ## Database drivers
 
 If a database shows **Install** beside it in the connection picker, choose it
