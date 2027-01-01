@@ -5,8 +5,6 @@ use super::{
     color::{Rgba, Srgb, contrast_ratio},
 };
 
-pub(crate) const LABEL: &str = "Match system colors";
-
 /// `None` for a channel out of range, which is how the portal says there is
 /// no accent.
 pub(crate) fn accent(r: f64, g: f64, b: f64) -> Option<Srgb> {

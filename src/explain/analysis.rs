@@ -449,11 +449,19 @@ fn label(engine: Engine, basis: Basis) -> String {
     let name = engine.label();
     match basis {
         Basis::Measured => format!("{name} · {}", words.measured.unwrap_or("measured")),
-        Basis::PlannerCost => format!(
-            "{name} · {} · no measurements",
-            words.cost.unwrap_or("planner cost")
+        Basis::PlannerCost => crate::i18n::tf(
+            "explain.analysis.no_measurements",
+            &[
+                ("name", &name),
+                (
+                    "value1",
+                    &(words
+                        .cost
+                        .unwrap_or(crate::i18n::t("explain.analysis.planner_cost"))),
+                ),
+            ],
         ),
-        Basis::Structure => format!("{name} · structure only"),
+        Basis::Structure => crate::i18n::tf("explain.analysis.structure_only", &[("name", &name)]),
     }
 }
 

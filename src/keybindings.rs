@@ -61,7 +61,7 @@ pub(crate) struct KeybindingSpec {
     /// Stable storage key. Never shown; changing it would orphan anyone's
     /// override, so treat it as append-only.
     pub(crate) id: &'static str,
-    pub(crate) label: &'static str,
+    label_key: &'static str,
     /// `None` means global. Scoped bindings can still share a focus path --
     /// see [`contexts_overlap`].
     pub(crate) context: Option<&'static str>,
@@ -72,6 +72,12 @@ pub(crate) struct KeybindingSpec {
     /// Platform-specific actions stay out of the keymap and Settings on other
     /// platforms.
     pub(crate) macos_only: bool,
+}
+
+impl KeybindingSpec {
+    pub(crate) fn label(&self) -> &'static str {
+        crate::i18n::t(self.label_key)
+    }
 }
 
 /// Whether `key` is a modifier held on its own. GPUI reports one as a
@@ -116,7 +122,7 @@ macro_rules! registry_spec {
     (($id:literal, $label:literal, $context:expr, [$($default:expr),*], @macos, $($action:tt)+)) => {
         KeybindingSpec {
             id: $id,
-            label: $label,
+            label_key: $label,
             context: $context,
             defaults: &[$($default),*],
             macos_only: true,
@@ -125,7 +131,7 @@ macro_rules! registry_spec {
     (($id:literal, $label:literal, $context:expr, [$($default:expr),*], $($action:tt)+)) => {
         KeybindingSpec {
             id: $id,
-            label: $label,
+            label_key: $label,
             context: $context,
             defaults: &[$($default),*],
             macos_only: false,
@@ -195,206 +201,206 @@ const PREVIOUS_PROFILE: &str = if cfg!(target_os = "linux") {
 };
 
 registry! {
-    ("run_query", "Run Query", None, ["secondary-enter"], RunQuery),
+    ("run_query", "keybindings.run_query", None, ["secondary-enter"], RunQuery),
     // Only the planning mode gets a chord. The other one runs the statement,
     // and a keystroke away from `secondary-enter` is too close to reach for by
     // accident when reaching for it is a write.
-    ("explain_query", "Explain Query", None, ["secondary-shift-enter"], ExplainQuery { mode: ExplainMode::Plan }),
-    ("format_query", "Format Query", None, ["secondary-shift-f"], FormatQuery),
+    ("explain_query", "keybindings.explain_query", None, ["secondary-shift-enter"], ExplainQuery { mode: ExplainMode::Plan }),
+    ("format_query", "keybindings.format_query", None, ["secondary-shift-f"], FormatQuery),
     // Scoped to the window's root rather than left global: a global binding
     // outranks every scoped one, and Save takes this chord in the query
     // editor, which sits deeper (see `INERT_IN`).
-    ("apply_edits", "Apply Edits", Some("Workspace"), ["secondary-s"], ApplyEdits),
-    ("save_query", "Save", Some("Editor > Input"), ["secondary-s"], SaveQuery),
+    ("apply_edits", "keybindings.apply_edits", Some("Workspace"), ["secondary-s"], ApplyEdits),
+    ("save_query", "keybindings.save_query", Some("Editor > Input"), ["secondary-s"], SaveQuery),
     // No chord: `secondary-shift-s` is Toggle Sidebar's.
-    ("save_query_as", "Save As", None, [], SaveQueryAs),
-    ("open_sql_files", "Open SQL File", None, ["secondary-o"], OpenSqlFiles),
-    ("new_query", "New Query Tab", None, ["secondary-t"], NewQuery),
-    ("new_connection", "New Connection", None, ["secondary-shift-n"], NewConnection),
-    ("new_project", "New Project", None, [], NewProject),
-    ("close_tab", "Close Tab", None, ["secondary-w"], CloseTab),
-    ("close_other_tabs", "Close Other Tabs", None, [], CloseRelative::Others),
-    ("close_tabs_left", "Close Tabs to the Left", None, [], CloseRelative::Left),
-    ("close_tabs_right", "Close Tabs to the Right", None, [], CloseRelative::Right),
+    ("save_query_as", "keybindings.save_query_as", None, [], SaveQueryAs),
+    ("open_sql_files", "keybindings.open_sql_files", None, ["secondary-o"], OpenSqlFiles),
+    ("new_query", "keybindings.new_query", None, ["secondary-t"], NewQuery),
+    ("new_connection", "keybindings.new_connection", None, ["secondary-shift-n"], NewConnection),
+    ("new_project", "keybindings.new_project", None, [], NewProject),
+    ("close_tab", "keybindings.close_tab", None, ["secondary-w"], CloseTab),
+    ("close_other_tabs", "keybindings.close_other_tabs", None, [], CloseRelative::Others),
+    ("close_tabs_left", "keybindings.close_tabs_left", None, [], CloseRelative::Left),
+    ("close_tabs_right", "keybindings.close_tabs_right", None, [], CloseRelative::Right),
     // Zed's chord for closing every item in a pane.
-    ("close_all_tabs", "Close All Tabs", None, ["secondary-k w"], CloseAllTabs),
-    ("refresh_relation", "Refresh Rows", None, ["secondary-r"], RefreshRelation),
-    ("refresh_connection", "Refresh Schema", None, ["secondary-shift-r"], RefreshConnection),
-    ("next_tab", "Next Tab", None, ["ctrl-tab"], NextTab),
-    ("previous_tab", "Previous Tab", None, ["ctrl-shift-tab"], PreviousTab),
-    ("next_profile", "Next Connection", None, ["ctrl-`"], NextProfile),
-    ("previous_profile", "Previous Connection", None, [PREVIOUS_PROFILE], PreviousProfile),
-    ("show_editor", "Dismiss", None, ["escape"], ShowEditor),
+    ("close_all_tabs", "keybindings.close_all_tabs", None, ["secondary-k w"], CloseAllTabs),
+    ("refresh_relation", "keybindings.refresh_relation", None, ["secondary-r"], RefreshRelation),
+    ("refresh_connection", "keybindings.refresh_connection", None, ["secondary-shift-r"], RefreshConnection),
+    ("next_tab", "keybindings.next_tab", None, ["ctrl-tab"], NextTab),
+    ("previous_tab", "keybindings.previous_tab", None, ["ctrl-shift-tab"], PreviousTab),
+    ("next_profile", "keybindings.next_profile", None, ["ctrl-`"], NextProfile),
+    ("previous_profile", "keybindings.previous_profile", None, [PREVIOUS_PROFILE], PreviousProfile),
+    ("show_editor", "keybindings.show_editor", None, ["escape"], ShowEditor),
     // Still keyed by the id of the cycle this replaced, so an override saved
     // against it keeps working.
-    ("cycle_theme", "Select Theme", None, ["secondary-k t"], SelectTheme),
-    ("select_database", "Select Database", None, ["secondary-k d"], SelectDatabase),
-    ("open_settings", "Open Settings", None, ["secondary-,"], OpenSettings),
+    ("cycle_theme", "keybindings.cycle_theme", None, ["secondary-k t"], SelectTheme),
+    ("select_database", "keybindings.select_database", None, ["secondary-k d"], SelectDatabase),
+    ("open_settings", "keybindings.open_settings", None, ["secondary-,"], OpenSettings),
     // Keyed by the id it had as a search across everything, so an override
     // saved against it keeps working.
-    ("fuzzy_open", "Go to Object", None, ["secondary-p"], FuzzyOpen),
-    ("go_to_column", "Go to Column", None, ["secondary-shift-o"], GoToColumn),
-    ("command_palette", "Command Palette", None, ["secondary-shift-p"], CommandPalette),
-    ("switch_connection", "Switch Connection", None, [], SwitchConnection),
-    ("disconnect", "Disconnect", None, [], Disconnect),
-    ("search_everything", "Search Everything", None, [], SearchEverything),
-    ("cycle_mode", "Cycle Access Level", None, [], CycleMode),
-    ("toggle_auto_commit", "Toggle Auto-commit", None, [], ToggleAutoCommit),
-    ("commit_transaction", "Commit", None, [], CommitTransaction),
-    ("rollback_transaction", "Roll Back", None, [], RollbackTransaction),
-    ("palette_previous", "Palette: Previous Row", Some("Palette > Input"), ["up"], PalettePrevious),
-    ("palette_next", "Palette: Next Row", Some("Palette > Input"), ["down"], PaletteNext),
-    ("palette_next_scope", "Palette: Next Scope", Some("Palette > Input"), ["tab"], PaletteNextScope),
-    ("palette_previous_scope", "Palette: Previous Scope", Some("Palette > Input"), ["shift-tab"], PalettePreviousScope),
+    ("fuzzy_open", "keybindings.fuzzy_open", None, ["secondary-p"], FuzzyOpen),
+    ("go_to_column", "keybindings.go_to_column", None, ["secondary-shift-o"], GoToColumn),
+    ("command_palette", "keybindings.command_palette", None, ["secondary-shift-p"], CommandPalette),
+    ("switch_connection", "keybindings.switch_connection", None, [], SwitchConnection),
+    ("disconnect", "keybindings.disconnect", None, [], Disconnect),
+    ("search_everything", "keybindings.search_everything", None, [], SearchEverything),
+    ("cycle_mode", "keybindings.cycle_mode", None, [], CycleMode),
+    ("toggle_auto_commit", "keybindings.toggle_auto_commit", None, [], ToggleAutoCommit),
+    ("commit_transaction", "keybindings.commit_transaction", None, [], CommitTransaction),
+    ("rollback_transaction", "keybindings.rollback_transaction", None, [], RollbackTransaction),
+    ("palette_previous", "keybindings.palette_previous", Some("Palette > Input"), ["up"], PalettePrevious),
+    ("palette_next", "keybindings.palette_next", Some("Palette > Input"), ["down"], PaletteNext),
+    ("palette_next_scope", "keybindings.palette_next_scope", Some("Palette > Input"), ["tab"], PaletteNextScope),
+    ("palette_previous_scope", "keybindings.palette_previous_scope", Some("Palette > Input"), ["shift-tab"], PalettePreviousScope),
     // The caret's keys too: they move it while it can move, and only at the
     // field's edge do they reach the scopes (`Palette::arrow`).
-    ("palette_scope_left", "Palette: Arrow to Previous Scope", Some("Palette > Input"), ["left"], PaletteScopeLeft),
-    ("palette_scope_right", "Palette: Arrow to Next Scope", Some("Palette > Input"), ["right"], PaletteScopeRight),
-    ("palette_row_actions", "Palette: Row Actions", Some("Palette > Input"), ["shift-enter"], PaletteRowActions),
+    ("palette_scope_left", "keybindings.palette_scope_left", Some("Palette > Input"), ["left"], PaletteScopeLeft),
+    ("palette_scope_right", "keybindings.palette_scope_right", Some("Palette > Input"), ["right"], PaletteScopeRight),
+    ("palette_row_actions", "keybindings.palette_row_actions", Some("Palette > Input"), ["shift-enter"], PaletteRowActions),
     // Alt and a letter, which neither the field nor any unscoped binding
     // holds: `secondary-f` is the field's search and `secondary-shift-f`
     // Format Query, which as an unscoped binding would win over these. Outside
     // History they are handed on to the field.
-    ("palette_history_filter", "Palette: Cycle History Status", Some("Palette > Input"), ["secondary-k f"], PaletteHistoryFilter),
-    ("palette_history_sort", "Palette: Cycle History Sort", Some("Palette > Input"), ["secondary-k o"], PaletteHistorySort),
-    ("zoom_editor_in", "Zoom In", None, ["secondary-+", "secondary-="], ZoomEditorIn),
-    ("zoom_editor_out", "Zoom Out", None, ["secondary--"], ZoomEditorOut),
-    ("reset_editor_zoom", "Reset Zoom", None, ["secondary-0"], ResetEditorZoom),
-    ("edit_cell", "Edit Cell", Some("DataTable"), ["enter"], EditCell),
-    ("copy", "Copy", Some("DataTable"), ["secondary-c"], CopySelection),
+    ("palette_history_filter", "keybindings.palette_history_filter", Some("Palette > Input"), ["secondary-k f"], PaletteHistoryFilter),
+    ("palette_history_sort", "keybindings.palette_history_sort", Some("Palette > Input"), ["secondary-k o"], PaletteHistorySort),
+    ("zoom_editor_in", "keybindings.zoom_editor_in", None, ["secondary-+", "secondary-="], ZoomEditorIn),
+    ("zoom_editor_out", "keybindings.zoom_editor_out", None, ["secondary--"], ZoomEditorOut),
+    ("reset_editor_zoom", "keybindings.reset_editor_zoom", None, ["secondary-0"], ResetEditorZoom),
+    ("edit_cell", "keybindings.edit_cell", Some("DataTable"), ["enter"], EditCell),
+    ("copy", "keybindings.copy", Some("DataTable"), ["secondary-c"], CopySelection),
     // Copy's chord before Copy copied rows, kept so a chord put on it still
     // copies the active cell alone.
-    ("copy_cell", "Copy Cell", Some("DataTable"), [], CopyCell),
+    ("copy_cell", "keybindings.copy_cell", Some("DataTable"), [], CopyCell),
     // Not the spreadsheet's `ctrl-shift-n`: off macOS that is New Connection's
     // keys, and New Connection wins even with a cell focused -- which left
     // this unreachable there. Clearing a cell with the delete key is the
     // gesture anyway, and it collides with nothing on any platform.
-    ("set_null", "Set Cell to NULL", Some("DataTable"), ["secondary-backspace"], SetNull),
-    ("accept_completion", "Accept Completion", Some("Input && mode == editor"), ["tab"], AcceptCompletion),
-    ("toggle_comment", "Toggle Line Comment", Some("Editor > Input"), ["secondary-/"], ToggleComment),
+    ("set_null", "keybindings.set_null", Some("DataTable"), ["secondary-backspace"], SetNull),
+    ("accept_completion", "keybindings.accept_completion", Some("Input && mode == editor"), ["tab"], AcceptCompletion),
+    ("toggle_comment", "keybindings.toggle_comment", Some("Editor > Input"), ["secondary-/"], ToggleComment),
     // Run Query's chord, which reaches the form first and finds nothing to
     // run there: see `INERT_IN`.
-    ("submit_connection", "Connect or Save Connection", Some("ConnectionForm"), ["secondary-enter"], SubmitConnection),
-    ("confirm_dialog", "Dialog: Press Selected Button", Some("Dialog"), ["enter"], ConfirmDialog),
+    ("submit_connection", "keybindings.submit_connection", Some("ConnectionForm"), ["secondary-enter"], SubmitConnection),
+    ("confirm_dialog", "keybindings.confirm_dialog", Some("Dialog"), ["enter"], ConfirmDialog),
     // Not the buttons': a space typed into a prompt that has just taken the
     // keyboard must never press Run.
-    ("tick_dialog_box", "Dialog: Tick Selected Box", Some("Dialog"), ["space"], TickDialogBox),
-    ("previous_dialog_button", "Dialog: Previous Button", Some("Dialog"), ["left", "shift-tab"], PreviousDialogButton),
-    ("next_dialog_button", "Dialog: Next Button", Some("Dialog"), ["right", "tab"], NextDialogButton),
-    ("toggle_sidebar", "Toggle Sidebar", None, ["secondary-shift-s"], ToggleSidebar),
-    ("toggle_agent_panel", "Toggle Agent Panel", None, ["secondary-i"], ToggleAgentPanel),
+    ("tick_dialog_box", "keybindings.tick_dialog_box", Some("Dialog"), ["space"], TickDialogBox),
+    ("previous_dialog_button", "keybindings.previous_dialog_button", Some("Dialog"), ["left", "shift-tab"], PreviousDialogButton),
+    ("next_dialog_button", "keybindings.next_dialog_button", Some("Dialog"), ["right", "tab"], NextDialogButton),
+    ("toggle_sidebar", "keybindings.toggle_sidebar", None, ["secondary-shift-s"], ToggleSidebar),
+    ("toggle_agent_panel", "keybindings.toggle_agent_panel", None, ["secondary-i"], ToggleAgentPanel),
     // The kill switch for agent access. Unscoped, so it fires wherever focus is.
-    ("disconnect_agents", "Disconnect Agents", None, ["secondary-shift-k"], DisconnectAgents),
-    ("split_right", "Split Right", None, ["secondary-k right"], SplitRight),
-    ("split_left", "Split Left", None, ["secondary-k left"], SplitLeft),
-    ("split_up", "Split Up", None, ["secondary-k up"], SplitUp),
-    ("split_down", "Split Down", None, ["secondary-k down"], SplitDown),
-    ("focus_pane_left", "Focus Pane Left", None, ["secondary-k shift-left"], FocusPaneLeft),
-    ("focus_pane_right", "Focus Pane Right", None, ["secondary-k shift-right"], FocusPaneRight),
-    ("focus_pane_up", "Focus Pane Up", None, ["secondary-k shift-up"], FocusPaneUp),
-    ("focus_pane_down", "Focus Pane Down", None, ["secondary-k shift-down"], FocusPaneDown),
-    ("hide_pane", "Hide Pane", None, [], HidePane),
-    ("toggle_split", "Toggle Split Screen", None, ["secondary-k s"], ToggleSplit),
+    ("disconnect_agents", "keybindings.disconnect_agents", None, ["secondary-shift-k"], DisconnectAgents),
+    ("split_right", "keybindings.split_right", None, ["secondary-k right"], SplitRight),
+    ("split_left", "keybindings.split_left", None, ["secondary-k left"], SplitLeft),
+    ("split_up", "keybindings.split_up", None, ["secondary-k up"], SplitUp),
+    ("split_down", "keybindings.split_down", None, ["secondary-k down"], SplitDown),
+    ("focus_pane_left", "keybindings.focus_pane_left", None, ["secondary-k shift-left"], FocusPaneLeft),
+    ("focus_pane_right", "keybindings.focus_pane_right", None, ["secondary-k shift-right"], FocusPaneRight),
+    ("focus_pane_up", "keybindings.focus_pane_up", None, ["secondary-k shift-up"], FocusPaneUp),
+    ("focus_pane_down", "keybindings.focus_pane_down", None, ["secondary-k shift-down"], FocusPaneDown),
+    ("hide_pane", "keybindings.hide_pane", None, [], HidePane),
+    ("toggle_split", "keybindings.toggle_split", None, ["secondary-k s"], ToggleSplit),
     // The chord VS Code folds its bottom panel with.
-    ("toggle_results", "Toggle Results", None, ["secondary-j"], ToggleResults),
-    ("toggle_row_panel", "Toggle Row Panel", None, ["secondary-shift-i"], ToggleRowPanel),
-    ("toggle_row_edit", "Toggle Row Panel Edit Mode", None, ["secondary-shift-e"], ToggleRowEdit),
+    ("toggle_results", "keybindings.toggle_results", None, ["secondary-j"], ToggleResults),
+    ("toggle_row_panel", "keybindings.toggle_row_panel", None, ["secondary-shift-i"], ToggleRowPanel),
+    ("toggle_row_edit", "keybindings.toggle_row_edit", None, ["secondary-shift-e"], ToggleRowEdit),
     // Beside Toggle Results' `secondary-j`: both change what the results pane shows.
-    ("toggle_json_results", "Toggle Table / JSON", None, ["secondary-shift-j"], ToggleJsonResults),
-    ("toggle_map_results", "Toggle Table / Map", None, ["secondary-shift-m"], ToggleMapResults),
-    ("toggle_structure", "Toggle Data / Structure", None, ["secondary-shift-d"], ToggleStructure),
-    ("toggle_results_focus", "Toggle Editor / Results Focus", None, ["secondary-k r"], ToggleResultsFocus),
-    ("focus_sidebar", "Focus Sidebar", None, ["secondary-k e"], FocusSidebar),
-    ("collapse_all_schemas", "Collapse All Schemas", None, [], CollapseAllSchemas),
-    ("expand_all_schemas", "Expand All Schemas", None, [], ExpandAllSchemas),
-    ("open_sidebar_item", "Sidebar: Open Selected", Some("Explorer"), ["enter"], OpenSidebarItem),
-    ("quit", "Quit DBDelve", None, ["secondary-q"], Quit),
+    ("toggle_json_results", "keybindings.toggle_json_results", None, ["secondary-shift-j"], ToggleJsonResults),
+    ("toggle_map_results", "keybindings.toggle_map_results", None, ["secondary-shift-m"], ToggleMapResults),
+    ("toggle_structure", "keybindings.toggle_structure", None, ["secondary-shift-d"], ToggleStructure),
+    ("toggle_results_focus", "keybindings.toggle_results_focus", None, ["secondary-k r"], ToggleResultsFocus),
+    ("focus_sidebar", "keybindings.focus_sidebar", None, ["secondary-k e"], FocusSidebar),
+    ("collapse_all_schemas", "keybindings.collapse_all_schemas", None, [], CollapseAllSchemas),
+    ("expand_all_schemas", "keybindings.expand_all_schemas", None, [], ExpandAllSchemas),
+    ("open_sidebar_item", "keybindings.open_sidebar_item", Some("Explorer"), ["enter"], OpenSidebarItem),
+    ("quit", "keybindings.quit", None, ["secondary-q"], Quit),
     // AppKit only wires Window > Minimize through the application menu on
     // macOS. Like every `@macos` default, it is omitted when a configured
     // binding already owns its chord (`chords_for`).
-    ("minimize", "Minimize Window", None, ["cmd-m"], @macos, Minimize),
+    ("minimize", "keybindings.minimize", None, ["cmd-m"], @macos, Minimize),
     // The application menu's Hide items, which AppKit gives every app but
     // GPUI does not: without them `cmd-h` does nothing.
-    ("hide", "Hide DBDelve", None, ["cmd-h"], @macos, Hide),
-    ("hide_others", "Hide Others", None, ["alt-cmd-h"], @macos, HideOthers),
-    ("show_all", "Show All", None, [], @macos, ShowAll),
+    ("hide", "keybindings.hide", None, ["cmd-h"], @macos, Hide),
+    ("hide_others", "keybindings.hide_others", None, ["alt-cmd-h"], @macos, HideOthers),
+    ("show_all", "keybindings.show_all", None, [], @macos, ShowAll),
     // macOS's own stop chord. Unscoped, so it beats the input's `cmd-.` code
     // actions, which no editor here offers.
-    ("cancel_query", "Cancel Query", None, ["secondary-."], CancelQuery),
-    ("move_tab_left", "Move Tab Left", None, ["ctrl-shift-pageup"], MoveTabLeft),
-    ("move_tab_right", "Move Tab Right", None, ["ctrl-shift-pagedown"], MoveTabRight),
-    ("show_completions", "Show Completions", Some("Input && mode == editor"), ["ctrl-space"], ShowCompletions),
+    ("cancel_query", "keybindings.cancel_query", None, ["secondary-."], CancelQuery),
+    ("move_tab_left", "keybindings.move_tab_left", None, ["ctrl-shift-pageup"], MoveTabLeft),
+    ("move_tab_right", "keybindings.move_tab_right", None, ["ctrl-shift-pagedown"], MoveTabRight),
+    ("show_completions", "keybindings.show_completions", Some("Input && mode == editor"), ["ctrl-space"], ShowCompletions),
     // Click or command-palette only today; listed so they can be given a
     // chord for the first time.
-    ("set_mode_read_only", "Access Level: Read-only", None, [], SetMode { mode: Mode::ReadOnly }),
-    ("set_mode_read_write", "Access Level: Read-write", None, [], SetMode { mode: Mode::ReadWrite }),
-    ("set_mode_full", "Access Level: Full", None, [], SetMode { mode: Mode::Full }),
-    ("reset_confirmations", "Reset Silenced Confirmations", None, [], ResetConfirmations),
-    ("open_logs_folder", "Open Logs Folder", None, [], OpenLogsFolder),
-    ("copy_diagnostics", "Copy Diagnostics", None, [], CopyDiagnostics),
-    ("check_for_updates", "Check for Updates", None, [], CheckForUpdates),
-    ("about", "About", None, [], About),
-    ("next_result", "Next Result", None, [], NextResult),
-    ("previous_result", "Previous Result", None, [], PreviousResult),
-    ("show_messages", "Toggle Messages", None, [], ShowMessages),
-    ("copy_plan", "Copy Plan", None, [], CopyPlan),
-    ("next_page", "Next Page", None, [], NextPage),
-    ("previous_page", "Previous Page", None, [], PreviousPage),
-    ("clear_filter", "Clear Filter", None, [], ClearFilter),
-    ("add_filter", "Add Filter", None, [], AddFilter),
-    ("toggle_next_join", "Toggle Join Type", None, [], ToggleNextJoin),
-    ("new_row", "Insert", None, [], NewRow),
-    ("import_rows", "Import Rows", None, [], ImportRows),
+    ("set_mode_read_only", "keybindings.set_mode_read_only", None, [], SetMode { mode: Mode::ReadOnly }),
+    ("set_mode_read_write", "keybindings.set_mode_read_write", None, [], SetMode { mode: Mode::ReadWrite }),
+    ("set_mode_full", "keybindings.set_mode_full", None, [], SetMode { mode: Mode::Full }),
+    ("reset_confirmations", "keybindings.reset_confirmations", None, [], ResetConfirmations),
+    ("open_logs_folder", "keybindings.open_logs_folder", None, [], OpenLogsFolder),
+    ("copy_diagnostics", "keybindings.copy_diagnostics", None, [], CopyDiagnostics),
+    ("check_for_updates", "keybindings.check_for_updates", None, [], CheckForUpdates),
+    ("about", "keybindings.about", None, [], About),
+    ("next_result", "keybindings.next_result", None, [], NextResult),
+    ("previous_result", "keybindings.previous_result", None, [], PreviousResult),
+    ("show_messages", "keybindings.show_messages", None, [], ShowMessages),
+    ("copy_plan", "keybindings.copy_plan", None, [], CopyPlan),
+    ("next_page", "keybindings.next_page", None, [], NextPage),
+    ("previous_page", "keybindings.previous_page", None, [], PreviousPage),
+    ("clear_filter", "keybindings.clear_filter", None, [], ClearFilter),
+    ("add_filter", "keybindings.add_filter", None, [], AddFilter),
+    ("toggle_next_join", "keybindings.toggle_next_join", None, [], ToggleNextJoin),
+    ("new_row", "keybindings.new_row", None, [], NewRow),
+    ("import_rows", "keybindings.import_rows", None, [], ImportRows),
     // A cell input open in the grid keeps its own paste: its binding sits
     // deeper on the focus path, and the deepest match wins.
-    ("import_rows_from_clipboard", "Import Rows from Clipboard", Some("DataTable"), ["secondary-v"], ImportRowsFromClipboard),
+    ("import_rows_from_clipboard", "keybindings.import_rows_from_clipboard", Some("DataTable"), ["secondary-v"], ImportRowsFromClipboard),
     // Scoped like `set_null` rather than left global: they act on the grid's
     // active cell, so a chord put on one later must not fire from the editor.
-    ("set_empty", "Set Cell to Empty", Some("DataTable"), [], SetEmpty),
-    ("set_default", "Set Cell to Default", Some("DataTable"), [], SetDefault),
-    ("copy_row", "Copy Row", Some("DataTable"), [], CopyRow),
-    ("copy_results", "Copy Results", Some("DataTable"), [], CopyResults),
-    ("copy_rows_text", "Copy Row as Text", Some("DataTable"), [], CopyRows { kind: FixedCopy::Text }),
-    ("copy_rows_csv", "Copy Row as CSV", Some("DataTable"), [], CopyRows { kind: FixedCopy::Csv }),
-    ("copy_rows_csv_header", "Copy Row as CSV with Header", Some("DataTable"), [], CopyRows { kind: FixedCopy::CsvWithHeader }),
-    ("copy_rows_json", "Copy Row as JSON", Some("DataTable"), [], CopyRows { kind: FixedCopy::Json }),
-    ("copy_rows_insert", "Copy Row as INSERT SQL", Some("DataTable"), [], CopyRows { kind: FixedCopy::InsertSql }),
-    ("hide_column", "Hide Column", Some("DataTable"), [], HideColumn),
-    ("toggle_pin_column", "Pin or Unpin Column", Some("DataTable"), [], TogglePinColumn),
-    ("show_all_columns", "Show All Columns", Some("DataTable"), [], ShowAllColumns),
-    ("sort_active_column", "Sort by Column", Some("DataTable"), [], SortActiveColumn),
-    ("follow_foreign_key", "Follow Foreign Key", None, [], FollowForeignKey),
-    ("show_references", "Show References", Some("DataTable"), [], ShowReferences),
-    ("delete_row", "Delete Row", None, [], DeleteRow),
-    ("discard_edits", "Discard Edits", None, [], DiscardEdits),
-    ("next_edit", "Next Edit", None, [], NextEdit),
-    ("previous_edit", "Previous Edit", None, [], PreviousEdit),
-    ("import_dbeaver", "Import Connections from DBeaver", None, [], ImportConnections { source: Source::DBeaver }),
-    ("import_tableplus", "Import Connections from TablePlus", None, [], ImportConnections { source: Source::TablePlus }),
-    ("diagram_open_table", "Diagram: Open Table", Some("Diagram"), ["enter"], OpenDiagramTable),
+    ("set_empty", "keybindings.set_empty", Some("DataTable"), [], SetEmpty),
+    ("set_default", "keybindings.set_default", Some("DataTable"), [], SetDefault),
+    ("copy_row", "keybindings.copy_row", Some("DataTable"), [], CopyRow),
+    ("copy_results", "keybindings.copy_results", Some("DataTable"), [], CopyResults),
+    ("copy_rows_text", "keybindings.copy_rows_text", Some("DataTable"), [], CopyRows { kind: FixedCopy::Text }),
+    ("copy_rows_csv", "keybindings.copy_rows_csv", Some("DataTable"), [], CopyRows { kind: FixedCopy::Csv }),
+    ("copy_rows_csv_header", "keybindings.copy_rows_csv_header", Some("DataTable"), [], CopyRows { kind: FixedCopy::CsvWithHeader }),
+    ("copy_rows_json", "keybindings.copy_rows_json", Some("DataTable"), [], CopyRows { kind: FixedCopy::Json }),
+    ("copy_rows_insert", "keybindings.copy_rows_insert", Some("DataTable"), [], CopyRows { kind: FixedCopy::InsertSql }),
+    ("hide_column", "keybindings.hide_column", Some("DataTable"), [], HideColumn),
+    ("toggle_pin_column", "keybindings.toggle_pin_column", Some("DataTable"), [], TogglePinColumn),
+    ("show_all_columns", "keybindings.show_all_columns", Some("DataTable"), [], ShowAllColumns),
+    ("sort_active_column", "keybindings.sort_active_column", Some("DataTable"), [], SortActiveColumn),
+    ("follow_foreign_key", "keybindings.follow_foreign_key", None, [], FollowForeignKey),
+    ("show_references", "keybindings.show_references", Some("DataTable"), [], ShowReferences),
+    ("delete_row", "keybindings.delete_row", None, [], DeleteRow),
+    ("discard_edits", "keybindings.discard_edits", None, [], DiscardEdits),
+    ("next_edit", "keybindings.next_edit", None, [], NextEdit),
+    ("previous_edit", "keybindings.previous_edit", None, [], PreviousEdit),
+    ("import_dbeaver", "keybindings.import_dbeaver", None, [], ImportConnections { source: Source::DBeaver }),
+    ("import_tableplus", "keybindings.import_tableplus", None, [], ImportConnections { source: Source::TablePlus }),
+    ("diagram_open_table", "keybindings.diagram_open_table", Some("Diagram"), ["enter"], OpenDiagramTable),
     // Run Query's chord, which a diagram hands on: see `INERT_IN`.
-    ("diagram_open_structure", "Diagram: Open Structure", Some("Diagram"), ["secondary-enter"], OpenDiagramStructure),
-    ("diagram_find", "Diagram: Find Table", Some("Diagram"), ["secondary-f"], FindInDiagram),
+    ("diagram_open_structure", "keybindings.diagram_open_structure", Some("Diagram"), ["secondary-enter"], OpenDiagramStructure),
+    ("diagram_find", "keybindings.diagram_find", Some("Diagram"), ["secondary-f"], FindInDiagram),
     // The find field's caret takes left and right first, being deeper on the
     // focus path, but hands them on at the end of its text; the diagram
     // ignores them while the field is open.
-    ("diagram_focus_left", "Diagram: Focus Card Left", Some("Diagram"), ["left"], DiagramFocusLeft),
-    ("diagram_focus_right", "Diagram: Focus Card Right", Some("Diagram"), ["right"], DiagramFocusRight),
-    ("diagram_focus_up", "Diagram: Focus Card Above", Some("Diagram"), ["up"], DiagramFocusUp),
-    ("diagram_focus_down", "Diagram: Focus Card Below", Some("Diagram"), ["down"], DiagramFocusDown),
+    ("diagram_focus_left", "keybindings.diagram_focus_left", Some("Diagram"), ["left"], DiagramFocusLeft),
+    ("diagram_focus_right", "keybindings.diagram_focus_right", Some("Diagram"), ["right"], DiagramFocusRight),
+    ("diagram_focus_up", "keybindings.diagram_focus_up", Some("Diagram"), ["up"], DiagramFocusUp),
+    ("diagram_focus_down", "keybindings.diagram_focus_down", Some("Diagram"), ["down"], DiagramFocusDown),
     // Against the field, as the palette's are: a descendant predicate is what
     // takes the arrows back from the input (AGENTS.md, "GPUI hazards").
-    ("diagram_find_next", "Diagram: Next Match", Some("DiagramFind > Input"), ["down"], DiagramFindNext),
-    ("diagram_find_previous", "Diagram: Previous Match", Some("DiagramFind > Input"), ["up"], DiagramFindPrevious),
+    ("diagram_find_next", "keybindings.diagram_find_next", Some("DiagramFind > Input"), ["down"], DiagramFindNext),
+    ("diagram_find_previous", "keybindings.diagram_find_previous", Some("DiagramFind > Input"), ["up"], DiagramFindPrevious),
     // Its own rather than the input's submit, which hands the keystroke on to
     // Open Table behind it.
-    ("diagram_find_pick", "Diagram: Pick Match", Some("DiagramFind > Input"), ["enter"], DiagramFindPick),
+    ("diagram_find_pick", "keybindings.diagram_find_pick", Some("DiagramFind > Input"), ["enter"], DiagramFindPick),
     // The Users and roles list's own context, so a form's field or a dialog
     // on top keeps its arrows. Up and Down wrap, as the palette's do.
-    ("users_list_previous", "Users: Previous Role", Some("UsersList"), ["up"], UsersListPrevious),
-    ("users_list_next", "Users: Next Role", Some("UsersList"), ["down"], UsersListNext),
-    ("users_list_first", "Users: First Role", Some("UsersList"), ["home"], UsersListFirst),
-    ("users_list_last", "Users: Last Role", Some("UsersList"), ["end"], UsersListLast),
+    ("users_list_previous", "keybindings.users_list_previous", Some("UsersList"), ["up"], UsersListPrevious),
+    ("users_list_next", "keybindings.users_list_next", Some("UsersList"), ["down"], UsersListNext),
+    ("users_list_first", "keybindings.users_list_first", Some("UsersList"), ["home"], UsersListFirst),
+    ("users_list_last", "keybindings.users_list_last", Some("UsersList"), ["end"], UsersListLast),
 }
 
 /// The bindings that exist on this platform. macOS-only actions stay out of
@@ -532,7 +538,7 @@ pub(crate) fn conflict(
                     .iter()
                     .any(|bound| same_chord(bound, chord))
         })
-        .map(|spec| spec.label)
+        .map(|spec| spec.label())
 }
 
 #[cfg(test)]
@@ -626,12 +632,12 @@ mod tests {
         let overrides = HashMap::from([(comment.id.to_string(), "tab".to_string())]);
         assert_eq!(
             conflict("tab", completion.context, completion.id, &overrides),
-            Some(comment.label)
+            Some(comment.label())
         );
         let overrides = HashMap::from([(completion.id.to_string(), "secondary-/".to_string())]);
         assert_eq!(
             conflict("secondary-/", comment.context, comment.id, &overrides),
-            Some(completion.label)
+            Some(completion.label())
         );
     }
 

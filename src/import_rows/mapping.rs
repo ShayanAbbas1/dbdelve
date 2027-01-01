@@ -225,21 +225,24 @@ pub(crate) fn check(
     }
 
     if table.rows.is_empty() {
-        problems.push(file_wide(None, "The file has no rows to import.".into()));
+        problems.push(file_wide(
+            None,
+            crate::i18n::t("import_rows.mapping.the_file_has_no_rows_to_import").into(),
+        ));
     }
     if columns.is_empty() {
         problems.push(file_wide(
             None,
-            "No file column is mapped to a column.".into(),
+            crate::i18n::t("import_rows.mapping.no_file_column_is_mapped_to_a").into(),
         ));
     }
     for (i, what) in unmapped(targets, mappings, engine) {
         if what == Unmapped::Required {
             problems.push(file_wide(
                 None,
-                format!(
-                    "`{}` is NOT NULL, has no default, and nothing maps to it",
-                    targets[i].name
+                crate::i18n::tf(
+                    "import_rows.mapping.is_not_null_has_no_default_and",
+                    &[("targets_i_name", &(targets[i].name))],
                 ),
             ));
         }
@@ -251,7 +254,10 @@ pub(crate) fn check(
         if columns[..k].iter().any(|(earlier, _)| earlier == name) {
             problems.push(file_wide(
                 Some(sources[k]),
-                format!("`{name}` is mapped from more than one file column"),
+                crate::i18n::tf(
+                    "import_rows.mapping.is_mapped_from_more_than_one_file",
+                    &[("name", &name)],
+                ),
             ));
         }
     }
@@ -276,7 +282,13 @@ pub(crate) fn check(
                     None
                 }
                 Ok(Some(Value::Null)) if !nullable[k] => {
-                    problems.push(problem(source, format!("empty, but `{name}` is NOT NULL")));
+                    problems.push(problem(
+                        source,
+                        crate::i18n::tf(
+                            "import_rows.mapping.empty_but_is_not_null",
+                            &[("name", &name)],
+                        ),
+                    ));
                     None
                 }
                 Ok(Some(value)) if engine.takes_new_fields() => match mql::imported(&value) {
@@ -287,7 +299,10 @@ pub(crate) fn check(
                     Ok(document) if !mql::operator_free(&document) => {
                         problems.push(problem(
                             source,
-                            format!("`{name}` holds a field starting with `$`, which is an operator, not a field DBDelve writes"),
+                            crate::i18n::tf(
+                                "import_rows.mapping.holds_a_field_starting_with_which_is",
+                                &[("name", &name)],
+                            ),
                         ));
                         None
                     }
@@ -299,7 +314,10 @@ pub(crate) fn check(
                     if required {
                         problems.push(problem(
                             source,
-                            format!("missing, but `{name}` is NOT NULL"),
+                            crate::i18n::tf(
+                                "import_rows.mapping.missing_but_is_not_null",
+                                &[("name", &name)],
+                            ),
                         ));
                     }
                     None
@@ -314,7 +332,8 @@ pub(crate) fn check(
                 row: Some(r),
                 line: Some(file_row.line),
                 column: None,
-                message: "This row has no values to import.".into(),
+                message: crate::i18n::t("import_rows.mapping.this_row_has_no_values_to_import")
+                    .into(),
             });
         }
         rows.push(CheckedRow {

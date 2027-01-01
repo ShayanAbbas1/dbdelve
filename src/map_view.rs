@@ -756,7 +756,9 @@ impl Render for MapView {
                                 .min_w_0()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child("Show the street map? Tiles load from openstreetmap.org"),
+                                .child(crate::i18n::t(
+                                    "map_view.show_the_street_map_tiles_load_from",
+                                )),
                         )
                         .child(
                             div()
@@ -765,7 +767,7 @@ impl Render for MapView {
                                 .child(
                                     ui::button(
                                         "map-allow",
-                                        "Allow",
+                                        crate::i18n::t("map_view.allow"),
                                         Tone::Primary,
                                         Control::Inline,
                                         t,
@@ -778,7 +780,7 @@ impl Render for MapView {
                                 .child(
                                     ui::button(
                                         "map-decline",
-                                        "No thanks",
+                                        crate::i18n::t("map_view.no_thanks"),
                                         Tone::Quiet,
                                         Control::Inline,
                                         t,

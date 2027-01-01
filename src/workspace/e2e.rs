@@ -25,8 +25,8 @@ use crate::{
     palette::{Command, Mode as PaletteMode, Scope},
     session::{CatalogState, ObjectBody, ProfileState, QueryState, QueryTab, Tab},
     sidebar::{
-        LOADING, ListingScope, NO_PROJECT_ROW, ViewMode, connection_row, database_row, project_row,
-        scoped_row,
+        ListingScope, NO_PROJECT_ROW, ViewMode, connection_row, database_row, loading_label,
+        project_row, scoped_row,
     },
     store,
     theme::{self, Fonts},
@@ -59,6 +59,14 @@ fn launch_with<'a>(
     cx: &'a mut TestAppContext,
     plugins: Vec<&'static crate::db::Plugin>,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    launch_opening(cx, plugins, Vec::new())
+}
+
+fn launch_opening<'a>(
+    cx: &'a mut TestAppContext,
+    plugins: Vec<&'static crate::db::Plugin>,
+    paths: Vec<std::path::PathBuf>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         cx.text_system()
             .add_fonts(
@@ -78,15 +86,18 @@ fn launch_with<'a>(
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
         cx.set_global(theme);
-        let overrides = store::peek_profiles(&plugins)
-            .and_then(|list| list.settings)
+        let settings = store::peek_profiles(&plugins).and_then(|list| list.settings);
+        crate::i18n::set_language(crate::i18n::Language::from_slug(
+            settings.as_ref().and_then(|s| s.language.as_deref()),
+        ));
+        let overrides = settings
             .and_then(|settings| settings.custom_keybindings)
             .unwrap_or_default();
         cx.bind_keys(keybindings::build_bindings(&overrides));
     });
     let mut workspace = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| Workspace::new(plugins, Vec::new(), window, cx));
+        let entity = cx.new(|cx| Workspace::new(plugins, paths, window, cx));
         workspace = Some(entity.clone());
         Root::new(entity, window, cx)
     });
@@ -2718,9 +2729,21 @@ fn split_screen_drag_another_connection_then_disconnect_it(cx: &mut TestAppConte
 
 #[gpui::test]
 fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
+    check_blocked_file_switch(cx, &sqlite_profile("b", "Flocks", ""));
+}
+
+#[gpui::test]
+fn split_screen_refused_switch_names_files_on_an_existing_files_connection(
+    cx: &mut TestAppContext,
+) {
+    let memory = std::path::Path::new(crate::db::DUCKDB_IN_MEMORY);
+    check_blocked_file_switch(cx, &duckdb_profile("b", "Files", memory, ""));
+}
+
+fn check_blocked_file_switch(cx: &mut TestAppContext, other: &str) {
     store::tests::with_home(|| {
         crate::IGNORE_ENVIRONMENT.set(true);
-        let profiles = sqlite_profile("a", "Birds", "") + &sqlite_profile("b", "Flocks", "");
+        let profiles = sqlite_profile("a", "Birds", "") + other;
         let (workspace, cx) = launch_connections(cx, THREE_BIRDS, "", &profiles);
         cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
         click_selector(cx, "split-menu");
@@ -2734,7 +2757,41 @@ fn split_screen_refused_switch_stops_sidebar_commands(cx: &mut TestAppContext) {
             w.open_data_files(vec!["birds.csv".into()], window, cx);
             assert_eq!(w.profiles.len(), count);
         });
-        settle(cx);
+        let home = store::home().unwrap();
+        let database = home.join("other.sqlite");
+        let csv = home.join("visits.csv");
+        let totals = home.join("totals.csv");
+        std::fs::write(&database, "").unwrap();
+        std::fs::write(&csv, "site,visits\nPark,42\n").unwrap();
+        std::fs::write(&totals, "total\n42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_sorted(
+                vec![csv.clone(), totals],
+                Vec::new(),
+                Vec::new(),
+                window,
+                cx,
+            );
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("totals.csv"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
+        workspace.update_in(cx, |w, window, cx| {
+            let paths = vec![database, csv, home.join("missing.csv")];
+            w.open_sorted(paths, Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("other.sqlite"))
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("visits.csv"), "{notice}");
+        assert!(notice.contains("missing.csv was not found."), "{notice}");
+        assert!(notice.contains("Finish editing the row"), "{notice}");
+        assert_eq!(workspace.read_with(cx, |w, _| w.profiles.len()), 2);
+        assert_eq!(pending_of(&grid, cx), 1);
         assert_eq!(front_profile(&workspace, cx), "a");
         assert_eq!(strip_chips(&workspace, cx), before);
         assert!(refused_row(&grid, cx).is_some());
@@ -3031,6 +3088,144 @@ fn the_close_all_chord_empties_the_strip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn row_panel_slides_only_when_visibility_changes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(&workspace, cx, "select 1 as id union all select 2");
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("row-panel-slide").map(|b| b.size.width);
+        ring_on(&grid, cx, 0, 0);
+        advance_motion(cx, 60);
+        let opening = width(cx).expect("opening");
+        assert!(opening > gpui::px(0.) && opening < gpui::px(theme::layout::INSPECTOR_WIDTH));
+        advance_motion(cx, 150);
+        assert_eq!(width(cx), None);
+        ring_on(&grid, cx, 1, 0);
+        assert_eq!(width(cx), None, "ordinary row changes stay instant");
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        advance_motion(cx, 60);
+        let folding = width(cx).expect("folding");
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        assert_eq!(width(cx), Some(folding));
+        advance_motion(cx, 200);
+        grid.update(cx, |table, cx| table.clear_selection(cx));
+        settle(cx);
+        advance_motion(cx, 60);
+        assert!(width(cx).is_some());
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.row_panel.on_screen.get() && !w.row_panel.searched.get())
+        });
+        cx.update(|_, cx| cx.set_animations_enabled(false));
+        advance_motion(cx, 1);
+        assert_eq!(width(cx), None);
+        ring_on(&grid, cx, 0, 0);
+        assert_eq!(width(cx), None);
+        cx.update(|_, cx| {
+            cx.set_animations_enabled(true);
+            cx.set_reduce_motion(true);
+        });
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        assert_eq!(width(cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn row_panel_keeps_dragged_width_when_resized_while_folded(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1440., false);
+        run_in_front(&workspace, cx, "select 1 as id");
+        let (grid, split) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.shown().1.clone(), tab.row_panel_split.clone())
+        });
+        ring_on(&grid, cx, 0, 0);
+        advance_motion(cx, 200);
+        cx.update(|window, cx| {
+            split.update(cx, |state, cx| {
+                state.resize_panel(1, gpui::px(493.), window, cx)
+            })
+        });
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("row-inspector-body").unwrap().size.width;
+        let dragged = width(cx);
+        assert!((dragged - gpui::px(493.)).abs() <= gpui::px(1.));
+        for size in [1040., 1440.] {
+            cx.dispatch_action(crate::actions::ToggleRowPanel);
+            settle(cx);
+            advance_motion(cx, 200);
+            resize_to(&workspace, cx, size, false);
+            cx.dispatch_action(crate::actions::ToggleRowPanel);
+            settle(cx);
+            advance_motion(cx, 200);
+            assert_eq!(width(cx), dragged);
+            settle(cx);
+            assert_eq!(width(cx), dragged);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "measures row inspector draw work with and without animation"]
+fn benchmark_row_panel(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(960.)));
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "with recursive seq(i) as (values(1) union all select i+1 from seq where i<30) select i, 'The Glass Orchard' title, 'Maya Chen' author, 'Fiction' genre, 2024 published, 12.5 price, 8 stock, 'A-1' shelf, 'Hardcover' format, 'English' language from seq",
+        );
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        ring_on(&grid, cx, 0, 1);
+        advance_motion(cx, 200);
+        for round in 0..22 {
+            for enabled in [round % 2 == 0, round % 2 != 0] {
+                cx.update(|_, cx| cx.set_animations_enabled(enabled));
+                for action in ["fold", "expand"] {
+                    cx.dispatch_action(crate::actions::ToggleRowPanel);
+                    settle(cx);
+                    // The action already triggered its initial draw. Measure
+                    // explicit draws from t=0 through the settled layout.
+                    for frame in 0..=11 {
+                        if frame > 0 {
+                            cx.executor()
+                                .advance_clock(std::time::Duration::from_micros(16667));
+                        }
+                        let us = cx.update(|window, cx| {
+                            window.refresh();
+                            let start = std::time::Instant::now();
+                            window.draw(cx).clear(cx);
+                            start.elapsed().as_micros()
+                        });
+                        let moving = cx.debug_bounds("row-panel-slide").is_some();
+                        if frame == 0 {
+                            assert_eq!(moving, enabled, "missing transition for {action}");
+                        }
+                        if round >= 2 {
+                            println!("row_draw,{round},{enabled},{action},{frame},{us}");
+                        }
+                        if !moving {
+                            break;
+                        }
+                        assert!(enabled && frame < 11);
+                    }
+                }
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_row_panel_draft_keeps_its_tab_open_for_the_discard_question(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -3309,6 +3504,78 @@ fn the_keyboard_moves_between_the_buffer_and_its_rows(cx: &mut TestAppContext) {
         settle(cx);
         assert!(editor_has_keyboard(&workspace, cx));
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"\nuse_animations = false",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.settings.use_animations);
+            workspace
+                .connections
+                .filter
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .connections
+                    .filter
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("secondary-shift-s");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_sidebar_releases_focus_that_returns_during_exit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_sidebar(&crate::actions::ToggleSidebar, window, cx);
+            assert!(workspace.sidebar_slide.is_some());
+            let filter = workspace.connections.filter.clone();
+            filter.update(cx, |input, cx| input.focus(window, cx));
+            assert!(filter.focus_handle(cx).is_focused(window));
+            cx.set_reduce_motion(true);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }
@@ -3868,7 +4135,11 @@ fn the_connections_tree_lists_every_connection_under_its_project_and_connects_on
             connections_item(&workspace, cx, &b),
             Some((
                 false,
-                vec![(scoped_row("b", None, "loading"), LOADING.to_string(), true)]
+                vec![(
+                    scoped_row("b", None, "loading"),
+                    loading_label().to_string(),
+                    true
+                )]
             )),
             "an idle connection is folded over one row that is not a spinner"
         );
@@ -4921,7 +5192,7 @@ fn an_attached_duckdb_database_expands_over_a_session_of_its_own(cx: &mut TestAp
                 false,
                 vec![(
                     scoped_row("e2e", Some("other"), "loading"),
-                    LOADING.to_string(),
+                    loading_label().to_string(),
                     true
                 )]
             )),
@@ -10915,6 +11186,30 @@ fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn display_language_switches_and_persists(cx: &mut TestAppContext) {
+    use crate::i18n::{Language, t};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_settings(cx, r#"language = "zh-CN""#, "");
+        assert_eq!(t("menu.file"), "文件");
+        for (language, saved, file) in [
+            (Language::En, Some("en"), "File"),
+            (Language::ZhCn, Some("zh-CN"), "文件"),
+            (Language::Auto, None, "File"),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(crate::palette::Command::SetLanguage(language), window, cx);
+            });
+            settle(cx);
+            assert_eq!(t("menu.file"), file);
+            let settings = store::peek_profiles(&[]).unwrap().settings.unwrap();
+            assert_eq!(settings.language.as_deref(), saved);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn settings_custom_row_limit_accepts_typing_immediately(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -14619,7 +14914,7 @@ fn users_tab_on(
         id,
         database: None,
         schema: String::new(),
-        name: crate::sidebar::USERS_AND_ROLES.into(),
+        name: crate::sidebar::users_and_roles().into(),
         kind: None,
         export_format: Default::default(),
         body: ObjectBody::Users {
@@ -15066,7 +15361,7 @@ fn a_users_and_roles_tab_is_never_saved_with_the_session(cx: &mut TestAppContext
             let stored = workspace.profile().unwrap().stored(cx);
             assert!(
                 !(stored.open_objects.iter())
-                    .any(|object| object.name == crate::sidebar::USERS_AND_ROLES),
+                    .any(|object| object.name == crate::sidebar::users_and_roles()),
                 "it is read again from the server, never restored"
             );
         });
@@ -15168,7 +15463,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
                 window,
                 cx,
             );
-            assert_eq!(refused, Err(super::users::ROLE_CHANGE_RUNNING.into()));
+            assert_eq!(refused, Err(super::users::role_change_running().into()));
             let profile = workspace.profile_mut().unwrap();
             assert!(profile.session.apply_review.is_none());
             let (state, _) = profile.session.slot(Tab::Object(tab)).unwrap();
@@ -34817,7 +35112,11 @@ fn disconnecting_redraws_the_connection_in_front_as_not_open(cx: &mut TestAppCon
             connections_item(&workspace, cx, &a),
             Some((
                 false,
-                vec![(scoped_row("a", None, "loading"), LOADING.to_string(), true)]
+                vec![(
+                    scoped_row("a", None, "loading"),
+                    loading_label().to_string(),
+                    true
+                )]
             ))
         );
         quit(workspace, cx);
@@ -39301,7 +39600,7 @@ fn a_dropped_database_file_connects_in_its_own_profile_and_a_second_drop_finds_i
                     .profile()
                     .and_then(|profile| profile.session.notice.clone())
             }),
-            Some("archive.db is not a database file DBDelve can open.".to_string()),
+            Some("archive.db is not a regular file.".to_string()),
             "a database refused stays said after the SQL file dropped with it opens"
         );
         quit(workspace, cx);
@@ -39406,6 +39705,95 @@ fn a_database_file_sent_before_the_window_opens_once_it_is_ready(cx: &mut TestAp
         // The app borrowed and no window updating, as in `run`'s closure.
         cx.cx.update(|cx| opener.ready(window, weak, cx));
         wait_for(&workspace, cx, &shop, front_database);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn desktop_data_files_run_in_the_same_duckdb_at_launch_and_while_running(cx: &mut TestAppContext) {
+    crate::IGNORE_ENVIRONMENT.set(true);
+    store::tests::with_home(|| {
+        let home = store::home().unwrap();
+        let csv = home.join("Ada's [birds].CSV");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        let opener = super::Opener::default();
+        opener.open(super::paths_from_urls(vec![
+            url::Url::from_file_path(&csv).unwrap().to_string(),
+        ]));
+        let (workspace, cx) = launch_opening(cx, Vec::new(), opener.take_waiting());
+        cx.executor().allow_parking();
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("wren")
+        });
+        assert!(buffer(&workspace, cx).contains("read_csv("));
+        let files = front_profile(&workspace, cx);
+        let parked = workspace.update(cx, |w, _| {
+            let profile = w.profile_mut().unwrap();
+            let parked = (profile.session.active, profile.generation);
+            profile.session.parked.push(parked);
+            parked
+        });
+        let window = cx.update(|window, _| window.window_handle());
+        cx.cx
+            .update(|cx| opener.ready(window, workspace.downgrade(), cx));
+
+        let sqlite = home.join("shop.sqlite");
+        std::fs::write(&sqlite, "").unwrap();
+        let json = home.join("more birds.jsonl");
+        std::fs::write(&json, "{\"name\":\"robin\"}\n").unwrap();
+        let parquet = home.join("birds.parquet");
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY (SELECT 'finch' AS name) TO {} (FORMAT PARQUET)",
+                Engine::DuckDb.quote_literal(parquet.to_str().unwrap())
+            ))
+            .unwrap();
+        opener.open(vec![
+            sqlite.clone(),
+            json,
+            parquet,
+            home.join("missing.csv"),
+        ]);
+        drive_until(cx, |cx| {
+            workspace.read_with(cx, |w, cx| {
+                let Some(profile) = w.profile() else {
+                    return false;
+                };
+                let rows = profile
+                    .session
+                    .queries
+                    .iter()
+                    .filter_map(|tab| {
+                        tab.results
+                            .read(cx)
+                            .delegate()
+                            .cell(0, 0)
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                rows == ["wren", "robin", "finch"]
+                    && profile
+                        .session
+                        .queries
+                        .iter()
+                        .filter_map(QueryTab::data_file)
+                        .count()
+                        == 3
+            })
+        });
+        assert_eq!(front_profile(&workspace, cx), files);
+        assert!(buffer(&workspace, cx).contains("read_parquet("));
+        assert_eq!(
+            shown_notice(&workspace, cx).as_deref(),
+            Some("missing.csv was not found.")
+        );
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.profiles.len(), 2);
+            assert_eq!(w.profiles[1].config.file(), sqlite.to_str());
+            assert_eq!(w.profiles[0].session.parked, [parked]);
+            assert!(w.profiles[0].agent_files().next().is_none());
+        });
         quit(workspace, cx);
     });
 }
@@ -48929,7 +49317,7 @@ fn delete_row_over_staged_edits_in_a_classic_view_keeps_them_and_says_so(cx: &mu
             let session = &workspace.profile().unwrap().session;
             assert_eq!(
                 session.tab_notice,
-                Some((Tab::Object(id), Workspace::EDITS_KEPT.into()))
+                Some((Tab::Object(id), Workspace::edits_kept().into()))
             );
         });
 
@@ -49577,7 +49965,7 @@ fn a_grid_naming_its_rows_by_every_column_is_refused_inside_the_users_open_trans
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert_eq!(pending_of(&grid, cx), 1, "the draft is kept");
 
@@ -49592,7 +49980,7 @@ fn a_grid_naming_its_rows_by_every_column_is_refused_inside_the_users_open_trans
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert_eq!(pending_of(&grid, cx), 1, "the mark is kept");
         assert!(in_transaction(&workspace, cx));
@@ -49625,7 +50013,7 @@ fn new_row_and_delete_row_are_refused_before_their_form_and_review_inside_the_us
         });
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
 
         cx.dispatch_action(crate::actions::DeleteRow);
@@ -49633,7 +50021,7 @@ fn new_row_and_delete_row_are_refused_before_their_form_and_review_inside_the_us
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert!(in_transaction(&workspace, cx));
         assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("2"));
@@ -52437,7 +52825,7 @@ fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContex
 /// the answer replaces it; the answer goes by itself.
 #[gpui::test]
 fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
+    use super::commands::checking_text;
     use crate::ui::Status;
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_a_writable_t(cx);
@@ -52479,7 +52867,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
         };
 
         let posted = check(&workspace, cx);
-        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(checking_text()));
         answer(&workspace, cx, posted);
         assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
@@ -52487,7 +52875,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
 
         run_command(&workspace, cx, Command::NewConnection);
         let posted = check(&workspace, cx);
-        assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
+        assert_eq!(footer(&workspace, cx).as_deref(), Some(checking_text()));
         answer(&workspace, cx, posted);
         assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
@@ -52501,7 +52889,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
 /// replaced it alone.
 #[gpui::test]
 fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
+    use super::commands::checking_text;
     use crate::ui::Status;
     store::tests::with_home(|| {
         let (workspace, cx) = zoo_and_a(cx, "");
@@ -52523,7 +52911,10 @@ fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppCon
         };
 
         let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        assert_eq!(notice_of(&workspace, cx, "b").as_deref(), Some(CHECKING));
+        assert_eq!(
+            notice_of(&workspace, cx, "b").as_deref(),
+            Some(checking_text())
+        );
         activate_by_id(&workspace, cx, "a");
         answer(&workspace, cx, posted);
         assert_eq!(notice_of(&workspace, cx, "b"), None);
@@ -53420,7 +53811,9 @@ fn live_a_failed_postgres_transaction_only_rolls_back(cx: &mut TestAppContext) {
             workspace.profile().unwrap().session.tab_notice.clone()
         });
         assert!(
-            said.is_some_and(|(_, notice)| notice.contains(super::queries::COMMIT_ROLLED_BACK)),
+            said.is_some_and(
+                |(_, notice)| notice.contains(super::queries::commit_rolled_back_notice())
+            ),
             "the COMMIT says it rolled back"
         );
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
@@ -53674,7 +54067,7 @@ fn a_multi_row_edit_inside_the_users_open_transaction_is_refused_and_leaves_it_r
         settle(cx);
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert!(
             grid.read_with(cx, |grid, _| grid.delegate().has_pending()),
@@ -56166,7 +56559,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         };
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "an unread schema holds one inert row saying it is loading"
         );
         assert!(relation_reads(&workspace, cx).is_empty());
@@ -56184,7 +56577,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         assert_eq!(relation_reads(&workspace, cx), ["main"]);
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "the row says it is loading while the read is out"
         );
 
@@ -56216,7 +56609,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         assert_eq!(relation_reads(&workspace, cx), ["main", "main"]);
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "the failure gives way to loading while it reads again"
         );
         settle(cx);
@@ -56288,7 +56681,7 @@ fn opening_an_unread_schema_row_in_the_simple_tree_reads_it_once_and_again_after
                 });
             });
         };
-        let loading = vec![(unread_row("main"), LOADING.to_string(), true)];
+        let loading = vec![(unread_row("main"), loading_label().to_string(), true)];
 
         list_unread(&workspace, cx, &id, "main", None);
         assert_eq!(children(&workspace, cx), Some(loading.clone()));
@@ -57299,6 +57692,9 @@ fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestApp
         let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
         cx.executor().allow_parking();
 
+        // The UI can change language without changing MCP values.
+        crate::i18n::set_language(crate::i18n::Language::ZhCn);
+        assert_eq!(crate::sql::Mode::ReadOnly.label(), "只读");
         // 0. While the hidden "Secret" connection is active, list_connections
         //    marks no connection active and never discloses "Secret".
         let (_, answers) = inject_call_with(
@@ -57315,6 +57711,7 @@ fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestApp
         assert_eq!(initial["connections"].as_array().map(Vec::len), Some(1));
         assert_eq!(initial["connections"][0]["name"], "Orders");
         assert_eq!(initial["connections"][0]["active"], false, "{initial}");
+        crate::i18n::set_language(crate::i18n::Language::En);
         assert_eq!(initial["connections"][0]["mode"], "Read-only", "{initial}");
 
         workspace.update(cx, |workspace, cx| workspace.activate(1, cx));
@@ -61281,6 +61678,12 @@ fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
         settle(cx);
         click_selector(cx, "board-leave-discard");
         assert!(workspace.read_with(cx, |w, _| w.form.is_none() && w.board().is_none()));
+        assert_eq!(
+            store::peek_profiles(&[]).unwrap().profiles[0]
+                .path
+                .as_deref(),
+            path.to_str()
+        );
         quit(workspace, cx);
     });
 }
@@ -61685,6 +62088,122 @@ pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
     let list = store::decode_profiles(&text, &[]).unwrap();
     store::save_profiles(&list).unwrap();
     super::profiles::stored_target(&list.profiles[0], &[]).unwrap()
+}
+
+#[gpui::test]
+fn a_desktop_file_cannot_restore_a_removed_dashboard_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles.retain(|p| p.id != "a");
+        saved.active = Some("b".into());
+        store::save_profiles(&saved).unwrap();
+        store::delete_queries("a").unwrap();
+
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        let database = file.with_extension("sqlite");
+        std::fs::write(&database, "").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            let refused = w.open_data_tabs(vec![file.clone()], window, cx);
+            assert!(refused[0].contains("saved connection is missing"));
+            w.open_sorted(vec![file, database], Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("saved connection is missing"))
+        });
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.profiles.len() == 2));
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn a_failed_file_switch_reports_the_save_error_and_unsupported_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = store::home().unwrap();
+        let csv = home.join("good.csv");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        // The file becomes unreadable between launch and the switch.
+        let settings = store::dbdelve_directory().unwrap().join("profiles.toml");
+        std::fs::write(&settings, "[broken").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![csv, home.join("notes.md")], window, cx);
+            assert!(w.runs_on_connect.is_empty());
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("notes.md"), "{notice}");
+        assert!(
+            notice.contains("Could not read profiles.toml before saving"),
+            "{notice}"
+        );
+        quit(workspace, cx);
+        assert_eq!(std::fs::read_to_string(settings).unwrap(), "[broken");
+    });
+}
+
+#[gpui::test]
+fn a_file_switch_rechecks_the_dashboard_owner_before_saving_tabs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b_with(cx, "", "agent_visible = true");
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![file.clone()], window, cx);
+        });
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("Park")
+        });
+        let files = workspace.read_with(cx, |w, _| w.active.unwrap());
+        activate_by_id(&workspace, cx, "a");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.board().is_some());
+            w.check_file_board_owner().unwrap();
+            // The other window removes the connection after preflight.
+            let mut saved = store::peek_profiles(&[]).unwrap();
+            saved.profiles.retain(|p| p.id != "a");
+            saved.active = Some(w.profiles[files].id.clone());
+            store::save_profiles(&saved).unwrap();
+            assert!(!w.activate_connection(files, false, cx));
+            assert_eq!(w.active, Some(files));
+            assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+            // Files is now in front. Even a retry or a deferred save can
+            // no longer see the outgoing dashboard through w.board().
+            w.projects.push(store::StoredProject {
+                name: "Birds".into(),
+                connections: vec!["a".into(), "b".into()],
+                ..Default::default()
+            });
+            assert!(saved_visible("b"));
+            w.set_agent_visible("b", false, cx);
+            assert!(!saved_visible("b"));
+            let before = w.profiles[files].session.queries.len();
+            w.open_data_files(vec![file], window, cx);
+            assert_eq!(w.profiles[files].session.queries.len(), before + 1);
+            // The removed profile can still be selected locally. Closing
+            // its board before the deferred save must not revive its ID.
+            let old = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            w.activate(old, cx);
+            assert!(w.board().is_some());
+            w.drop_board_tabs(old, cx);
+            assert!(w.board().is_none());
+            w.remember_profiles_soon(cx);
+        });
+        quit(workspace, cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.iter().all(|p| p.id != "a"));
+        assert!(saved.active.is_none());
+        assert_eq!(saved.projects.last().unwrap().connections, ["b"]);
+        assert!(!saved_visible("b"));
+    });
 }
 
 #[gpui::test]
@@ -62560,7 +63079,10 @@ fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mu
         settle(cx);
         let target = workspace.read_with(cx, |w, _| {
             let studio = w.board().unwrap();
-            assert_eq!(studio.refresh_error(), Some(super::board_data::CANCELLED));
+            assert_eq!(
+                studio.refresh_error(),
+                Some(super::board_data::cancelled_message())
+            );
             assert_eq!(studio.row_count(), 2000);
             studio.row_limit_target().unwrap().0
         });
@@ -64811,7 +65333,7 @@ fn dashboard_charts_enter_and_respond_to_filters_without_querying_again(cx: &mut
             "{start:?} {middle:?} {end:?}"
         );
         click_selector(cx, "board-filter-0");
-        assert!(top(cx) > end);
+        assert_eq!(top(cx), end, "filtering must not move an existing card");
         advance_motion(cx, 400);
         assert_eq!(top(cx), end);
         cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -64970,6 +65492,17 @@ fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &m
             workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), expected));
         };
         check(cx, "A7 on");
+        // Hold the worker pending for a draw, independent of thread timing.
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("board-card-0").unwrap().top();
+        let settled = top(cx);
+        for dirty in [true, false] {
+            workspace.update_in(cx, |w, window, _| {
+                w.board_mut().unwrap().set_script_dirty(dirty);
+                window.refresh();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(top(cx), settled);
+        }
         let current = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |w, _| w.board().unwrap().control_slider())
         };

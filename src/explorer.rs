@@ -518,7 +518,7 @@ pub fn tree(catalog: &Catalog, filter: &str) -> ExplorerTree {
             // A schema whose relations are not read yet holds one row saying
             // so until its row is opened and they are.
             if let Some(failed) = catalog.unread.get(&schema.name) {
-                let text = failed.as_deref().unwrap_or(crate::sidebar::LOADING);
+                let text = failed.as_deref().unwrap_or(crate::sidebar::loading_label());
                 groups.insert(
                     0,
                     TreeItem::new(unread_row(&schema.name), text.to_string()).disabled(true),
@@ -581,8 +581,8 @@ impl FilesOrder {
 
     pub fn label(self) -> &'static str {
         match self {
-            FilesOrder::Name => "Sort by Name",
-            FilesOrder::Added => "Sort by Date Added",
+            FilesOrder::Name => crate::i18n::t("explorer.sort_by_name"),
+            FilesOrder::Added => crate::i18n::t("explorer.sort_by_date_added"),
         }
     }
 }
@@ -622,7 +622,7 @@ pub fn files(
     let items = match children.is_empty() {
         true => Vec::new(),
         false => vec![
-            TreeItem::new(FILES_GROUP, "Files")
+            TreeItem::new(FILES_GROUP, crate::i18n::t("sidebar.files"))
                 .expanded(true)
                 .children(children),
         ],
@@ -1126,7 +1126,7 @@ pub fn landing(
 /// The same validity and case folding on restore as on creation or rename.
 pub(crate) fn folder_name_key(name: &str) -> Result<String, &'static str> {
     if name.is_empty() {
-        return Err("A folder needs a name.");
+        return Err(crate::i18n::t("explorer.a_folder_needs_a_name"));
     }
     Ok(name.to_lowercase())
 }
@@ -1150,7 +1150,12 @@ pub fn folder_name_refusal(
             Some(folder.name.as_str()) != keeping
                 && folder_name_key(&folder.name).is_ok_and(|held| held == key)
         })
-        .map(|folder| format!("A folder named {} already exists.", folder.name))
+        .map(|folder| {
+            crate::i18n::tf(
+                "explorer.a_folder_named_already_exists",
+                &[("folder_name", &folder.name)],
+            )
+        })
 }
 
 /// What a row in a folder or the Pinned group stands for.
@@ -1291,7 +1296,7 @@ pub fn shortcuts(
     let mut items = Vec::new();
     if !pinned.is_empty() {
         items.push(
-            TreeItem::new(PINNED_GROUP, "Pinned")
+            TreeItem::new(PINNED_GROUP, crate::i18n::t("sidebar.pinned"))
                 .expanded(true)
                 .children(pinned),
         );
@@ -1521,10 +1526,28 @@ fn total_size(leaves: &HashMap<String, ExplorerLeaf>, rows: &[TreeItem]) -> Opti
         .reduce(u64::saturating_add)
 }
 
+pub(crate) fn category_display_label(label: &'static str) -> &'static str {
+    match label {
+        "Tables" => crate::i18n::t("sidebar.tables"),
+        "Partitioned Tables" => crate::i18n::t("sidebar.partitioned_tables"),
+        "Views" => crate::i18n::t("sidebar.views"),
+        "Materialized Views" => crate::i18n::t("sidebar.materialized_views"),
+        "Foreign Tables" => crate::i18n::t("sidebar.foreign_tables"),
+        "Dictionaries" => crate::i18n::t("sidebar.dictionaries"),
+        "Functions" => crate::i18n::t("sidebar.functions"),
+        "Procedures" => crate::i18n::t("sidebar.procedures"),
+        "Sequences" => crate::i18n::t("sidebar.sequences"),
+        other => other,
+    }
+}
+
 fn category(label: &'static str, schema: &str, children: Vec<TreeItem>) -> TreeItem {
-    TreeItem::new(format!("category-{label}-{schema}"), label)
-        .expanded(true)
-        .children(children)
+    TreeItem::new(
+        format!("category-{label}-{schema}"),
+        category_display_label(label),
+    )
+    .expanded(true)
+    .children(children)
 }
 
 pub fn preview_sql(
@@ -1645,20 +1668,23 @@ pub fn relation_copies(
     kind: RelationKind,
 ) -> [Vec<(&'static str, Option<String>)>; 2] {
     let engine = target.engine;
-    let mut reads = vec![("Copy Name", Some(relation.to_string()))];
+    let mut reads = vec![(
+        crate::i18n::t("sidebar.copy_name"),
+        Some(relation.to_string()),
+    )];
     if target.copies_relation_ddl(kind) {
-        reads.push(("Copy DDL", None));
+        reads.push((crate::i18n::t("sidebar.copy_ddl"), None));
     }
     if let Some(sql) = select_top_sql(engine, schema, relation) {
-        reads.push(("Copy SELECT (Top 100)", Some(sql)));
+        reads.push((crate::i18n::t("explorer.copy_select_top_100"), Some(sql)));
     }
     let mut writes = Vec::new();
     if let Some(sql) = drop_sql(engine, schema, relation, kind) {
-        writes.push(("Copy DROP", Some(sql)));
+        writes.push((crate::i18n::t("explorer.copy_drop"), Some(sql)));
     }
     if matches!(kind, RelationKind::Table | RelationKind::PartitionedTable) {
         writes.push((
-            "Copy TRUNCATE",
+            crate::i18n::t("explorer.copy_truncate"),
             Some(truncate_sql(engine, schema, relation)),
         ));
     }
@@ -1930,7 +1956,7 @@ mod tests {
         assert_eq!(analytics.children.len(), 1);
         assert_eq!(
             analytics.children[0].label.as_ref(),
-            crate::sidebar::LOADING
+            crate::sidebar::loading_label()
         );
         assert!(analytics.children[0].is_disabled());
         assert!(

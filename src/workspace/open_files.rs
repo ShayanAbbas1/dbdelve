@@ -49,7 +49,7 @@ fn resolve(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
         let found = if path.is_absolute() {
             data_file::expand(&path)
         } else {
-            Err("use an absolute path or ~/.".into())
+            Err(crate::i18n::t("open_files.use_an_absolute_path_or").into())
         };
         match found {
             Ok(found) => {
@@ -59,7 +59,10 @@ fn resolve(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
                     }
                 }
             }
-            Err(why) => skipped.push(format!("Skipped {asked}: {why}")),
+            Err(why) => skipped.push(crate::i18n::tf(
+                "open_files.skipped",
+                &[("asked", &asked), ("why", &why)],
+            )),
         }
     }
     (files, skipped)
@@ -103,10 +106,12 @@ impl Workspace {
             return self.answer_files(call, None, Status::Failed, skipped.join("\n"));
         }
         if files.len() > data_file::MOST_FILES {
-            let text = format!(
-                "These paths come to {} files. Open at most {} at a time.",
-                files.len(),
-                data_file::MOST_FILES
+            let text = crate::i18n::tf(
+                "open_files.these_paths_come_to_files_open_at",
+                &[
+                    ("files_len", &(files.len())),
+                    ("data_file_most_files", &(data_file::MOST_FILES)),
+                ],
             );
             return self.answer_files(call, None, Status::Failed, text);
         }
@@ -209,7 +214,7 @@ impl Workspace {
             return self.answer_files(call, decision, Status::Rejected, text);
         }
         if files.is_empty() {
-            let text = "Those files moved before they could be opened.".into();
+            let text = crate::i18n::t("open_files.those_files_moved_before_they_could_be").into();
             return self.answer_files(call, decision, Status::Failed, text);
         }
         if let Some(busy) = self.busy_for_agent(cx) {
@@ -243,7 +248,8 @@ impl Workspace {
                         .all(|file| self.profiles[index].shares_file(file.path()))
                 }) =>
             {
-                let text = "File access changed. Send the request again.".into();
+                let text =
+                    crate::i18n::t("open_files.file_access_changed_send_the_request_again").into();
                 return self.answer_files(call, decision, Status::Rejected, text);
             }
             None => match self.share_files(files, true, window, cx) {
@@ -270,9 +276,9 @@ impl Workspace {
             report.push('\n');
         }
         if !shown {
-            report.push_str(
-                "Another connection is in front. Ask the user to select this one before you open a dashboard.\n",
-            );
+            report.push_str(crate::i18n::t(
+                "open_files.another_connection_is_in_front_ask_the",
+            ));
         }
         self.run_agent_work(
             call.id,

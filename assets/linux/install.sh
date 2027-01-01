@@ -17,11 +17,13 @@ if [[ -f "$HERE/dbdelve-nightly" ]]; then
   SLUG=dbdelve-nightly
 fi
 BIN="$HOME/.local/bin"
-ICONS="$HOME/.local/share/icons/hicolor"
-APPS="$HOME/.local/share/applications"
+SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICONS="$SHARE/icons/hicolor"
+APPS="$SHARE/applications"
+MIME="$SHARE/mime"
 # The binary lands alone in ~/.local/bin, so its bridge goes to the per-user
 # plugin directory db::plugin::discover() also reads, not beside the binary.
-DATA="${XDG_DATA_HOME:-$HOME/.local/share}/$SLUG"
+DATA="$SHARE/$SLUG"
 PLUGINS="$DATA/plugins"
 # The bridge's staged and backup copies: beside plugins/ rather than in it,
 # where another DBDelve would load them, and on its filesystem, so moving one
@@ -43,8 +45,10 @@ if command -v flock >/dev/null; then
 fi
 
 refresh() {
-  # Both are optional: a desktop without them still reads the directories on
-  # its own schedule, and a headless box has neither installed.
+  # A headless installation may have none of the desktop utilities.
+  if command -v update-mime-database >/dev/null; then
+    update-mime-database "$MIME" || true
+  fi
   if command -v update-desktop-database >/dev/null; then
     update-desktop-database "$APPS" || true
   fi
@@ -55,6 +59,7 @@ refresh() {
 
 if [[ "${1:-}" == --uninstall ]]; then
   rm -f "$BIN/$SLUG" "$BIN/.$SLUG.new" "$APPS/$SLUG.desktop"
+  rm -f "$MIME/packages/$SLUG.xml"
   rm -rf "$PLUGINS/odbc" "$STAGED" "$BACKUP"
   for size in "${SIZES[@]}"; do
     rm -f "$ICONS/${size}x${size}/apps/$SLUG.png"
@@ -66,7 +71,7 @@ if [[ "${1:-}" == --uninstall ]]; then
   exit 0
 fi
 
-mkdir -p "$BIN" "$APPS" "$PLUGINS"
+mkdir -p "$BIN" "$APPS" "$PLUGINS" "$MIME/packages"
 
 # A run killed during its commit, below, left the backup. With the new binary
 # still staged, or no bridge in place, the commit had not finished and the
@@ -120,8 +125,19 @@ trap 'exit 1' HUP INT TERM
 # a desktop launches its entries with the session's PATH, and ~/.local/bin only
 # joins that at login -- and only when it already existed. Bare `dbdelve` would
 # leave the icon there and do nothing when clicked, until the next login.
-sed "s|^Exec=$SLUG |Exec=$BIN/$SLUG |" "$HERE/$SLUG.desktop" > "$APPS/$SLUG.desktop"
+# A desktop entry unescapes backslashes before parsing the quoted command.
+# Double literal percent signs so a path cannot introduce field codes.
+# GIO checks the executable before expanding %% escapes, so let env
+# receive the absolute path as an argument after expansion.
+exe=$(printf '%s' "$BIN/$SLUG" | sed 's/[\\`"$]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+while IFS= read -r line; do
+  case "$line" in
+    "Exec=$SLUG "*) printf 'Exec=env "%s" %s\n' "$exe" "${line#* }" ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+done < "$HERE/$SLUG.desktop" > "$APPS/$SLUG.desktop"
 chmod 644 "$APPS/$SLUG.desktop"
+install -m 644 "$HERE/$SLUG.xml" "$MIME/packages/$SLUG.xml"
 for size in "${SIZES[@]}"; do
   mkdir -p "$ICONS/${size}x${size}/apps"
   install -m 644 "$HERE/icons/$SLUG-$size.png" "$ICONS/${size}x${size}/apps/$SLUG.png"

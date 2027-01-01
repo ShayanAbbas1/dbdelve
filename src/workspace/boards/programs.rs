@@ -54,7 +54,7 @@ impl Canvas {
         visual::check_script(&board.source)?;
         let spec = visual::Board {
             title: if board.name.is_empty() {
-                "Building dashboard…".into()
+                crate::i18n::t("boards.programs.building_dashboard").into()
             } else {
                 board.name.clone()
             },
@@ -104,10 +104,15 @@ impl Canvas {
             if (spec.filter, spec.range, &spec.filters)
                 != (self.spec.filter, self.spec.range, &self.spec.filters)
             {
-                return Err("Keep the same filter and range columns when filtering.".into());
+                return Err(crate::i18n::t(
+                    "boards.programs.keep_the_same_filter_and_range_columns",
+                )
+                .into());
             }
             if !self.program.same_controls(&controls) {
-                return Err("Keep the same control IDs, kinds and order across selections.".into());
+                return Err(
+                    crate::i18n::t("boards.programs.keep_the_same_control_ids_kinds_and").into(),
+                );
             }
             self.spec = spec;
         }
@@ -135,6 +140,12 @@ impl Canvas {
                 projection
             })
             .collect();
+        for set in &mut self.sets {
+            if let Some(rows) = set.pending_rows.take() {
+                set.rows = rows;
+                set.page = 0;
+            }
+        }
         self.program.errors = errors;
         self.program.failure = None;
         self.project_cards();
@@ -145,7 +156,7 @@ impl Canvas {
             .iter()
             .map(|s| Input {
                 data: s.data.clone(),
-                rows: s.rows.clone(),
+                rows: s.pending_rows.as_ref().unwrap_or(&s.rows).clone(),
             })
             .collect()
     }
@@ -206,11 +217,16 @@ impl Studio {
                         canvas.program.failure = Some(error.clone());
                         canvas.generation = Rc::new(());
                         if canvas.spec.cards.is_empty() {
-                            canvas.spec.title = "Dashboard error".into();
+                            canvas.spec.title =
+                                crate::i18n::t("boards.programs.dashboard_error").into();
                         }
                         for view in &mut canvas.views {
-                            view.content =
-                                Content::Error("Could not calculate this selection.".into());
+                            view.content = Content::Error(
+                                crate::i18n::t(
+                                    "boards.programs.could_not_calculate_this_selection",
+                                )
+                                .into(),
+                            );
                             view.caption.clear();
                         }
                         studio.schedule = None;
@@ -223,6 +239,11 @@ impl Studio {
             });
         });
         canvas.program.job = Some((id, task));
+    }
+
+    #[cfg(test)]
+    pub(in crate::workspace) fn set_script_dirty(&mut self, dirty: bool) {
+        self.canvas.as_mut().unwrap().program.dirty = dirty;
     }
 
     #[cfg(test)]
@@ -435,6 +456,7 @@ mod tests {
                 kpi {title="Total",data=s,y="n",aggregate="sum"},
                 data_table {title="Results",data=s},
                 kpi {title="Broken",data=s,y="missing",aggregate="avg"},
+                data_table {title="Raw rows"},
             }}"#;
         let mut raw = input();
         let mut canvas = Canvas::prepare(Board {
@@ -471,10 +493,24 @@ mod tests {
         canvas.select(Some(choice));
         assert!(canvas.program.dirty);
         canvas.program.dirty = false;
-        raw.rows = canvas.sets[0].rows.clone();
+        // The worker gets the selection while the raw table and KPI stay together.
+        assert_eq!(
+            canvas.projection(canvas.spec.cards[4].dataset).rows.len(),
+            3
+        );
+        assert!(matches!(
+            canvas.views[1].content,
+            Content::Kpi(_, Some(12.))
+        ));
+        raw.rows = canvas.inputs()[0].rows.clone();
+        assert_eq!(raw.rows.len(), 1);
         canvas
             .accept(visual::evaluate(source, &[raw]).unwrap())
             .unwrap();
+        assert_eq!(
+            canvas.projection(canvas.spec.cards[4].dataset).rows.len(),
+            1
+        );
         assert_eq!(canvas.spec.title, "Rows 1");
         assert_eq!(canvas.board.name, "Rows 3");
         assert!(matches!(canvas.views[1].content, Content::Kpi(_, Some(1.))));

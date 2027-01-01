@@ -157,7 +157,7 @@ impl TableDelegate for PreviewGrid {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         match col_ix {
-            0 => Column::new("line", "Line")
+            0 => Column::new("line", crate::i18n::t("import_dialog.line"))
                 .width(px(LINE_COLUMN_WIDTH))
                 .resizable(false),
             k => Column::new(
@@ -198,7 +198,7 @@ impl TableDelegate for PreviewGrid {
     ) -> impl IntoElement {
         let t = popup_theme(cx);
         let name: SharedString = match col_ix {
-            0 => "Line".into(),
+            0 => crate::i18n::t("import_dialog.line").into(),
             k => self.checked.columns[k - 1].0.clone().into(),
         };
         div()
@@ -396,9 +396,9 @@ impl Workspace {
             None if loading => div()
                 .flex_1()
                 .text_color(t.text_muted)
-                .child(format!(
-                    "Reading the columns of `{}`…",
-                    dialog.target_name()
+                .child(crate::i18n::tf(
+                    "import_dialog.reading_the_columns_of",
+                    &[("dialog_target_name", &(dialog.target_name()))],
                 ))
                 .into_any_element(),
             None => div().flex_1().into_any_element(),
@@ -435,14 +435,18 @@ impl Workspace {
             |options, format| options.format = format,
             cx,
         );
-        groups.push(group(t, "Format", vec![format.into_any_element()]));
+        groups.push(group(
+            t,
+            crate::i18n::t("import_dialog.format"),
+            vec![format.into_any_element()],
+        ));
 
         // Skip first N lines among them: a JSON file has no preamble to skip.
         if options.format != Format::Json {
             let header = checkbox(
                 editing,
                 "import-header",
-                "First row is a header",
+                crate::i18n::t("import_dialog.first_row_is_a_header"),
                 options.header,
                 |options, on| options.header = on,
                 cx,
@@ -450,7 +454,7 @@ impl Workspace {
             let custom = matches!(options.delimiter, Delimiter::Custom(_));
             let delimiter = self
                 .labelled_field(
-                    "Delimiter",
+                    crate::i18n::t("exports.csv_options.delimiter"),
                     div()
                         .flex()
                         .gap(px(layout::SPACE_XS))
@@ -472,7 +476,7 @@ impl Workspace {
                 .into_any_element();
             let quote = self
                 .labelled_field(
-                    "Quote",
+                    crate::i18n::t("import_dialog.quote"),
                     option_dropdown(
                         editing,
                         "import-quote",
@@ -487,7 +491,7 @@ impl Workspace {
                 .into_any_element();
             let skip = self
                 .labelled_field(
-                    "Skip first N lines",
+                    crate::i18n::t("import_dialog.skip_first_n_lines"),
                     Input::new(&dialog.inputs.skip_lines)
                         .w_full()
                         .disabled(editing.running),
@@ -496,7 +500,7 @@ impl Workspace {
                 .into_any_element();
             let encoding = self
                 .labelled_field(
-                    "Encoding",
+                    crate::i18n::t("import_dialog.encoding"),
                     option_dropdown(
                         editing,
                         "import-encoding",
@@ -524,7 +528,7 @@ impl Workspace {
                 .into_any_element();
             groups.push(group(
                 t,
-                "CSV options",
+                crate::i18n::t("import_dialog.csv_options"),
                 vec![header, delimiter, quote, skip, encoding],
             ));
         }
@@ -534,17 +538,20 @@ impl Workspace {
             "import-empty",
             &[
                 (EmptyField::Null, "NULL"),
-                (EmptyField::EmptyString, "Empty string"),
+                (
+                    EmptyField::EmptyString,
+                    crate::i18n::t("import_dialog.empty_string"),
+                ),
             ],
             options.empty,
             |options, empty| options.empty = empty,
             cx,
         );
         let mut values = vec![
-            self.labelled_field("Empty field means", empty, cx)
+            self.labelled_field(crate::i18n::t("import_dialog.empty_field_means"), empty, cx)
                 .into_any_element(),
             self.labelled_field(
-                "Also treat as NULL",
+                crate::i18n::t("import_dialog.also_treat_as_null"),
                 Input::new(&dialog.inputs.null_word)
                     .w_full()
                     .disabled(editing.running),
@@ -554,7 +561,7 @@ impl Workspace {
             checkbox(
                 editing,
                 "import-trim",
-                "Trim whitespace",
+                crate::i18n::t("import_dialog.trim_whitespace"),
                 options.trim,
                 |options, on| options.trim = on,
                 cx,
@@ -578,18 +585,25 @@ impl Workspace {
                 )
                 .children(refused.map(|why| div().text_color(t.danger).child(why)));
             values.push(
-                self.labelled_field("True / false spellings", spellings, cx)
-                    .into_any_element(),
+                self.labelled_field(
+                    crate::i18n::t("import_dialog.true_false_spellings"),
+                    spellings,
+                    cx,
+                )
+                .into_any_element(),
             );
         }
-        groups.push(group(t, "Values", values));
+        groups.push(group(t, crate::i18n::t("boards.values"), values));
 
         if editing.skips_duplicates {
             let mut duplicate = vec![
                 segments(
                     editing,
                     "import-duplicate",
-                    &[(OnDuplicate::Stop, "Stop"), (OnDuplicate::Skip, "Skip")],
+                    &[
+                        (OnDuplicate::Stop, crate::i18n::t("forms.stop")),
+                        (OnDuplicate::Skip, crate::i18n::t("import_dialog.skip")),
+                    ],
                     options.on_duplicate,
                     |options, on_duplicate| options.on_duplicate = on_duplicate,
                     cx,
@@ -599,18 +613,24 @@ impl Workspace {
             if options.on_duplicate == OnDuplicate::Skip {
                 duplicate.push(help(
                     t,
-                    "Skips a row that conflicts with an existing row on any unique key, not only the primary key.",
+                    crate::i18n::t("import_dialog.skips_a_row_that_conflicts_with_an"),
                 ));
             }
-            groups.push(group(t, "On duplicate key", duplicate));
+            groups.push(group(
+                t,
+                crate::i18n::t("import_dialog.on_duplicate_key"),
+                duplicate,
+            ));
         }
 
         let transaction = match editing.engine.all_or_nothing() {
             Ok(_) if editing.engine.implicit_import_transaction() => vec![
-                div().child("All or nothing").into_any_element(),
+                div()
+                    .child(crate::i18n::t("import_dialog.all_or_nothing"))
+                    .into_any_element(),
                 help(
                     t,
-                    "Each row runs in its own INSERT on a separate session. The file commits only after every row succeeds.",
+                    crate::i18n::t("import_dialog.each_row_runs_in_its_own_insert"),
                 ),
             ],
             Ok(_) => vec![
@@ -618,8 +638,14 @@ impl Workspace {
                     editing,
                     "import-transaction",
                     &[
-                        (Transaction::AllOrNothing, "All or nothing"),
-                        (Transaction::CommitAsItGoes, "Commit as it goes"),
+                        (
+                            Transaction::AllOrNothing,
+                            crate::i18n::t("import_dialog.all_or_nothing"),
+                        ),
+                        (
+                            Transaction::CommitAsItGoes,
+                            crate::i18n::t("import_dialog.commit_as_it_goes"),
+                        ),
                     ],
                     options.transaction,
                     |options, transaction| options.transaction = transaction,
@@ -630,20 +656,26 @@ impl Workspace {
                     t,
                     match options.transaction {
                         Transaction::AllOrNothing => {
-                            "Every chunk runs in one transaction: a failure or Cancel leaves the table as it was."
+                            crate::i18n::t("import_dialog.every_chunk_runs_in_one_transaction_a")
                         }
                         Transaction::CommitAsItGoes => {
-                            "Each chunk commits on its own: if a later chunk fails, the rows already committed stay."
+                            crate::i18n::t("import_dialog.each_chunk_commits_on_its_own_if")
                         }
                     },
                 ),
             ],
             Err(why) => vec![
-                div().child("Commit as it goes").into_any_element(),
+                div()
+                    .child(crate::i18n::t("import_dialog.commit_as_it_goes"))
+                    .into_any_element(),
                 help(t, why),
             ],
         };
-        groups.push(group(t, "Transaction", transaction));
+        groups.push(group(
+            t,
+            crate::i18n::t("import_dialog.transaction"),
+            transaction,
+        ));
         groups
     }
 }
@@ -786,9 +818,9 @@ fn option_dropdown<T: Clone + PartialEq + 'static>(
 
 pub(crate) fn delimiter_name(delimiter: char) -> String {
     match delimiter {
-        ',' => "comma".into(),
-        ';' => "semicolon".into(),
-        '\t' => "tab".into(),
+        ',' => crate::i18n::t("import_dialog.comma").into(),
+        ';' => crate::i18n::t("import_dialog.semicolon").into(),
+        '\t' => crate::i18n::t("import_dialog.tab").into(),
         '|' => "pipe".into(),
         other => other.to_string(),
     }
@@ -823,14 +855,18 @@ fn delimiter_dropdown(editing: &Editing, cx: &mut Context<Workspace>) -> AnyElem
         ],
         move |delimiter| match delimiter {
             Delimiter::Auto => match read_with {
-                Some(c) => format!("Auto ({})", delimiter_name(c)).into(),
-                None => "Auto".into(),
+                Some(c) => crate::i18n::tf(
+                    "import_dialog.auto",
+                    &[("delimiter_name_c", &(delimiter_name(c)))],
+                )
+                .into(),
+                None => crate::i18n::t("agent.policy.auto").into(),
             },
-            Delimiter::Comma => "Comma".into(),
-            Delimiter::Semicolon => "Semicolon".into(),
-            Delimiter::Tab => "Tab".into(),
-            Delimiter::Pipe => "Pipe".into(),
-            Delimiter::Custom(_) => "Custom…".into(),
+            Delimiter::Comma => crate::i18n::t("import_dialog.comma_2").into(),
+            Delimiter::Semicolon => crate::i18n::t("import_dialog.semicolon_2").into(),
+            Delimiter::Tab => crate::i18n::t("import_dialog.tab_2").into(),
+            Delimiter::Pipe => crate::i18n::t("import_dialog.pipe").into(),
+            Delimiter::Custom(_) => crate::i18n::t("row_limit.custom").into(),
         },
         |_| None,
         move |workspace, delimiter, window, cx| {
@@ -875,11 +911,11 @@ fn kind(rule: &Rule) -> Rule {
 
 fn rule_label(rule: &Rule) -> SharedString {
     match rule {
-        Rule::AsIs => "As is",
-        Rule::Date(_) => "Date / time",
-        Rule::Number(_) => "Number",
-        Rule::Boolean => "Boolean",
-        Rule::Exact => "Text, kept exactly",
+        Rule::AsIs => crate::i18n::t("import_dialog.as_is"),
+        Rule::Date(_) => crate::i18n::t("import_dialog.date_time"),
+        Rule::Number(_) => crate::i18n::t("import_dialog.number"),
+        Rule::Boolean => crate::i18n::t("import_dialog.boolean"),
+        Rule::Exact => crate::i18n::t("import_dialog.text_kept_exactly"),
     }
     .into()
 }
@@ -919,14 +955,17 @@ fn import_mapping(
             .flex()
             .flex_col()
             .gap(px(layout::SPACE_XS))
-            .child(section_label(t, "Unmapped table columns"))
+            .child(section_label(
+                t,
+                crate::i18n::t("import_dialog.unmapped_table_columns"),
+            ))
             .children(left.into_iter().map(|(i, what)| {
                 let status = match what {
-                    Unmapped::UsesDefault => "uses default",
+                    Unmapped::UsesDefault => crate::i18n::t("import_dialog.uses_default"),
                     Unmapped::Null => "NULL",
-                    Unmapped::Generated => "generated",
-                    Unmapped::LeftOut => "left out",
-                    Unmapped::Required => "NOT NULL, no default",
+                    Unmapped::Generated => crate::i18n::t("import_dialog.generated"),
+                    Unmapped::LeftOut => crate::i18n::t("import_dialog.left_out"),
+                    Unmapped::Required => crate::i18n::t("import_dialog.not_null_no_default"),
                 };
                 let required = what == Unmapped::Required;
                 let profile = editing.profile.clone();
@@ -951,7 +990,7 @@ fn import_mapping(
                     .children(required.then(|| {
                         button(
                             ("map-a-column", i),
-                            "Map a column",
+                            crate::i18n::t("import_dialog.map_a_column"),
                             Tone::Quiet,
                             Control::Inline,
                             t,
@@ -1015,8 +1054,11 @@ fn mapping_row(
                 Target::Column(k) => labels
                     .get(k)
                     .map_or_else(SharedString::default, |column| column.name.clone().into()),
-                Target::NewField => format!("New field \"{file_column}\"").into(),
-                Target::Skip => "Skip".into(),
+                Target::NewField => {
+                    crate::i18n::tf("import_dialog.new_field", &[("file_column", &file_column)])
+                        .into()
+                }
+                Target::Skip => crate::i18n::t("import_dialog.skip").into(),
             },
             |_| None,
             move |workspace, choice, _, cx| {
@@ -1143,7 +1185,7 @@ fn mapping_row(
                     div()
                         .flex_shrink_0()
                         .text_color(t.text_faint)
-                        .child("Parse as"),
+                        .child(crate::i18n::t("import_dialog.parse_as")),
                 )
                 .child(div().flex_1().min_w_0().child(rule_dropdown))
                 .children(format_dropdown.map(|format| div().flex_1().min_w_0().child(format)))
@@ -1196,17 +1238,30 @@ fn import_preview(editing: &Editing, cx: &mut Context<Workspace>) -> AnyElement 
     let switch = div()
         .flex()
         .gap(px(layout::SPACE_XS))
-        .child(view("import-show-rows", "Rows", false))
+        .child(view(
+            "import-show-rows",
+            crate::i18n::t("exports.schema_dialog.rows"),
+            false,
+        ))
         .child(view("import-show-sql", "SQL", true));
 
     let shown = if dialog.showing_sql {
         let more = dialog.plan.as_ref().and_then(|plan| {
             let more = plan.chunks.len().checked_sub(1).filter(|&more| more > 0)?;
-            Some(format!(
-                "…and {} more {} like it, {} rows in all.",
-                group_thousands(more as u64),
-                if more == 1 { "statement" } else { "statements" },
-                group_thousands(plan.rows() as u64)
+            Some(crate::i18n::tf(
+                "import_dialog.and_more_like_it_rows_in_all",
+                &[
+                    ("value1", &(group_thousands(more as u64))),
+                    (
+                        "value2",
+                        &(if more == 1 {
+                            crate::i18n::t("import_dialog.statement")
+                        } else {
+                            crate::i18n::t("import_dialog.statements")
+                        }),
+                    ),
+                    ("value3", &(group_thousands(plan.rows() as u64))),
+                ],
             ))
         });
         div()
@@ -1234,8 +1289,11 @@ fn import_preview(editing: &Editing, cx: &mut Context<Workspace>) -> AnyElement 
                             // The query editor's menu, less what a read-only
                             // buffer cannot do.
                             .context_menu(|menu, _, _| {
-                                menu.menu("Copy", Box::new(input::Copy))
-                                    .menu("Select All", Box::new(input::SelectAll))
+                                menu.menu(crate::i18n::t("result_grid.copy"), Box::new(input::Copy))
+                                    .menu(
+                                        crate::i18n::t("views.select_all"),
+                                        Box::new(input::SelectAll),
+                                    )
                             }),
                     ),
             )
@@ -1254,7 +1312,7 @@ fn import_preview(editing: &Editing, cx: &mut Context<Workspace>) -> AnyElement 
                     .child(
                         button(
                             "copy-import-sql",
-                            "Copy SQL",
+                            crate::i18n::t("chat.answer.copy_sql"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
@@ -1341,7 +1399,7 @@ fn import_header(dialog: &ImportDialog, cx: &mut Context<Workspace>) -> impl Int
         .child(
             button(
                 "import-change-file",
-                "Change file…",
+                crate::i18n::t("import_dialog.change_file"),
                 Tone::Quiet,
                 Control::Standard,
                 t,
@@ -1375,17 +1433,13 @@ fn import_header(dialog: &ImportDialog, cx: &mut Context<Workspace>) -> impl Int
 /// What stops the import, if anything: the reason the button is disabled.
 pub(super) fn import_blocked(dialog: &ImportDialog) -> Option<String> {
     if dialog.committed > 0 {
-        return Some(
-            "Rows of this file are already in the table, and importing it again would add them \
-             twice. Change the file to import the rest."
-                .into(),
-        );
+        return Some(crate::i18n::t("import_dialog.rows_of_this_file_are_already_in").into());
     }
     if dialog.checking {
-        return Some("Checking the file…".into());
+        return Some(crate::i18n::t("import_dialog.checking_the_file").into());
     }
     match &dialog.prepared {
-        None => Some("Checking the file…".into()),
+        None => Some(crate::i18n::t("import_dialog.checking_the_file").into()),
         Some(Err(message)) => Some(message.clone()),
         Some(Ok(prepared)) => prepared
             .checked
@@ -1399,23 +1453,32 @@ pub(super) fn import_blocked(dialog: &ImportDialog) -> Option<String> {
 /// are on sits.
 fn problem_summary(problems: &[Problem], at: usize) -> String {
     let Some(problem) = problems.get(at) else {
-        return "No problems found".into();
+        return crate::i18n::t("import_dialog.no_problems_found").into();
     };
     let count = group_thousands(problems.len() as u64);
     match problem.line {
-        Some(line) if at == 0 => format!(
-            "{count} {}: first at line {}",
-            if problems.len() == 1 {
-                "problem"
-            } else {
-                "problems"
-            },
-            group_thousands(line as u64)
+        Some(line) if at == 0 => crate::i18n::tf(
+            "import_dialog.first_at_line",
+            &[
+                ("count", &count),
+                (
+                    "value1",
+                    &(if problems.len() == 1 {
+                        crate::i18n::t("import_dialog.problem")
+                    } else {
+                        crate::i18n::t("import_dialog.problems")
+                    }),
+                ),
+                ("value2", &(group_thousands(line as u64))),
+            ],
         ),
-        Some(line) => format!(
-            "{count} problems: {} of {count} at line {}",
-            group_thousands(at as u64 + 1),
-            group_thousands(line as u64)
+        Some(line) => crate::i18n::tf(
+            "import_dialog.problems_of_at_line",
+            &[
+                ("count", &count),
+                ("value1", &(group_thousands(at as u64 + 1))),
+                ("value2", &(group_thousands(line as u64))),
+            ],
         ),
         None => problem.message.clone(),
     }
@@ -1496,7 +1559,10 @@ fn import_footer(profile: &str, dialog: &ImportDialog, cx: &mut Context<Workspac
     let blocked = import_blocked(dialog);
     let import = button(
         "start-import",
-        format!("Import {}", row_readout(rows, rows)),
+        crate::i18n::tf(
+            "import_dialog.import",
+            &[("row_readout_rows_rows", &(row_readout(rows, rows)))],
+        ),
         // Quiet while disabled, for `run-apply`'s reason: the library's
         // disabled fill dims nothing of a pinned label.
         if blocked.is_some() {
@@ -1530,11 +1596,11 @@ fn import_footer(profile: &str, dialog: &ImportDialog, cx: &mut Context<Workspac
                         .items_center()
                         .gap(px(layout::SPACE_SM))
                         .children(summary)
-                        .children(
-                            dialog
-                                .checking
-                                .then(|| div().text_color(t.text_faint).child("Checking…")),
-                        ),
+                        .children(dialog.checking.then(|| {
+                            div()
+                                .text_color(t.text_faint)
+                                .child(crate::i18n::t("chat.setup.checking"))
+                        })),
                 )
                 .children(dialog.error.as_ref().map(|error| {
                     div()
@@ -1551,13 +1617,18 @@ fn import_footer(profile: &str, dialog: &ImportDialog, cx: &mut Context<Workspac
                 .flex()
                 .gap(px(layout::SPACE_SM))
                 .child(
-                    button("cancel-import", "Cancel", Tone::Quiet, Control::Standard, t).on_click(
-                        move |_, _, cx| {
-                            _ = cancel_workspace.update(cx, |workspace, cx| {
-                                workspace.close_import(cx);
-                            });
-                        },
-                    ),
+                    button(
+                        "cancel-import",
+                        crate::i18n::t("menu.cancel"),
+                        Tone::Quiet,
+                        Control::Standard,
+                        t,
+                    )
+                    .on_click(move |_, _, cx| {
+                        _ = cancel_workspace.update(cx, |workspace, cx| {
+                            workspace.close_import(cx);
+                        });
+                    }),
                 )
                 .child(match blocked {
                     Some(why) => import.tooltip(why),
@@ -1611,12 +1682,14 @@ fn import_progress(dialog: &ImportDialog, cx: &mut Context<Workspace>) -> AnyEle
                     div()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
-                        .child(format!(
-                            "Inserting {} of {} rows · {}:{:02}",
-                            group_thousands(inserted as u64),
-                            group_thousands(total as u64),
-                            elapsed / 60,
-                            elapsed % 60
+                        .child(crate::i18n::tf(
+                            "import_dialog.inserting_of_rows",
+                            &[
+                                ("value1", &(group_thousands(inserted as u64))),
+                                ("value2", &(group_thousands(total as u64))),
+                                ("elapsed_60", &(elapsed / 60)),
+                                ("elapsed_60_other", &(format_args!("{:02}", elapsed % 60))),
+                            ],
                         )),
                 ),
         )
@@ -1624,9 +1697,9 @@ fn import_progress(dialog: &ImportDialog, cx: &mut Context<Workspace>) -> AnyEle
             button(
                 "cancel-running-import",
                 if *cancelling {
-                    "Cancelling…"
+                    crate::i18n::t("views.cancelling")
                 } else {
-                    "Cancel"
+                    crate::i18n::t("menu.cancel")
                 },
                 Tone::Quiet,
                 Control::Standard,

@@ -48,15 +48,15 @@ fn header(reader: &mut impl BufRead) -> Result<Header, String> {
     reader
         .take(4096)
         .read_line(&mut line)
-        .map_err(|_| INVALID)?;
+        .map_err(|_| invalid_message())?;
     if !line.ends_with('\n') {
-        return Err(INVALID.into());
+        return Err(invalid_message().into());
     }
-    let header: Header = serde_json::from_str(&line).map_err(|_| INVALID)?;
+    let header: Header = serde_json::from_str(&line).map_err(|_| invalid_message())?;
     if !valid_name(&header.entry.name)
         || !(1..=visual::MAX_DATASETS).contains(&header.entry.datasets)
     {
-        return Err(INVALID.into());
+        return Err(invalid_message().into());
     }
     Ok(header)
 }
@@ -71,10 +71,10 @@ pub(super) fn list(owner: &Owner) -> Result<Vec<File>, String> {
     let dir = match fs::read_dir(store::query_directory(&owner.id)?) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
-        Err(_) => return Err(INVALID.into()),
+        Err(_) => return Err(invalid_message().into()),
     };
     for item in dir {
-        let item = item.map_err(|_| INVALID)?;
+        let item = item.map_err(|_| invalid_message())?;
         let name = item.file_name();
         let Some(key) = name
             .to_str()
@@ -89,7 +89,7 @@ pub(super) fn list(owner: &Owner) -> Result<Vec<File>, String> {
         let path = item.path();
         // Never follow links or open a pipe/device while listing snapshots.
         // A matching link can be unlinked explicitly, a directory cannot.
-        let kind = item.file_type().map_err(|_| INVALID)?;
+        let kind = item.file_type().map_err(|_| invalid_message())?;
         if !kind.is_file() && !kind.is_symlink() {
             continue;
         }
@@ -138,7 +138,7 @@ impl Read for Guarded {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
             if preview::low_memory(None) {
-                return Err(io::Error::other(MEMORY));
+                return Err(io::Error::other(memory_message()));
             }
             self.remaining = 4 * 1024 * 1024;
         }
@@ -156,9 +156,9 @@ impl File {
     pub(super) fn read(&self) -> Result<Board, String> {
         if self.header.entry.damaged || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
         {
-            return Err(INVALID.into());
+            return Err(invalid_message().into());
         }
-        let file = fs::File::open(&self.path).map_err(|_| INVALID)?;
+        let file = fs::File::open(&self.path).map_err(|_| invalid_message())?;
         let small = file.metadata().is_ok_and(|m| m.len() < MAX_DATA as u64);
         if preview::low_memory(small.then_some(LIMIT)) {
             return Err(
@@ -171,17 +171,17 @@ impl File {
             remaining: MAX_DATA,
         });
         if header(&mut reader)? != self.header {
-            return Err(STALE.into());
+            return Err(stale_message().into());
         }
         let board: Board = serde_json::from_reader(reader).map_err(|e| {
             if e.is_io() {
                 "Could not read this snapshot. Check available memory and disk access."
             } else {
-                INVALID
+                invalid_message()
             }
         })?;
         if Entry::summary(&board) != self.header.entry {
-            return Err(INVALID.into());
+            return Err(invalid_message().into());
         }
         Ok(board)
     }

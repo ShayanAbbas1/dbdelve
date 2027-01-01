@@ -251,7 +251,7 @@ impl BinaryForm {
     pub fn label(self) -> &'static str {
         match self {
             Self::Hex => "Hex",
-            Self::Text => "Text (UTF-8)",
+            Self::Text => crate::i18n::t("result_grid.text_utf_8"),
             Self::Base64 => "Base64",
         }
     }
@@ -280,11 +280,13 @@ impl BinaryForm {
             Self::Text => Ok(text.as_bytes().to_vec()),
             Self::Base64 => base64::engine::general_purpose::STANDARD
                 .decode(text)
-                .map_err(|_| "This is not base64, so it was not staged."),
+                .map_err(|_| crate::i18n::t("result_grid.this_is_not_base64_so_it_was")),
             Self::Hex => engine
                 .bytes_of(text, usize::MAX)
                 .or_else(|| hex::decode(text).ok())
-                .ok_or("This is not hex: pairs of digits 0-9 and A-F, so it was not staged."),
+                .ok_or(crate::i18n::t(
+                    "result_grid.this_is_not_hex_pairs_of_digits",
+                )),
         }
     }
 
@@ -1475,7 +1477,7 @@ impl ResultGrid {
     }
 
     /// How wide a row's cells run: the gutter and the columns drawn.
-    fn content_width(&self) -> f32 {
+    pub(crate) fn content_width(&self) -> f32 {
         self.gutter_width()
             + self
                 .view
@@ -2211,8 +2213,8 @@ impl ResultGrid {
             RowDeletes::One | RowDeletes::Selected => {
                 match (self.row_deletes, self.selected_row_indices().len()) {
                     (_, 0) | (RowDeletes::One, 2..) => return None,
-                    (_, 1) => "Delete Row\u{2026}".into(),
-                    (_, n) => format!("Delete {n} Rows\u{2026}"),
+                    (_, 1) => crate::i18n::t("result_grid.delete_row").into(),
+                    (_, n) => crate::i18n::tf("result_grid.delete_rows", &[("n", &(n))]),
                 }
             }
             RowDeletes::Marks => {
@@ -2222,12 +2224,16 @@ impl ResultGrid {
                     .partition(|&row| row < self.fetched_rows());
                 match (fetched.len(), added.len()) {
                     (0, 0) => return None,
-                    (0, 1) => "Remove Added Row".into(),
-                    (0, n) => format!("Remove {n} Added Rows"),
-                    (1, _) if self.all_marked(&fetched) => "Unmark Row for Deletion".into(),
-                    (n, _) if self.all_marked(&fetched) => format!("Unmark {n} Rows for Deletion"),
-                    (1, _) => "Mark Row for Deletion".into(),
-                    (n, _) => format!("Mark {n} Rows for Deletion"),
+                    (0, 1) => crate::i18n::t("result_grid.remove_added_row").into(),
+                    (0, n) => crate::i18n::tf("result_grid.remove_added_rows", &[("n", &n)]),
+                    (1, _) if self.all_marked(&fetched) => {
+                        crate::i18n::t("result_grid.unmark_row_for_deletion").into()
+                    }
+                    (n, _) if self.all_marked(&fetched) => {
+                        crate::i18n::tf("result_grid.unmark_rows_for_deletion", &[("n", &n)])
+                    }
+                    (1, _) => crate::i18n::t("result_grid.mark_row_for_deletion").into(),
+                    (n, _) => crate::i18n::tf("result_grid.mark_rows_for_deletion", &[("n", &n)]),
                 }
             }
         })
@@ -3092,6 +3098,11 @@ impl ResultGrid {
         if was == width {
             return None;
         }
+        let (col, left, right) = self.active_span()?;
+        (right + offset_x > Pixels::ZERO && left + offset_x < was).then_some(col)
+    }
+
+    fn active_span(&self) -> Option<(usize, Pixels, Pixels)> {
         let (_, col) = self.active?;
         // A pinned column never scrolls out of view, and the ones pinned
         // before a column take no room from the viewport it scrolls in.
@@ -3100,8 +3111,36 @@ impl ResultGrid {
             .iter()
             .map(|&shown| self.columns[shown].width)
             .sum();
-        let right = left + self.columns[col].width;
-        (right + offset_x > Pixels::ZERO && left + offset_x < was).then_some(col)
+        Some((col, left, left + self.columns[col].width))
+    }
+
+    /// The panel already supplies the easing. Move the header, cells and thumb
+    /// together before layout instead of chasing each new edge with a glide.
+    pub(crate) fn follow_panel(&self, table: &TableState<Self>, width: Pixels, overflow: Pixels) {
+        let handle = &table.horizontal_scroll_handle;
+        let mut offset = handle.offset();
+        // On close the header chooses its visible columns before the list
+        // clamps the offset. Do that here so they agree on the first column.
+        if offset.x < -overflow {
+            offset.x = -overflow;
+            handle.set_offset(offset);
+        }
+        let Some((_, left, right)) = self.active_span() else {
+            return;
+        };
+        let old = handle.bounds().size.width;
+        if left + offset.x >= old || right + offset.x <= Pixels::ZERO {
+            return; // The user scrolled the active column away.
+        }
+        let pinned: Pixels = self.view[..self.pinned]
+            .iter()
+            .map(|&col| self.columns[col].width)
+            .sum();
+        let viewport = width - px(self.gutter_width()) - pinned;
+        if viewport > Pixels::ZERO && viewport < old && right + offset.x > viewport {
+            offset.x = (viewport - right).max(-left);
+            handle.set_offset(offset);
+        }
     }
 
     /// The row the row panel shows.
@@ -3646,12 +3685,16 @@ impl ResultGrid {
             return None;
         }
         if !self.edits_bytes {
-            return Some("Binary values cannot be edited on this connection.");
+            return Some(crate::i18n::t(
+                "result_grid.binary_values_cannot_be_edited_on_this",
+            ));
         }
         // An added row is written by an `INSERT`, whose values the write gate
         // admits only as quoted text, never as the engine's bytes literal.
         if self.added_index(row).is_some() {
-            return Some("Binary values cannot be set in an added row.");
+            return Some(crate::i18n::t(
+                "result_grid.binary_values_cannot_be_set_in_an",
+            ));
         }
         // ponytail: a row named by bytes would need the bytes' literal in its
         // predicate, which the write gate admits nowhere. Lift this with a
@@ -3661,9 +3704,7 @@ impl ResultGrid {
             db::RowMatch::EveryColumn { .. } => true,
         };
         if named_by_bytes {
-            return Some(
-                "This row is named by a binary value, so its binary values cannot be edited.",
-            );
+            return Some(crate::i18n::t("result_grid.this_row_is_named_by_a_binary"));
         }
         // The whole value, not the part a cell draws: an input holds all of it.
         // A staged one first, since that is what the input would be seeded with.
@@ -3678,9 +3719,7 @@ impl ResultGrid {
                         .is_none_or(|bytes| not_utf8(&bytes))
                 }),
             };
-        not_text.then_some(
-            "These bytes are not UTF-8 text. Parse the column as Hex or Base64 to edit them.",
-        )
+        not_text.then_some(crate::i18n::t("result_grid.these_bytes_are_not_utf_8_text"))
     }
 
     /// Which added row `row` is, when it is past the fetched rows: its place in
@@ -3939,15 +3978,15 @@ impl ResultGrid {
         if !self.holds_binary(row, col) {
             return Ok(value);
         }
-        let form = self
-            .binary_form(col)
-            .ok_or("Binary values cannot be edited on this connection.")?;
+        let form = self.binary_form(col).ok_or(crate::i18n::t(
+            "result_grid.binary_values_cannot_be_edited_on_this",
+        ))?;
         let bytes = form.read(text, self.engine)?;
         match self.engine.binary_literal(&bytes) {
             Some(_) => Ok(NewValue::Bytes(bytes)),
-            None => Err(
-                "Empty bytes cannot be written on this connection. Set the value to NULL instead.",
-            ),
+            None => Err(crate::i18n::t(
+                "result_grid.empty_bytes_cannot_be_written_on_this",
+            )),
         }
     }
 
@@ -5504,27 +5543,35 @@ fn column_menu(
         }
     };
     menu.when(drawn > 1, |menu| {
-        menu.item(PopupMenuItem::new("Hide Column").on_click(relay(ResultGrid::hide_column)))
+        menu.item(
+            PopupMenuItem::new(crate::i18n::t("result_grid.hide_column"))
+                .on_click(relay(ResultGrid::hide_column)),
+        )
     })
     .item(
         PopupMenuItem::new(match pinned {
-            true => "Unpin Column",
-            false => "Pin Column to the Left",
+            true => crate::i18n::t("result_grid.unpin_column"),
+            false => crate::i18n::t("result_grid.pin_column_to_the_left"),
         })
         .on_click(relay(ResultGrid::toggle_pinned)),
     )
     .when(hidden > 0, |menu| {
         menu.item(
-            PopupMenuItem::new(format!("Show All Columns ({hidden} hidden)"))
-                .on_click(relay(|grid, _| grid.show_all_columns())),
+            PopupMenuItem::new(crate::i18n::tf(
+                "result_grid.show_all_columns_hidden",
+                &[("hidden", &hidden)],
+            ))
+            .on_click(relay(|grid, _| grid.show_all_columns())),
         )
     })
     .when_some(parsing, |menu, current| {
         let table = table.clone();
-        menu.separator()
-            .submenu("Parse As", window, cx, move |submenu, _, _| {
-                binary_forms(submenu, &table, col, current)
-            })
+        menu.separator().submenu(
+            crate::i18n::t("result_grid.parse_as"),
+            window,
+            cx,
+            move |submenu, _, _| binary_forms(submenu, &table, col, current),
+        )
     })
 }
 
@@ -6138,12 +6185,24 @@ impl TableDelegate for ResultGrid {
         let mut stages: Vec<(&str, Box<dyn gpui::Action>)> = match self.editable(row, col) {
             false => Vec::new(),
             true => [
-                self.offers_null(col)
-                    .then(|| ("Set Value to NULL", Box::new(crate::SetNull) as _)),
-                self.offers_empty(col)
-                    .then(|| ("Set Value to Empty", Box::new(crate::SetEmpty) as _)),
-                self.offers_default(col)
-                    .then(|| ("Set Value to Default", Box::new(crate::SetDefault) as _)),
+                self.offers_null(col).then(|| {
+                    (
+                        crate::i18n::t("result_grid.set_value_to_null"),
+                        Box::new(crate::SetNull) as _,
+                    )
+                }),
+                self.offers_empty(col).then(|| {
+                    (
+                        crate::i18n::t("result_grid.set_value_to_empty"),
+                        Box::new(crate::SetEmpty) as _,
+                    )
+                }),
+                self.offers_default(col).then(|| {
+                    (
+                        crate::i18n::t("result_grid.set_value_to_default"),
+                        Box::new(crate::SetDefault) as _,
+                    )
+                }),
             ]
             .into_iter()
             .flatten()
@@ -6153,7 +6212,10 @@ impl TableDelegate for ResultGrid {
         // the cell would take another one, and a binary cell staged as text
         // can read as not editable.
         if self.can_revert(row, col) {
-            stages.push(("Revert Cell", Box::new(crate::RevertCell)));
+            stages.push((
+                crate::i18n::t("result_grid.revert_cell"),
+                Box::new(crate::RevertCell),
+            ));
         }
 
         // Built here rather than through `PopupMenu::submenu`, which wants the
@@ -6179,8 +6241,8 @@ impl TableDelegate for ResultGrid {
         // submenu's own "Text" entry already puts the same TSV on the
         // clipboard.
         let rows_as_label = match self.copied_row_count() {
-            1 => "Copy Row As",
-            _ => "Copy Rows As",
+            1 => crate::i18n::t("result_grid.copy_row_as"),
+            _ => crate::i18n::t("result_grid.copy_rows_as"),
         };
         let parse_as = self.holds_bytes(col).then(|| {
             let (table, current) = (cx.entity(), self.binary_form(col));
@@ -6195,8 +6257,8 @@ impl TableDelegate for ResultGrid {
         let opens = self.opens(row).map(|name| {
             let short: String = name.chars().take(OPEN_LABEL_CHARS).collect();
             match short.len() < name.len() {
-                true => format!("Open \u{201c}{short}\u{2026}\u{201d}"),
-                false => format!("Open \u{201c}{name}\u{201d}"),
+                true => crate::i18n::tf("result_grid.open", &[("short", &(short))]),
+                false => crate::i18n::tf("result_grid.open_2", &[("name", &(name))]),
             }
         });
         let menu = menu
@@ -6205,40 +6267,55 @@ impl TableDelegate for ResultGrid {
                 menu.menu(label, Box::new(crate::FollowForeignKey))
                     .separator()
             })
-            .menu("Copy", Box::new(crate::CopySelection))
+            .menu(
+                crate::i18n::t("result_grid.copy"),
+                Box::new(crate::CopySelection),
+            )
             // "Copy" is the cell itself until rows are picked.
             .when(self.copies_rows(), |menu| {
-                menu.menu("Copy Cell", Box::new(crate::CopyCell))
+                menu.menu(
+                    crate::i18n::t("result_grid.copy_cell"),
+                    Box::new(crate::CopyCell),
+                )
             })
             .item(PopupMenuItem::submenu(rows_as_label, rows_as))
             .when(self.takes_imports(), |menu| {
-                menu.menu("Paste Rows…", Box::new(crate::ImportRowsFromClipboard))
+                menu.menu(
+                    crate::i18n::t("result_grid.paste_rows"),
+                    Box::new(crate::ImportRowsFromClipboard),
+                )
             })
             .separator()
             // Named, because the row is what lights up under a right click and
             // the column these act on is only the cell's.
             .when(self.view.len() > 1, |menu| {
                 menu.menu(
-                    format!("Hide Column \u{201c}{name}\u{201d}"),
+                    crate::i18n::tf("result_grid.hide_column_2", &[("name", &(name))]),
                     Box::new(crate::HideColumn),
                 )
             })
             .menu(
                 match self.is_pinned(col) {
-                    true => format!("Unpin Column \u{201c}{name}\u{201d}"),
-                    false => format!("Pin Column \u{201c}{name}\u{201d} to the Left"),
+                    true => crate::i18n::tf("result_grid.unpin_column_2", &[("name", &(name))]),
+                    false => crate::i18n::tf(
+                        "result_grid.pin_column_to_the_left_2",
+                        &[("name", &(name))],
+                    ),
                 },
                 Box::new(crate::TogglePinColumn),
             )
             .when(hidden > 0, |menu| {
                 menu.menu(
-                    format!("Show All Columns ({hidden} hidden)"),
+                    crate::i18n::tf(
+                        "result_grid.show_all_columns_hidden",
+                        &[("hidden", &hidden)],
+                    ),
                     Box::new(crate::ShowAllColumns),
                 )
             })
             .when_some(parse_as, |menu, parse_as| {
                 menu.item(PopupMenuItem::submenu(
-                    format!("Parse \u{201c}{name}\u{201d} As"),
+                    crate::i18n::tf("result_grid.parse_as_2", &[("name", &(name))]),
                     parse_as,
                 ))
             })

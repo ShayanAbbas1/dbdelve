@@ -36,8 +36,8 @@ impl CloudSqlIp {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Public => "Public",
-            Self::Private => "Private",
+            Self::Public => crate::i18n::t("db.cloudsql.public"),
+            Self::Private => crate::i18n::t("db.cloudsql.private"),
             Self::Psc => "PSC",
         }
     }
@@ -623,9 +623,9 @@ impl SqlInstance {
             .split_once('_')
             .unwrap_or((self.version.as_str(), ""));
         let engine = match engine {
-            "POSTGRES" => "Postgres",
+            "POSTGRES" => crate::i18n::t("db.cloudsql.postgres"),
             "MYSQL" => "MySQL",
-            "SQLSERVER" => "SQL Server",
+            "SQLSERVER" => crate::i18n::t("db.cloudsql.sql_server"),
             other => other,
         };
         let number = number.replace('_', ".").to_lowercase();

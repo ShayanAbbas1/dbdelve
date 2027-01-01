@@ -96,11 +96,11 @@ pub(super) fn unapplied_edits_of(profile: &Profile, cx: &App) -> Option<String> 
         .iter()
         .find(|tab| session.results(Tab::Object(tab.id)).is_some_and(unapplied));
     Some(match edited {
-        Some(tab) => format!(
-            "{}.{} has cell edits that have not been applied",
-            tab.schema, tab.name
+        Some(tab) => crate::i18n::tf(
+            "profiles.has_cell_edits_that_have_not_been",
+            &[("tab_schema", &tab.schema), ("tab_name", &tab.name)],
         ),
-        None => "A query tab has cell edits that have not been applied".into(),
+        None => crate::i18n::t("profiles.a_query_tab_has_cell_edits_that").into(),
     })
 }
 
@@ -215,12 +215,14 @@ pub(super) fn stored_mode(stored: &store::StoredProfile) -> Mode {
 }
 
 /// Why a connection save that reconnects is refused.
-const TRANSACTION_BLOCKS_SAVE: &str = "A transaction is open on this connection, and saving \
-     reconnects it, which would roll it back. Commit or roll it back first.";
+fn transaction_blocks_save() -> &'static str {
+    crate::i18n::t("profiles.transaction_blocks_save")
+}
 
 /// Why Select Database is refused.
-const TRANSACTION_BLOCKS_SWITCH: &str = "The database was not switched: a transaction is open on \
-     this connection. Commit or roll it back first.";
+fn transaction_blocks_switch() -> &'static str {
+    crate::i18n::t("profiles.transaction_blocks_switch")
+}
 
 enum Removal {
     Profile(usize),
@@ -263,10 +265,10 @@ impl Workspace {
         // hide is written without its sweep.
         let _held = store::lock_profiles()?;
         let mut choices = self.read_saved_choices()?;
-        self.apply_visibility_changes(choices.hidden, cx);
+        self.apply_visibility_changes(std::mem::take(&mut choices.hidden), cx);
         let result = change(self, &mut choices.keybindings)?;
         self.refresh_driver_setup();
-        self.write_profiles(choices.keybindings, cx)?;
+        self.write_profiles(choices, cx)?;
         self.profiles_unsaved = false;
         Ok(result)
     }
@@ -297,27 +299,30 @@ impl Workspace {
         // window's choice.
         let _held = store::lock_profiles()?;
         let choices = self.read_saved_choices()?;
-        self.write_profiles(choices.keybindings, cx)
+        self.write_profiles(choices, cx)
     }
 
     /// The write both saves end in, with the visibility flags as the caller
     /// last read them. This window's own pending choices, of visibility and of
     /// access, are let go only once the file holds them: a failed write
     /// leaves them for the next save to retry, so a hide is never lost to it.
-    fn write_profiles(
-        &mut self,
-        keybindings: HashMap<String, String>,
-        cx: &App,
-    ) -> Result<(), String> {
+    fn write_profiles(&mut self, choices: agent::SavedChoices, cx: &App) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
         if self.store_unreadable {
             return Ok(());
         }
+        if choices.ambiguous_board_owner {
+            return Err(board_data::no_owner_message().into());
+        }
+        // A dashboard can stay open here after its owner is removed
+        // elsewhere. Keep other connections and privacy changes writable.
+        let removed = &choices.removed_board_owners;
         let profiles = self
             .profiles
             .iter()
+            .filter(|profile| !removed.contains(&profile.id))
             .map(|profile| {
                 let mut stored = profile.stored(cx);
                 // A mode set in another window stands until this one sets its
@@ -330,7 +335,14 @@ impl Workspace {
                 stored
             })
             .collect::<Vec<_>>();
-        let active = self.profile().map(|profile| profile.id.clone());
+        let active = self
+            .profile()
+            .filter(|profile| !removed.contains(&profile.id))
+            .map(|profile| profile.id.clone());
+        let mut projects = self.projects.clone();
+        for project in &mut projects {
+            project.connections.retain(|id| !removed.contains(id));
+        }
         let agent_access = self.agent_access_to_save();
         let picked = fonts(cx);
         let fonts = store::StoredFonts {
@@ -370,6 +382,7 @@ impl Workspace {
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
             sidebar_show_counts: Some(self.settings.show_counts),
+            use_animations: Some(self.settings.use_animations),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
@@ -380,9 +393,11 @@ impl Workspace {
                 .map(|consent| consent.slug().into()),
             files_order: (self.settings.files_order != explorer::FilesOrder::default())
                 .then(|| self.settings.files_order.slug().into()),
+            language: (self.settings.language != crate::i18n::Language::default())
+                .then(|| self.settings.language.slug().into()),
             ai_features: Some(self.settings.ai_features).filter(|on| *on),
             agent_access,
-            custom_keybindings: Some(keybindings),
+            custom_keybindings: Some(choices.keybindings),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
             csv_export: stored_csv_export(&self.settings.csv_export),
             agent_policy: self.settings.agent_policy.to_stored(),
@@ -392,7 +407,7 @@ impl Workspace {
             active,
             fonts: Some(fonts),
             settings: Some(settings),
-            projects: self.projects.clone(),
+            projects,
             unavailable: self.unavailable.clone(),
         };
         store::save_profiles(&list)?;
@@ -471,7 +486,10 @@ impl Workspace {
                     Err(message) => {
                         self.store_unreadable = true;
                         self.note(
-                            format!("Could not hold back {}: {message}", stored.name),
+                            crate::i18n::tf(
+                                "profiles.could_not_hold_back",
+                                &[("stored_name", &stored.name), ("message", &message)],
+                            ),
                             cx,
                         );
                     }
@@ -484,7 +502,7 @@ impl Workspace {
         let refused = config
             .server()
             .and_then(|_| stored_session_settings(&stored, config.engine()).2)
-            .map(|message| format!("{message} It is not applied."));
+            .map(|message| crate::i18n::tf("profiles.it_is_not_applied", &[("message", &message)]));
         let read_as_postgres = unreadable_engine.is_some();
         let stored_queries = stored_buffers(
             stored.open_queries,
@@ -532,11 +550,18 @@ impl Workspace {
         reopen_boards(&mut session, stored.open_boards);
         // An unreadable sslmode only means anything to an engine that has one.
         let notice = unreadable_engine
-            .map(|message| format!("{message} Reading it as Postgres."))
+            .map(|message| {
+                crate::i18n::tf("profiles.reading_it_as_postgres", &[("message", &message)])
+            })
             .or_else(|| {
                 unreadable_mode
                     .filter(|_| config.server().is_some())
-                    .map(|message| format!("{message} Connecting as verify-full."))
+                    .map(|message| {
+                        crate::i18n::tf(
+                            "profiles.connecting_as_verify_full",
+                            &[("message", &message)],
+                        )
+                    })
             });
         let notice = [notice, refused].into_iter().flatten().collect::<Vec<_>>();
         if !notice.is_empty() {
@@ -561,6 +586,7 @@ impl Workspace {
         }
         self.profiles.push(Profile {
             id: stored.id,
+            board_owner_removed: false,
             name: stored.name,
             config,
             // A slug this build cannot read is decoration, so it drops to no
@@ -747,6 +773,7 @@ impl Workspace {
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
+            board_owner_removed: false,
             name,
             config,
             color,
@@ -878,7 +905,7 @@ impl Workspace {
                 if formless && workspace.form.is_some() {
                     workspace.help_notice(
                         crate::ui::Status::Idle,
-                        "The duplicate was not opened over this form.".into(),
+                        crate::i18n::t("profiles.the_duplicate_was_not_opened_over_this").into(),
                         cx,
                     );
                     return;
@@ -1209,7 +1236,7 @@ impl Workspace {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Choose an existing project")
+                    .tooltip(crate::i18n::t("profiles.choose_an_existing_project"))
                     .on_click(cx.listener(|workspace, _, _, cx| {
                         if let Some(form) = &mut workspace.form {
                             form.naming_project = false;
@@ -1233,9 +1260,9 @@ impl Workspace {
             ProjectChoice::In(form.project.clone()),
             vec![existing, vec![ProjectChoice::New]],
             |choice| match choice {
-                ProjectChoice::In(None) => "No project".into(),
+                ProjectChoice::In(None) => crate::i18n::t("sidebar.no_project").into(),
                 ProjectChoice::In(Some(name)) => name.clone().into(),
-                ProjectChoice::New => "New project…".into(),
+                ProjectChoice::New => crate::i18n::t("palette.new_project").into(),
             },
             move |choice| {
                 let path = match choice {
@@ -1292,7 +1319,7 @@ impl Workspace {
             if let Some(form) = &mut self.form {
                 form.notice = None;
                 form.error = Some(
-                    "Could not save the connection because writes to profiles.toml are disabled for this session.".into(),
+                    crate::i18n::t("profiles.could_not_save_the_connection_because_writes").into(),
                 );
             }
             cx.notify();
@@ -1367,8 +1394,9 @@ impl Workspace {
                 .and_then(|_| self.running_import_into(id))
         }) {
             if let Some(form) = &mut self.form {
-                form.error = Some(format!(
-                    "An import into {running} is running on this connection. Save once it ends."
+                form.error = Some(crate::i18n::tf(
+                    "profiles.an_import_into_is_running_on_this",
+                    &[("running", &running)],
                 ));
             }
             cx.notify();
@@ -1384,7 +1412,7 @@ impl Workspace {
             })
         }) {
             if let Some(form) = &mut self.form {
-                form.error = Some(TRANSACTION_BLOCKS_SAVE.into());
+                form.error = Some(transaction_blocks_save().into());
             }
             cx.notify();
             return;
@@ -1432,7 +1460,10 @@ impl Workspace {
                         .profile()
                         .is_some_and(|profile| profile.session.shown_notice().is_none())
                 {
-                    self.confirm(format!("Saved {name} without connecting."), cx);
+                    self.confirm(
+                        crate::i18n::tf("profiles.saved_without_connecting", &[("name", &name)]),
+                        cx,
+                    );
                 }
                 let index =
                     self.create_profile(name, config, color, mode, Origin::Form, window, cx);
@@ -1520,8 +1551,9 @@ impl Workspace {
         if script_changed {
             // The sessions already open were given the statements the connect
             // ran, and are not changed under the user.
-            profile.session.notice =
-                Some("The startup script applies from the next connect.".to_string());
+            profile.session.notice = Some(
+                crate::i18n::t("profiles.the_startup_script_applies_from_the_next").to_string(),
+            );
         }
         if !depth_changed {
             return;
@@ -1797,9 +1829,15 @@ impl Workspace {
         // Saved by `remember_profiles` below.
         if hide && self.withdraw_agent_visibility(id, cx) && was_visible {
             let notice = if engine_changed {
-                format!("{name} is hidden from agents because its engine changed.")
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_engine",
+                    &[("name", &name)],
+                )
             } else {
-                format!("{name} is hidden from agents because its connection changed.")
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_connection",
+                    &[("name", &name)],
+                )
             };
             self.note(notice, cx);
         }
@@ -1888,8 +1926,7 @@ impl Workspace {
         }
         if discarded {
             self.note(
-                "The connection now reaches a different target, so the unapplied edits of its tables and queries were discarded."
-                    .into(),
+                crate::i18n::t("profiles.the_connection_now_reaches_a_different_target").into(),
                 cx,
             );
         }
@@ -1910,8 +1947,9 @@ impl Workspace {
         };
         if let Some(running) = self.running_import_into(&id) {
             self.note(
-                format!(
-                    "An import into {running} is running, so the connection was not refreshed."
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the",
+                    &[("running", &running)],
                 ),
                 cx,
             );
@@ -2076,7 +2114,7 @@ impl Workspace {
                     workspace.load_sizes(&id, generation, cx);
                     workspace.reload_databases(&id, generation, cx);
                     if complete && workspace.profile().is_some_and(|front| front.id == id) {
-                        workspace.confirm("Schema refreshed.".into(), cx);
+                        workspace.confirm(crate::i18n::t("profiles.schema_refreshed").into(), cx);
                     }
                     workspace.reread_if_saved(&id, cx);
                 })
@@ -2121,16 +2159,19 @@ impl Workspace {
         let target = profile.config.target();
         if !target.switches_database() {
             self.note(
-                format!(
-                    "A {} connection has no other database to switch to.",
-                    target.label()
+                crate::i18n::tf(
+                    "profiles.a_connection_has_no_other_database_to",
+                    &[("target_label", &(target.label()))],
                 ),
                 cx,
             );
             return;
         }
         let Some(connection) = profile.connection() else {
-            self.note("The connection is not open.".into(), cx);
+            self.note(
+                crate::i18n::t("session.the_connection_is_not_open").into(),
+                cx,
+            );
             return;
         };
         let (id, generation) = (profile.id.clone(), profile.generation);
@@ -2203,7 +2244,10 @@ impl Workspace {
             .and_then(|profile| self.running_import_into(&profile.id))
         {
             self.note(
-                format!("An import into {running} is running, so the database was not switched."),
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the_2",
+                    &[("running", &running)],
+                ),
                 cx,
             );
             return false;
@@ -2213,7 +2257,7 @@ impl Workspace {
             .is_some_and(|p| p.session.native_job.is_some())
         {
             self.note(
-                "Wait for the backup or restore to finish before switching databases.".into(),
+                crate::i18n::t("profiles.wait_for_the_backup_or_restore_to").into(),
                 cx,
             );
             return false;
@@ -2225,7 +2269,7 @@ impl Workspace {
             .is_some_and(|profile| profile.session.exporting.is_some())
         {
             self.note(
-                "An export is running, so the database was not switched.".to_string(),
+                crate::i18n::t("profiles.an_export_is_running_so_the_database").to_string(),
                 cx,
             );
             return false;
@@ -2244,13 +2288,19 @@ impl Workspace {
             return true;
         }
         if let Some(edited) = self.unapplied_edits(cx) {
-            self.note(format!("{edited}, so the database was not switched."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "profiles.so_the_database_was_not_switched",
+                    &[("edited", &edited)],
+                ),
+                cx,
+            );
             return false;
         }
         // A switch reconnects or drops the sessions open for other
         // databases, and the server rolls back what the transaction ran.
         if self.profile().is_some_and(Profile::any_transaction_open) {
-            self.note(TRANSACTION_BLOCKS_SWITCH.into(), cx);
+            self.note(transaction_blocks_switch().into(), cx);
             return false;
         }
 
@@ -2299,7 +2349,10 @@ impl Workspace {
         self.withdraw_agent_visibility(&id, cx);
         if let Some(name) = hidden {
             self.note(
-                format!("{name} is hidden from agents because its database changed."),
+                crate::i18n::tf(
+                    "profiles.is_hidden_from_agents_because_its_database",
+                    &[("name", &name)],
+                ),
                 cx,
             );
         }
@@ -2376,13 +2429,22 @@ impl Workspace {
         };
         if let Some(running) = self.running_import_into(&id) {
             self.note(
-                format!("An import into {running} is running, so the connection was not closed."),
+                crate::i18n::tf(
+                    "profiles.an_import_into_is_running_so_the_3",
+                    &[("running", &running)],
+                ),
                 cx,
             );
             return;
         }
         if let Some(edited) = self.unapplied_edits(cx) {
-            self.note(format!("{edited}, so the connection was not closed."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "profiles.so_the_connection_was_not_closed",
+                    &[("edited", &edited)],
+                ),
+                cx,
+            );
             return;
         }
         if self
@@ -2390,7 +2452,7 @@ impl Workspace {
             .is_some_and(|p| p.session.native_job.is_some())
         {
             self.note(
-                "Wait for the backup or restore to finish, or cancel it first.".into(),
+                crate::i18n::t("profiles.wait_for_the_backup_or_restore_to_2").into(),
                 cx,
             );
             return;
@@ -2403,7 +2465,10 @@ impl Workspace {
         {
             let file = exporting.file.clone();
             self.note(
-                format!("An export to {file} is running, so the connection was not closed."),
+                crate::i18n::tf(
+                    "profiles.an_export_to_is_running_so_the",
+                    &[("file", &file)],
+                ),
                 cx,
             );
             return;
@@ -2468,7 +2533,10 @@ impl Workspace {
             self.note(message, cx);
         } else if rolled_back {
             self.note(
-                format!("Disconnected from {name}. Its open transaction was rolled back."),
+                crate::i18n::tf(
+                    "profiles.disconnected_from_its_open_transaction_was_rolled",
+                    &[("name", &name)],
+                ),
                 cx,
             );
         }
@@ -2656,12 +2724,12 @@ impl Workspace {
         let unready = match (&profile.state, &profile.catalog) {
             (ProfileState::Connected(_), CatalogState::Loaded(..)) => None,
             (ProfileState::Connected(_), CatalogState::Loading) => {
-                Some("The schemas are still loading.")
+                Some(crate::i18n::t("profiles.the_schemas_are_still_loading"))
             }
             (ProfileState::Connected(_), CatalogState::Failed(_)) => {
-                Some("The catalog did not load, so there are no schemas to pick from.")
+                Some(crate::i18n::t("profiles.the_catalog_did_not_load_so_there"))
             }
-            _ => Some("The connection is not open."),
+            _ => Some(crate::i18n::t("session.the_connection_is_not_open")),
         };
         match unready {
             Some(message) => self.note(message.into(), cx),
@@ -2688,7 +2756,7 @@ impl Workspace {
         // reconnect that would hand it the new one can be refused.
         if matches!(profile.state, ProfileState::Connecting { .. }) {
             self.note(
-                "The connection is still opening, so the schema was not switched.".into(),
+                crate::i18n::t("profiles.the_connection_is_still_opening_so_the").into(),
                 cx,
             );
             return false;
@@ -2704,7 +2772,7 @@ impl Workspace {
                 .schema_switch_waits_for_transaction()
         {
             self.note(
-                "A transaction is open on this connection, so the schema was not switched.".into(),
+                crate::i18n::t("profiles.a_transaction_is_open_on_this_connection").into(),
                 cx,
             );
             return false;
@@ -2869,7 +2937,13 @@ impl Workspace {
             return;
         }
         self.importing = true;
-        self.note(format!("Reading {} connections…", source.label()), cx);
+        self.note(
+            crate::i18n::tf(
+                "profiles.reading_connections",
+                &[("source_label", &(source.label()))],
+            ),
+            cx,
+        );
         let read = spawn_blocking(cx.background_executor(), move || source.read());
         cx.spawn_in(window, async move |workspace, cx| {
             let report = read.await;
@@ -2897,7 +2971,10 @@ impl Workspace {
                     source,
                     report,
                     fresh,
-                    project: Some(format!("Imported from {}", source.label())),
+                    project: Some(crate::i18n::tf(
+                        "profiles.imported_from",
+                        &[("source_label", &(source.label()))],
+                    )),
                 });
                 cx.notify();
             });
@@ -2939,7 +3016,7 @@ impl Workspace {
             ) {
                 added.skipped.push(import::Skipped {
                     name: imported.name,
-                    reason: "already imported".into(),
+                    reason: crate::i18n::t("profiles.already_imported").into(),
                 });
                 continue;
             }
@@ -3155,7 +3232,8 @@ impl Workspace {
         {
             profile.state = ProfileState::Idle;
             profile.held = false;
-            profile.catalog = CatalogState::Failed("Driver required".into());
+            profile.catalog =
+                CatalogState::Failed(crate::i18n::t("workspace.driver_required").into());
             self.refresh_explorer(&id, cx);
             cx.notify();
             return;
@@ -3258,16 +3336,18 @@ impl Workspace {
                 // handing back a connection that looks Read-only but isn't is
                 // the one outcome worse than failing to connect.
                 if mode == Mode::ReadOnly {
-                    connection
-                        .set_read_only(true)
-                        .map_err(|error| failed("read-only hold", error.message))?;
+                    connection.set_read_only(true).map_err(|error| {
+                        failed(crate::i18n::t("profiles.read_only_hold"), error.message)
+                    })?;
                 }
                 // The replays the driver makes on later sessions run before
                 // `query_alongside`, `open_database` and `Routed::resolve` apply
                 // the hold. That is safe because every replayed statement passed
                 // the gate under the profile's current mode.
                 let connection = run_startup(connection, engine_of, mode, &confirmed, &script)
-                    .map_err(|message| failed("startup script", message))?;
+                    .map_err(|message| {
+                        failed(crate::i18n::t("profiles.startup_script"), message)
+                    })?;
                 connection.warm();
                 attempt.finish().map_err(|error| error.to_string())?;
                 let elapsed = started.elapsed();
@@ -3305,7 +3385,7 @@ impl Workspace {
                                 workspace.profiles[index].session.refresh_on_connect = refresh;
                             } else if refresh.is_some() {
                                 workspace.profiles[index].session.notice = Some(
-                                    "Refresh cancelled because the startup script changed.".into(),
+                                    crate::i18n::t("profiles.refresh_cancelled_because_the_startup_script_changed").into(),
                                 );
                             }
                         }
@@ -3354,7 +3434,7 @@ impl Workspace {
                         && matches!(profile.state, ProfileState::Connected(_))
                         && unpicked.is_none()
                     {
-                        let sentence = "Reconnected. Session state was reset. The failed query was not retried."
+                        let sentence = crate::i18n::t("profiles.reconnected_session_state_was_reset_the_failed")
                             .to_string();
                         profile.session.notice = Some(sentence.clone());
                         workspace.clear_notice_later(id.clone(), generation, sentence, cx);
@@ -3441,7 +3521,7 @@ impl Workspace {
         // refused. The reason is the status bar's to carry -- repeating it here
         // paints the same sentence twice in the same red.
         let Some(connection) = profile.connection() else {
-            profile.catalog = CatalogState::Failed("Not connected.".into());
+            profile.catalog = CatalogState::Failed(crate::i18n::t("profiles.not_connected").into());
             profile.reread_after_load = false;
             self.refresh_explorer(id, cx);
             self.catalog_landed(id, cx);
@@ -3734,8 +3814,9 @@ impl Workspace {
     /// What a read or run says when the connection a session was opened for
     /// has ended or been replaced before the session could be kept
     /// ([`Workspace::keep_session`]).
-    pub(super) const SESSION_OUTLIVED: &str =
-        "Not sent: the connection ended while the session opened.";
+    pub(super) fn session_outlived() -> &'static str {
+        crate::i18n::t("profiles.session_outlived")
+    }
 
     /// A session a bound tab's run opened for itself, kept before the run
     /// sends anything on it, so the tree reads the database over it too and a
@@ -4649,6 +4730,15 @@ impl Workspace {
         }
     }
 
+    pub(super) fn refresh_explorer_labels(&mut self, cx: &mut Context<Self>) {
+        // Each profile contributes to the combined tree. Rebuild it once.
+        for index in 0..self.profiles.len() {
+            let id = self.profiles[index].id.clone();
+            self.rebuild_profile_tree(&id, true, None, cx);
+        }
+        self.rebuild_connections(cx);
+    }
+
     fn rebuild_explorer(&mut self, id: &str, keep: bool, cx: &mut Context<Self>) {
         self.rebuild_explorer_opening(id, keep, None, cx);
     }
@@ -4739,11 +4829,17 @@ impl Workspace {
             .iter()
             .any(|profile| profile.id == id)
         {
-            self.note("Multiple connections share this ID. Give each connection a unique ID before opening a draft.".into(), cx);
+            self.note(
+                crate::i18n::t("profiles.multiple_connections_share_this_id_give_each").into(),
+                cx,
+            );
             return false;
         }
         if self.profiles[index].connection().is_none() {
-            self.note("Connect before opening a draft.".into(), cx);
+            self.note(
+                crate::i18n::t("profiles.connect_before_opening_a_draft").into(),
+                cx,
+            );
             return false;
         }
         if self.active != Some(index) {
@@ -4752,13 +4848,18 @@ impl Workspace {
         self.active == Some(index)
     }
 
-    fn activate_connection(&mut self, index: usize, explicit: bool, cx: &mut Context<Self>) {
+    pub(super) fn activate_connection(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if index >= self.profiles.len() {
-            return;
+            return false;
         }
         if self.active != Some(index) && self.split.is_some() {
             if self.pane_switch_blocked(cx) {
-                return;
+                return false;
             }
             self.show_connection(index);
         }
@@ -4767,13 +4868,13 @@ impl Workspace {
             .filter(|_| self.board().is_some())
             .map(|profile| board_data::Owner::new(&profile.id, &profile.config));
         self.activate_profile(index, explicit, owner.as_ref(), cx);
-        // Opening a draft has no switch_view behind it to save the change.
-        if !explicit {
-            self.remember_after_switch(owner.as_ref(), cx);
-        }
+        // An implicit switch must finish its guarded save before a new
+        // query tab can replace the outgoing dashboard in the foreground.
+        let saved = explicit || self.remember_after_switch(owner.as_ref(), cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }
+        saved
     }
 
     // A board can outlive its saved connection. Recheck it under the
@@ -4782,7 +4883,7 @@ impl Workspace {
         &mut self,
         owner: Option<&board_data::Owner>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.remember_profiles_after(
             |workspace, _| {
                 if let Some(owner) = owner {
@@ -4801,7 +4902,9 @@ impl Workspace {
             cx,
         ) {
             self.note(error, cx);
+            return false;
         }
+        true
     }
 
     /// Merely focusing another surface must never send a parked batch.
@@ -4999,7 +5102,12 @@ impl Workspace {
         removal: Removal,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
-        let unreadable = || format!("Cannot remove {name} while profiles.toml is unreadable.");
+        let unreadable = || {
+            crate::i18n::tf(
+                "profiles.cannot_remove_while_profiles_toml_is_unreadable",
+                &[("name", &name)],
+            )
+        };
         if self.store_unreadable {
             return Err(unreadable());
         }
@@ -5025,7 +5133,10 @@ impl Workspace {
             return Ok(removal_note(name, 0, None));
         }
         let changed = || {
-            format!("Cannot remove {name}. The saved connection changed. Reopen DBDelve to see it.")
+            crate::i18n::tf(
+                "profiles.cannot_remove_the_saved_connection_changed_reopen",
+                &[("name", &name)],
+            )
         };
         if owners != local {
             return Err(changed());
@@ -5153,7 +5264,13 @@ impl Workspace {
             return;
         };
         if profile.session.native_job.is_some() {
-            self.note(format!("Wait for the backup or restore on {} to finish before removing this connection.", profile.name), cx);
+            self.note(
+                crate::i18n::tf(
+                    "profiles.wait_for_the_backup_or_restore_on",
+                    &[("profile_name", &profile.name)],
+                ),
+                cx,
+            );
             return;
         }
         let id = profile.id.clone();
@@ -5277,9 +5394,12 @@ fn run_startup(
     if statements.is_empty() {
         return Ok(connection);
     }
-    connection
-        .with_startup(statements)
-        .map_err(|error| format!("The startup script failed: {}", error.message))
+    connection.with_startup(statements).map_err(|error| {
+        crate::i18n::tf(
+            "profiles.the_startup_script_failed",
+            &[("error_message", &error.message)],
+        )
+    })
 }
 
 /// The connection a stored profile describes and any notice it opens with, or,
@@ -5367,7 +5487,7 @@ fn restored_config(
         }
     };
     if stored.cloud_sql.is_some() && !cloud_sql_target {
-        return Err("Cloud SQL needs a Postgres, MySQL or SQL Server connection.".into());
+        return Err(crate::i18n::t("profiles.cloud_sql_needs_a_postgres_mysql_or").into());
     }
     if let Some(tag) = stored.engine.as_deref()
         && !tag.starts_with(store::PLUGIN_TAG)
@@ -5375,18 +5495,21 @@ fn restored_config(
     {
         let target = Target::built_in(engine);
         if stored.ssh.is_some() && target.takes_ssh_file() {
-            return Err("Choose SSH under Location to open a database file on a server.".into());
+            return Err(crate::i18n::t("profiles.choose_ssh_under_location_to_open_a").into());
         }
         if stored.kubernetes.is_some() && !target.takes_k8s_tunnel() {
-            return Err(
-                "Kubernetes port forwarding needs a supported TCP database connection.".into(),
-            );
+            return Err(crate::i18n::t(
+                "profiles.kubernetes_port_forwarding_needs_a_supported_tcp",
+            )
+            .into());
         }
         if stored.proxy.is_some() && !target.takes_proxy() {
-            return Err("A proxy needs a supported TCP database connection.".into());
+            return Err(crate::i18n::t("profiles.a_proxy_needs_a_supported_tcp_database").into());
         }
         if stored.ssm.is_some() && !target.takes_ssm_tunnel() {
-            return Err("SSM needs a supported TCP database connection.".into());
+            return Err(
+                crate::i18n::t("profiles.ssm_needs_a_supported_tcp_database_connection").into(),
+            );
         }
     }
     let Some(tag) = stored.engine.as_deref() else {
@@ -5686,7 +5809,12 @@ pub(crate) fn unavailable_reason(
     gone: &store::UnavailableProfile,
     plugins: &[&'static Plugin],
 ) -> String {
-    let newer = || format!("Made by a newer DBDelve (engine `{}`)", gone.engine);
+    let newer = || {
+        crate::i18n::tf(
+            "profiles.made_by_a_newer_dbdelve_engine",
+            &[("gone_engine", &gone.engine)],
+        )
+    };
     match gone.engine.strip_prefix(store::PLUGIN_TAG) {
         Some(id) if !id.is_empty() => store::through_plugin(
             id,
@@ -5748,15 +5876,19 @@ fn held_by_unavailable(id: &str, unavailable: &[store::UnavailableProfile]) -> b
 /// the ID, so recreating a connection can bring old files back into view.
 pub(crate) fn removal_note(name: &str, queries: usize, problem: Option<String>) -> String {
     if let Some(problem) = problem {
-        return format!(
-            "Removed {name}, but some saved queries or dashboard snapshots may remain on disk ({problem})"
+        return crate::i18n::tf(
+            "profiles.removed_but_some_saved_queries_or_dashboard",
+            &[("name", &name), ("problem", &problem)],
         );
     }
 
     match queries {
-        0 => format!("Removed {name}."),
-        1 => format!("Removed {name} and its saved query."),
-        _ => format!("Removed {name} and its {queries} saved queries."),
+        0 => crate::i18n::tf("profiles.removed", &[("name", &name)]),
+        1 => crate::i18n::tf("profiles.removed_and_its_saved_query", &[("name", &name)]),
+        _ => crate::i18n::tf(
+            "profiles.removed_and_its_saved_queries",
+            &[("name", &name), ("queries", &queries)],
+        ),
     }
 }
 

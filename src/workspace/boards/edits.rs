@@ -259,7 +259,7 @@ impl Changes {
             );
         }
         if counts.is_empty() {
-            return line("Layout edited")
+            return line(crate::i18n::t("boards.edits.layout_edited"))
                 .text_color(t.text_muted)
                 .into_any_element();
         }
@@ -272,7 +272,9 @@ impl Changes {
         )
         .debug_selector(|| "board-changes".into())
         .dropdown_menu(move |mut menu, _, _| {
-            menu = menu.scrollable(true).label("Last edit");
+            menu = menu
+                .scrollable(true)
+                .label(crate::i18n::t("boards.edits.last_edit"));
             for detail in &details {
                 menu = menu.label(detail.clone());
             }
@@ -398,7 +400,10 @@ impl Canvas {
         if change == Change::Edit
             && let Some((i, Some(error))) = errors.iter().enumerate().find(|(_, e)| e.is_some())
         {
-            return Err(format!("Card {} · {error}", i + 1));
+            return Err(crate::i18n::tf(
+                "boards.edits.card",
+                &[("i_1", &(i + 1)), ("error", &error)],
+            ));
         }
         if change == Change::Edit && spec.title != self.spec.title {
             board.name.clone_from(&spec.title);
@@ -409,7 +414,9 @@ impl Canvas {
                 && let Some(range) = old.range.as_ref().filter(|r| r.active())
                 && new.range.as_ref().is_none_or(|r| r.column != range.column)
             {
-                return Err("Keep the current range column or reset its range first.".into());
+                return Err(
+                    crate::i18n::t("boards.edits.keep_the_current_range_column_or_reset").into(),
+                );
             }
         }
         next.program.controls = controls;
@@ -598,7 +605,10 @@ impl Studio {
     ) -> Result<(), String> {
         let canvas = self.canvas.as_ref().ok_or(STALE)?;
         if self.edits.pending.is_some() || canvas.program.running() || self.pending.is_some() {
-            return Err("Wait for the dashboard to finish calculating.".into());
+            return Err(crate::i18n::t(
+                "boards.edits.wait_for_the_dashboard_to_finish_calculating",
+            )
+            .into());
         }
         let restore = match change {
             Change::Edit => None,
@@ -690,13 +700,13 @@ impl Studio {
             for (id, label, change, empty) in [
                 (
                     "board-undo",
-                    "Undo",
+                    crate::i18n::t("boards.edits.undo"),
                     Change::Undo,
                     self.edits.undo.is_empty(),
                 ),
                 (
                     "board-redo",
-                    "Redo",
+                    crate::i18n::t("boards.edits.redo"),
                     Change::Redo,
                     self.edits.redo.is_empty(),
                 ),
@@ -731,9 +741,9 @@ impl Studio {
                     )
                     .disabled(busy || empty)
                     .tooltip(if change == Change::Undo {
-                        "Undo layout edit"
+                        crate::i18n::t("boards.edits.undo_layout_edit")
                     } else {
-                        "Redo layout edit"
+                        crate::i18n::t("boards.edits.redo_layout_edit")
                     }),
                 );
             }
@@ -750,9 +760,9 @@ impl Studio {
                 self.action(
                     "board-live-editing",
                     if active {
-                        "Live editing on"
+                        crate::i18n::t("boards.edits.live_editing_on")
                     } else {
-                        "Live editing"
+                        crate::i18n::t("boards.edits.live_editing")
                     },
                     if active { Tone::Primary } else { Tone::Quiet },
                     move |w, _, cx| {
@@ -779,9 +789,9 @@ impl Studio {
                 )
                 .disabled(!active && busy)
                 .tooltip(if active {
-                    "Stop live editing for this tab"
+                    crate::i18n::t("boards.edits.stop_live_editing_for_this_tab")
                 } else {
-                    "Review access for connected MCP agents"
+                    crate::i18n::t("boards.edits.review_access_for_connected_mcp_agents")
                 }),
             );
         }
@@ -808,7 +818,7 @@ impl Studio {
                         .flex_wrap()
                         .child(self.action(
                             "board-live-cancel",
-                            "Cancel",
+                            crate::i18n::t("menu.cancel"),
                             Tone::Quiet,
                             |w, _, cx| {
                                 if let Some(studio) = w.board_mut() {
@@ -821,7 +831,7 @@ impl Studio {
                         ))
                         .child(self.action(
                             "board-live-confirm",
-                            "Allow for this tab",
+                            crate::i18n::t("boards.edits.allow_for_this_tab"),
                             Tone::Primary,
                             |w, _, cx| {
                                 let current = w.dashboard_access_scope();
@@ -839,7 +849,7 @@ impl Studio {
                                         // Never extend an agent's access by changing a local row limit.
                                         match studio.canvas.as_ref().unwrap().board.validate_size() {
                                             Ok(()) => {studio.edits.scope = Some(scope);studio.remember_shared_inputs();},
-                                            Err(_) => studio.feedback = Some(Err("This result exceeds the live editing budget. Use a smaller preview or aggregate in SQL to share it.".into())),
+                                            Err(_) => studio.feedback = Some(Err(crate::i18n::t("boards.edits.this_result_exceeds_the_live_editing_budget").into())),
                                         }
                                     }
                                     studio.invalidate_review();
@@ -1186,12 +1196,19 @@ mod tests {
             canvas.sets[0].range.as_ref().unwrap().endpoints(),
             ("1", "11")
         );
-        assert!(canvas.navigate(false));
+        let navigate = |canvas: &mut Canvas, forward| {
+            assert!(canvas.navigate(forward));
+            assert!(canvas.program.dirty);
+            let result = visual::evaluate(source, &canvas.inputs()).unwrap();
+            canvas.program.dirty = false;
+            canvas.accept(result).unwrap();
+        };
+        navigate(canvas, false);
         assert_eq!(canvas.sets[0].rows.len(), 22);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
-        assert!(canvas.navigate(false));
+        navigate(canvas, false);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1, 2]);
-        assert!(canvas.navigate(true));
+        navigate(canvas, true);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
     }
 

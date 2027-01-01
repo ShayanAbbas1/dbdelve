@@ -91,11 +91,13 @@ pub(crate) enum Row {
 impl Row {
     fn label(self) -> String {
         match self {
-            Row::NewProject => "New project".into(),
-            Row::FromStable => "Import from DBDelve".into(),
-            Row::Import(source) => format!("Import from {}", source.label()),
-            Row::Theme => "Theme".into(),
-            Row::Settings => "Settings".into(),
+            Row::NewProject => crate::i18n::t("welcome.new_project").into(),
+            Row::FromStable => crate::i18n::t("settings.row.import_from_stable.title").into(),
+            Row::Import(source) => {
+                crate::i18n::tf("welcome.import_from_source", &[("source", &source.label())])
+            }
+            Row::Theme => crate::i18n::t("welcome.theme").into(),
+            Row::Settings => crate::i18n::t("welcome.settings").into(),
         }
     }
 
@@ -370,9 +372,9 @@ impl Workspace {
                     .justify_center()
                     .child(
                         posed(heading().relative(), at(Part::Title)).child(if picks_first {
-                            "Open a connection"
+                            crate::i18n::t("welcome.open_connection")
                         } else {
-                            "Connect a database"
+                            crate::i18n::t("welcome.title")
                         }),
                     )
                     .when(intro, |place| {
@@ -386,7 +388,7 @@ impl Workspace {
                                     .justify_center(),
                                 at(Part::Greeting),
                             )
-                            .child("Welcome to DBDelve"),
+                            .child(crate::i18n::t("welcome.greeting")),
                         )
                     }),
             )
@@ -414,7 +416,10 @@ impl Workspace {
                                         .border_t_1()
                                         .border_color(card_theme.border)
                                         .px(px(layout::WELCOME_SECTION_PADDING))
-                                        .child(welcome_section_label("New connection", card_theme)),
+                                        .child(welcome_section_label(
+                                            crate::i18n::t("welcome.new_connection_label"),
+                                            card_theme,
+                                        )),
                                 )
                                 .child(engines)
                         } else {
@@ -489,14 +494,14 @@ impl Workspace {
                     .child(
                         ui::accent_button(
                             "review-connection",
-                            "Review",
+                            crate::i18n::t("forms.review"),
                             true,
                             Control::Standard,
                             t,
                             cx,
                         )
-                        .accessibility_label("Review connection details")
-                        .tooltip("Review details before connecting")
+                        .accessibility_label(crate::i18n::t("welcome.review_connection_details"))
+                        .tooltip(crate::i18n::t("welcome.review_details_before_connecting"))
                         .child(ui::keycaps_on_accent("enter", t))
                         .on_click(cx.listener(
                             |workspace, _, window, cx| {
@@ -507,7 +512,7 @@ impl Workspace {
                     .into_any_element(),
             ),
             None if recognised == Recognised::Unknown => {
-                Some(hint("Check URL or path").into_any_element())
+                Some(hint(crate::i18n::t("welcome.check_url")).into_any_element())
             }
             None => None,
         };
@@ -620,7 +625,7 @@ impl Workspace {
             .map(|index| connection(index, cx))
             .collect();
         if !loose.is_empty() {
-            sections.push(section("Connections").children(loose));
+            sections.push(section(crate::i18n::t("welcome.recent_connections")).children(loose));
         }
         if self.projects.is_empty() {
             return sections;
@@ -663,7 +668,7 @@ impl Workspace {
             }
         }
         let rows = nested.swap_remove(0);
-        sections.push(section("Projects").children(rows.into_iter().rev()));
+        sections.push(section(crate::i18n::t("welcome.projects")).children(rows.into_iter().rev()));
         sections
     }
 
@@ -712,7 +717,7 @@ impl Workspace {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_faint)
                     .child(match held {
-                        0 => "No connections yet".to_string(),
+                        0 => crate::i18n::t("welcome.no_connections_yet").to_string(),
                         held => crate::palette::connection_count(held),
                     }),
             )
@@ -720,7 +725,7 @@ impl Workspace {
             .child(
                 button(
                     ("welcome-add-connection", index),
-                    "Add connection",
+                    crate::i18n::t("settings_panel.add_connection"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -753,9 +758,9 @@ impl Workspace {
         let target = profile.config.target();
         let state = match profile.state {
             ProfileState::Idle => None,
-            ProfileState::Connecting { .. } => Some("Connecting…"),
-            ProfileState::Connected(_) => Some("Connected"),
-            ProfileState::Failed(_) => Some("Failed"),
+            ProfileState::Connecting { .. } => Some(crate::i18n::t("welcome.connecting")),
+            ProfileState::Connected(_) => Some(crate::i18n::t("welcome.connected")),
+            ProfileState::Failed(_) => Some(crate::i18n::t("palette.failed")),
         };
         item(("welcome-connection", index))
             .debug_selector(move || format!("welcome-connection-{index}"))
@@ -822,7 +827,7 @@ impl Workspace {
                         let detail = match row {
                             Row::Theme => Some(theme(cx).name.to_string()),
                             Row::FromStable => Some(match self.stable_connections {
-                                1 => "1 connection".to_string(),
+                                1 => crate::i18n::t("palette.1_connection").to_string(),
                                 count => format!("{count} connections"),
                             }),
                             _ => None,
@@ -894,7 +899,7 @@ impl Workspace {
                     .child(
                         button(
                             "create-project",
-                            "Create",
+                            crate::i18n::t("welcome.create"),
                             Tone::Primary,
                             Control::Standard,
                             t,
@@ -914,7 +919,7 @@ impl Workspace {
                             Control::Standard,
                             t,
                         )
-                        .tooltip("Cancel")
+                        .tooltip(crate::i18n::t("menu.cancel"))
                         .on_click(cx.listener(|workspace, _, _, cx| {
                             workspace.drop_project_name();
                             cx.notify();

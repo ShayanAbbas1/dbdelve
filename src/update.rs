@@ -110,16 +110,19 @@ impl Progress {
     /// What the titlebar pill reads while the update runs.
     pub(crate) fn label(&self) -> String {
         if self.preparing_drivers.load(Ordering::Relaxed) {
-            return "Preparing drivers…".into();
+            return crate::i18n::t("update.preparing_drivers").into();
         }
         if self.installing.load(Ordering::Relaxed) {
-            return "Installing\u{2026}".into();
+            return crate::i18n::t("driver_manager.installing").into();
         }
         let total = self.total.load(Ordering::Relaxed);
         let received = self.received.load(Ordering::Relaxed);
         match (received * 100).checked_div(total) {
-            Some(percent) => format!("Updating\u{2026} {}%", percent.min(100)),
-            None => "Updating\u{2026}".into(),
+            Some(percent) => crate::i18n::tf(
+                "update.updating",
+                &[("percent_min_100", &(percent.min(100)))],
+            ),
+            None => crate::i18n::t("driver_manager.updating").into(),
         }
     }
 }
@@ -244,9 +247,12 @@ pub(crate) fn linked_drivers(
     ids
 }
 
-const NO_DRIVER_LIST: &str = "Could not verify the update’s driver list. Retry later.";
-const DRIVER_FAILED: &str =
-    "Driver setup failed. Check your connection and disk space, then retry.";
+fn no_driver_list_message() -> &'static str {
+    crate::i18n::t("update.could_not_verify_the_update_s_driver")
+}
+fn driver_failed_message() -> &'static str {
+    crate::i18n::t("update.driver_setup_failed_check_your_connection_and")
+}
 
 // Include optional drivers installed without a saved profile. Keep disk
 // access on the updater thread, outside the UI's profile snapshot.
@@ -290,16 +296,16 @@ fn prepare_saved_drivers(
     const MAX_LIST: u64 = 4096;
     let asset = list
         .filter(|file| (1..=MAX_LIST).contains(&file.size))
-        .ok_or(NO_DRIVER_LIST)?;
+        .ok_or(no_driver_list_message())?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .max_idle_connections(0)
         .user_agent(channel::user_agent())
         .build()
         .into();
-    let key = download::release_key().ok_or(NO_DRIVER_LIST)?;
-    let signature =
-        download::fetch_signature(&agent, &asset.signature_url).map_err(|_| NO_DRIVER_LIST)?;
+    let key = download::release_key().ok_or(no_driver_list_message())?;
+    let signature = download::fetch_signature(&agent, &asset.signature_url)
+        .map_err(|_| no_driver_list_message())?;
     let bytes = agent
         .get(&asset.url)
         .call()
@@ -310,13 +316,13 @@ fn prepare_saved_drivers(
                 .limit(MAX_LIST)
                 .read_to_vec()
         })
-        .map_err(|_| NO_DRIVER_LIST)?;
+        .map_err(|_| no_driver_list_message())?;
     if bytes.len() as u64 != asset.size {
-        return Err(NO_DRIVER_LIST);
+        return Err(no_driver_list_message());
     }
     download::verify_contents(&bytes[..], &signature, &key, &asset.name)
-        .map_err(|_| NO_DRIVER_LIST)?;
-    let list = std::str::from_utf8(&bytes).map_err(|_| NO_DRIVER_LIST)?;
+        .map_err(|_| no_driver_list_message())?;
+    let list = std::str::from_utf8(&bytes).map_err(|_| no_driver_list_message())?;
     ensure_extracted(required, list, |id| {
         // A nightly can temporarily link a previously extracted engine.
         // Re-extraction must still respect a deliberate removal.
@@ -345,13 +351,13 @@ fn ensure_extracted(
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         })
     {
-        return Err(NO_DRIVER_LIST);
+        return Err(no_driver_list_message());
     }
     // Only pass IDs from this application's allowlist to the installer. A
     // future app can add new IDs without blocking this client's upgrade.
     for &id in linked {
         if list.lines().any(|name| name == id) && ensure(id).is_err() {
-            return Err(DRIVER_FAILED);
+            return Err(driver_failed_message());
         }
     }
     Ok(())
@@ -861,7 +867,7 @@ mod tests {
         );
         assert_eq!(
             super::prepare_drivers(&["redis"], "1.0.0", None, &progress),
-            Err(super::NO_DRIVER_LIST)
+            Err(super::no_driver_list_message())
         );
         assert_eq!(progress.label(), "Updating…");
     }
@@ -880,14 +886,14 @@ mod tests {
         for invalid in ["", "redis", "redis\n../turso\n", "none\nredis\n"] {
             assert_eq!(
                 super::ensure_extracted(&linked, invalid, |_| panic!("invalid list")),
-                Err(super::NO_DRIVER_LIST)
+                Err(super::no_driver_list_message())
             );
         }
         let failed = super::ensure_extracted(&linked, "redis\nturso\n", |id| {
             assert_eq!(id, "redis", "stop on the first failure");
             Err("offline".into())
         });
-        assert_eq!(failed, Err(super::DRIVER_FAILED));
+        assert_eq!(failed, Err(super::driver_failed_message()));
     }
 
     #[test]

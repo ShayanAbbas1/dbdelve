@@ -22,12 +22,14 @@ pub(crate) enum DatabaseTool {
 impl DatabaseTool {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Native(NativeTool::Full) => "Back Up Database…",
-            Self::Native(NativeTool::Schema) => "Back Up Schema Only…",
-            Self::Native(NativeTool::Data) => "Back Up Data Only…",
-            Self::Native(NativeTool::Restore) => "Restore Database…",
-            Self::Cancel => "Cancel Backup or Restore",
-            Self::Duplicate => "Duplicate Database…",
+            Self::Native(NativeTool::Full) => crate::i18n::t("database_tools.back_up_database"),
+            Self::Native(NativeTool::Schema) => {
+                crate::i18n::t("database_tools.back_up_schema_only")
+            }
+            Self::Native(NativeTool::Data) => crate::i18n::t("database_tools.back_up_data_only"),
+            Self::Native(NativeTool::Restore) => crate::i18n::t("database_tools.restore_database"),
+            Self::Cancel => crate::i18n::t("database_tools.cancel_backup_or_restore"),
+            Self::Duplicate => crate::i18n::t("database_tools.duplicate_database"),
         }
     }
 }
@@ -103,7 +105,10 @@ pub(super) fn tools_menu(
         }
         menu
     });
-    menu.item(PopupMenuItem::submenu("Database Tools", submenu))
+    menu.item(PopupMenuItem::submenu(
+        crate::i18n::t("palette.database_tools"),
+        submenu,
+    ))
 }
 
 struct Request {
@@ -116,28 +121,38 @@ struct Request {
 impl Request {
     fn check(&self, profile: &Profile) -> Result<(), &'static str> {
         if self.id != profile.id || self.generation != profile.generation {
-            return Err("The connection changed. Choose the database again.");
+            return Err(crate::i18n::t(
+                "database_tools.the_connection_changed_choose_the_database_again",
+            ));
         }
         if profile.session.native_job.is_some() {
-            return Err("A backup or restore is already running on this connection.");
+            return Err(crate::i18n::t(
+                "database_tools.a_backup_or_restore_is_already_running",
+            ));
         }
         if self.tool == NativeTool::Restore && profile.mode != Mode::Full {
-            return Err("Switch to Full access before restoring a database.");
+            return Err(crate::i18n::t(
+                "database_tools.switch_to_full_access_before_restoring_a",
+            ));
         }
         if !matches!(profile.state, ProfileState::Connected(_)) {
-            return Err("Connect before starting a backup or restore.");
+            return Err(crate::i18n::t(
+                "database_tools.connect_before_starting_a_backup_or_restore",
+            ));
         }
         if self.tool == NativeTool::Restore
             && (profile.session.exporting.is_some()
                 || profile.session.import_rows.is_some()
                 || profile.own_session_running())
         {
-            return Err("Finish the active query or transfer before restoring.");
+            return Err(crate::i18n::t(
+                "database_tools.finish_the_active_query_or_transfer_before",
+            ));
         }
         if profile.any_transaction_open() {
-            return Err(
-                "Finish the open transaction first. Database tools use a separate connection.",
-            );
+            return Err(crate::i18n::t(
+                "database_tools.finish_the_open_transaction_first_database_tools",
+            ));
         }
         Ok(())
     }
@@ -172,7 +187,10 @@ impl Workspace {
             .or_else(|| profile.active_database())
             .filter(|s| !s.is_empty())
         else {
-            self.note("Choose a database first.".into(), cx);
+            self.note(
+                crate::i18n::t("database_tools.choose_a_database_first").into(),
+                cx,
+            );
             return;
         };
         let request = Request {
@@ -191,7 +209,7 @@ impl Workspace {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Choose Backup".into()),
+                    prompt: Some(crate::i18n::t("database_tools.choose_backup").into()),
                 });
                 cx.spawn_in(window, async move |workspace, cx| {
                     let result = chosen.await;
@@ -201,20 +219,39 @@ impl Workspace {
                             Ok(Err(error)) => return workspace.note(error.to_string(), cx),
                             _ => return,
                         };
-                        let Some(profile) = workspace.profile() else { return };
+                        let Some(profile) = workspace.profile() else {
+                            return;
+                        };
                         if let Err(message) = request.check(profile) {
                             workspace.note(message.into(), cx);
                             return;
                         }
-                        let message = format!("Restore {} to {} on {} ({})?\n\nOnly restore trusted backups. Commands run on a separate connection and may affect other databases. Cancelling can leave partial changes.",
-                            path.display(), request.database, profile.name, profile.config.endpoint());
-                        workspace.ask(&message, &[PromptButton::cancel("Cancel"), PromptButton::new("Restore")], window, cx, move |workspace, answer, _, cx| {
-                            if answer == 1 {
-                                workspace.start_native(request, path, cx);
-                            }
-                        });
+                        let message = crate::i18n::tf(
+                            "database_tools.restore_to_on_only_restore_trusted_backups",
+                            &[
+                                ("path", &(path.display())),
+                                ("request_database", &request.database),
+                                ("profile_name", &profile.name),
+                                ("profile_config_endpoint", &(profile.config.endpoint())),
+                            ],
+                        );
+                        workspace.ask(
+                            &message,
+                            &[
+                                PromptButton::cancel(crate::i18n::t("menu.cancel")),
+                                PromptButton::new(crate::i18n::t("database_tools.restore")),
+                            ],
+                            window,
+                            cx,
+                            move |workspace, answer, _, cx| {
+                                if answer == 1 {
+                                    workspace.start_native(request, path, cx);
+                                }
+                            },
+                        );
                     });
-                }).detach();
+                })
+                .detach();
                 return;
             }
             NativeTool::Full => "backup",
@@ -330,10 +367,17 @@ impl Workspace {
                     && profile.generation == request.generation
                     && profile.connection().is_some();
                 let outcome = match result {
-                    Ok(_) if tool == NativeTool::Restore => {
-                        format!("Restored {}.", request.database)
-                    }
-                    Ok(path) => format!("Backed up {} to {}.", request.database, path.display()),
+                    Ok(_) if tool == NativeTool::Restore => crate::i18n::tf(
+                        "database_tools.restored",
+                        &[("request_database", &request.database)],
+                    ),
+                    Ok(path) => crate::i18n::tf(
+                        "database_tools.backed_up_to",
+                        &[
+                            ("request_database", &request.database),
+                            ("path", &(path.display())),
+                        ],
+                    ),
                     Err(message) => message,
                 };
                 if tool == NativeTool::Restore {
