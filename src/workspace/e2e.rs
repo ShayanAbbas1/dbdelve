@@ -34016,7 +34016,7 @@ fn the_iam_login_button_fills_the_command_and_moves_the_focus(cx: &mut TestAppCo
             assert!(form.user.focus_handle(cx).is_focused(window));
             assert_eq!(
                 form.user.read(cx).presentation().placeholder().to_string(),
-                "Required: Google account email"
+                "Google account email"
             );
         });
         assert!(cx.debug_bounds("cloud-sql-iam").is_none());
@@ -34163,6 +34163,8 @@ fn a_direct_preset_says_the_server_is_not_checked(cx: &mut TestAppContext) {
                 (Transport::Direct, SslMode::VerifyCa, "", true),
                 (Transport::Direct, SslMode::VerifyCa, "/ca.pem", false),
                 (Transport::Direct, SslMode::VerifyFull, "", false),
+                (Transport::Ssh, SslMode::Prefer, "", true),
+                (Transport::Ssh, SslMode::VerifyFull, "", false),
                 (Transport::CloudSql, SslMode::Prefer, "", false),
             ] {
                 form.transport = transport;
@@ -34175,6 +34177,63 @@ fn a_direct_preset_says_the_server_is_not_checked(cx: &mut TestAppContext) {
                     "{sslmode:?} {root:?}"
                 );
             }
+
+            // AWS's CA signs every customer's servers, and MySQL's driver checks
+            // no name through a tunnel.
+            form.host.update(cx, |input, cx| {
+                input.set_value("db.abc.eu-west-1.rds.amazonaws.com", window, cx)
+            });
+            form.apply_password_preset(crate::db::PasswordPreset::RdsIam, window, cx);
+            form.root_certificate
+                .update(cx, |input, cx| input.set_value("/ca.pem", window, cx));
+            for (engine, transport, sslmode, said) in [
+                (
+                    Engine::Postgres,
+                    Transport::Direct,
+                    SslMode::Prefer,
+                    "choose Verify Full",
+                ),
+                (
+                    Engine::Postgres,
+                    Transport::Direct,
+                    SslMode::VerifyCa,
+                    "choose Verify Full",
+                ),
+                (Engine::Postgres, Transport::Ssh, SslMode::VerifyFull, ""),
+                (
+                    Engine::MySql,
+                    Transport::Direct,
+                    SslMode::VerifyCa,
+                    "choose Verify Full",
+                ),
+                (
+                    Engine::MySql,
+                    Transport::Ssh,
+                    SslMode::Prefer,
+                    "at least limits",
+                ),
+                (
+                    Engine::MySql,
+                    Transport::Ssh,
+                    SslMode::VerifyCa,
+                    "cannot be checked",
+                ),
+                (
+                    Engine::MySql,
+                    Transport::Ssh,
+                    SslMode::Disable,
+                    "only over TLS",
+                ),
+            ] {
+                form.set_target(crate::db::Target::built_in(engine));
+                form.transport = transport;
+                form.sslmode = sslmode;
+                let notes = form.password_preset_notes(cx);
+                assert_eq!(notes.len(), usize::from(!said.is_empty()), "{notes:?}");
+                assert!(notes.concat().contains(said), "{said}: {notes:?}");
+            }
+            form.set_target(crate::db::Target::built_in(Engine::Postgres));
+            form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
 
             // The command outlives a switch of engine, and so does the warning.
             form.transport = Transport::Direct;
@@ -34254,6 +34313,62 @@ fn a_pasted_password_clears_only_a_command_that_is_exactly_a_presets(cx: &mut Te
                 "{command} {url}"
             );
         }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_pasted_password_clears_a_preset_hidden_by_another_engine(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+            let form = workspace.form.as_mut().unwrap();
+            form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
+            form.set_target(crate::db::Target::built_in(Engine::MongoDb));
+            cx.notify();
+        });
+        settle(cx);
+        let url = "postgres://app:secret@other.example.test/db";
+        set_form_value(&workspace, cx, |form| &form.url, url);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.fill_from_url(window, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.password_command),
+            ""
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn undo_brings_back_the_command_a_preset_replaced(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx)
+        });
+        set_form_value(&workspace, cx, |form| &form.user, "app");
+        set_form_value(
+            &workspace,
+            cx,
+            |form| &form.password_command,
+            "my-token --team x",
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            form.apply_password_preset(crate::db::PasswordPreset::CloudSqlIam, window, cx);
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-z");
+        settle(cx);
+        assert_eq!(
+            form_value(&workspace, cx, |form| &form.password_command),
+            "my-token --team x"
+        );
         quit(workspace, cx);
     });
 }

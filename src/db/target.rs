@@ -254,12 +254,23 @@ impl Target {
     /// after an account of its own rather than a database's.
     pub fn preset_user(self, preset: PasswordPreset) -> Option<&'static str> {
         match (preset, self.engine) {
-            (PasswordPreset::CloudSqlIam, Engine::MySql) => {
-                Some("Required: Google email, before the @")
-            }
-            (PasswordPreset::CloudSqlIam, _) => Some("Required: Google account email"),
+            (PasswordPreset::CloudSqlIam, Engine::MySql) => Some("Google email, before the @"),
+            (PasswordPreset::CloudSqlIam, _) => Some("Google account email"),
             (PasswordPreset::RdsIam, _) => None,
         }
+    }
+
+    /// Whether Verify Full can hold through a tunnel or proxy. The MySQL driver
+    /// checks the name against the address it dials, which is then the
+    /// forward's, so a connection asking for it is refused.
+    pub fn checks_names_through_a_tunnel(self) -> bool {
+        !matches!(self.engine, Engine::MySql | Engine::MariaDb)
+    }
+
+    /// Whether a cloud's token is withheld without TLS: MySQL's goes as a
+    /// cleartext password, which DBDelve answers only when encrypted.
+    pub fn sends_tokens_only_over_tls(self) -> bool {
+        matches!(self.engine, Engine::MySql | Engine::MariaDb)
     }
 
     /// The `databaseVersion` prefix of the instances this target connects to.

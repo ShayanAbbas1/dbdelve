@@ -1891,10 +1891,13 @@ impl ConnectionForm {
             }
         };
         self.auto_password_command = Some(filled.command.clone());
-        self.password_command
-            .update(cx, |input, cx| input.set_value(filled.command, window, cx));
+        // `set_value` would clear the undo history, and with it the only way
+        // back to a command of the user's own.
+        self.password_command.update(cx, |input, cx| {
+            input.replace_all(filled.command, window, cx)
+        });
         self.password_expires.update(cx, |input, cx| {
-            input.set_value(filled.expires.to_string(), window, cx)
+            input.replace_all(filled.expires.to_string(), window, cx)
         });
         self.needs_focus = Some(match self.user.read(cx).value().trim().is_empty() {
             true => self.user.clone(),
@@ -1921,22 +1924,24 @@ impl ConnectionForm {
             return;
         };
         self.auto_password_command = Some(filled.command.clone());
-        self.password_command
-            .update(cx, |input, cx| input.set_value(filled.command, window, cx));
+        self.password_command.update(cx, |input, cx| {
+            input.replace_all(filled.command, window, cx)
+        });
         self.test = None;
     }
 
     /// Whether the command is exactly what a preset writes, now or when the
     /// form was opened on it, so nothing is lost with it that picking the
-    /// preset does not bring back. One typed by hand to the same letters counts.
+    /// preset does not bring back. One typed by hand to the same letters counts,
+    /// and so does one out of sight on an engine that runs none: it is back
+    /// with the next engine that does.
     pub(crate) fn holds_unedited_preset(&self, cx: &App) -> bool {
-        let Some(command) = self.typed_password_command(cx) else {
-            return false;
-        };
+        let field = self.password_command.read(cx).value();
+        let command = field.trim();
         [&self.auto_password_command, &self.opened_preset_command]
             .into_iter()
-            .any(|written| written.as_deref() == Some(command.as_str()))
-            || PasswordPreset::of(&command).is_some_and(|preset| {
+            .any(|written| written.as_deref() == Some(command))
+            || PasswordPreset::of(command).is_some_and(|preset| {
                 [self.preset_inputs(cx), PresetInputs::default()]
                     .iter()
                     .filter_map(|inputs| preset.command(inputs).ok())
@@ -1971,10 +1976,19 @@ impl ConnectionForm {
                 preset.label()
             ));
         }
-        notes.extend(self.unchecked_server_note(cx).map(String::from));
+        if offered && self.sslmode == SslMode::Disable && self.target().sends_tokens_only_over_tls()
+        {
+            notes.push(
+                "This engine takes the token only over TLS: the login fails while Encryption is \
+                 Disable."
+                    .into(),
+            );
+        } else {
+            notes.extend(self.unchecked_server_note(preset, cx));
+        }
         if offered {
             let inputs = self.preset_inputs(cx);
-            notes.extend(preset.region_note(&command, &inputs.host));
+            notes.extend(preset.signing_note(&command, &inputs.host));
             // Followed until now, so the user has no reason to look at it.
             if self.auto_password_command.as_deref() == Some(command.as_str())
                 && let Err(error) = preset.command(&inputs)
@@ -1986,38 +2000,64 @@ impl ConnectionForm {
     }
 
     /// The warning that a token goes out before anything says who gets it.
-    /// Quiet through a tunnel, whose far end the user picked: dialled directly
-    /// or through a proxy, whoever answers at the address gets it.
-    fn unchecked_server_note(&self, cx: &App) -> Option<&'static str> {
-        if !matches!(
-            self.active_transport(),
-            Transport::Direct | Transport::Proxy
-        ) {
+    /// Quiet through the Cloud SQL tunnel alone, which dials the instance
+    /// itself: any other ends at a hop that forwards to whatever answers.
+    fn unchecked_server_note(&self, preset: PasswordPreset, cx: &App) -> Option<String> {
+        let transport = self.active_transport();
+        if transport == Transport::CloudSql {
             return None;
         }
-        let checks_name = self.sslmode == SslMode::VerifyFull;
-        // Verify CA reads no name, so without a CA of its own any server with
-        // a publicly trusted certificate passes.
         let pinned = self.sslmode == SslMode::VerifyCa
             && !self.root_certificate.read(cx).value().trim().is_empty();
-        if checks_name || pinned {
+        // Verify CA reads no name, so a CA that signs everyone's servers
+        // leaves the question open.
+        let shared_ca = preset == PasswordPreset::RdsIam;
+        if self.sslmode == SslMode::VerifyFull || (pinned && !shared_ca) {
             return None;
         }
-        Some(match (self.typed_service(cx), self.sslmode) {
-            // The service may set either, which the form cannot see.
-            (Some(_), _) => {
+        // The service may set either, which the form cannot see.
+        if self.typed_service(cx).is_some() {
+            return Some(
                 "Unless the service checks the server's certificate against the cloud's CA, the \
                  token goes to whatever server answers."
+                    .into(),
+            );
+        }
+        let reaches = match self.sslmode {
+            SslMode::VerifyCa if pinned => {
+                "AWS's CA signs every RDS server, so Verify CA does not tell yours from another, \
+                 and the token goes to whichever answers."
             }
-            (None, SslMode::VerifyCa) => {
+            SslMode::VerifyCa => {
                 "Verify CA without a Root certificate accepts any server with a publicly trusted \
-                 certificate, and the token goes to it. Set the cloud's CA as Root certificate."
+                 certificate, and the token goes to it."
             }
-            (None, _) => {
-                "The token goes to whatever server answers. To check it first, choose Verify CA \
-                 or Verify Full under Encryption, with the cloud's CA as Root certificate."
+            _ => "The token goes to whatever server answers.",
+        };
+        let checks_names =
+            transport == Transport::Direct || self.target().checks_names_through_a_tunnel();
+        let advice = match (shared_ca, checks_names) {
+            (false, true) => {
+                "To check it first, choose Verify CA or Verify Full under Encryption, with the \
+                 instance's own CA as Root certificate."
             }
-        })
+            (false, false) => {
+                "To check it first, choose Verify CA under Encryption, with the instance's own \
+                 CA as Root certificate."
+            }
+            (true, true) => {
+                "To check it first, choose Verify Full under Encryption, with AWS's CA as Root \
+                 certificate."
+            }
+            (true, false) if pinned => {
+                "The server's name cannot be checked through a tunnel or proxy on this engine."
+            }
+            (true, false) => {
+                "Verify CA under Encryption, with AWS's CA as Root certificate, at least limits \
+                 that to RDS servers."
+            }
+        };
+        Some(format!("{reaches} {advice}"))
     }
 
     /// Whether the login is signed with credentials the AWS SDK resolves,

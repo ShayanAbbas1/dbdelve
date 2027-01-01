@@ -97,11 +97,19 @@ impl PasswordPreset {
         Ok(PasswordCommand { command, expires })
     }
 
-    /// What the form should say about the region `command` signs for, where
-    /// it is a setting the form does not show, or not the one `host` names.
-    pub fn region_note(self, command: &str, host: &str) -> Option<String> {
+    /// What the form should say about the endpoint and region `command` signs
+    /// for, where they are not the ones RDS checks the token against.
+    pub fn signing_note(self, command: &str, host: &str) -> Option<String> {
         if self != Self::RdsIam {
             return None;
+        }
+        let endpoint = rds_region(host);
+        if endpoint.is_none() && !host.trim().is_empty() {
+            return Some(
+                "RDS accepts only a token signed for the database's own endpoint name, ending in \
+                 amazonaws.com. Enter that as Host, not another name or address for it."
+                    .into(),
+            );
         }
         let Some(signed) = flag_value(command, REGION_FLAG) else {
             return Some(
@@ -110,8 +118,9 @@ impl PasswordPreset {
                     .into(),
             );
         };
-        rds_region(host)
-            .filter(|region| *region != signed)
+        // A variable's value is the shell's to know.
+        endpoint
+            .filter(|region| *region != signed && !signed.contains(['$', '%', '`']))
             .map(|region| {
                 format!(
                     "The command signs for {signed}, but Host is in {region}: the login will be \
@@ -135,18 +144,19 @@ pub struct PresetInputs {
 const REGION_FLAG: &str = "--region";
 
 /// The value `flag` has in `command`, as a preset or a person writes one:
-/// after a space or `=`, quoted or not.
+/// after a space or `=`, quoted or not. The last one, as the AWS CLI reads it.
 fn flag_value<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
     let mut words = command.split_whitespace();
+    let mut found = None;
     while let Some(word) = words.next() {
         let value = match word.strip_prefix(flag) {
             Some("") => words.next()?,
             Some(rest) if rest.starts_with('=') => &rest[1..],
             _ => continue,
         };
-        return Some(value.trim_matches(['\'', '"']));
+        found = Some(value.trim_matches(['\'', '"']));
     }
-    None
+    found
 }
 
 /// The region an RDS endpoint names: `name.id.<region>.rds.amazonaws.com`, and
@@ -730,7 +740,7 @@ mod tests {
         assert!(command(&named).contains("--region eu-west-1 "));
 
         let bare = command(&PresetInputs::default());
-        let note = |command: &str, host| PasswordPreset::RdsIam.region_note(command, host);
+        let note = |command: &str, host| PasswordPreset::RdsIam.signing_note(command, host);
         assert!(note(&bare, &named.host).unwrap().contains("add --region"));
         assert_eq!(note(&command(&named), &named.host), None);
         // A saved command does not follow a host changed later.
@@ -739,12 +749,16 @@ mod tests {
             command(&named),
             format!("{bare} --region=eu-west-1"),
             format!("{bare} --region 'eu-west-1'"),
+            format!("{bare} --region us-east-1 --region eu-west-1"),
         ] {
             let said = note(&stale, moved).expect("the regions differ");
             assert!(said.contains("eu-west-1") && said.contains("us-east-1"));
         }
-        // A host that names no region contradicts none.
-        assert_eq!(note(&command(&named), "db.example.test"), None);
+        assert_eq!(note(&format!("{bare} --region $AWS_REGION"), moved), None);
+        let other_name = note(&command(&named), "db.example.test").unwrap();
+        assert!(other_name.contains("own endpoint name"));
+        // A service may hold the host.
+        assert_eq!(note(&command(&named), ""), None);
     }
 
     #[cfg(unix)]
