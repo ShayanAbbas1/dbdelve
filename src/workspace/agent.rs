@@ -44,6 +44,8 @@ use crate::{
 pub(super) struct SavedChoices {
     pub(super) hidden: Vec<String>,
     pub(super) keybindings: HashMap<String, String>,
+    pub(super) removed_board_owners: HashSet<String>,
+    pub(super) ambiguous_board_owner: bool,
 }
 
 /// Status of a local temporary profile during the locked settings read.
@@ -2147,7 +2149,30 @@ impl Workspace {
         }
         self.agent.saved_file_profiles.clear();
         let mut hidden = Vec::new();
+        let mut removed_board_owners = HashSet::new();
+        let mut ambiguous_board_owner = false;
         for profile in &mut self.profiles {
+            // Opening Files leaves the old dashboard on its own connection.
+            // A later tab or quit save must not write its deleted owner back.
+            // An intentional connection edit can change the target before it
+            // closes the old boards, so only check the ID here.
+            let sole = by_id.get(profile.id.as_str()).copied().flatten();
+            if profile.board_owner_removed
+                || (sole.is_none()
+                    && profile
+                        .session
+                        .objects
+                        .iter()
+                        .any(|tab| matches!(tab.body, ObjectBody::Board(_))))
+            {
+                if by_id.contains_key(profile.id.as_str()) {
+                    // A connection recreated under this ID is another owner.
+                    ambiguous_board_owner = true;
+                } else {
+                    profile.board_owner_removed = true;
+                    removed_board_owners.insert(profile.id.clone());
+                }
+            }
             if self.agent.visibility_choices.contains(&profile.id) {
                 continue;
             }
@@ -2157,7 +2182,6 @@ impl Workspace {
             // one's list, but nothing granted it any more. A grant is for the
             // target it was given on, so one saved for a target this window's
             // copy does not reach is not taken on either.
-            let sole = by_id.get(profile.id.as_str()).copied().flatten();
             let matching = sole.filter(|stored| {
                 profiles::stored_target(stored, &self.plugins)
                     .is_some_and(|target| !profile.config.retargets(&target))
@@ -2206,6 +2230,8 @@ impl Workspace {
         }
         Ok(SavedChoices {
             hidden,
+            removed_board_owners,
+            ambiguous_board_owner,
             keybindings: saved
                 .settings
                 .and_then(|s| s.custom_keybindings)

@@ -262,10 +262,10 @@ impl Workspace {
         // hide is written without its sweep.
         let _held = store::lock_profiles()?;
         let mut choices = self.read_saved_choices()?;
-        self.apply_visibility_changes(choices.hidden, cx);
+        self.apply_visibility_changes(std::mem::take(&mut choices.hidden), cx);
         let result = change(self, &mut choices.keybindings)?;
         self.refresh_driver_setup();
-        self.write_profiles(choices.keybindings, cx)?;
+        self.write_profiles(choices, cx)?;
         self.profiles_unsaved = false;
         Ok(result)
     }
@@ -296,27 +296,30 @@ impl Workspace {
         // window's choice.
         let _held = store::lock_profiles()?;
         let choices = self.read_saved_choices()?;
-        self.write_profiles(choices.keybindings, cx)
+        self.write_profiles(choices, cx)
     }
 
     /// The write both saves end in, with the visibility flags as the caller
     /// last read them. This window's own pending choices, of visibility and of
     /// access, are let go only once the file holds them: a failed write
     /// leaves them for the next save to retry, so a hide is never lost to it.
-    fn write_profiles(
-        &mut self,
-        keybindings: HashMap<String, String>,
-        cx: &App,
-    ) -> Result<(), String> {
+    fn write_profiles(&mut self, choices: agent::SavedChoices, cx: &App) -> Result<(), String> {
         // The file we could not read at startup is still the user's, and what
         // this session holds is not what they have -- so it must not flatten
         // it. The notice said nothing would be saved.
         if self.store_unreadable {
             return Ok(());
         }
+        if choices.ambiguous_board_owner {
+            return Err(board_data::NO_OWNER.into());
+        }
+        // A dashboard can stay open here after its owner is removed
+        // elsewhere. Keep other connections and privacy changes writable.
+        let removed = &choices.removed_board_owners;
         let profiles = self
             .profiles
             .iter()
+            .filter(|profile| !removed.contains(&profile.id))
             .map(|profile| {
                 let mut stored = profile.stored(cx);
                 // A mode set in another window stands until this one sets its
@@ -329,7 +332,14 @@ impl Workspace {
                 stored
             })
             .collect::<Vec<_>>();
-        let active = self.profile().map(|profile| profile.id.clone());
+        let active = self
+            .profile()
+            .filter(|profile| !removed.contains(&profile.id))
+            .map(|profile| profile.id.clone());
+        let mut projects = self.projects.clone();
+        for project in &mut projects {
+            project.connections.retain(|id| !removed.contains(id));
+        }
         let agent_access = self.agent_access_to_save();
         let picked = fonts(cx);
         let fonts = store::StoredFonts {
@@ -381,7 +391,7 @@ impl Workspace {
                 .then(|| self.settings.files_order.slug().into()),
             ai_features: Some(self.settings.ai_features).filter(|on| *on),
             agent_access,
-            custom_keybindings: Some(keybindings),
+            custom_keybindings: Some(choices.keybindings),
             theme_opacity: Some(self.settings.theme_opacity.clone()),
             csv_export: stored_csv_export(&self.settings.csv_export),
             agent_policy: self.settings.agent_policy.to_stored(),
@@ -391,7 +401,7 @@ impl Workspace {
             active,
             fonts: Some(fonts),
             settings: Some(settings),
-            projects: self.projects.clone(),
+            projects,
             unavailable: self.unavailable.clone(),
         };
         store::save_profiles(&list)?;
@@ -560,6 +570,7 @@ impl Workspace {
         }
         self.profiles.push(Profile {
             id: stored.id,
+            board_owner_removed: false,
             name: stored.name,
             config,
             // A slug this build cannot read is decoration, so it drops to no
@@ -745,6 +756,7 @@ impl Workspace {
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
         self.profiles.push(Profile {
             id: id.clone(),
+            board_owner_removed: false,
             name,
             config,
             color,
@@ -4644,13 +4656,13 @@ impl Workspace {
         index: usize,
         explicit: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if index >= self.profiles.len() {
-            return;
+            return false;
         }
         if self.active != Some(index) && self.split.is_some() {
             if self.pane_switch_blocked(cx) {
-                return;
+                return false;
             }
             self.show_connection(index);
         }
@@ -4659,13 +4671,13 @@ impl Workspace {
             .filter(|_| self.board().is_some())
             .map(|profile| board_data::Owner::new(&profile.id, &profile.config));
         self.activate_profile(index, explicit, owner.as_ref(), cx);
-        // Opening a draft or a data file has no switch_view to save the change.
-        if !explicit {
-            self.remember_after_switch(owner.as_ref(), cx);
-        }
+        // An implicit switch must finish its guarded save before a new
+        // query tab can replace the outgoing dashboard in the foreground.
+        let saved = explicit || self.remember_after_switch(owner.as_ref(), cx);
         if self.split.is_some() {
             self.select_front_row(cx);
         }
+        saved
     }
 
     // A board can outlive its saved connection. Recheck it under the
@@ -4674,7 +4686,7 @@ impl Workspace {
         &mut self,
         owner: Option<&board_data::Owner>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if let Err(error) = self.remember_profiles_after(
             |workspace, _| {
                 if let Some(owner) = owner {
@@ -4693,7 +4705,9 @@ impl Workspace {
             cx,
         ) {
             self.note(error, cx);
+            return false;
         }
+        true
     }
 
     /// Merely focusing another surface must never send a parked batch.

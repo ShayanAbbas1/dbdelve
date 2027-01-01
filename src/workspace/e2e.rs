@@ -61332,6 +61332,12 @@ fn dashboard_retarget_waits_for_consent_and_keeps_the_old_target_on_cancel(
         settle(cx);
         click_selector(cx, "board-leave-discard");
         assert!(workspace.read_with(cx, |w, _| w.form.is_none() && w.board().is_none()));
+        assert_eq!(
+            store::peek_profiles(&[]).unwrap().profiles[0]
+                .path
+                .as_deref(),
+            path.to_str()
+        );
         quit(workspace, cx);
     });
 }
@@ -61767,6 +61773,65 @@ fn a_desktop_file_cannot_restore_a_removed_dashboard_connection(cx: &mut TestApp
         assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.profiles.len() == 2));
         quit(workspace, cx);
         assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
+fn a_file_switch_rechecks_the_dashboard_owner_before_saving_tabs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b_with(cx, "", "agent_visible = true");
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![file.clone()], window, cx);
+        });
+        drive_until(cx, |cx| {
+            first_cell(&workspace, cx).as_deref() == Some("Park")
+        });
+        let files = workspace.read_with(cx, |w, _| w.active.unwrap());
+        activate_by_id(&workspace, cx, "a");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.board().is_some());
+            w.check_file_board_owner().unwrap();
+            // The other window removes the connection after preflight.
+            let mut saved = store::peek_profiles(&[]).unwrap();
+            saved.profiles.retain(|p| p.id != "a");
+            saved.active = Some(w.profiles[files].id.clone());
+            store::save_profiles(&saved).unwrap();
+            assert!(!w.activate_connection(files, false, cx));
+            assert_eq!(w.active, Some(files));
+            assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+            // Files is now in front. Even a retry or a deferred save can
+            // no longer see the outgoing dashboard through w.board().
+            w.projects.push(store::StoredProject {
+                name: "Birds".into(),
+                connections: vec!["a".into(), "b".into()],
+                ..Default::default()
+            });
+            assert!(saved_visible("b"));
+            w.set_agent_visible("b", false, cx);
+            assert!(!saved_visible("b"));
+            let before = w.profiles[files].session.queries.len();
+            w.open_data_files(vec![file], window, cx);
+            assert_eq!(w.profiles[files].session.queries.len(), before + 1);
+            // The removed profile can still be selected locally. Closing
+            // its board before the deferred save must not revive its ID.
+            let old = w.profiles.iter().position(|p| p.id == "a").unwrap();
+            w.activate(old, cx);
+            assert!(w.board().is_some());
+            w.drop_board_tabs(old, cx);
+            assert!(w.board().is_none());
+            w.remember_profiles_soon(cx);
+        });
+        quit(workspace, cx);
+        let saved = store::peek_profiles(&[]).unwrap();
+        assert!(saved.profiles.iter().all(|p| p.id != "a"));
+        assert!(saved.active.is_none());
+        assert_eq!(saved.projects.last().unwrap().connections, ["b"]);
+        assert!(!saved_visible("b"));
     });
 }
 

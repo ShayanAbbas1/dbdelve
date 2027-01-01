@@ -1090,9 +1090,13 @@ impl Workspace {
         };
         // Show the tabs even behind a connection form, but never resume an
         // unrelated batch parked on this profile just to read a file.
-        self.activate_connection(index, false, cx);
+        let saved = self.activate_connection(index, false, cx);
         if self.active != Some(index) {
             refused.push("Could not switch to the Files connection.".into());
+            return refused;
+        }
+        if !saved {
+            // Keep the owner error from the switch. A new query clears it.
             return refused;
         }
         let Some(profile_id) = self.profile().map(|profile| profile.id.clone()) else {
