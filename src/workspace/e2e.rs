@@ -34394,6 +34394,29 @@ fn undo_brings_back_the_command_and_expiry_a_preset_replaced(cx: &mut TestAppCon
             form_value(&workspace, cx, |form| &form.password_expires),
             "60"
         );
+
+        // Each pick is its own step back.
+        for preset in [
+            crate::db::PasswordPreset::RdsIam,
+            crate::db::PasswordPreset::CloudSqlIam,
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let form = workspace.form.as_mut().unwrap();
+                form.apply_password_preset(preset, window, cx);
+                cx.notify();
+            });
+            settle(cx);
+        }
+        for (command, expires) in [("aws rds", "840"), ("my-token", "60")] {
+            cx.simulate_keystrokes("secondary-z");
+            settle(cx);
+            let undone = form_value(&workspace, cx, |form| &form.password_command);
+            assert!(undone.starts_with(command), "{undone}");
+            assert_eq!(
+                form_value(&workspace, cx, |form| &form.password_expires),
+                expires
+            );
+        }
         quit(workspace, cx);
     });
 }

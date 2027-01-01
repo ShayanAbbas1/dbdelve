@@ -279,8 +279,9 @@ pub(crate) struct ConnectionForm {
     /// writes from the fields saved beside it. Not followed, only known again
     /// once those fields have changed.
     opened_preset_command: Option<String>,
-    /// What the last preset picked wrote over, for undo to bring back whole.
-    replaced_by_preset: Option<ReplacedByPreset>,
+    /// What each preset picked wrote over, oldest first, for undo to bring
+    /// back whole.
+    replaced_by_preset: Vec<ReplacedByPreset>,
     /// What a duplicate takes from the connection it copies, given on save.
     pub(crate) shortcuts: Shortcuts,
     pub(crate) folds: BTreeMap<String, bool>,
@@ -1073,7 +1074,7 @@ impl ConnectionForm {
             auto_host,
             auto_password_command: None,
             opened_preset_command: None,
-            replaced_by_preset: None,
+            replaced_by_preset: Vec::new(),
             shortcuts: Shortcuts::default(),
             folds: BTreeMap::new(),
             _subscriptions: subscriptions,
@@ -1900,11 +1901,13 @@ impl ConnectionForm {
             }
         };
         let command = self.password_command.read(cx).value().to_string();
-        self.replaced_by_preset = (command != filled.command).then(|| ReplacedByPreset {
-            command,
-            expires: self.password_expires.read(cx).value().to_string(),
-            preset_expires: filled.expires.to_string(),
-        });
+        if command != filled.command {
+            self.replaced_by_preset.push(ReplacedByPreset {
+                command,
+                expires: self.password_expires.read(cx).value().to_string(),
+                preset_expires: filled.expires.to_string(),
+            });
+        }
         self.auto_password_command = Some(filled.command.clone());
         // `set_value` would clear the undo history, and with it the only way
         // back to a command of the user's own.
@@ -1920,22 +1923,37 @@ impl ConnectionForm {
         });
     }
 
+    /// Brings back the expiry beside a command that undo brought back. The two
+    /// fields undo apart, and a preset's expiry would have the user's own
+    /// command reused for as long as a token.
+    fn restore_replaced_expiry(&mut self, window: &mut Window, cx: &mut App) {
+        let command = self.password_command.read(cx).value();
+        // Just written by a preset, not undone to.
+        if self.auto_password_command.as_deref() == Some(command.as_str()) {
+            return;
+        }
+        let Some(at) = self
+            .replaced_by_preset
+            .iter()
+            .rposition(|replaced| replaced.command == command.as_str())
+        else {
+            return;
+        };
+        let undone = self.replaced_by_preset.split_off(at);
+        if let (Some(to), Some(from)) = (undone.first(), undone.last())
+            && self.password_expires.read(cx).value() == from.preset_expires.as_str()
+        {
+            self.password_expires.update(cx, |input, cx| {
+                input.set_value(to.expires.clone(), window, cx)
+            });
+        }
+    }
+
     /// Keeps a command a preset wrote in step with the fields it was made
     /// from, until the user edits it: a gcloud path or a host is as likely
     /// typed after the pick as before.
     fn follow_password_preset(&mut self, window: &mut Window, cx: &mut App) {
-        // The two fields undo apart, and the preset's expiry would have the
-        // user's own command reused for as long as a token.
-        let undone = self.replaced_by_preset.take_if(|replaced| {
-            self.password_command.read(cx).value() == replaced.command.as_str()
-        });
-        if let Some(replaced) = undone
-            && self.password_expires.read(cx).value() == replaced.preset_expires.as_str()
-        {
-            self.password_expires.update(cx, |input, cx| {
-                input.set_value(replaced.expires, window, cx)
-            });
-        }
+        self.restore_replaced_expiry(window, cx);
         let Some(written) = &self.auto_password_command else {
             return;
         };
