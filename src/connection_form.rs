@@ -2064,28 +2064,19 @@ impl ConnectionForm {
         };
         // Not offered there, but one typed for an ODBC driver may well work.
         if self.target().fields() == Fields::ConnectionString {
-            return vec![
-                "The token goes to whatever server answers, unless the connection string has \
-                 the driver check its certificate."
-                    .into(),
-            ];
+            return vec![crate::i18n::t("password_preset.connection_string_unchecked").into()];
         }
         let mut notes = Vec::new();
         let offered = self.password_presets().contains(&preset);
         if !offered {
-            notes.push(format!(
-                "A {} token does not work with this engine and tunnel. Clear the command to sign \
-                 in another way.",
-                preset.label()
+            notes.push(crate::i18n::tf(
+                "password_preset.not_for_this_engine",
+                &[("preset", &preset.label())],
             ));
         }
         if offered && self.sslmode == SslMode::Disable && self.target().sends_tokens_only_over_tls()
         {
-            notes.push(
-                "This engine takes the token only over TLS: the login fails while Encryption is \
-                 Disable."
-                    .into(),
-            );
+            notes.push(crate::i18n::t("password_preset.only_over_tls").into());
         } else {
             notes.extend(self.unchecked_server_note(preset, cx));
         }
@@ -2096,7 +2087,10 @@ impl ConnectionForm {
             if self.auto_password_command.as_deref() == Some(command.as_str())
                 && let Err(error) = preset.command(&inputs)
             {
-                notes.push(format!("{error} The command was left as it was."));
+                notes.push(crate::i18n::tf(
+                    "password_preset.command_left",
+                    &[("error", &error)],
+                ));
             }
         }
         notes
@@ -2123,57 +2117,30 @@ impl ConnectionForm {
         // Cloud SQL has both kinds of CA, and the form cannot tell which the
         // file holds, so this also shows where all is well.
         if pinned && !shared_ca {
-            let otherwise = if checks_names {
-                "for it, choose Verify Full with the instance's DNS name as Host."
-            } else {
-                "the name that would tell them apart cannot be checked through a tunnel or proxy \
-                 on this engine."
-            };
-            return Some(format!(
-                "Verify CA is enough only with the instance's own CA. A shared CA signs every \
-                 instance in the region: {otherwise}"
-            ));
+            return Some(
+                if checks_names {
+                    crate::i18n::t("password_preset.own_ca_or_verify_full")
+                } else {
+                    crate::i18n::t("password_preset.own_ca_only")
+                }
+                .into(),
+            );
         }
         // The service may set either, which the form cannot see.
         if self.typed_service(cx).is_some() {
-            return Some(
-                "Unless the service checks the server's certificate against the cloud's CA, the \
-                 token goes to whatever server answers."
-                    .into(),
-            );
+            return Some(crate::i18n::t("password_preset.service_unchecked").into());
         }
         let reaches = match self.sslmode {
-            SslMode::VerifyCa if pinned => {
-                "AWS's CA signs every RDS server, so Verify CA does not tell yours from another, \
-                 and the token goes to whichever answers."
-            }
-            SslMode::VerifyCa => {
-                "Verify CA without a Root certificate accepts any server with a publicly trusted \
-                 certificate, and the token goes to it."
-            }
-            _ => "The token goes to whatever server answers.",
+            SslMode::VerifyCa if pinned => crate::i18n::t("password_preset.aws_ca_is_shared"),
+            SslMode::VerifyCa => crate::i18n::t("password_preset.public_ca_accepted"),
+            _ => crate::i18n::t("password_preset.unchecked"),
         };
         let advice = match (shared_ca, checks_names) {
-            (false, true) => {
-                "To check it first, choose Verify CA under Encryption with the instance's own CA \
-                 as Root certificate, or Verify Full with a shared CA and the instance's DNS name \
-                 as Host."
-            }
-            (false, false) => {
-                "To check it first, choose Verify CA under Encryption, with the instance's own \
-                 CA as Root certificate."
-            }
-            (true, true) => {
-                "To check it first, choose Verify Full under Encryption, with AWS's CA as Root \
-                 certificate."
-            }
-            (true, false) if pinned => {
-                "The server's name cannot be checked through a tunnel or proxy on this engine."
-            }
-            (true, false) => {
-                "Verify CA under Encryption, with AWS's CA as Root certificate, at least limits \
-                 that to RDS servers."
-            }
+            (false, true) => crate::i18n::t("password_preset.check_cloud_sql"),
+            (false, false) => crate::i18n::t("password_preset.check_cloud_sql_by_ca"),
+            (true, true) => crate::i18n::t("password_preset.check_rds"),
+            (true, false) if pinned => crate::i18n::t("password_preset.name_not_checked"),
+            (true, false) => crate::i18n::t("password_preset.limit_to_rds"),
         };
         Some(format!("{reaches} {advice}"))
     }

@@ -254,8 +254,12 @@ impl Target {
     /// after an account of its own rather than a database's.
     pub fn preset_user(self, preset: PasswordPreset) -> Option<&'static str> {
         match (preset, self.engine) {
-            (PasswordPreset::CloudSqlIam, Engine::MySql) => Some("Google email, before the @"),
-            (PasswordPreset::CloudSqlIam, _) => Some("Google account email"),
+            (PasswordPreset::CloudSqlIam, Engine::MySql) => {
+                Some(crate::i18n::t("password_preset.google_email_before_the_at"))
+            }
+            (PasswordPreset::CloudSqlIam, _) => {
+                Some(crate::i18n::t("password_preset.google_account_email"))
+            }
             (PasswordPreset::RdsIam, _) => None,
         }
     }

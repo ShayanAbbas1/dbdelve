@@ -60,35 +60,40 @@ impl PasswordPreset {
     /// The command for the login `inputs` describe. The expiry stays short of
     /// the token's own: an hour at Google, 15 minutes at AWS.
     pub fn command(self, inputs: &PresetInputs) -> Result<PasswordCommand, String> {
-        let program = |path: &str, tool: &str| match path {
+        let program = |path: &str, tool: &str, field: &str| match path {
             "" => Ok(tool.to_string()),
             // Quoted, the shell would leave a `~` as it is.
-            path => shell_word(
-                &crate::store::home_expanded(path).to_string_lossy(),
-                &format!("{tool} path"),
-            ),
+            path => shell_word(&crate::store::home_expanded(path).to_string_lossy(), field),
         };
         let subcommand = self.subcommand();
         let (command, expires) = match self {
             Self::CloudSqlIam => (
-                format!("{} {subcommand}", program(&inputs.gcloud, "gcloud")?),
+                format!(
+                    "{} {subcommand}",
+                    program(
+                        &inputs.gcloud,
+                        "gcloud",
+                        crate::i18n::t("forms.gcloud_path")
+                    )?
+                ),
                 3000,
             ),
             Self::RdsIam => {
                 let mut command = format!(
                     "{} {subcommand} --hostname %HOSTNAME% --port %PORT% --username %USERNAME%",
-                    program(&inputs.aws, "aws")?
+                    program(&inputs.aws, "aws", crate::i18n::t("forms.aws_cli_path"))?
                 );
                 // The database's own region before the one its tunnel is in: a
                 // token signed for any other is refused, and nothing says why.
                 if let Some(region) = rds_region(&inputs.host) {
                     command.push_str(&format!(" {REGION_FLAG} {region}"));
                 } else if !inputs.aws_region.is_empty() {
-                    let region = shell_word(&inputs.aws_region, "AWS region")?;
+                    let region = shell_word(&inputs.aws_region, crate::i18n::t("form.aws_region"))?;
                     command.push_str(&format!(" {REGION_FLAG} {region}"));
                 }
                 if !inputs.aws_profile.is_empty() {
-                    let profile = shell_word(&inputs.aws_profile, "AWS profile")?;
+                    let profile =
+                        shell_word(&inputs.aws_profile, crate::i18n::t("form.aws_profile"))?;
                     command.push_str(&format!(" --profile {profile}"));
                 }
                 (command, 840)
@@ -117,24 +122,20 @@ impl PasswordPreset {
             rds_region(&host).map(str::to_string)
         });
         if let (Some(host), None) = (signed_host, &region) {
-            return Some(format!(
-                "{host} does not look like an RDS endpoint. RDS accepts only a token signed for \
-                 the database's own endpoint name, not another name or address for it."
+            return Some(crate::i18n::tf(
+                "password_preset.not_an_rds_endpoint",
+                &[("host", &host)],
             ));
         }
         let Some(signed) = flag_value(command, REGION_FLAG) else {
-            return Some(
-                "The token is signed for the AWS CLI's configured region. If the database is in \
-                 another one, add --region to the command."
-                    .into(),
-            );
+            return Some(crate::i18n::t("password_preset.signed_for_the_cli_region").into());
         };
         region
             .filter(|region| region != signed && known(&signed))
             .map(|region| {
-                format!(
-                    "The command signs for {signed}, but the endpoint is in {region}: the login \
-                     will be refused until --region matches."
+                crate::i18n::tf(
+                    "password_preset.signed_for_another_region",
+                    &[("signed", &signed), ("region", &region)],
                 )
             })
     }
@@ -193,10 +194,7 @@ fn rds_region(host: &str) -> Option<&str> {
 
 fn shell_word(value: &str, name: &str) -> Result<String, String> {
     let quoted = quoted(value).ok_or_else(|| {
-        format!(
-            "The {name} has a character the command shell cannot be given safely (a double \
-             quote, %, ! or a trailing backslash)."
-        )
+        crate::i18n::tf("password_preset.unsafe_for_the_shell", &[("name", &name)])
     })?;
     // A value that spells a placeholder is not one. Closing and reopening the
     // quotes inside it changes nothing for sh; cmd's quoting refuses any %.

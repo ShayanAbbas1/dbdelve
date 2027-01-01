@@ -2095,7 +2095,7 @@ impl Workspace {
         let current = form.current_password_preset(cx);
         let trigger = button(
             "password-presets",
-            "Presets",
+            crate::i18n::t("password_preset.presets"),
             Tone::Quiet,
             Control::Compact,
             t,
@@ -2105,7 +2105,7 @@ impl Workspace {
         .border_color(t.border)
         .debug_selector(|| "password-presets".into())
         .ml(px(layout::SPACE_SM))
-        .tooltip("Fill in a cloud's login token command");
+        .tooltip(crate::i18n::t("password_preset.presets_hint"));
         Some(Self::with_menu(
             trigger,
             current,
@@ -2599,12 +2599,7 @@ impl Workspace {
                     .debug_selector(|| "cloud-sql-iam-set".into())
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child(
-                        "IAM login set, as gcloud's active account: User is its full email. For a \
-                         service account, add --impersonate-service-account=EMAIL to Password \
-                         command, and leave .gserviceaccount.com off User. Impersonate and \
-                         Credentials file sign in the proxy only.",
-                    )
+                    .child(crate::i18n::t("password_preset.iam_login_set"))
             } else {
                 div()
                     .rounded(px(layout::RADIUS_CONTROL))
@@ -2613,13 +2608,13 @@ impl Workspace {
                     .child(
                         button(
                             "cloud-sql-iam",
-                            "Use IAM login",
+                            crate::i18n::t("password_preset.use_iam_login"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
                         )
                         .debug_selector(|| "cloud-sql-iam".into())
-                        .tooltip("Fill in Password command with gcloud's login token command")
+                        .tooltip(crate::i18n::t("password_preset.use_iam_login_hint"))
                         .on_click(cx.listener(
                             |workspace, _, window, cx| {
                                 if let Some(form) = &mut workspace.form {
@@ -2656,7 +2651,7 @@ impl Workspace {
                             .w(px(layout::FORM_LABEL_WIDTH))
                             .pl(px(layout::SPACE_MD))
                             .text_color(t.text_muted)
-                            .child("Login"),
+                            .child(crate::i18n::t("password_preset.login")),
                     )
                     .child(div().min_w_0().child(control)),
             );
