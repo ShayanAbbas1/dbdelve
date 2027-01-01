@@ -137,9 +137,17 @@ impl OrderedRange {
 
     fn endpoint(&self, start: bool, busy: bool, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let (id, title, selected) = if start {
-            ("board-range-start", "Start of range", self.first)
+            (
+                "board-range-start",
+                crate::i18n::t("boards.range.start_of_range"),
+                self.first,
+            )
         } else {
-            ("board-range-end", "End of range", self.last)
+            (
+                "board-range-end",
+                crate::i18n::t("boards.range.end_of_range"),
+                self.last,
+            )
         };
         let dataset = self.dataset;
         let labels = self.labels.clone();
@@ -223,7 +231,10 @@ impl OrderedRange {
                         Slider::new(slider)
                             .disabled(busy)
                             .bg(t.accent)
-                            .accessibility_label(format!("{name} range")),
+                            .accessibility_label(crate::i18n::tf(
+                                "boards.range.range",
+                                &[("name", &name)],
+                            )),
                     ),
             );
         }
@@ -236,8 +247,8 @@ impl OrderedRange {
                 t,
             )
             .debug_selector(move || control_id("board-range-reset", dataset))
-            .tooltip("Reset this range")
-            .accessibility_label("Reset this range")
+            .tooltip(crate::i18n::t("boards.range.reset_this_range"))
+            .accessibility_label(crate::i18n::t("boards.range.reset_this_range"))
             .disabled(busy || !self.active())
             .on_click(cx.listener(move |w, _, _, cx| reset(w, cx))),
         )

@@ -23,7 +23,10 @@ fn note_undefined(caption: &mut String, totals: &[Measure], card: &Card) {
             .filter(|total| total.populated && total.result(card).is_none())
             .count();
         if missing > 0 {
-            caption.insert_str(0, &format!("{missing} undefined · "));
+            caption.insert_str(
+                0,
+                &crate::i18n::tf("boards.rich.undefined", &[("missing", &missing)]),
+            );
         }
     }
 }
@@ -70,7 +73,10 @@ impl Ranking {
         entries.sort_by(|a, b| b.1.total_cmp(&a.1));
         let limit = card.limit.unwrap_or(DEFAULT_RANKS);
         if entries.len() > limit {
-            caption.push_str(&format!(" · Top {limit} of {}", entries.len()));
+            caption.push_str(&crate::i18n::tf(
+                "boards.rich.top_of",
+                &[("limit", &limit), ("entries_len", &(entries.len()))],
+            ));
             entries.truncate(limit);
         }
         let lo = entries.last().map_or(0., |e| e.1.min(0.));
@@ -146,7 +152,7 @@ impl Ranking {
         cx: &Context<Workspace>,
     ) -> gpui::Div {
         if self.entries.is_empty() {
-            return line("No values to rank").text_color(t.text_muted);
+            return line(crate::i18n::t("boards.rich.no_values_to_rank")).text_color(t.text_muted);
         }
         let mut body = div()
             .flex()
@@ -157,9 +163,9 @@ impl Ranking {
         for (i, (group, value, label)) in self.entries.iter().enumerate() {
             let key = group.key;
             let negative = *value < 0.;
-            let tip = format!(
-                "{}  ·  {label}  ·  Scaled to visible values and zero  ·  Filter board",
-                group.label
+            let tip = crate::i18n::tf(
+                "boards.rich.scaled_to_visible_values_and_zero_filter",
+                &[("group_label", &group.label), ("label", &label)],
             );
             let track = div()
                 .relative()
@@ -354,18 +360,24 @@ pub(super) fn heatmap(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
             Some((value, card.format.display(value).into()))
         })
         .collect();
-    caption.push_str(&format!(
-        " · {} across {}",
-        short(&data.columns[group].name),
-        short(&data.columns[column].name)
+    caption.push_str(&crate::i18n::tf(
+        "boards.rich.across",
+        &[
+            ("value1", &(short(&data.columns[group].name))),
+            ("value2", &(short(&data.columns[column].name))),
+        ],
     ));
     if width > COLUMNS || height > ROWS {
         caption.insert_str(
             0,
-            &format!(
-                "First {} × {} of {width} × {height} · ",
-                x.len(),
-                groups.len()
+            &crate::i18n::tf(
+                "boards.rich.first_of",
+                &[
+                    ("x_len", &(x.len())),
+                    ("groups_len", &(groups.len())),
+                    ("width", &width),
+                    ("height", &height),
+                ],
             ),
         );
     }
@@ -477,7 +489,7 @@ impl Heatmap {
             .debug_selector(move || format!("board-heat-legend-{id}"))
             .max_w(relative(1.))
             .text_color(t.text_muted);
-        label = label.child(line("Magnitude"));
+        label = label.child(line(crate::i18n::t("boards.rich.magnitude")));
         if let Some(low) = &key.low {
             label = label.child(line(low.clone()));
         }
@@ -521,7 +533,8 @@ impl Heatmap {
         cx: &Context<Workspace>,
     ) -> gpui::Div {
         if self.x.is_empty() {
-            return line("No rows to display").text_color(t.text_muted);
+            return line(crate::i18n::t("boards.geography.no_rows_to_display"))
+                .text_color(t.text_muted);
         }
         let cell = || {
             div()
@@ -596,7 +609,14 @@ impl Heatmap {
                 };
                 let index = j * width + i;
                 let keys = [columns[i].0, key];
-                let tip = format!("{}  ·  {}  ·  {text}  ·  Filter board", name, columns[i].1);
+                let tip = crate::i18n::tf(
+                    "boards.rich.filter_board",
+                    &[
+                        ("name", &name),
+                        ("columns_i_1", &(columns[i].1)),
+                        ("text", &text),
+                    ],
+                );
                 let workspace = workspace.clone();
                 frame
                     .id(("board-heat", id * ROWS * COLUMNS + index))

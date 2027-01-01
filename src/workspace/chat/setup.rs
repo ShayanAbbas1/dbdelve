@@ -22,9 +22,9 @@ impl Model {
                 if acp::valid_model(&id) {
                     Ok(Some(id.to_string()))
                 } else {
-                    Err(
-                        "Start the model ID with a letter or number. Use up to 128 characters without spaces.",
-                    )
+                    Err(crate::i18n::t(
+                        "chat.setup.start_the_model_id_with_a_letter",
+                    ))
                 }
             }
         }
@@ -82,18 +82,18 @@ impl Detection {
 
     fn status(&self) -> &'static str {
         match self.login {
-            Some(Login::SignedIn { .. }) => "Signed in",
-            Some(Login::SignedOut) => "Sign in required",
-            Some(Login::ApiKey) => "API key · Confirmation required",
-            Some(Login::Other | Login::Unknown) => "Check account",
+            Some(Login::SignedIn { .. }) => crate::i18n::t("chat.setup.signed_in"),
+            Some(Login::SignedOut) => crate::i18n::t("chat.setup.sign_in_required"),
+            Some(Login::ApiKey) => crate::i18n::t("chat.setup.api_key_confirmation_required"),
+            Some(Login::Other | Login::Unknown) => crate::i18n::t("chat.setup.check_account"),
             None if self.acp.is_some() => {
                 if matches!(self.adapter, CODEX | CLAUDE) {
-                    "Connector installed"
+                    crate::i18n::t("chat.setup.connector_installed")
                 } else {
-                    "CLI installed"
+                    crate::i18n::t("chat.setup.cli_installed")
                 }
             }
-            None => "Not installed",
+            None => crate::i18n::t("chat.setup.not_installed"),
         }
     }
 }
@@ -203,9 +203,13 @@ impl Chat {
                 chat.login = found.login;
                 chat.models = if chat.adapter == CLAUDE && chat.login.is_some() {
                     // The CLI resolves these stable aliases for the signed-in account.
-                    ["Sonnet", "Opus", "Haiku"].map(|name| acp::ModelInfo {
-                        id: name.to_ascii_lowercase(), name: format!("Claude {name}"), is_default: false,
-                    }).to_vec()
+                    ["Sonnet", "Opus", "Haiku"]
+                        .map(|name| acp::ModelInfo {
+                            id: name.to_ascii_lowercase(),
+                            name: format!("Claude {name}"),
+                            is_default: false,
+                        })
+                        .to_vec()
                 } else {
                     found.models
                 };
@@ -217,12 +221,12 @@ impl Chat {
                         Availability::Ready(acp::Source::Claude)
                     }
                     (_, Some(Login::SignedOut), _) => match probe {
-                        Probe::AfterLogin(true) => Availability::LoginFailed(
-                            "The CLI still reports you’re signed out. Try the terminal command below.",
-                        ),
-                        Probe::AfterLogin(false) => Availability::LoginFailed(
-                            "Sign-in stopped or timed out. Retry or use the terminal command below.",
-                        ),
+                        Probe::AfterLogin(true) => Availability::LoginFailed(crate::i18n::t(
+                            "chat.setup.the_cli_still_reports_you_re_signed",
+                        )),
+                        Probe::AfterLogin(false) => Availability::LoginFailed(crate::i18n::t(
+                            "chat.setup.sign_in_stopped_or_timed_out_retry",
+                        )),
                         _ => Availability::SignIn,
                     },
                     (_, Some(_), _) => Availability::SignIn,
@@ -231,7 +235,9 @@ impl Chat {
                     _ => Availability::Missing,
                 };
                 if chat.installed() && chat.error.is_some_and(|e| chat.adapter.is_missing(e)) {
-                    chat.error = Some("Agent found. Restore your question to try again.");
+                    chat.error = Some(crate::i18n::t(
+                        "chat.setup.agent_found_restore_your_question_to_try",
+                    ));
                 }
                 cx.notify();
             });
@@ -254,7 +260,10 @@ impl Chat {
             let input = match &self.model {
                 Model::Custom(input) => input.clone(),
                 _ => {
-                    let input = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID"));
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(crate::i18n::t("chat.setup.model_id"))
+                    });
                     cx.subscribe_in(
                         &input,
                         window,
@@ -291,8 +300,11 @@ impl Chat {
             Login::SignedIn {
                 email: Some(email), ..
             } => Some(ui::visible(email).display),
-            Login::SignedIn { .. } => Some(format!("Signed in to {}", self.adapter.label())),
-            Login::ApiKey => Some("API key billing".into()),
+            Login::SignedIn { .. } => Some(crate::i18n::tf(
+                "chat.setup.signed_in_to",
+                &[("self_adapter_label", &(self.adapter.label()))],
+            )),
+            Login::ApiKey => Some(crate::i18n::t("chat.setup.api_key_billing").into()),
             _ => None,
         }
     }
@@ -301,7 +313,7 @@ impl Chat {
         let connector = self.availability == Availability::Ready(acp::Source::External)
             && matches!(self.adapter, CODEX | CLAUDE);
         let account = if connector {
-            "ACP connector · Billing unverified".to_string()
+            crate::i18n::t("chat.setup.acp_connector_billing_unverified").to_string()
         } else {
             self.account_label()?
         };
@@ -338,8 +350,8 @@ impl Chat {
                             t,
                         )
                         .debug_selector(|| "check-account".into())
-                        .tooltip("Check account again")
-                        .accessibility_label("Check account again")
+                        .tooltip(crate::i18n::t("chat.setup.check_account_again"))
+                        .accessibility_label(crate::i18n::t("chat.setup.check_account_again"))
                         .on_click(cx.listener(Self::recheck_account)),
                     )
                 }),
@@ -436,39 +448,51 @@ impl Chat {
         };
         let (headline, help) = match self.login {
             None => (
-                format!("Set up {agent}"),
-                "Install the command-line app using its guide. If you need to sign in, run this command in a terminal.",
+                crate::i18n::tf("chat.setup.set_up", &[("agent", &agent)]),
+                crate::i18n::t("chat.setup.install_the_command_line_app_using_its"),
             ),
             Some(Login::ApiKey) => (
-                format!("{agent} uses an API key"),
-                "Messages will be billed to your API account. To use a different account, switch in the CLI and check again.",
+                crate::i18n::tf("chat.setup.uses_an_api_key", &[("agent", &agent)]),
+                crate::i18n::t("chat.setup.messages_will_be_billed_to_your_api"),
             ),
             Some(Login::SignedOut) if signing_in => (
-                format!("Waiting for {agent} sign-in…"),
-                "Finish in your browser within five minutes. If it doesn’t open or asks for a code, cancel and sign in from a terminal.",
+                crate::i18n::tf("chat.setup.waiting_for_sign_in", &[("agent", &agent)]),
+                crate::i18n::t("chat.setup.finish_in_your_browser_within_five_minutes"),
             ),
             Some(Login::SignedOut) => (
-                format!("Sign in to {agent}"),
-                "Your installed CLI opens the browser. You can also run the command in a terminal, then check again.",
+                crate::i18n::tf("chat.setup.sign_in_to", &[("agent", &agent)]),
+                crate::i18n::t("chat.setup.your_installed_cli_opens_the_browser_you"),
             ),
             Some(Login::Other) => (
-                format!("Check your {agent} account"),
-                "This sign-in method is unsupported. Check your account in the CLI and try again.",
+                crate::i18n::tf("chat.setup.check_your_account", &[("agent", &agent)]),
+                crate::i18n::t("chat.setup.this_sign_in_method_is_unsupported_check"),
             ),
             _ => (
-                format!("Couldn’t verify your {agent} account"),
-                "Check your sign-in with the command below, then try again. A recent version of the CLI is required.",
+                crate::i18n::tf(
+                    "chat.setup.couldn_t_verify_your_account",
+                    &[("agent", &agent)],
+                ),
+                crate::i18n::t("chat.setup.check_your_sign_in_with_the_command"),
             ),
         };
         let command = match (self.adapter, &self.login) {
-            (CODEX, None | Some(Login::SignedOut)) => "codex login",
-            (CODEX, _) => "codex login status",
-            (CLAUDE, None | Some(Login::SignedOut)) => "claude auth login",
-            (CLAUDE, _) => "claude auth status",
+            (CODEX, None | Some(Login::SignedOut)) => crate::i18n::t("chat.setup.codex_login"),
+            (CODEX, _) => crate::i18n::t("chat.setup.codex_login_status"),
+            (CLAUDE, None | Some(Login::SignedOut)) => {
+                crate::i18n::t("chat.setup.claude_auth_login")
+            }
+            (CLAUDE, _) => crate::i18n::t("chat.setup.claude_auth_status"),
             _ => self.adapter.sign_in_command,
         };
         div()
-            .debug_selector(move || if missing { "agent-installation" } else { "chat-sign-in" }.into())
+            .debug_selector(move || {
+                if missing {
+                    "agent-installation"
+                } else {
+                    "chat-sign-in"
+                }
+                .into()
+            })
             .flex()
             .flex_col()
             .pt(px(2. * layout::SPACE_LG))
@@ -484,27 +508,49 @@ impl Chat {
                         .child(message),
                 )
             })
-            .when(missing, |panel| panel.child(
-                button("agent-guide", "Installation guide ↗", Tone::Primary, Control::Standard, t)
+            .when(missing, |panel| {
+                panel.child(
+                    button(
+                        "agent-guide",
+                        crate::i18n::t("chat.setup.installation_guide"),
+                        Tone::Primary,
+                        Control::Standard,
+                        t,
+                    )
                     .debug_selector(|| "agent-guide".into())
                     .on_click(move |_, _, cx| cx.open_url(guide)),
-            ))
-            .when(!signing_in, |panel| panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(layout::SPACE_SM))
-                    .child(div().min_w_0().flex_1().font_family(fonts(cx).editor.clone()).child(command))
-                    .child(
-                        icon_button("copy-sign-in", icon::COPY, Tone::Quiet, Control::Compact, t)
+                )
+            })
+            .when(!signing_in, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(layout::SPACE_SM))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .font_family(fonts(cx).editor.clone())
+                                .child(command),
+                        )
+                        .child(
+                            icon_button(
+                                "copy-sign-in",
+                                icon::COPY,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
                             .debug_selector(|| "copy-sign-in".into())
-                            .accessibility_label("Copy command")
-                            .tooltip("Copy command")
+                            .accessibility_label(crate::i18n::t("chat.setup.copy_command"))
+                            .tooltip(crate::i18n::t("chat.setup.copy_command"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()))
                             }),
-                    ),
-            ))
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -512,9 +558,13 @@ impl Chat {
                     .gap(px(layout::SPACE_SM))
                     .when(self.login == Some(Login::SignedOut), |actions| {
                         let (id, label, tone) = if signing_in {
-                            ("cancel-sign-in", "Cancel", Tone::Quiet)
+                            ("cancel-sign-in", crate::i18n::t("menu.cancel"), Tone::Quiet)
                         } else {
-                            ("sign-in", "Sign in", Tone::Primary)
+                            (
+                                "sign-in",
+                                crate::i18n::t("chat.setup.sign_in"),
+                                Tone::Primary,
+                            )
                         };
                         actions.child(
                             button(id, label, tone, Control::Standard, t)
@@ -526,7 +576,7 @@ impl Chat {
                         actions.child(
                             button(
                                 "use-api-key",
-                                "Use API key billing",
+                                crate::i18n::t("chat.setup.use_api_key_billing"),
                                 Tone::Primary,
                                 Control::Standard,
                                 t,
@@ -548,23 +598,35 @@ impl Chat {
                             })),
                         )
                     })
-                    .when(!signing_in, |actions| actions.child(
-                        button(
-                            "check-agent",
-                            if self.probe.is_some() { "Checking…" } else { "Check again" },
-                            Tone::Quiet,
-                            Control::Standard,
-                            t,
+                    .when(!signing_in, |actions| {
+                        actions.child(
+                            button(
+                                "check-agent",
+                                if self.probe.is_some() {
+                                    crate::i18n::t("chat.setup.checking")
+                                } else {
+                                    crate::i18n::t("chat.setup.check_again")
+                                },
+                                Tone::Quiet,
+                                Control::Standard,
+                                t,
+                            )
+                            .debug_selector(|| "check-agent".into())
+                            .disabled(self.probe.is_some())
+                            .on_click(cx.listener(Self::recheck_account)),
                         )
-                        .debug_selector(|| "check-agent".into())
-                        .disabled(self.probe.is_some())
-                        .on_click(cx.listener(Self::recheck_account)),
-                    )),
+                    }),
             )
-            .when(self.availability == Availability::StillMissing, |panel| panel.child(
-                div().debug_selector(|| "agent-still-missing".into())
-                    .text_color(t.text_muted)
-                    .child(format!("Still can’t find {agent}. If you’ve installed it, quit DBDelve and reopen it from the same terminal.")),
-            ))
+            .when(self.availability == Availability::StillMissing, |panel| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "agent-still-missing".into())
+                        .text_color(t.text_muted)
+                        .child(crate::i18n::tf(
+                            "chat.setup.still_can_t_find_if_you_ve",
+                            &[("agent", &agent)],
+                        )),
+                )
+            })
     }
 }

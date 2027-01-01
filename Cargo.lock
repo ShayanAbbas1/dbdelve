@@ -2656,6 +2656,7 @@ dependencies = [
  "sqlformat",
  "sqlparser",
  "ssm-tunnel",
+ "sys-locale",
  "tar",
  "tempfile",
  "tiberius",

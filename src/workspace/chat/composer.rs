@@ -80,9 +80,9 @@ impl Chat {
 
     pub(super) fn access_hint(&self) -> &'static str {
         if self.locked() {
-            "Database access changed. Start a new chat to choose a connection."
+            crate::i18n::t("chat.composer.database_access_changed_start_a_new_chat")
         } else {
-            "Database access changed. Choose a connection or select No database."
+            crate::i18n::t("chat.composer.database_access_changed_choose_a_connection_or")
         }
     }
 
@@ -104,13 +104,16 @@ impl Chat {
             .map(|(p, _)| name(p))
             .collect::<Vec<_>>();
         let label = if !enabled {
-            "No database".to_owned()
+            crate::i18n::t("chat.composer.no_database").to_owned()
         } else if chosen.len() != selected.len() {
-            "Access changed".into()
+            crate::i18n::t("chat.composer.access_changed").into()
         } else if chosen.len() == 1 {
             chosen[0].clone()
         } else {
-            format!("{} connections", chosen.len())
+            crate::i18n::tf(
+                "chat.composer.connections",
+                &[("chosen_len", &(chosen.len()))],
+            )
         };
         let policy = workspace.settings.agent_policy.summary();
         let tip = if chosen.len() != selected.len() {
@@ -118,9 +121,9 @@ impl Chat {
         } else if enabled {
             format!("{} · {policy}", chosen.join(", "))
         } else if locked {
-            "Start a new chat to connect a database.".into()
+            crate::i18n::t("chat.composer.start_a_new_chat_to_connect_a").into()
         } else {
-            "Choose which databases this chat can access.".into()
+            crate::i18n::t("chat.composer.choose_which_databases_this_chat_can_access").into()
         };
         let server = workspace.chat_tools_available();
         let selected = selected.clone();
@@ -130,7 +133,10 @@ impl Chat {
         let login = self.login.clone();
         ui::control("chat-mcp", Tone::Quiet, Control::Compact)
             .debug_selector(|| "chat-mcp".into())
-            .accessibility_label(format!("Database access for this chat, {label}"))
+            .accessibility_label(crate::i18n::tf(
+                "chat.composer.database_access_for_this_chat",
+                &[("label", &label)],
+            ))
             .min_w_0()
             .max_w_full()
             .px(px(layout::SPACE_XS))
@@ -221,15 +227,15 @@ impl Chat {
                             })
                     };
                 let mut menu = picker_menu(menu, rows.len() > 2).label(if locked {
-                    "Start a new chat to change access"
+                    crate::i18n::t("chat.composer.start_a_new_chat_to_change_access")
                 } else {
-                    "Database access for this chat"
+                    crate::i18n::t("chat.composer.database_access_for_this_chat_2")
                 });
                 if !locked || !enabled {
                     menu = menu.item(option(
                         "chat-no-database".into(),
-                        "No database".into(),
-                        "Chat without database tools".into(),
+                        crate::i18n::t("chat.composer.no_database").into(),
+                        crate::i18n::t("chat.composer.chat_without_database_tools").into(),
                         HashSet::new(),
                     ));
                 }
@@ -247,14 +253,14 @@ impl Chat {
                             continue;
                         }
                         let current = if Some(&profile.id) == active {
-                            " · Current tab"
+                            crate::i18n::t("chat.composer.current_tab")
                         } else {
                             ""
                         };
                         let detail = format!(
                             "{} · {}{current}",
                             profile.config.engine().label(),
-                            workspace.agent_access_label(profile)
+                            workspace.agent_access_mode(profile).label()
                         );
                         available.insert(profile.id.clone());
                         menu = menu.item(option(
@@ -268,29 +274,35 @@ impl Chat {
                         menu = menu.separator().item(option(
                             "chat-connections-all".into(),
                             if available.len() == 2 {
-                                "Both connections".into()
+                                crate::i18n::t("chat.composer.both_connections").into()
                             } else {
-                                format!("All {} connections", available.len())
+                                crate::i18n::tf(
+                                    "chat.composer.all_connections",
+                                    &[("available_len", &(available.len()))],
+                                )
                             },
-                            "New connections won’t be added to this chat".into(),
+                            crate::i18n::t("chat.composer.new_connections_won_t_be_added_to")
+                                .into(),
                             available,
                         ));
                     }
                 }
                 let owner = owner.clone();
                 let hint = if !server {
-                    "Turn on the MCP server in AI Features"
+                    crate::i18n::t("chat.composer.turn_on_the_mcp_server_in_ai")
                 } else if !locked && rows.is_empty() {
-                    "Share a connection in AI Features first"
+                    crate::i18n::t("chat.composer.share_a_connection_in_ai_features_first")
                 } else if locked && rows.is_empty() {
-                    "Review connections and permissions in AI Features"
+                    crate::i18n::t(
+                        "chat.composer.review_connections_and_permissions_in_ai_features",
+                    )
                 } else {
                     &policy
                 };
                 menu.separator().item(
                     choice(
                         "chat-manage-access".into(),
-                        "Manage database access…".into(),
+                        crate::i18n::t("chat.composer.manage_database_access").into(),
                         hint.into(),
                         false,
                     )
@@ -307,10 +319,10 @@ impl Chat {
         let current = self.model.id(cx).unwrap_or_default();
         let adapter = self.adapter;
         let conversation = self.conversation.clone();
-        let default = "CLI default";
+        let default = crate::i18n::t("chat.composer.cli_default");
         let id = self.resolved_model.as_ref().or(current.as_ref());
         let label = if custom && !locked {
-            "Custom model".to_owned()
+            crate::i18n::t("chat.composer.custom_model").to_owned()
         } else if let Some(id) = id {
             self.models
                 .iter()
@@ -318,7 +330,7 @@ impl Chat {
                 .map(|m| model_name(&m.name))
                 .unwrap_or_else(|| model_name(id))
         } else {
-            "Default".to_owned()
+            crate::i18n::t("chat.composer.default").to_owned()
         };
         let title = match id {
             Some(id) if id != &label => format!("{label} · {id}"),
@@ -337,9 +349,12 @@ impl Chat {
                 div()
                     .id("chat-model-label")
                     .tooltip(picker_tip(if locked {
-                        format!("{title} · Start a new chat to change models.")
+                        crate::i18n::tf(
+                            "chat.composer.start_a_new_chat_to_change_models",
+                            &[("title", &title)],
+                        )
                     } else {
-                        format!("Choose model · {title}")
+                        crate::i18n::tf("chat.composer.choose_model", &[("title", &title)])
                     }))
                     .w_full()
                     .min_w_0()
@@ -370,8 +385,9 @@ impl Chat {
             return trigger
                 .debug_selector(|| "chat-model-current".into())
                 .disabled(true)
-                .accessibility_label(format!(
-                    "Model, {title}. Start a new chat to change models."
+                .accessibility_label(crate::i18n::tf(
+                    "chat.composer.model_start_a_new_chat_to_change",
+                    &[("title", &title)],
                 ))
                 .into_any_element();
         }
@@ -380,7 +396,10 @@ impl Chat {
         let login = self.login.clone();
         trigger
             .debug_selector(|| "chat-model".into())
-            .accessibility_label(format!("Choose model, currently {title}"))
+            .accessibility_label(crate::i18n::tf(
+                "chat.composer.choose_model_currently",
+                &[("title", &title)],
+            ))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                 let mut menu = picker_menu(menu, models.len() > 3);
                 for index in 0..=models.len() + 1 {
@@ -390,9 +409,15 @@ impl Chat {
                     let (title, detail) = if let Some(model) = model {
                         let name = model_name(&model.name);
                         let detail = if model.is_default {
-                            format!("{} · Default in {}", model.id, adapter.label())
+                            crate::i18n::tf(
+                                "chat.composer.default_in",
+                                &[
+                                    ("model_id", &model.id),
+                                    ("adapter_label", &(adapter.label())),
+                                ],
+                            )
                         } else if adapter == setup::CLAUDE && login.is_some() {
-                            format!("Alias · {}", model.id)
+                            crate::i18n::tf("chat.composer.alias", &[("model_id", &model.id)])
                         } else if name == model.id {
                             String::new()
                         } else {
@@ -401,13 +426,16 @@ impl Chat {
                         (name, detail)
                     } else if is_custom {
                         (
-                            "Custom model ID…".into(),
-                            "Enter an exact model or version".into(),
+                            crate::i18n::t("chat.composer.custom_model_id").into(),
+                            crate::i18n::t("chat.composer.enter_an_exact_model_or_version").into(),
                         )
                     } else {
                         (
                             default.to_owned(),
-                            format!("Follow your {} settings", adapter.label()),
+                            crate::i18n::tf(
+                                "chat.composer.follow_your_settings",
+                                &[("adapter_label", &(adapter.label()))],
+                            ),
                         )
                     };
                     if is_custom || index == 1 {
@@ -448,14 +476,19 @@ impl Chat {
     fn approval_picker(&self, t: Theme, cx: &Context<Workspace>) -> AnyElement {
         let auto = self.auto_dbdelve;
         let label = if auto {
-            "Auto-approve"
+            crate::i18n::t("chat.composer.auto_approve")
         } else {
-            "Ask each time"
+            crate::i18n::t("chat.composer.ask_each_time")
         };
         let trigger = ui::control("chat-approval", Tone::Quiet, Control::Compact)
             .debug_selector(move || if auto { "chat-auto" } else { "chat-ask" }.into())
-            .accessibility_label(format!("Tool approvals, {label}"))
-            .tooltip("DBDelve still enforces connection modes and AI Features permissions.")
+            .accessibility_label(crate::i18n::tf(
+                "chat.composer.tool_approvals",
+                &[("label", &label)],
+            ))
+            .tooltip(crate::i18n::t(
+                "chat.composer.dbdelve_still_enforces_connection_modes_and_ai",
+            ))
             .px(px(layout::SPACE_XS))
             .child(ui::button_label(label, Tone::Quiet, Control::Compact, t));
         if self.busy || self.error.is_some() {
@@ -465,19 +498,22 @@ impl Chat {
         trigger
             .child(ui::row_icon(t, icon::CHEVRON_DOWN))
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let mut menu = picker_menu(menu, false).label("DBDelve tool calls");
+                let mut menu = picker_menu(menu, false)
+                    .label(crate::i18n::t("chat.composer.dbdelve_tool_calls"));
                 for (value, selector, title, detail) in [
                     (
                         false,
                         "chat-review-each",
-                        "Ask each time",
-                        "Review every tool call in this chat.",
+                        crate::i18n::t("chat.composer.ask_each_time"),
+                        crate::i18n::t("chat.composer.review_every_tool_call_in_this_chat"),
                     ),
                     (
                         true,
                         "chat-use-policy",
-                        "Auto-approve",
-                        "Use AI Features permissions. Ask still prompts.",
+                        crate::i18n::t("chat.composer.auto_approve"),
+                        crate::i18n::t(
+                            "chat.composer.use_ai_features_permissions_ask_still_prompts",
+                        ),
                     ),
                 ] {
                     let owner = owner.clone();
@@ -515,7 +551,7 @@ impl Chat {
             return Some(
                 row.text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child("Checking files…"),
+                    .child(crate::i18n::t("chat.composer.checking_files")),
             );
         }
         let index = w.attachment_profile()?;
@@ -531,15 +567,15 @@ impl Chat {
                 p.attached_files[0].path(),
             )))
         } else {
-            format!("{count} files")
+            crate::i18n::tf("chat.composer.files", &[("count", &count)])
         };
         let id = p.id.clone();
         let label = if !w.chat_tools_available() {
-            "Enable file access…".into()
+            crate::i18n::t("chat.composer.enable_file_access").into()
         } else if active {
             caption
         } else {
-            format!("Use {caption}")
+            crate::i18n::tf("chat.composer.use", &[("caption", &caption)])
         };
         let mut tip = p
             .attached_files
@@ -549,9 +585,9 @@ impl Chat {
             .collect::<Vec<_>>()
             .join("\n");
         if count > 3 {
-            tip.push_str(&format!(
-                "\nAnd {} more. View all in AI Features.",
-                count - 3
+            tip.push_str(&crate::i18n::tf(
+                "chat.composer.and_more_view_all_in_ai_features",
+                &[("count_3", &(count - 3))],
             ));
         }
         let chip = ui::control("chat-use-files", Tone::Quiet, Control::Compact)
@@ -581,14 +617,16 @@ impl Chat {
                     row.child(
                         button(
                             "chat-keep-history",
-                            "Keep chats…",
+                            crate::i18n::t("chat.composer.keep_chats"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
                         )
                         .debug_selector(|| "chat-keep-history".into())
                         .disabled(self.busy)
-                        .tooltip("Choose how long to keep chat history on this device")
+                        .tooltip(crate::i18n::t(
+                            "chat.composer.choose_how_long_to_keep_chat_history",
+                        ))
                         .on_click(cx.listener(|w, _, window, cx| {
                             w.history_action(history::Action::Show, window, cx)
                         })),
@@ -626,11 +664,11 @@ impl Chat {
             .p_0()
             .flex_shrink_0()
             .debug_selector(|| "send-chat".into())
-            .accessibility_label("Send message")
+            .accessibility_label(crate::i18n::t("chat.composer.send_message"))
             .tooltip(if self.installed() {
-                "Enter to send · Shift+Enter for a new line"
+                crate::i18n::t("chat.composer.enter_to_send_shift_enter_for_a")
             } else {
-                "Finish agent setup to send your draft"
+                crate::i18n::t("chat.composer.finish_agent_setup_to_send_your_draft")
             })
             .disabled(!ready)
             .when(ready, |button| {
@@ -666,12 +704,12 @@ impl Chat {
         let context = attached.then(|| {
             let label = match grid {
                 Some(grid) if !stale => match grid.columns().len() {
-                    1 => "1 column".into(),
-                    n => format!("{n} columns"),
+                    1 => crate::i18n::t("diagram_view.1_column").into(),
+                    n => crate::i18n::tf("chat.composer.columns", &[("n", &n)]),
                 },
-                _ => "Detach columns".to_owned(),
+                _ => crate::i18n::t("chat.composer.detach_columns").to_owned(),
             };
-            let tip = "Remove column names and types from this message";
+            let tip = crate::i18n::t("chat.composer.remove_column_names_and_types_from_this");
             let ink = if stale { t.danger } else { t.accent };
             let chip = ui::control("chat-columns", Tone::Quiet, Control::Compact)
                 .debug_selector(|| "chat-columns".into())
@@ -701,20 +739,32 @@ impl Chat {
             })
             .when(!attached && !approval, |r| r.child(database()))
             .child(
-                icon_button("chat-attach-files", icon::ATTACH, Tone::Quiet, Control::Standard, t)
-                    .debug_selector(|| "chat-attach-files".into())
-                    .rounded_full()
-                    .accessibility_label("Attach data files")
-                    .tooltip("Attach CSV, TSV, JSON, Parquet or spreadsheet files. You can also paste a path or use /file followed by a path.")
-                    .disabled(self.busy || self.pending_files)
-                    .on_click(cx.listener(|w, _, window, cx| w.pick_chat_files(window, cx))),
+                icon_button(
+                    "chat-attach-files",
+                    icon::ATTACH,
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .debug_selector(|| "chat-attach-files".into())
+                .rounded_full()
+                .accessibility_label(crate::i18n::t("chat.composer.attach_data_files"))
+                .tooltip(crate::i18n::t(
+                    "chat.composer.attach_csv_tsv_json_parquet_or_spreadsheet",
+                ))
+                .disabled(self.busy || self.pending_files)
+                .on_click(cx.listener(|w, _, window, cx| w.pick_chat_files(window, cx))),
             )
             .when(!attached && grid.is_some(), |r| {
                 r.child(
                     ui::control("chat-columns", Tone::Quiet, Control::Compact)
                         .debug_selector(|| "chat-columns".into())
-                        .accessibility_label("Attach column names and types to this message")
-                        .tooltip("Attach columns · Share names and types only")
+                        .accessibility_label(crate::i18n::t(
+                            "chat.composer.attach_column_names_and_types_to_this",
+                        ))
+                        .tooltip(crate::i18n::t(
+                            "chat.composer.attach_columns_share_names_and_types_only",
+                        ))
                         .ml_auto()
                         .rounded_full()
                         .p_0()
@@ -738,8 +788,8 @@ impl Chat {
                         .debug_selector(|| "stop-chat".into())
                         .rounded(side / 2.)
                         .bg(t.element_active)
-                        .accessibility_label("Stop agent")
-                        .tooltip("Stop agent")
+                        .accessibility_label(crate::i18n::t("chat.composer.stop_agent"))
+                        .tooltip(crate::i18n::t("chat.composer.stop_agent"))
                         .on_click(cx.listener(|w, _, window, cx| {
                             if let Some(chat) = &mut w.chat
                                 && chat.busy
@@ -752,7 +802,9 @@ impl Chat {
                                 }
                                 chat.permission = None;
                                 chat.busy = false;
-                                chat.error = Some("Stopped. Start a new chat to continue.");
+                                chat.error = Some(crate::i18n::t(
+                                    "chat.composer.stopped_start_a_new_chat_to_continue",
+                                ));
                                 chat.input.focus_handle(cx).focus(window, cx);
                                 w.end_chat_turn(cx);
                                 cx.notify();
@@ -765,7 +817,9 @@ impl Chat {
         let warning = if !access {
             Some(self.access_hint())
         } else if stale {
-            Some("Return to the attached result or detach its columns.")
+            Some(crate::i18n::t(
+                "chat.composer.return_to_the_attached_result_or_detach",
+            ))
         } else {
             model.err()
         };
@@ -789,7 +843,7 @@ impl Chat {
                             .appearance(false)
                             .px(px(6.))
                             .py(px(layout::SPACE_XS))
-                            .aria_label("Message to agent"),
+                            .aria_label(crate::i18n::t("chat.composer.message_to_agent")),
                     )
                     .when(focused && access && !self.pending_files, |field| {
                         self.object_input(field, workspace, profiles, cx)
@@ -812,7 +866,9 @@ impl Chat {
             && self.installed()
         {
             pane = pane.child(div().debug_selector(|| "chat-model-id".into()).child(
-                gpui_component::Sizable::small(Input::new(input).aria_label("Custom model ID")),
+                gpui_component::Sizable::small(
+                    Input::new(input).aria_label(crate::i18n::t("chat.composer.custom_model_id_2")),
+                ),
             ));
         }
         div()
@@ -922,7 +978,7 @@ fn model_name(name: &str) -> String {
             Some("opus") => "Opus",
             _ => return name.to_owned(),
         };
-        let mut label = format!("Claude {family}");
+        let mut label = crate::i18n::tf("chat.composer.claude", &[("family", &family)]);
         if let Some(major) = parts.next() {
             label.push_str(&format!(" {major}"));
             for part in parts {

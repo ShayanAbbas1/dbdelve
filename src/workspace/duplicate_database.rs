@@ -13,7 +13,10 @@ impl Workspace {
             return;
         };
         let Some(connection) = profile.connection() else {
-            self.note("Connect before duplicating a database.".into(), cx);
+            self.note(
+                crate::i18n::t("duplicate_database.connect_before_duplicating_a_database").into(),
+                cx,
+            );
             return;
         };
         let target = profile.config.target();
@@ -21,7 +24,10 @@ impl Workspace {
             .or_else(|| profile.active_database())
             .unwrap_or_default();
         if !target.duplicate_to_file() && source.is_empty() {
-            self.note("Select a database to duplicate first.".into(), cx);
+            self.note(
+                crate::i18n::t("duplicate_database.select_a_database_to_duplicate_first").into(),
+                cx,
+            );
             return;
         }
         let (id, generation) = (profile.id.clone(), profile.generation);
@@ -46,8 +52,10 @@ impl Workspace {
                     .is_some_and(|profile| profile.id == id && profile.generation == generation)
                 {
                     workspace.note(
-                        "The active connection changed. Discarded the draft. Start the copy again."
-                            .into(),
+                        crate::i18n::t(
+                            "duplicate_database.the_active_connection_changed_discarded_the_draft",
+                        )
+                        .into(),
                         cx,
                     );
                     return;

@@ -68,6 +68,9 @@ pub(crate) type IdleCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 /// retargeted at another — it does not exist outside its profile.
 pub(crate) struct Profile {
     pub(crate) id: String,
+    /// This window saw the dashboard's connection removed elsewhere.
+    /// Closing its last board must not let a deferred save recreate it.
+    pub(crate) board_owner_removed: bool,
     pub(crate) name: String,
     pub(crate) config: ConnectionConfig,
     pub(crate) color: Option<ConnectionColor>,
@@ -425,31 +428,25 @@ impl Profile {
             .iter()
             .any(|tab| tab.data_file().is_some())
         {
-            Some(
-                "Share open files in AI Features or attach a file in chat. User-created in-memory tables and views are private.",
-            )
+            Some(crate::i18n::t("session.share_open_files_in_ai_features_or"))
         } else if self
             .session
             .queries
             .iter()
             .any(|tab| matches!(tab.source, DataSource::Checking(..)))
         {
-            Some("Checking a data file. Share it in AI Features when the check finishes.")
+            Some(crate::i18n::t("session.checking_a_data_file_share_it_in"))
         } else if self
             .session
             .queries
             .iter()
             .any(|tab| matches!(tab.source, DataSource::Unavailable(..)))
         {
-            Some("A data file could not be opened. Reconnect the file and share it in AI Features.")
+            Some(crate::i18n::t("session.a_data_file_could_not_be_opened"))
         } else if self.session.queries.iter().any(QueryTab::can_reconnect) {
-            Some(
-                "After a restart, attach a file in chat or use Reconnect file… to verify it. In-memory tables and views stay private.",
-            )
+            Some(crate::i18n::t("session.after_a_restart_attach_a_file_in"))
         } else {
-            Some(
-                "Attach a file in chat or share an open file in AI Features. User-created in-memory DuckDB tables and views are private.",
-            )
+            Some(crate::i18n::t("session.attach_a_file_in_chat_or_share"))
         }
     }
 
@@ -703,9 +700,9 @@ impl Profile {
     /// once, said to the user when one does.
     pub(crate) fn in_turn(&self) -> Option<&'static str> {
         if self.in_transaction {
-            Some("Ran one at a time: a transaction is open on this connection.")
+            Some(crate::i18n::t("session.ran_one_at_a_time_a_transaction"))
         } else if self.session_changed {
-            Some("Ran one at a time: this connection's session settings were changed.")
+            Some(crate::i18n::t("session.ran_one_at_a_time_this_connection"))
         } else {
             None
         }
@@ -1243,13 +1240,8 @@ impl Profile {
     /// `START TRANSACTION` would commit it first. A single statement carries
     /// no bracket and joins the transaction, as the user's own would.
     pub(crate) fn own_write_refusal(&self, sql: &str) -> Option<String> {
-        (self.in_transaction && crate::sql::ends_transaction(self.config.engine(), sql)).then(
-            || {
-                "Not sent: a transaction is open on this connection, and the batch of edits \
-                 would end it with a COMMIT of its own."
-                    .into()
-            },
-        )
+        (self.in_transaction && crate::sql::ends_transaction(self.config.engine(), sql))
+            .then(|| crate::i18n::t("session.not_sent_a_transaction_is_open_on").into())
     }
 
     pub(crate) fn agent_accessible(&self) -> bool {
@@ -1703,6 +1695,8 @@ pub(crate) struct Session {
     /// transaction opened and the switch goes back to Auto when it lands.
     pub(crate) manual_after_begin: Option<Tab>,
     pub(crate) notice: Option<String>,
+    // Remember the exact rendered notice so clearing it does not depend on word order.
+    pub(crate) draft_refusal: Option<String>,
     /// What a statement's run cost beyond its result (`QueryResult::notice`),
     /// said only while the tab it ran on is in front, under any `notice`.
     pub(crate) tab_notice: Option<(Tab, String)>,
@@ -1780,14 +1774,15 @@ pub(crate) struct ParkedRefresh {
 /// is open on the connection, at review and at Run alike: the apply opens and
 /// ends a transaction of its own, and its `BEGIN` and `COMMIT` would end the
 /// user's (MySQL and MariaDB commit it at the `START TRANSACTION`).
-pub(crate) const APPLY_IN_TRANSACTION: &str =
-    "A transaction is open on this connection; the edits were not applied.";
+pub(crate) fn apply_in_transaction() -> &'static str {
+    crate::i18n::t("session.apply_in_transaction")
+}
 
 /// Why a review written to join the user's transaction is not run once that
 /// transaction has ended ([`ApplyReview::joining`]).
-pub(crate) const JOINING_ENDED_REFUSAL: &str = "Not sent: these edits were written to join the \
-     transaction that was open, which has since ended. Apply them again to write them as a \
-     batch of their own.";
+pub(crate) fn joining_ended_refusal() -> &'static str {
+    crate::i18n::t("session.joining_ended_refusal")
+}
 
 /// A generated statement waiting to be read and run.
 pub(crate) struct ApplyReview {
@@ -2050,7 +2045,7 @@ impl ImportSource {
                 || path.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             ),
-            Self::Clipboard(_) => "Clipboard".into(),
+            Self::Clipboard(_) => crate::i18n::t("session.clipboard").into(),
         }
     }
 }
@@ -2083,7 +2078,7 @@ pub(crate) enum ImportPhase {
 pub(crate) fn insert_placeholder(nulled: bool, touched: bool, sends_empty: bool) -> &'static str {
     match (nulled, touched && sends_empty) {
         (true, _) => "NULL",
-        (false, true) => "empty string",
+        (false, true) => crate::i18n::t("session.empty_string"),
         (false, false) => "DEFAULT",
     }
 }
@@ -2292,7 +2287,8 @@ impl Session {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let explorer_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter…"));
+        let explorer_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("session.filter")));
         cx.subscribe(&explorer_filter, {
             let id = id.clone();
             move |workspace, _, event: &InputEvent, cx| {
@@ -2389,6 +2385,7 @@ impl Session {
             auto_after_end: None,
             manual_after_begin: None,
             notice,
+            draft_refusal: None,
             tab_notice: None,
             apply_review: None,
             draft_out: Vec::new(),
@@ -2422,7 +2419,10 @@ impl Session {
         if let Some((outcome, displayed)) = &mut self.restore_notice
             && self.notice.as_ref() == Some(displayed)
         {
-            *displayed = format!("{outcome} Metadata refresh failed. {error}");
+            *displayed = crate::i18n::tf(
+                "session.metadata_refresh_failed",
+                &[("outcome", &outcome), ("error", &error)],
+            );
             self.notice = Some(displayed.clone());
         } else {
             self.restore_notice = None;
@@ -2703,9 +2703,9 @@ impl Session {
                 continue;
             }
             unbound.get_or_insert_with(|| {
-                format!(
-                    "{} was open in two tabs, so one of them is untitled now.",
-                    sql_file::file_name(&file.path)
+                crate::i18n::tf(
+                    "session.was_open_in_two_tabs_so_one",
+                    &[("value1", &(sql_file::file_name(&file.path)))],
                 )
             });
             tab.file = None;
@@ -3218,7 +3218,7 @@ pub(crate) fn query_name_refusal(
     saved_queries
         .iter()
         .find(|saved| Some(saved.as_str()) != keeping && store::same_query_name(saved, name))
-        .map(|saved| format!("A query named {saved} already exists."))
+        .map(|saved| crate::i18n::tf("session.a_query_named_already_exists", &[("saved", &saved)]))
 }
 
 /// What the Delete dialog asks about.
@@ -3291,19 +3291,32 @@ impl AfterEdits {
     /// of its sentence.
     fn leaves(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Close { .. } => ("Close tab", "Closing it"),
+            Self::Close { .. } => (
+                crate::i18n::t("palette.close_tab"),
+                crate::i18n::t("session.closing_it"),
+            ),
             Self::Requery { .. }
             | Self::Refresh
             | Self::Filter { .. }
             | Self::ViewSorting(_)
-            | Self::Sort(_) => ("Discard edits", "Reading the rows again"),
-            Self::Run | Self::Rerun { .. } => ("Discard edits", "Running the statement"),
+            | Self::Sort(_) => (
+                crate::i18n::t("palette.discard_edits"),
+                crate::i18n::t("session.reading_the_rows_again"),
+            ),
+            Self::Run | Self::Rerun { .. } => (
+                crate::i18n::t("palette.discard_edits"),
+                crate::i18n::t("session.running_the_statement"),
+            ),
             // Reached only over a row the server refused: any other Row view's
             // row is sent first, and a Draft view is not asked.
-            Self::Activate(_) | Self::FocusPane { .. } | Self::CloseViews { .. } => {
-                ("Discard edits", "Switching to another tab")
-            }
-            Self::EditMode(_) => ("Discard edits", "Switching the edit mode"),
+            Self::Activate(_) | Self::FocusPane { .. } | Self::CloseViews { .. } => (
+                crate::i18n::t("palette.discard_edits"),
+                crate::i18n::t("session.switching_to_another_tab"),
+            ),
+            Self::EditMode(_) => (
+                crate::i18n::t("palette.discard_edits"),
+                crate::i18n::t("session.switching_the_edit_mode"),
+            ),
         }
     }
 
@@ -3312,7 +3325,10 @@ impl AfterEdits {
         let (title, act) = self.leaves();
         (
             title,
-            format!("This tab has cell edits that have not been applied. {act} discards them."),
+            crate::i18n::tf(
+                "session.this_tab_has_cell_edits_that_have",
+                &[("act", &act)],
+            ),
         )
     }
 
@@ -3322,10 +3338,7 @@ impl AfterEdits {
         let (title, act) = self.leaves();
         (
             title,
-            format!(
-                "The server refused a row of this tab, so its edits have not been applied. \
-                 {act} discards that row's edits."
-            ),
+            crate::i18n::tf("session.the_server_refused_a_row_of_this", &[("act", &act)]),
         )
     }
 }
@@ -3414,14 +3427,14 @@ impl ResultView {
         Self::Compare,
     ];
 
-    /// The switch's word for it, which also names its debug selector.
+    /// The switch's display label.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Table => "Table",
+            Self::Table => crate::i18n::t("session.table"),
             Self::Json => "JSON",
-            Self::Chart => "Chart",
-            Self::Map => "Map",
-            Self::Compare => "Compare",
+            Self::Chart => crate::i18n::t("session.chart"),
+            Self::Map => crate::i18n::t("session.map"),
+            Self::Compare => crate::i18n::t("session.compare"),
         }
     }
 
@@ -3449,17 +3462,20 @@ impl ResultView {
     /// on a map".
     pub(crate) fn phrase(self) -> &'static str {
         match self {
-            Self::Table => "as a table",
-            Self::Json => "as JSON",
-            Self::Chart => "as a chart",
-            Self::Map => "on a map",
-            Self::Compare => "in comparison view",
+            Self::Table => crate::i18n::t("session.as_a_table"),
+            Self::Json => crate::i18n::t("session.as_json"),
+            Self::Chart => crate::i18n::t("session.as_a_chart"),
+            Self::Map => crate::i18n::t("session.on_a_map"),
+            Self::Compare => crate::i18n::t("session.in_comparison_view"),
         }
     }
 
     /// Why it does not open over an edit.
     pub(crate) fn after_editing(self) -> String {
-        format!("Finish editing to show the result {}", self.phrase())
+        crate::i18n::tf(
+            "session.finish_editing_to_show_the_result",
+            &[("self_phrase", &(self.phrase()))],
+        )
     }
 }
 
@@ -3538,7 +3554,7 @@ impl Routed {
                 Ok((session, schema))
             }
             Self::Unavailable => Err(DbError {
-                message: "The connection is not open.".into(),
+                message: crate::i18n::t("session.the_connection_is_not_open").into(),
                 position: None,
             }),
         }
@@ -3703,8 +3719,9 @@ impl Bound {
     /// [`Bound::edit`].
     pub(crate) fn write_refusal(&self, database: &str) -> Option<String> {
         self.in_transaction().then(|| {
-            format!(
-                "Not sent: a transaction is open on the session of {database}, and the change would run inside it."
+            crate::i18n::tf(
+                "session.not_sent_a_transaction_is_open_on_2",
+                &[("database", &database)],
             )
         })
     }
@@ -3813,9 +3830,9 @@ impl Depth {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Depth::Relations => "Relations",
-            Depth::Routines => "+ Routines",
-            Depth::Sizes => "+ Sizes",
+            Depth::Relations => crate::i18n::t("form.depth.relations"),
+            Depth::Routines => crate::i18n::t("form.depth.routines"),
+            Depth::Sizes => crate::i18n::t("form.depth.sizes"),
         }
     }
 }
@@ -4393,9 +4410,9 @@ impl EditMode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic",
-            Self::Draft => "Draft",
-            Self::Row => "Row",
+            Self::Classic => crate::i18n::t("edit_mode.classic"),
+            Self::Draft => crate::i18n::t("edit_mode.draft"),
+            Self::Row => crate::i18n::t("edit_mode.row"),
         }
     }
 }
@@ -4709,8 +4726,11 @@ impl<G: Clone> Queue<G> {
             .count();
         match committed {
             0 => None,
-            1 => Some("1 statement before it was already committed.".into()),
-            n => Some(format!("{n} statements before it were already committed.")),
+            1 => Some(crate::i18n::t("session.1_statement_before_it_was_already_committed").into()),
+            n => Some(crate::i18n::tf(
+                "session.statements_before_it_were_already_committed",
+                &[("n", &n)],
+            )),
         }
     }
 
@@ -4822,7 +4842,7 @@ fn give_slot_back<G: PartialEq>(
     let borrowed = std::mem::replace(results, grid);
     let left = match std::mem::replace(query, state) {
         QueryState::Running { .. } | QueryState::Idle => QueryState::Failed(DbError {
-            message: "This result was interrupted. Run the statement again to see it.".into(),
+            message: crate::i18n::t("session.this_result_was_interrupted_run_the_statement").into(),
             position: None,
         }),
         left => left,
@@ -6096,7 +6116,10 @@ fn stored_text(profile_id: &str, stored: &store::StoredQueryTab) -> StoredText {
         Err(message) => match store::set_aside_scratch(profile_id, stored.id) {
             Ok(aside) => (
                 None,
-                Some(format!("{message} It was kept as {}.", aside.display())),
+                Some(crate::i18n::tf(
+                    "session.it_was_kept_as",
+                    &[("message", &(message)), ("aside", &(aside.display()))],
+                )),
                 false,
             ),
             Err(_) => (None, Some(message), true),
@@ -6182,10 +6205,12 @@ fn put_aside_foreign_scratch(
     }
     match store::set_aside_scratch(profile_id, id) {
         Ok(aside) => (
-            Some(format!(
-                "Text an older DBDelve left for {} was kept as {}.",
-                sql_file::file_name(path),
-                aside.display()
+            Some(crate::i18n::tf(
+                "session.text_an_older_dbdelve_left_for_was",
+                &[
+                    ("sql_file_file_name_path", &(sql_file::file_name(path))),
+                    ("aside", &(aside.display())),
+                ],
             )),
             false,
         ),

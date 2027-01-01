@@ -73,8 +73,9 @@ fn text(value: Value, key: &str) -> Result<String> {
     {
         return Ok(s.to_string());
     }
-    Err(Error::runtime(format!(
-        "Use 1–100 trimmed, single-line characters for control {key}."
+    Err(Error::runtime(crate::i18n::tf(
+        "visual.controls.use_1_100_trimmed_single_line_characters",
+        &[("key", &key)],
     )))
 }
 
@@ -82,8 +83,9 @@ fn number(table: &Table, key: &str) -> Result<f64> {
     match table.raw_get(key)? {
         Value::Integer(i) => Ok(i as f64),
         Value::Number(n) if n.is_finite() => Ok(n),
-        _ => Err(Error::runtime(format!(
-            "Use a finite number for slider {key}."
+        _ => Err(Error::runtime(crate::i18n::tf(
+            "visual.controls.use_a_finite_number_for_slider",
+            &[("key", &key)],
         ))),
     }
 }
@@ -95,13 +97,17 @@ fn select(table: &Table) -> Result<Kind> {
     for i in 1..=count {
         let option = text(list.raw_get(i)?, "option")?;
         if options.contains(&option) {
-            return Err(Error::runtime("Use distinct select options."));
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.controls.use_distinct_select_options",
+            )));
         }
         options.push(option);
     }
     let default = text(table.raw_get("default")?, "default")?;
     if !options.contains(&default) {
-        return Err(Error::runtime("Choose a select default from its options."));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.controls.choose_a_select_default_from_its_options",
+        )));
     }
     Ok(Kind::Select { options, default })
 }
@@ -112,9 +118,9 @@ fn slider(table: &Table) -> Result<Kind> {
     let step = number(table, "step")?;
     let default = number(table, "default")?;
     if min >= max || step <= 0. || !(min..=max).contains(&default) {
-        return Err(Error::runtime(
-            "Use min < max, a positive step and a default in the slider range.",
-        ));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.controls.use_min_max_a_positive_step_and",
+        )));
     }
     Ok(Kind::Slider {
         min,
@@ -126,7 +132,9 @@ fn slider(table: &Table) -> Result<Kind> {
 
 fn toggle(table: &Table) -> Result<Kind> {
     let Value::Boolean(default) = table.raw_get("default")? else {
-        return Err(Error::runtime("Use true or false for a toggle default."));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.controls.use_true_or_false_for_a_toggle",
+        )));
     };
     Ok(Kind::Toggle { default })
 }
@@ -146,11 +154,15 @@ pub(super) fn install(lua: &Lua, env: &Table, values: Values) -> Result<Rc<RefCe
             lua.create_function(move |lua, table: Table| {
                 let mut specs = output.borrow_mut();
                 if specs.len() >= MAX_CONTROLS {
-                    return Err(Error::runtime("Declare at most 8 controls."));
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.controls.declare_at_most_8_controls",
+                    )));
                 }
                 let id = text(table.raw_get("id")?, "id")?;
                 if specs.iter().any(|s| s.id == id) {
-                    return Err(Error::runtime("Use a unique id for each control."));
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.controls.use_a_unique_id_for_each_control",
+                    )));
                 }
                 let label = text(table.raw_get("label")?, "label")?;
                 let kind = parse(&table)?;

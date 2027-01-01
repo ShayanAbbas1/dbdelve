@@ -526,7 +526,7 @@ impl Workspace {
                 ConnectionSummary {
                     name: profile.name.clone(),
                     engine: profile.config.engine().as_str(),
-                    mode: self.agent_access_label(profile),
+                    mode: self.agent_access_mode(profile).audit_label(),
                     state: if reason.is_some() {
                         "unavailable"
                     } else {

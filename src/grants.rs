@@ -53,12 +53,12 @@ impl Mark {
     /// What a cell's tooltip says of it.
     pub(crate) fn said(self) -> &'static str {
         match self {
-            Mark::Granted => "granted",
-            Mark::Grantable => "granted, can grant to others",
-            Mark::Through => "through a role it belongs to",
-            Mark::Public => "granted to PUBLIC",
-            Mark::Blocked => "granted, but the schema is closed to it: out of reach",
-            Mark::None => "not granted",
+            Mark::Granted => crate::i18n::t("grants.granted"),
+            Mark::Grantable => crate::i18n::t("grants.granted_can_grant_to_others"),
+            Mark::Through => crate::i18n::t("grants.through_a_role_it_belongs_to"),
+            Mark::Public => crate::i18n::t("grants.granted_to_public"),
+            Mark::Blocked => crate::i18n::t("grants.granted_but_the_schema_is_closed_to"),
+            Mark::None => crate::i18n::t("grants.not_granted"),
         }
     }
 }
@@ -82,14 +82,14 @@ pub(crate) enum Who {
 impl Who {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Who::Login => "Can log in",
-            Who::NoLogin => "Cannot log in",
-            Who::Superuser => "Superuser",
-            Who::Public => "Every role",
-            Who::Object => "Relation",
-            Who::Database => "Database",
-            Who::Schema => "Schema",
-            Who::Note => "Note",
+            Who::Login => crate::i18n::t("grants.can_log_in"),
+            Who::NoLogin => crate::i18n::t("grants.cannot_log_in"),
+            Who::Superuser => crate::i18n::t("grants.superuser"),
+            Who::Public => crate::i18n::t("grants.every_role"),
+            Who::Object => crate::i18n::t("grants.relation"),
+            Who::Database => crate::i18n::t("form.database"),
+            Who::Schema => crate::i18n::t("diagram_view.schema"),
+            Who::Note => crate::i18n::t("grants.note"),
         }
     }
 }
@@ -154,34 +154,62 @@ pub(crate) fn edit_tooltip(
 ) -> String {
     let label = column_label(privilege);
     match (pending, edit) {
-        (Some(GrantAction::Grant), _) => format!("{label}: to be granted. Click to take it back."),
-        (Some(GrantAction::Revoke), _) => format!("{label}: to be revoked. Click to take it back."),
-        (None, Some(Edit::Revoke)) => format!("{label}: {}. Click to revoke it.", mark.said()),
-        (None, Some(Edit::Grant(Some(how)))) => {
-            format!("{label}: held {how}; that is not changed here. Click to grant it directly.")
-        }
-        (None, Some(Edit::Grant(None))) => format!("{label}: {}. Click to grant it.", mark.said()),
+        (Some(GrantAction::Grant), _) => crate::i18n::tf(
+            "grants.to_be_granted_click_to_take_it",
+            &[("label", &label)],
+        ),
+        (Some(GrantAction::Revoke), _) => crate::i18n::tf(
+            "grants.to_be_revoked_click_to_take_it",
+            &[("label", &label)],
+        ),
+        (None, Some(Edit::Revoke)) => crate::i18n::tf(
+            "grants.click_to_revoke_it",
+            &[("label", &label), ("mark_said", &(mark.said()))],
+        ),
+        (None, Some(Edit::Grant(Some(how)))) => crate::i18n::tf(
+            "grants.held_that_is_not_changed_here_click",
+            &[("label", &label), ("how", &how)],
+        ),
+        (None, Some(Edit::Grant(None))) => crate::i18n::tf(
+            "grants.click_to_grant_it",
+            &[("label", &label), ("mark_said", &(mark.said()))],
+        ),
         (None, Some(Edit::Fixed(why))) => format!("{label}: {}. {why}", mark.said()),
         (None, Some(Edit::Inapplicable)) => match object {
-            Some(object) => format!("{privilege} does not apply to a {}.", object_kind(object)),
-            None => format!("{privilege} does not apply here."),
+            Some(object) => crate::i18n::tf(
+                "grants.does_not_apply_to_a",
+                &[
+                    ("privilege", &privilege),
+                    ("object_kind_object", &(object_kind(object))),
+                ],
+            ),
+            None => crate::i18n::tf("grants.does_not_apply_here", &[("privilege", &privilege)]),
         },
-        (None, None) => format!("{label}: {}. This row cannot be changed.", mark.said()),
+        (None, None) => crate::i18n::tf(
+            "grants.this_row_cannot_be_changed",
+            &[("label", &label), ("mark_said", &(mark.said()))],
+        ),
     }
 }
 
 fn object_kind(object: &GrantObject) -> &'static str {
     match object {
-        GrantObject::Database(_) => "database",
-        GrantObject::Schema(_) => "schema",
-        GrantObject::Relation { sequence: true, .. } => "sequence",
-        GrantObject::Relation { .. } => "table",
+        GrantObject::Database(_) => crate::i18n::t("noun.database"),
+        GrantObject::Schema(_) => crate::i18n::t("noun.schema"),
+        GrantObject::Relation { sequence: true, .. } => crate::i18n::t("noun.sequence"),
+        GrantObject::Relation { .. } => crate::i18n::t("noun.table"),
     }
 }
 
-const SUPERUSER_FIXED: &str = "A superuser holds every privilege.";
-const OWNER_FIXED: &str = "The owner holds every privilege on what it owns.";
-const PUBLIC_FIXED: &str = "PUBLIC is not edited here.";
+fn superuser_fixed() -> &'static str {
+    crate::i18n::t("grants.superuser_fixed")
+}
+fn owner_fixed() -> &'static str {
+    crate::i18n::t("grants.owner_fixed")
+}
+fn public_fixed() -> &'static str {
+    crate::i18n::t("grants.public_fixed")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MatrixRow {
@@ -330,17 +358,14 @@ impl<'a> ObjectIndex<'a> {
 
     fn kind_text(&self, name: &str) -> &'static str {
         match self.who(name) {
-            Who::NoLogin => "role",
-            _ => "login",
+            Who::NoLogin => crate::i18n::t("noun.role"),
+            _ => crate::i18n::t("noun.login"),
         }
     }
 }
 
-fn plural(count: usize, one: &str) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        n => format!("{n} {one}s"),
-    }
+fn plural(count: usize, one: &'static str, many: &'static str) -> String {
+    crate::i18n::tf(if count == 1 { one } else { many }, &[("count", &count)])
 }
 
 /// Who belongs to whom, read once per matrix rather than by a scan of every
@@ -416,7 +441,7 @@ pub(crate) fn object_rows(
             MatrixRow {
                 key: role.name.clone(),
                 name: role.name.clone(),
-                via: "superuser · bypasses grants".into(),
+                via: crate::i18n::t("grants.superuser_bypasses_grants").into(),
                 who: Who::Superuser,
                 depth: 0,
                 member: false,
@@ -425,7 +450,7 @@ pub(crate) fn object_rows(
                 target: None,
                 edits: Vec::new(),
             },
-            SUPERUSER_FIXED,
+            superuser_fixed(),
         ));
     }
     let superuser = |name: &str| index.who(name) == Who::Superuser;
@@ -453,14 +478,22 @@ pub(crate) fn object_rows(
     for (name, picked) in listed {
         let count = members.of_role(name).len();
         let via = if name == grants.owner {
-            "owner".to_string()
+            crate::i18n::t("grants.owner").to_string()
         } else {
             let mut via = match (index.who(name), count) {
-                (Who::NoLogin, 0) => "role, cannot log in".into(),
-                (Who::NoLogin, n) => format!("role, cannot log in · {}", plural(n, "member")),
-                _ if picked => "login · nothing granted yet".into(),
-                _ if grants_written_on(grants, index.held(Some(name))) => "login · direct".into(),
-                _ => "login".into(),
+                (Who::NoLogin, 0) => crate::i18n::t("grants.role_cannot_log_in").into(),
+                (Who::NoLogin, n) => crate::i18n::tf(
+                    "grants.role_cannot_log_in_2",
+                    &[(
+                        "plural_n_member",
+                        &(plural(n, "grants.count_member", "grants.count_members")),
+                    )],
+                ),
+                _ if picked => crate::i18n::t("grants.login_nothing_granted_yet").into(),
+                _ if grants_written_on(grants, index.held(Some(name))) => {
+                    crate::i18n::t("grants.login_direct").into()
+                }
+                _ => crate::i18n::t("grants.login").into(),
             };
             via.push_str(&where_written(grants, index.held(Some(name))));
             via
@@ -495,7 +528,7 @@ pub(crate) fn object_rows(
                     target: None,
                     ..row
                 },
-                OWNER_FIXED,
+                owner_fixed(),
             ),
             false => row,
         });
@@ -508,7 +541,7 @@ pub(crate) fn object_rows(
                 // No role's name: PUBLIC is a keyword, never one.
                 key: "\u{1f}PUBLIC".into(),
                 name: "PUBLIC".into(),
-                via: "every role".into(),
+                via: crate::i18n::t("grants.every_role_2").into(),
                 who: Who::Public,
                 depth: 0,
                 member: false,
@@ -517,7 +550,7 @@ pub(crate) fn object_rows(
                 target: None,
                 edits: Vec::new(),
             },
-            PUBLIC_FIXED,
+            public_fixed(),
         )
     }));
 
@@ -577,10 +610,13 @@ fn where_written(grants: &ObjectGrants, held: &[&Grant]) -> String {
     }
     let mut text: String = levels
         .iter()
-        .map(|level| format!(" · on {level}"))
+        .map(|level| crate::i18n::tf("grants.on", &[("level", &level)]))
         .collect();
     if !unlisted.is_empty() {
-        text.push_str(&format!(" · columns: {}", unlisted.join(", ")));
+        text.push_str(&crate::i18n::tf(
+            "grants.columns",
+            &[("unlisted_join", &(unlisted.join(", ")))],
+        ));
     }
     text
 }
@@ -632,7 +668,7 @@ fn object_edits(
                 (true, false) => Edit::Grant(
                     through
                         .filter(|_| *mark == Mark::Through)
-                        .map(|role| format!("through {role}")),
+                        .map(|role| crate::i18n::tf("grants.through", &[("role", &role)])),
                 ),
             }
         })
@@ -668,10 +704,20 @@ fn members_of(
             .collect()
     };
     let via = |name: &str, through: Option<&str>| match through {
-        None => format!("member of {role} · {}", index.kind_text(name)),
-        Some(through) => format!(
-            "member of {role} · {}, through {through}",
-            index.kind_text(name)
+        None => crate::i18n::tf(
+            "grants.member_of",
+            &[
+                ("role", &role),
+                ("index_kind_text_name", &(index.kind_text(name))),
+            ],
+        ),
+        Some(through) => crate::i18n::tf(
+            "grants.member_of_through",
+            &[
+                ("role", &role),
+                ("index_kind_text_name", &(index.kind_text(name))),
+                ("through", &through),
+            ],
         ),
     };
     let mut rows: Vec<MatrixRow> = Vec::new();
@@ -928,14 +974,14 @@ fn rights_edits(
                 .find(|right| right.privilege == *column)
                 .map_or(&[][..], |right| right.sources.as_slice());
             if view.superuser || sources.contains(&Source::Superuser) {
-                Edit::Fixed(SUPERUSER_FIXED.into())
+                Edit::Fixed(superuser_fixed().into())
             } else if sources.contains(&Source::Direct) {
                 Edit::Revoke
             } else if sources
                 .iter()
                 .any(|source| matches!(source, Source::Owner(_)))
             {
-                Edit::Fixed(OWNER_FIXED.into())
+                Edit::Fixed(owner_fixed().into())
             } else {
                 Edit::Grant(sources.first().map(Source::label))
             }
@@ -961,17 +1007,27 @@ fn database_row(view: &RoleView, section: &DatabaseSection, columns: &[String]) 
     let object = GrantObject::Database(access.name.clone());
     let rights = rights_text(&access.rights);
     let status = match &section.read {
-        Read::Pending => Some("reading…".to_string()),
-        Read::Failed(message) => Some(format!("could not read: {message}")),
+        Read::Pending => Some(crate::i18n::t("grants.reading").to_string()),
+        Read::Failed(message) => Some(crate::i18n::tf(
+            "grants.could_not_read",
+            &[("message", &message)],
+        )),
         Read::Done(_) => None,
         Read::Skipped(Skipped::NoConnect) if !access.allows_connections => {
-            Some("takes no connections: not read".into())
+            Some(crate::i18n::t("grants.takes_no_connections_not_read").into())
         }
-        Read::Skipped(Skipped::NoConnect) => Some("no CONNECT: not read".into()),
-        Read::Skipped(Skipped::Hidden) => Some("hidden by the filter: not read".into()),
-        Read::Skipped(Skipped::Superuser) => Some("superuser: holds everything, not read".into()),
-        Read::Skipped(Skipped::Limit) => Some(format!(
-            "not read: only the first {MAX_DATABASES_READ} databases are, narrow Filter Databases"
+        Read::Skipped(Skipped::NoConnect) => {
+            Some(crate::i18n::t("grants.no_connect_not_read").into())
+        }
+        Read::Skipped(Skipped::Hidden) => {
+            Some(crate::i18n::t("grants.hidden_by_the_filter_not_read").into())
+        }
+        Read::Skipped(Skipped::Superuser) => {
+            Some(crate::i18n::t("grants.superuser_holds_everything_not_read").into())
+        }
+        Read::Skipped(Skipped::Limit) => Some(crate::i18n::tf(
+            "grants.not_read_only_the_first_databases_are",
+            &[("MAX_DATABASES_READ", &MAX_DATABASES_READ)],
         )),
     };
     let blocked = matches!(section.read, Read::Skipped(Skipped::NoConnect));
@@ -1009,8 +1065,19 @@ fn schema_row(
     columns: &[String],
 ) -> MatrixRow {
     let object = GrantObject::Schema(schema.name.clone());
-    let owns =
-        (schema.owns > 0).then(|| format!("owns {}", plural(schema.owns as usize, "relation")));
+    let owns = (schema.owns > 0).then(|| {
+        crate::i18n::tf(
+            "grants.owns",
+            &[(
+                "value1",
+                &(plural(
+                    schema.owns as usize,
+                    "grants.count_relation",
+                    "grants.count_relations",
+                )),
+            )],
+        )
+    });
     let rights = rights_text(&schema.rights);
     MatrixRow {
         key: row_key(&[database, &schema.name, ""]),
@@ -1018,7 +1085,7 @@ fn schema_row(
         via: [
             Some(rights).filter(|rights| !rights.is_empty()),
             owns,
-            (!schema.usable()).then(|| "no USAGE".to_string()),
+            (!schema.usable()).then(|| crate::i18n::t("grants.no_usage").to_string()),
         ]
         .into_iter()
         .flatten()
@@ -1059,21 +1126,31 @@ fn notes(grants: &RoleGrants, left_out: usize) -> Vec<String> {
     let beyond = &grants.beyond;
     let mut notes = Vec::new();
     if !beyond.predefined.is_empty() {
-        notes.push(format!(
-            "Holds {}, which reach past any grant listed.",
-            beyond.predefined.join(", ")
+        notes.push(crate::i18n::tf(
+            "grants.holds_which_reach_past_any_grant_listed",
+            &[("beyond_predefined_join", &(beyond.predefined.join(", ")))],
         ));
     }
     if beyond.defaults > 0 {
-        notes.push(format!(
-            "{} of ALTER DEFAULT PRIVILEGES name it: they decide what its future objects hold.",
-            plural(beyond.defaults as usize, "rule")
+        notes.push(crate::i18n::tf(
+            "grants.of_alter_default_privileges_name_it_they",
+            &[(
+                "value1",
+                &(plural(
+                    beyond.defaults as usize,
+                    "grants.count_rule",
+                    "grants.count_rules",
+                )),
+            )],
         ));
     }
     if left_out > 0 {
-        notes.push(format!(
-            "{} it holds nothing on left out.",
-            plural(left_out, "schema")
+        notes.push(crate::i18n::tf(
+            "grants.it_holds_nothing_on_left_out",
+            &[(
+                "plural_left_out_schema",
+                &(plural(left_out, "grants.count_schema", "grants.count_schemas")),
+            )],
         ));
     }
     notes
@@ -1190,13 +1267,16 @@ fn server_notes(server: &[String]) -> Vec<MatrixRow> {
         server.iter().partition(|line| line.starts_with("unread: "));
     let read = (!read.is_empty()).then(|| {
         let privileges: Vec<&str> = read.iter().map(|line| line.as_str()).collect();
-        format!("Server-wide: {}", privileges.join(", "))
+        crate::i18n::tf(
+            "grants.server_wide",
+            &[("privileges_join", &(privileges.join(", ")))],
+        )
     });
     (read.into_iter())
         .chain(
             unread
                 .into_iter()
-                .map(|line| format!("Server-wide, {line}")),
+                .map(|line| crate::i18n::tf("grants.server_wide_2", &[("line", &line)])),
         )
         .enumerate()
         .map(|(index, text)| MatrixRow {
@@ -1295,15 +1375,24 @@ fn relation_rows(
             .iter()
             .any(|mark| matches!(mark, Mark::Granted | Mark::Grantable));
         let mut via = match (direct, through.is_empty()) {
-            (true, true) => "direct".to_string(),
-            (false, false) => format!("through {}", through.join(", ")),
-            (true, false) => format!("direct, and through {}", through.join(", ")),
+            (true, true) => crate::i18n::t("grants.direct").to_string(),
+            (false, false) => crate::i18n::tf(
+                "grants.through_2",
+                &[("through_join", &(through.join(", ")))],
+            ),
+            (true, false) => crate::i18n::tf(
+                "grants.direct_and_through",
+                &[("through_join", &(through.join(", ")))],
+            ),
             (false, true) => String::new(),
         };
         if !usable {
             // The grant is real and reaches nothing: say which of the two it
             // is, not just that a mark is missing.
-            via = format!("{via} · no USAGE on {}, so out of reach", held_schema(held));
+            via = crate::i18n::tf(
+                "grants.no_usage_on_so_out_of_reach",
+                &[("via", &via), ("held_schema_held", &(held_schema(held)))],
+            );
             for mark in &mut row.marks {
                 if *mark != Mark::None {
                     *mark = Mark::Blocked;
@@ -1373,16 +1462,20 @@ impl Staged {
         column: usize,
     ) -> Result<(), String> {
         let (Some(privilege), Some(edit)) = (columns.get(column), row.edits.get(column)) else {
-            return Err("This row cannot be changed.".into());
+            return Err(crate::i18n::t("grants.this_row_cannot_be_changed_2").into());
         };
         let action = match edit {
-            Edit::Inapplicable => return Err("This object does not take that privilege.".into()),
+            Edit::Inapplicable => {
+                return Err(
+                    crate::i18n::t("grants.this_object_does_not_take_that_privilege").into(),
+                );
+            }
             Edit::Fixed(why) => return Err(why.clone()),
             Edit::Revoke => GrantAction::Revoke,
             Edit::Grant(_) => GrantAction::Grant,
         };
         let Some(target) = &row.target else {
-            return Err("This row cannot be changed.".into());
+            return Err(crate::i18n::t("grants.this_row_cannot_be_changed_2").into());
         };
         let change = GrantChange {
             database: target.database.clone(),
@@ -1476,7 +1569,7 @@ pub(crate) fn on_own_session(changes: Vec<GrantChange>, own: Option<&str>) -> Ve
 pub(crate) fn database_name(database: Option<&str>, own: Option<&str>) -> String {
     match database.or(own) {
         Some(name) => name.replace(['\n', '\r'], " "),
-        None => "the connection's database".into(),
+        None => crate::i18n::t("grants.the_connection_s_database").into(),
     }
 }
 
@@ -1490,7 +1583,12 @@ pub(crate) fn review_text(batches: &[GrantBatch], own: Option<&str>) -> String {
         .map(|batch| match headed {
             true => format!(
                 "-- in database {}\n{}",
-                database_name(batch.database.as_deref(), own),
+                batch
+                    .database
+                    .as_deref()
+                    .or(own)
+                    .unwrap_or("the connection's database")
+                    .replace(['\n', '\r'], " "),
                 batch.sql
             ),
             false => batch.sql.clone(),
@@ -1511,20 +1609,28 @@ pub(crate) fn run_failure(
     unsent: &[String],
 ) -> String {
     let mut said = match (applied, unknown) {
-        ([], false) => vec!["Nothing was applied.".to_string()],
+        ([], false) => vec![crate::i18n::t("grants.nothing_was_applied").to_string()],
         ([], true) => Vec::new(),
-        _ => vec![format!("Applied in {}.", applied.join(", "))],
+        _ => vec![crate::i18n::tf(
+            "grants.applied_in",
+            &[("databases", &applied.join(", "))],
+        )],
     };
     said.push(match unknown {
-        false => format!("In {failed}, none of its statements applied: {error}"),
-        true => format!(
-            "In {failed}, the connection was lost before the server answered, so whether its \
-             statements applied is not known: {error} The grants were read again; review what \
-             is still staged before running it."
+        false => crate::i18n::tf(
+            "grants.in_none_of_its_statements_applied",
+            &[("failed", &failed), ("error", &error)],
+        ),
+        true => crate::i18n::tf(
+            "grants.in_the_connection_was_lost_before_the",
+            &[("failed", &failed), ("error", &error)],
         ),
     });
     if !unsent.is_empty() {
-        said.push(format!("Not sent to {}.", unsent.join(", ")));
+        said.push(crate::i18n::tf(
+            "grants.not_sent_to",
+            &[("unsent_join", &(unsent.join(", ")))],
+        ));
     }
     said.join(" ")
 }
@@ -2345,10 +2451,10 @@ mod tests {
     fn an_object_views_cells_say_what_a_click_does() {
         let rows = orders_rows(&orders(), true, &[]);
         let fixed = |why: &str| vec![Edit::Fixed(why.into()); 2];
-        assert_eq!(row_of(&rows, "postgres").edits, fixed(SUPERUSER_FIXED));
-        assert_eq!(row_of(&rows, "app_owner").edits, fixed(OWNER_FIXED));
+        assert_eq!(row_of(&rows, "postgres").edits, fixed(superuser_fixed()));
+        assert_eq!(row_of(&rows, "app_owner").edits, fixed(owner_fixed()));
         let public = row_of(&rows, "PUBLIC");
-        assert_eq!(public.edits, fixed(PUBLIC_FIXED));
+        assert_eq!(public.edits, fixed(public_fixed()));
         assert!(public.target.is_none());
         let reporting = row_of(&rows, "reporting");
         assert_eq!(reporting.edits, [Edit::Revoke, Edit::Grant(None)]);
@@ -2463,9 +2569,9 @@ mod tests {
         let columns = grants.privileges.clone();
         let mut staged = Staged::default();
         for (name, column, why) in [
-            ("postgres", 0, SUPERUSER_FIXED),
-            ("app_owner", 1, OWNER_FIXED),
-            ("PUBLIC", 0, PUBLIC_FIXED),
+            ("postgres", 0, superuser_fixed()),
+            ("app_owner", 1, owner_fixed()),
+            ("PUBLIC", 0, public_fixed()),
         ] {
             let refused = staged.toggle(row_of(&rows, name), &columns, column);
             assert_eq!(refused, Err(why.to_string()), "{name}");
@@ -2606,11 +2712,11 @@ mod tests {
         assert_eq!(
             edits("d"),
             [
-                revoke.clone(),                  // CONNECT, direct
-                grant(Some("PUBLIC")),           // TEMPORARY
-                inapplicable.clone(),            // USAGE
-                Edit::Fixed(OWNER_FIXED.into()), // CREATE, owner
-                inapplicable.clone(),            // SELECT ...
+                revoke.clone(),                    // CONNECT, direct
+                grant(Some("PUBLIC")),             // TEMPORARY
+                inapplicable.clone(),              // USAGE
+                Edit::Fixed(owner_fixed().into()), // CREATE, owner
+                inapplicable.clone(),              // SELECT ...
                 inapplicable.clone(),
                 inapplicable.clone(),
                 inapplicable.clone(),
@@ -2685,7 +2791,7 @@ mod tests {
         );
         let columns = role_columns(&view, true);
         let rows = role_rows(&view, &columns, "");
-        assert_eq!(rows[0].edits[0], Edit::Fixed(SUPERUSER_FIXED.into()));
+        assert_eq!(rows[0].edits[0], Edit::Fixed(superuser_fixed().into()));
         assert_eq!(rows[0].edits[4], Edit::Inapplicable);
     }
 
@@ -2730,8 +2836,8 @@ mod tests {
             "Select: to be revoked. Click to take it back."
         );
         assert_eq!(
-            says(Some(&Edit::Fixed(OWNER_FIXED.into())), None),
-            format!("Select: through a role it belongs to. {OWNER_FIXED}")
+            says(Some(&Edit::Fixed(owner_fixed().into())), None),
+            format!("Select: through a role it belongs to. {}", owner_fixed())
         );
         assert_eq!(
             edit_tooltip(

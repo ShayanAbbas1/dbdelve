@@ -276,7 +276,9 @@ pub(in crate::workspace) fn sign_in(
     adapter: Adapter,
 ) -> Result<oneshot::Receiver<bool>, &'static str> {
     if adapter != Adapter::ALL[0] && adapter != Adapter::ALL[1] {
-        return Err("This agent manages its own sign-in.");
+        return Err(crate::i18n::t(
+            "acp.discovery.this_agent_manages_its_own_sign_in",
+        ));
     }
     let (mut sender, receiver) = oneshot::channel();
     std::thread::Builder::new()
@@ -296,7 +298,7 @@ pub(in crate::workspace) fn sign_in(
             ));
             _ = sender.send(success.unwrap_or(false));
         })
-        .map_err(|_| "Could not start sign-in.")?;
+        .map_err(|_| crate::i18n::t("acp.discovery.could_not_start_sign_in"))?;
     Ok(receiver)
 }
 
@@ -315,7 +317,7 @@ async fn login(
             if adapter == Adapter::ALL[0] {
                 codex::timeout_probe(adapter.codex_command(dirs)?).await.map(|(login, _)| login)
             } else {
-                probe(adapter.claude_command(dirs)?, Duration::from_secs(12)).await.ok_or(INVALID)
+                probe(adapter.claude_command(dirs)?, Duration::from_secs(12)).await.ok_or(invalid_message())
             }
         } => status?,
     };
@@ -339,7 +341,7 @@ async fn login(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| ENDED)?;
+        .map_err(|_| ended_message())?;
     tokio::select! {
         biased;
         _ = sender.closed() => {},

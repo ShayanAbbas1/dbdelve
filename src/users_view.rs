@@ -76,15 +76,15 @@ impl RoleAction {
     /// What a button and a menu call it.
     pub fn label(self) -> &'static str {
         match self {
-            RoleAction::NewUser => "New User…",
-            RoleAction::NewRole => "New Role…",
-            RoleAction::Edit => "Edit…",
-            RoleAction::ChangePassword => "Change Password…",
-            RoleAction::ShowGrants => "Show Grants",
-            RoleAction::BlockLogin => "Block Login…",
-            RoleAction::AllowLogin => "Allow Login…",
-            RoleAction::CopyDropRole => "Copy DROP ROLE",
-            RoleAction::CopyDropUser => "Copy DROP USER",
+            RoleAction::NewUser => crate::i18n::t("users_view.new_user"),
+            RoleAction::NewRole => crate::i18n::t("users_view.new_role"),
+            RoleAction::Edit => crate::i18n::t("users_view.edit"),
+            RoleAction::ChangePassword => crate::i18n::t("users_view.change_password"),
+            RoleAction::ShowGrants => crate::i18n::t("sidebar.show_grants"),
+            RoleAction::BlockLogin => crate::i18n::t("users_view.block_login"),
+            RoleAction::AllowLogin => crate::i18n::t("users_view.allow_login"),
+            RoleAction::CopyDropRole => crate::i18n::t("users_view.copy_drop_role"),
+            RoleAction::CopyDropUser => crate::i18n::t("users_view.copy_drop_user"),
         }
     }
 
@@ -254,10 +254,10 @@ impl Status {
 
     fn label(self) -> &'static str {
         match self {
-            Status::Active => "Active",
-            Status::LoginBlocked => "Login blocked",
-            Status::NeverLoggedIn => "Never logged in",
-            Status::Role => "Role",
+            Status::Active => crate::i18n::t("users_view.active"),
+            Status::LoginBlocked => crate::i18n::t("users_view.login_blocked"),
+            Status::NeverLoggedIn => crate::i18n::t("users_view.never_logged_in"),
+            Status::Role => crate::i18n::t("form.role"),
         }
     }
 }
@@ -283,7 +283,7 @@ pub fn ordered(roles: &Roles) -> Vec<&Role> {
 /// routine's `EXECUTE` or a schema's `CREATE` is not counted.
 pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
     if role.superuser {
-        return "Everything: a superuser bypasses every grant.".into();
+        return crate::i18n::t("users_view.everything_a_superuser_bypasses_every_grant").into();
     }
     // One phrase per schema, count and route, its privileges joined.
     let mut phrases: Vec<(String, u64, Vec<String>, Vec<String>)> = Vec::new();
@@ -306,13 +306,23 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
         .map(|(schema, count, privileges, through)| {
             let privileges = match privileges.as_slice() {
                 [only] => only.clone(),
-                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                [rest @ .., last] => crate::i18n::tf(
+                    "users_view.and",
+                    &[("rest_join", &(rest.join(", "))), ("last", &last)],
+                ),
                 [] => String::new(),
             };
-            let relations = if count == 1 { "relation" } else { "relations" };
+            let relations = if count == 1 {
+                crate::i18n::t("units.relation")
+            } else {
+                crate::i18n::t("units.relations")
+            };
             let route = match through.as_slice() {
                 [] => String::new(),
-                through => format!(", through {}", through.join(", ")),
+                through => crate::i18n::tf(
+                    "users_view.through",
+                    &[("through_join", &(through.join(", ")))],
+                ),
             };
             // Where the database holds its relations with no schema between,
             // the entry's schema is the database and the reach names none.
@@ -320,7 +330,16 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
                 true => schema,
                 false => format!("{}.{schema}", reach.database),
             };
-            format!("{privileges} on {count} {relations} in {place}{route}.")
+            crate::i18n::tf(
+                "users_view.on_in",
+                &[
+                    ("privileges", &privileges),
+                    ("count", &count),
+                    ("relations", &relations),
+                    ("place", &place),
+                    ("route", &route),
+                ],
+            )
         })
         .collect();
     if reach.owns > 0 {
@@ -329,18 +348,29 @@ pub fn reach_sentence(role: &Role, reach: &Reach) -> String {
         } else {
             "relations"
         };
-        sentences.push(format!("Owns {} {relations}.", reach.owns));
+        sentences.push(crate::i18n::tf(
+            "users_view.owns",
+            &[("reach_owns", &reach.owns), ("relations", &relations)],
+        ));
     }
     // A predefined role reaches past every grant above; naming it is the
     // only honest summary of what it adds.
     if !reach.predefined.is_empty() {
-        sentences.push(format!("Holds {}.", reach.predefined.join(", ")));
+        sentences.push(crate::i18n::tf(
+            "users_view.holds",
+            &[("reach_predefined_join", &(reach.predefined.join(", ")))],
+        ));
     }
     match sentences.is_empty() {
-        true if reach.database.is_empty() => "No grant on a relation.".into(),
-        true => format!("No grant on a relation in {}.", reach.database),
+        true if reach.database.is_empty() => {
+            crate::i18n::t("users_view.no_grant_on_a_relation").into()
+        }
+        true => crate::i18n::tf(
+            "users_view.no_grant_on_a_relation_in",
+            &[("reach_database", &reach.database)],
+        ),
         false => {
-            sentences.push("No other grant on a relation.".into());
+            sentences.push(crate::i18n::t("users_view.no_other_grant_on_a_relation").into());
             sentences.join(" ")
         }
     }
@@ -609,14 +639,17 @@ impl UsersView {
                     .text_size(px(layout::chrome(15.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
-                    .child(crate::sidebar::USERS_AND_ROLES),
+                    .child(crate::sidebar::users_and_roles()),
             )
             .child(
                 div()
                     .font_family(mono)
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child(format!("{} · server-wide", self.server)),
+                    .child(crate::i18n::tf(
+                        "users_view.server_wide",
+                        &[("self_server", &self.server)],
+                    )),
             )
             .when(!denied, |header| {
                 header.child(
@@ -626,7 +659,7 @@ impl UsersView {
                         .child(
                             ui::segmented_choice(
                                 "users-tab-users",
-                                crate::sidebar::USERS_AND_ROLES,
+                                crate::sidebar::users_and_roles(),
                                 !self.reports_shown,
                                 true,
                                 t,
@@ -636,7 +669,7 @@ impl UsersView {
                         .child(
                             ui::segmented_choice(
                                 "users-tab-reports",
-                                "Reports",
+                                crate::i18n::t("users_view.reports"),
                                 self.reports_shown,
                                 true,
                                 t,
@@ -650,7 +683,7 @@ impl UsersView {
                 header.child(
                     ui::button(
                         "users-export",
-                        "Export CSV…",
+                        crate::i18n::t("users_view.export_csv"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -664,7 +697,7 @@ impl UsersView {
                     .child(
                         ui::button(
                             "users-new-user",
-                            "New User…",
+                            crate::i18n::t("users_view.new_user"),
                             Tone::Primary,
                             Control::Compact,
                             t,
@@ -672,7 +705,13 @@ impl UsersView {
                         .on_click(new_user),
                     )
                     .child(
-                        outline_button("users-new-role", "New Role…", t, t.text).on_click(new_role),
+                        outline_button(
+                            "users-new-role",
+                            crate::i18n::t("users_view.new_role"),
+                            t,
+                            t.text,
+                        )
+                        .on_click(new_role),
                     )
             })
     }
@@ -709,11 +748,26 @@ impl UsersView {
                 .child(child)
         };
         let header = columns(div().h(px(32.)))
-            .child(cell(0, head("Name").into_any_element()))
-            .child(cell(1, head("Kind").into_any_element()))
-            .child(cell(2, head("Member of").into_any_element()))
-            .child(cell(3, head("Last login").into_any_element()))
-            .child(cell(4, head("Status").into_any_element()));
+            .child(cell(
+                0,
+                head(crate::i18n::t("form.name")).into_any_element(),
+            ))
+            .child(cell(
+                1,
+                head(crate::i18n::t("users_view.kind")).into_any_element(),
+            ))
+            .child(cell(
+                2,
+                head(crate::i18n::t("users_view.member_of")).into_any_element(),
+            ))
+            .child(cell(
+                3,
+                head(crate::i18n::t("users_view.last_login")).into_any_element(),
+            ))
+            .child(cell(
+                4,
+                head(crate::i18n::t("palette.status")).into_any_element(),
+            ));
         let view = cx.entity().downgrade();
         let rows = self.listing.iter().map(|Listed { role, member_of }| {
             let status = Status::of(role, roles);
@@ -759,7 +813,11 @@ impl UsersView {
                     1,
                     div()
                         .text_color(t.text_muted)
-                        .child(if is_login(role) { "Login" } else { "Role" })
+                        .child(if is_login(role) {
+                            crate::i18n::t("users_view.login")
+                        } else {
+                            crate::i18n::t("form.role")
+                        })
                         .into_any_element(),
                 ))
                 .child(cell(
@@ -867,7 +925,7 @@ impl UsersView {
                     div()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
-                        .child("No login or role picked."),
+                        .child(crate::i18n::t("users_view.no_login_or_role_picked")),
                 )
                 .into_any_element();
         };
@@ -875,29 +933,49 @@ impl UsersView {
         let member_of = roles.member_of(&role.name);
         let members = roles.members(&role.name);
         let subtitle = match (login, member_of.as_slice(), members.len()) {
-            (true, [], _) => "Login".to_string(),
-            (true, of, _) => format!("Login · member of {}", of.join(", ")),
-            (false, _, 0) => "Role · no members".to_string(),
-            (false, _, 1) => "Role · 1 member".to_string(),
-            (false, _, n) => format!("Role · {n} members"),
+            (true, [], _) => crate::i18n::t("users_view.login").to_string(),
+            (true, of, _) => crate::i18n::tf(
+                "users_view.login_member_of",
+                &[("of_join", &(of.join(", ")))],
+            ),
+            (false, _, 0) => crate::i18n::t("users_view.role_no_members").to_string(),
+            (false, _, 1) => crate::i18n::t("users_view.role_1_member").to_string(),
+            (false, _, n) => crate::i18n::tf("users_view.role_members", &[("n", &n)]),
         };
-        let yes_no = |yes: bool| if yes { "Yes" } else { "No" }.to_string();
+        let yes_no = |yes: bool| {
+            if yes {
+                crate::i18n::t("users_view.yes")
+            } else {
+                "No"
+            }
+            .to_string()
+        };
         let facts = [
             (
-                "Password expires",
+                crate::i18n::t("users_view.password_expires"),
                 role.password_expires
                     .clone()
-                    .unwrap_or_else(|| "Never".into()),
+                    .unwrap_or_else(|| crate::i18n::t("users_view.never").into()),
                 true,
             ),
             (
-                "Connection limit",
-                role.connection_limit
-                    .map_or_else(|| "No limit".into(), |limit| limit.to_string()),
+                crate::i18n::t("users_view.connection_limit"),
+                role.connection_limit.map_or_else(
+                    || crate::i18n::t("row_limit.no_limit").into(),
+                    |limit| limit.to_string(),
+                ),
                 true,
             ),
-            ("Can log in", yes_no(role.login), false),
-            ("Superuser", yes_no(role.superuser), false),
+            (
+                crate::i18n::t("grants.can_log_in"),
+                yes_no(role.login),
+                false,
+            ),
+            (
+                crate::i18n::t("grants.superuser"),
+                yes_no(role.superuser),
+                false,
+            ),
         ];
         let fact = |(label, value, code): (&'static str, String, bool)| {
             div()
@@ -914,8 +992,11 @@ impl UsersView {
         };
         let reach = match &self.reach {
             Some(Loaded::Ready(reach)) => reach_sentence(role, reach),
-            Some(Loaded::Failed(message)) => format!("Could not read the grants: {message}"),
-            Some(Loaded::Loading) | None => "Reading the grants…".into(),
+            Some(Loaded::Failed(message)) => crate::i18n::tf(
+                "users_view.could_not_read_the_grants",
+                &[("message", &message)],
+            ),
+            Some(Loaded::Loading) | None => crate::i18n::t("users_view.reading_the_grants").into(),
         };
         let name = role.name.clone();
         let actions = role_actions(role, self.edits);
@@ -980,7 +1061,7 @@ impl UsersView {
                         div()
                             .text_size(px(layout::chrome(layout::TEXT_XS)))
                             .text_color(t.text_muted)
-                            .child("CAN REACH"),
+                            .child(crate::i18n::t("users_view.can_reach")),
                     )
                     .child(
                         div()
@@ -1022,15 +1103,9 @@ impl UsersView {
                     .line_height(px(layout::chrome(17.)))
                     .text_color(t.text_muted)
                     .child(match self.edits {
-                        true => {
-                            "Every change is shown as the exact statement (CREATE ROLE, ALTER \
-                             ROLE … NOLOGIN) and runs only after you approve it, at a connection \
-                             mode that allows it."
-                        }
+                        true => crate::i18n::t("users_view.every_change_is_shown_as_the_exact"),
                         false => {
-                            "Read only: these accounts are listed and their grants shown, and \
-                             nothing here changes them. Copy DROP puts the statement on the \
-                             clipboard and runs nothing."
+                            crate::i18n::t("users_view.read_only_these_accounts_are_listed_and")
                         }
                     }),
             )
@@ -1048,13 +1123,16 @@ impl UsersView {
             Some(Loaded::Failed(message)) => {
                 return body
                     .text_color(t.danger)
-                    .child(format!("Could not read the reports: {message}"))
+                    .child(crate::i18n::tf(
+                        "users_view.could_not_read_the_reports",
+                        &[("message", &message)],
+                    ))
                     .into_any_element();
             }
             _ => {
                 return body
                     .text_color(t.text_muted)
-                    .child("Reading the reports…")
+                    .child(crate::i18n::t("users_view.reading_the_reports"))
                     .into_any_element();
             }
         };
@@ -1123,7 +1201,9 @@ impl UsersView {
                     .mt(px(layout::SPACE_LG))
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child("Read from the server's own catalogs. Export any report as CSV."),
+                    .child(crate::i18n::t(
+                        "users_view.read_from_the_server_s_own_catalogs",
+                    )),
             )
             .into_any_element()
     }
@@ -1143,29 +1223,29 @@ pub struct ReportCard {
 /// server cannot answer is left out rather than shown as empty.
 pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
     let names = |names: &[String]| match names.is_empty() {
-        true => "None".to_string(),
+        true => crate::i18n::t("connection_form.none").to_string(),
         false => names.join(", "),
     };
     let mut cards = vec![ReportCard {
-        title: "Superusers",
+        title: crate::i18n::t("users_view.superusers"),
         count: reports.superusers.len().to_string(),
-        detail: "Roles that bypass every grant.".into(),
+        detail: crate::i18n::t("users_view.roles_that_bypass_every_grant").into(),
         names: names(&reports.superusers),
         hue: Some(ConnectionColor::Red),
     }];
     if let Some(idle) = &reports.idle {
         cards.push(ReportCard {
-            title: "Idle for 90 days",
+            title: crate::i18n::t("users_view.idle_for_90_days"),
             count: idle.len().to_string(),
-            detail: "Logins that can still connect but haven't.".into(),
+            detail: crate::i18n::t("users_view.logins_that_can_still_connect_but_haven").into(),
             names: names(idle),
             hue: Some(ConnectionColor::Orange),
         });
     }
     cards.extend([ReportCard {
-        title: "Passwords past expiry",
+        title: crate::i18n::t("users_view.passwords_past_expiry"),
         count: reports.expired.len().to_string(),
-        detail: "Their password is refused; any other way in still works.".into(),
+        detail: crate::i18n::t("users_view.their_password_is_refused_any_other_way").into(),
         names: names(&reports.expired),
         hue: Some(ConnectionColor::Orange),
     }]);
@@ -1173,17 +1253,17 @@ pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
     // relation is open to every role.
     if let Some(public) = &reports.public_grants {
         cards.push(ReportCard {
-            title: "Grants to PUBLIC",
+            title: crate::i18n::t("users_view.grants_to_public"),
             count: public.len().to_string(),
-            detail: "Relations every role holds a privilege on.".into(),
+            detail: crate::i18n::t("users_view.relations_every_role_holds_a_privilege_on").into(),
             names: names(public),
             hue: Some(ConnectionColor::Blue),
         });
     }
     cards.extend([ReportCard {
-        title: "Unused roles",
+        title: crate::i18n::t("users_view.unused_roles"),
         count: reports.unused_roles.len().to_string(),
-        detail: "Roles with no members that own and hold nothing here.".into(),
+        detail: crate::i18n::t("users_view.roles_with_no_members_that_own_and").into(),
         names: names(&reports.unused_roles),
         hue: Some(ConnectionColor::Blue),
     }]);
@@ -1192,11 +1272,14 @@ pub fn report_cards(reports: &Reports) -> Vec<ReportCard> {
         .map(|(name, count)| format!("{name} {count}"))
         .collect();
     cards.push(ReportCard {
-        title: "Sessions right now",
+        title: crate::i18n::t("users_view.sessions_right_now"),
         count: sessions.to_string(),
         detail: match by_login.is_empty() {
-            true => "No client is connected.".into(),
-            false => format!("By login: {}.", by_login.join(", ")),
+            true => crate::i18n::t("users_view.no_client_is_connected").into(),
+            false => crate::i18n::tf(
+                "users_view.by_login",
+                &[("by_login_join", &(by_login.join(", ")))],
+            ),
         },
         names: (reports.sessions.iter())
             .map(|(name, _)| name.clone())
@@ -1311,12 +1394,15 @@ impl Render for UsersView {
             (Loaded::Loading, _) => div()
                 .p(px(18.))
                 .text_color(t.text_muted)
-                .child("Reading the roles…")
+                .child(crate::i18n::t("users_view.reading_the_roles"))
                 .into_any_element(),
             (Loaded::Failed(message), _) => div()
                 .p(px(18.))
                 .text_color(t.danger)
-                .child(format!("Could not read the roles: {message}"))
+                .child(crate::i18n::tf(
+                    "users_view.could_not_read_the_roles",
+                    &[("message", &message)],
+                ))
                 .into_any_element(),
             (Loaded::Ready(roles), false) => {
                 listed = true;

@@ -2554,6 +2554,8 @@ where
         div()
             .absolute()
             .debug_selector(|| "table-scrollbar-horizontal".into())
+            // dbdelve patch: the row panel can reveal the bar gradually.
+            .opacity(self.options.horizontal_scrollbar_opacity)
             .left(self.fixed_head_cols_bounds.size.width)
             .right(right_gutter)
             .bottom_0()

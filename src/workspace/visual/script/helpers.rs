@@ -32,19 +32,27 @@ fn bucket(_: &Lua, (value, unit): (Value, mlua::LuaString)) -> LuaResult<Option<
             Date::from_calendar_date(d.year(), month.try_into().unwrap(), 1).unwrap()
         }
         b"year" => Date::from_ordinal_date(d.year(), 1).unwrap(),
-        _ => return Err(Error::runtime("Choose day, week, month, quarter or year.")),
+        _ => {
+            return Err(Error::runtime(crate::i18n::t(
+                "visual.script.helpers.choose_day_week_month_quarter_or_year",
+            )));
+        }
     };
     Ok(Some(start.to_string()))
 }
 
 fn substring(_: &Lua, (text, first, last): (mlua::LuaString, Value, Value)) -> LuaResult<String> {
     if text.as_bytes().len() > 4096 {
-        return Err(Error::runtime("substring accepts at most 4 KiB."));
+        return Err(Error::runtime(crate::i18n::t(
+            "visual.script.helpers.substring_accepts_at_most_4_kib",
+        )));
     }
     let index = |v: Value| {
-        v.as_usize()
-            .filter(|i| *i > 0)
-            .ok_or_else(|| Error::runtime("Use one-based character positions."))
+        v.as_usize().filter(|i| *i > 0).ok_or_else(|| {
+            Error::runtime(crate::i18n::t(
+                "visual.script.helpers.use_one_based_character_positions",
+            ))
+        })
     };
     let first = index(first)? - 1;
     let last = if last.is_nil() { 4096 } else { index(last)? };
@@ -77,11 +85,19 @@ pub(super) fn install(lua: &Lua, globals: &Table) -> LuaResult<()> {
         lua.create_function(|lua, (v, style): (Value, Option<mlua::LuaString>)| {
             let format = match style {
                 None => Format::Number,
-                Some(name) if name.as_bytes().len() <= 8 => {
-                    serde_json::from_value(Json::String(name.to_str()?.to_string()))
-                        .map_err(|_| Error::runtime("Unknown number format."))?
+                Some(name) if name.as_bytes().len() <= 8 => serde_json::from_value(Json::String(
+                    name.to_str()?.to_string(),
+                ))
+                .map_err(|_| {
+                    Error::runtime(crate::i18n::t(
+                        "visual.script.helpers.unknown_number_format",
+                    ))
+                })?,
+                _ => {
+                    return Err(Error::runtime(crate::i18n::t(
+                        "visual.script.helpers.unknown_number_format",
+                    )));
                 }
-                _ => return Err(Error::runtime("Unknown number format.")),
             };
             Ok(number(lua, v)?.map(|n| format.display(n)))
         })?,
@@ -92,9 +108,9 @@ pub(super) fn install(lua: &Lua, globals: &Table) -> LuaResult<()> {
             Value::String(s) if s.as_bytes().len() <= 256 => Ok(key),
             Value::Integer(_) => Ok(key),
             Value::Number(n) if n.is_finite() => Ok(key),
-            _ => Err(Error::runtime(
-                "Sort numbers or text keys of at most 256 bytes.",
-            )),
+            _ => Err(Error::runtime(crate::i18n::t(
+                "visual.script.helpers.sort_numbers_or_text_keys_of_at",
+            ))),
         })?,
     )?;
     globals.raw_set("substring", lua.create_function(substring)?)?;

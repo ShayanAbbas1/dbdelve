@@ -33,9 +33,9 @@ impl PolicyLevel {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Deny => "Deny",
-            Self::Ask => "Ask",
-            Self::Auto => "Auto",
+            Self::Deny => crate::i18n::t("agent.policy.deny"),
+            Self::Ask => crate::i18n::t("agent.policy.ask"),
+            Self::Auto => crate::i18n::t("agent.policy.auto"),
         }
     }
 
@@ -130,12 +130,12 @@ impl PolicyRow {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Schema => "Schema and plans",
-            Self::ExecuteSqlReads => "Reads",
-            Self::ExecuteSqlWrites => "Writes",
-            Self::ExecuteSqlSensitiveReads => "Sensitive reads",
-            Self::ReadQueryTab => "Read query tabs",
-            Self::OpenTabs => "Open tabs",
+            Self::Schema => crate::i18n::t("agent.policy.schema_and_plans"),
+            Self::ExecuteSqlReads => crate::i18n::t("agent.policy.reads"),
+            Self::ExecuteSqlWrites => crate::i18n::t("agent.policy.writes"),
+            Self::ExecuteSqlSensitiveReads => crate::i18n::t("agent.policy.sensitive_reads"),
+            Self::ReadQueryTab => crate::i18n::t("agent.policy.read_query_tabs"),
+            Self::OpenTabs => crate::i18n::t("agent.policy.open_tabs"),
         }
     }
 
@@ -260,11 +260,16 @@ impl AgentPolicy {
     /// One-line summary of the `execute_sql` classes for the mark's hover
     /// preview.
     pub(crate) fn summary(&self) -> String {
-        format!(
-            "Reads {}, writes {}, sensitive reads {}.",
-            self.get(PolicyRow::ExecuteSqlReads).label(),
-            self.get(PolicyRow::ExecuteSqlWrites).label(),
-            self.get(PolicyRow::ExecuteSqlSensitiveReads).label(),
+        crate::i18n::tf(
+            "agent.policy.reads_writes_sensitive_reads",
+            &[
+                ("value1", &(self.get(PolicyRow::ExecuteSqlReads).label())),
+                ("value2", &(self.get(PolicyRow::ExecuteSqlWrites).label())),
+                (
+                    "value3",
+                    &(self.get(PolicyRow::ExecuteSqlSensitiveReads).label()),
+                ),
+            ],
         )
     }
 }

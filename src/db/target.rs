@@ -346,7 +346,10 @@ impl Target {
     pub fn label(self) -> String {
         match self.driver {
             Driver::BuiltIn => self.engine.label().to_string(),
-            Driver::SshFile => format!("{} over SSH", self.engine.label()),
+            Driver::SshFile => crate::i18n::tf(
+                "db.target.over_ssh",
+                &[("self_engine_label", &(self.engine.label()))],
+            ),
             Driver::Plugin(plugin) => format!("{} via {}", self.engine.label(), plugin.name),
         }
     }
@@ -392,9 +395,12 @@ impl Target {
     pub fn unwritable(self) -> Option<String> {
         match self.driver {
             Driver::Plugin(_) => external::unwritable(self.engine),
-            Driver::BuiltIn | Driver::SshFile => {
-                (!self.edits_rows()).then(|| format!("{} rows are read-only here.", self.label()))
-            }
+            Driver::BuiltIn | Driver::SshFile => (!self.edits_rows()).then(|| {
+                crate::i18n::tf(
+                    "db.target.rows_are_read_only_here",
+                    &[("self_label", &(self.label()))],
+                )
+            }),
         }
     }
 
@@ -484,11 +490,9 @@ impl Target {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self.driver {
             Driver::BuiltIn | Driver::SshFile => self.engine.review_notes(sql),
-            Driver::Plugin(_) => vec![
-                "Runs as one transaction through the driver. Each statement must change exactly \
-                 one row, or nothing is saved."
-                    .into(),
-            ],
+            Driver::Plugin(_) => {
+                vec![crate::i18n::t("db.target.runs_as_one_transaction_through_the_driver").into()]
+            }
         }
     }
 
@@ -614,9 +618,9 @@ impl Target {
             | "VACUUM" | "UNDROP" | "CALL" | "EXECUTE" => true,
             _ => false,
         };
-        writes.then_some(
-            "This write may have committed or may still commit. Check query history before retrying.",
-        )
+        writes.then_some(crate::i18n::t(
+            "db.target.this_write_may_have_committed_or_may",
+        ))
     }
 
     /// Whether a schema can be drawn as an ER diagram, through
@@ -699,51 +703,36 @@ pub fn cancel_cost(
     let engine = match target.driver {
         Driver::BuiltIn | Driver::SshFile => target.engine,
         Driver::Plugin(_) => {
-            return Some(
-                "A cancel through a plugin driver may abort the transaction it lands in.".into(),
-            );
+            return Some(crate::i18n::t("db.target.a_cancel_through_a_plugin_driver_may").into());
         }
     };
     match engine {
         Engine::ClickHouse if crate::sql::mutation_as_dml(engine.spec(), statement).is_some() => {
-            Some("The mutation keeps running in the background; KILL MUTATION stops it.".into())
+            Some(crate::i18n::t("db.target.the_mutation_keeps_running_in_the_background").into())
         }
         Engine::SqlServer => Some(error.message.clone()),
-        Engine::Postgres => Some(
-            "A cancel aborts the transaction it lands in: if one was open, it refuses every \
-             statement until a ROLLBACK."
-                .into(),
-        ),
-        Engine::Sqlite if !reads => Some(
-            "If the statement was inside a transaction, SQLite rolled the whole transaction \
-             back."
-                .into(),
-        ),
-        Engine::Turso if !reads => Some(
-            "If the statement was inside a transaction, Turso will not commit it: the COMMIT \
-             fails and the transaction is rolled back."
-                .into(),
-        ),
-        Engine::DuckDb => Some(
-            "A cancel aborts the transaction it lands in: if one was open, it refuses every \
-             statement until a ROLLBACK, and a COMMIT rolls it back."
-                .into(),
-        ),
+        Engine::Postgres => {
+            Some(crate::i18n::t("db.target.a_cancel_aborts_the_transaction_it_lands").into())
+        }
+        Engine::Sqlite if !reads => {
+            Some(crate::i18n::t("db.target.if_the_statement_was_inside_a_transaction").into())
+        }
+        Engine::Turso if !reads => {
+            Some(crate::i18n::t("db.target.if_the_statement_was_inside_a_transaction_2").into())
+        }
+        Engine::DuckDb => {
+            Some(crate::i18n::t("db.target.a_cancel_aborts_the_transaction_it_lands_2").into())
+        }
         // Redis has no way to stop a command short of ending its session.
-        Engine::Redis => Some(
-            "A cancel closes the session it lands on: a MULTI or WATCH it held is gone, and the \
-             next command opens a new one."
-                .into(),
-        ),
+        Engine::Redis => {
+            Some(crate::i18n::t("db.target.a_cancel_closes_the_session_it_lands").into())
+        }
         Engine::Oracle => Some(
-            "Cancel closes encrypted sessions and sessions that do not acknowledge the break. Uncommitted changes may roll back. Check the server before retrying."
-                .into(),
+            crate::i18n::t("db.target.cancel_closes_encrypted_sessions_and_sessions_that").into(),
         ),
-        Engine::ClickHouse if !reads => Some(
-            "ClickHouse has no transaction to roll back: what the statement had already written \
-             stays."
-                .into(),
-        ),
+        Engine::ClickHouse if !reads => {
+            Some(crate::i18n::t("db.target.clickhouse_has_no_transaction_to_roll_back").into())
+        }
         Engine::ClickHouse
         | Engine::Sqlite
         | Engine::Turso

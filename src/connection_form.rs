@@ -310,10 +310,10 @@ impl Transport {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Direct => "None",
+            Self::Direct => crate::i18n::t("connection_form.none"),
             Self::Ssh => "SSH",
             Self::Ssm => "AWS SSM",
-            Self::Proxy => "Proxy",
+            Self::Proxy => crate::i18n::t("connection_form.proxy"),
             Self::Kubernetes => "Kubernetes",
             Self::CloudSql => "Cloud SQL",
         }
@@ -356,7 +356,10 @@ impl ConnectionForm {
 
     pub(crate) fn file_locations(&self) -> Vec<(&'static str, Target)> {
         let target = self.target();
-        let mut choices = vec![("Local", Target::built_in(self.engine))];
+        let mut choices = vec![(
+            crate::i18n::t("connection_form.local"),
+            Target::built_in(self.engine),
+        )];
         if target.takes_ssh_file() {
             choices.push((
                 "SSH",
@@ -380,10 +383,9 @@ impl ConnectionForm {
 
     pub(crate) fn file_hint(&self) -> Option<SharedString> {
         match self.driver {
-            Driver::SshFile => Some(
-                "Uses your SSH config and key. Install dbdelve-file-worker on the server’s PATH."
-                    .into(),
-            ),
+            Driver::SshFile => {
+                Some(crate::i18n::t("connection_form.uses_your_ssh_config_and_key_install").into())
+            }
             _ => None,
         }
     }
@@ -516,7 +518,9 @@ impl ConnectionForm {
             _ => None,
         };
 
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a connection URL"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t("form.url_placeholder"))
+        });
         // The placeholder is the target's, written by `sync_placeholders`.
         let startup_script = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
         let name = cx.new(|cx| {
@@ -535,7 +539,7 @@ impl ConnectionForm {
         });
         let file_host = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("SSH alias or user@host")
+                .placeholder(crate::i18n::t("connection_form.ssh_alias_or_user_host"))
                 .default_value(value(remote.map(|(host, _)| host)))
         });
         let remote_path = cx.new(|cx| {
@@ -545,7 +549,7 @@ impl ConnectionForm {
         });
         let connection = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("DSN or connection string")
+                .placeholder(crate::i18n::t("connection_form.dsn_or_connection_string"))
                 .default_value(value(external.map(|external| external.connection.as_str())))
         });
         let engine = config.map(ConnectionConfig::engine).unwrap_or_default();
@@ -592,7 +596,7 @@ impl ConnectionForm {
         });
         let password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(config.and_then(ConnectionConfig::password)))
                 .masked(true)
         });
@@ -600,7 +604,9 @@ impl ConnectionForm {
         let other_password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let password_command = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("May use %HOSTNAME% %PORT% %USERNAME%")
+                .placeholder(crate::i18n::t(
+                    "connection_form.may_use_hostname_port_username",
+                ))
                 .default_value(value(command.map(|command| command.command.as_str())))
         });
         let password_expires = cx.new(|cx| {
@@ -615,7 +621,7 @@ impl ConnectionForm {
 
         let root_certificate = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("System trust store")
+                .placeholder(crate::i18n::t("connection_form.system_trust_store"))
                 .default_value(value(
                     server.and_then(|server| server.root_certificate.as_deref()),
                 ))
@@ -628,11 +634,11 @@ impl ConnectionForm {
             })
         };
         let client_certificate = path_input(
-            "None",
+            crate::i18n::t("connection_form.none"),
             server.and_then(|server| server.client_certificate.as_deref()),
         );
         let client_key = path_input(
-            "None",
+            crate::i18n::t("connection_form.none"),
             server.and_then(|server| server.client_key.as_deref()),
         );
         let ssh = config.and_then(ConnectionConfig::ssh);
@@ -648,56 +654,80 @@ impl ConnectionForm {
             .and_then(ConnectionConfig::ssm)
             .cloned()
             .unwrap_or_default();
-        let ssm_target = input("i-… or mi-…", ssm.target);
-        let ssm_profile = input("AWS default", ssm.profile.unwrap_or_default());
-        let ssm_region = input("AWS configured region", ssm.region.unwrap_or_default());
+        let ssm_target = input(crate::i18n::t("connection_form.i_or_mi"), ssm.target);
+        let ssm_profile = input(
+            crate::i18n::t("connection_form.aws_default"),
+            ssm.profile.unwrap_or_default(),
+        );
+        let ssm_region = input(
+            crate::i18n::t("connection_form.aws_configured_region"),
+            ssm.region.unwrap_or_default(),
+        );
         let aws_profile = input(
-            "Default credential chain",
+            crate::i18n::t("connection_form.default_credential_chain"),
             value(mongo.map(|mongo| mongo.aws_profile.as_str())),
         );
         let aws_region = input(
-            "Optional",
+            crate::i18n::t("connection_form.optional"),
             value(mongo.map(|mongo| mongo.aws_region.as_str())),
         );
         let ssm_aws_cli = input(
-            "aws on PATH",
+            crate::i18n::t("connection_form.aws_on_path"),
             ssm.aws_cli
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
         let ssm_plugin = input(
-            "session-manager-plugin on PATH",
+            crate::i18n::t("connection_form.session_manager_plugin_on_path"),
             ssm.session_manager_plugin
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
-        let ssh_host = input("Host or ~/.ssh/config alias", ssh_host);
+        let ssh_host = input(
+            crate::i18n::t("connection_form.host_or_ssh_config_alias"),
+            ssh_host,
+        );
         let ssh_port = input("22", ssh_port);
-        let ssh_user = input("Optional", ssh_user);
-        let ssh_identity_file = input("SSH agent", ssh_identity_file);
-        let ssh_run_as = input("SSH user", ssh_run_as);
+        let ssh_user = input(crate::i18n::t("connection_form.optional"), ssh_user);
+        let ssh_identity_file = input(
+            crate::i18n::t("connection_form.ssh_agent"),
+            ssh_identity_file,
+        );
+        let ssh_run_as = input(crate::i18n::t("connection_form.ssh_user"), ssh_run_as);
         let proxy = config.and_then(ConnectionConfig::proxy);
         let [proxy_host, proxy_port, proxy_user] = proxy_fields(proxy);
-        let proxy_host = input("Host name or address", proxy_host);
-        let proxy_port = input("Required", proxy_port);
-        let proxy_user = input("Optional", proxy_user);
+        let proxy_host = input(
+            crate::i18n::t("connection_form.host_name_or_address"),
+            proxy_host,
+        );
+        let proxy_port = input(crate::i18n::t("connection_form.required"), proxy_port);
+        let proxy_user = input(crate::i18n::t("connection_form.optional"), proxy_user);
         let kubernetes = config
             .and_then(ConnectionConfig::kubernetes)
             .cloned()
             .unwrap_or_default();
         let k8s_resource_kind = kubernetes.resource_kind;
-        let k8s_context = input("Select or type a kube context", kubernetes.context);
-        let k8s_namespace = input("Context namespace", kubernetes.namespace);
-        let k8s_resource = input("Resource name", kubernetes.resource);
+        let k8s_context = input(
+            crate::i18n::t("connection_form.select_or_type_a_kube_context"),
+            kubernetes.context,
+        );
+        let k8s_namespace = input(
+            crate::i18n::t("connection_form.context_namespace"),
+            kubernetes.namespace,
+        );
+        let k8s_resource = input(
+            crate::i18n::t("connection_form.resource_name"),
+            kubernetes.resource,
+        );
         let k8s_port = input(
-            "Required",
+            crate::i18n::t("connection_form.required"),
             match kubernetes.remote_port {
                 0 => String::new(),
                 port => port.to_string(),
             },
         );
         let k8s_kubeconfig = input(
-            "Default ($KUBECONFIG or ~/.kube/config)",
+            crate::i18n::t("connection_form.default_kubeconfig_or_kube_config"),
             kubernetes
                 .kubeconfig
                 .as_ref()
@@ -705,7 +735,7 @@ impl ConnectionForm {
                 .unwrap_or_default(),
         );
         let k8s_kubectl = input(
-            "From PATH",
+            crate::i18n::t("connection_form.from_path"),
             kubernetes
                 .kubectl
                 .as_ref()
@@ -721,38 +751,50 @@ impl ConnectionForm {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         };
-        let cloud_sql_project = input("For the instance list", String::new());
+        let cloud_sql_project = input(
+            crate::i18n::t("connection_form.for_the_instance_list"),
+            String::new(),
+        );
         let cloud_sql_instance = input("project:region:instance", cloud_sql.instance.clone());
         let cloud_sql_ip = cloud_sql.ip_kind().unwrap_or_default();
         let cloud_sql_unknown_ip = cloud_sql.ip_kind().is_err().then(|| cloud_sql.ip.clone());
-        let cloud_sql_proxy = input("From PATH", path_text(&cloud_sql.proxy));
-        let cloud_sql_gcloud = input("From PATH", path_text(&cloud_sql.gcloud));
+        let cloud_sql_proxy = input(
+            crate::i18n::t("connection_form.from_path"),
+            path_text(&cloud_sql.proxy),
+        );
+        let cloud_sql_gcloud = input(
+            crate::i18n::t("connection_form.from_path"),
+            path_text(&cloud_sql.gcloud),
+        );
         let cloud_sql_credentials = input(
-            "Application Default Credentials",
+            crate::i18n::t("connection_form.application_default_credentials"),
             path_text(&cloud_sql.credentials_file),
         );
-        let cloud_sql_impersonate = input("Optional", cloud_sql.impersonate.clone());
+        let cloud_sql_impersonate = input(
+            crate::i18n::t("connection_form.optional"),
+            cloud_sql.impersonate.clone(),
+        );
         let ssh_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(ssh.map(|ssh| ssh.passphrase.as_str())))
                 .masked(true)
         });
         let ssh_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(ssh.map(|ssh| ssh.password.as_str())))
                 .masked(true)
         });
         let proxy_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(proxy.and_then(|proxy| proxy.password.as_deref())))
                 .masked(true)
         });
         let account_name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Account identifier")
+                .placeholder(crate::i18n::t("connection_form.account_identifier"))
                 .default_value(value(account.map(|account| account.account.as_str())))
         });
         let private_key = cx.new(|cx| {
@@ -762,7 +804,7 @@ impl ConnectionForm {
         });
         let warehouse = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(
                     account
                         .and_then(|account| account.warehouse.as_deref())
@@ -771,7 +813,7 @@ impl ConnectionForm {
         });
         let role = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(account.and_then(|account| account.role.as_deref())))
         });
         let options = cx.new(|cx| {
@@ -781,10 +823,12 @@ impl ConnectionForm {
         });
         let service = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .default_value(value(config.and_then(ConnectionConfig::service)))
         });
-        let project_name = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        let project_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t("connection_form.project_name"))
+        });
         let time_zone = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("UTC")
@@ -805,7 +849,7 @@ impl ConnectionForm {
         }
         let statement_timeout = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("No limit")
+                .placeholder(crate::i18n::t("row_limit.no_limit"))
                 .default_value(
                     config
                         .map(ConnectionConfig::statement_timeout)
@@ -1007,7 +1051,7 @@ impl ConnectionForm {
             proxy_password,
             k8s_context,
             k8s_namespace,
-            k8s_namespace_hint: "Context namespace".into(),
+            k8s_namespace_hint: crate::i18n::t("connection_form.context_namespace").into(),
             k8s_resource_kind,
             k8s_resource,
             k8s_port,
@@ -1351,7 +1395,9 @@ impl ConnectionForm {
             return self.named(config, cx);
         }
         let file = || match read(&self.path) {
-            path if path.is_empty() => Err("Database file is required.".to_string()),
+            path if path.is_empty() => {
+                Err(crate::i18n::t("connection_form.database_file_is_required").to_string())
+            }
             path => Ok(path),
         };
         let config = match self.engine {
@@ -1368,7 +1414,7 @@ impl ConnectionForm {
             Engine::DuckDb => ConnectionConfig::duckdb(read(&self.path), statement_timeout),
             // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
-                server: self.server_requiring(&[], cx)?,
+                server: self.server_requiring_username(false, cx)?,
                 service: self.typed_service(cx),
             }),
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
@@ -1376,7 +1422,9 @@ impl ConnectionForm {
             Engine::SqlServer => ConnectionConfig::SqlServer(self.server(cx)?),
             Engine::Oracle => ConnectionConfig::Oracle(self.server(cx)?),
             // A blank username sends none, and the server signs in `default`.
-            Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
+            Engine::ClickHouse => {
+                ConnectionConfig::ClickHouse(self.server_requiring_username(false, cx)?)
+            }
             Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
             Engine::Databricks => {
                 let config = crate::db::DatabricksConfig {
@@ -1390,12 +1438,15 @@ impl ConnectionForm {
                 };
                 config.validate_target().map_err(|error| error.message)?;
                 if config.token.is_empty() && self.saved_workspace.as_ref() != Some(&config.host) {
-                    return Err("Enter an access token for this Databricks workspace.".into());
+                    return Err(crate::i18n::t(
+                        "connection_form.enter_an_access_token_for_this_databricks",
+                    )
+                    .into());
                 }
                 ConnectionConfig::Databricks(config)
             }
             Engine::MongoDb => {
-                let mut server = self.server_requiring(&[], cx)?;
+                let mut server = self.server_requiring_username(false, cx)?;
                 // Hidden while SRV is on, so whatever it held is not asked for.
                 if self.srv {
                     server.port = None;
@@ -1432,7 +1483,7 @@ impl ConnectionForm {
             }
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
-            Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
+            Engine::Redis => ConnectionConfig::Redis(self.server_requiring_username(false, cx)?),
             engine @ Engine::Generic => {
                 return Err(crate::db::no_driver_refusal(engine));
             }
@@ -1450,7 +1501,7 @@ impl ConnectionForm {
             name => name.to_string(),
         };
         if name.is_empty() {
-            return Err("Display name is required.".into());
+            return Err(crate::i18n::t("connection_form.display_name_is_required").into());
         }
         Ok((name, config))
     }
@@ -1676,13 +1727,16 @@ impl ConnectionForm {
             let value = read(field);
             (!value.is_empty()).then_some(value.into())
         };
-        let remote_port = parse_port("Container port", &read(&self.k8s_port))?
-            .ok_or_else(|| "Container port is required.".to_string())?;
+        let remote_port = parse_port(
+            crate::i18n::t("connection_form.container_port"),
+            &read(&self.k8s_port),
+        )?
+        .ok_or_else(|| crate::i18n::t("connection_form.container_port_is_required").to_string())?;
         let config = K8sTunnel {
             context: read(&self.k8s_context),
-            namespace: self
-                .effective_k8s_namespace(cx)
-                .ok_or("Enter a namespace or wait for the context namespace.")?,
+            namespace: self.effective_k8s_namespace(cx).ok_or(crate::i18n::t(
+                "connection_form.enter_a_namespace_or_wait_for_the",
+            ))?,
             resource_kind: self.k8s_resource_kind,
             resource: read(&self.k8s_resource),
             remote_port,
@@ -1706,7 +1760,10 @@ impl ConnectionForm {
                 odbc_string::endpoint(connection)
                     .map(|endpoint| {
                         let keys = endpoint_keys_phrase(&endpoint.keys);
-                        format!("{keys} pointed at the Kubernetes port forward when connecting.")
+                        crate::i18n::tf(
+                            "connection_form.pointed_at_the_kubernetes_port_forward_when",
+                            &[("keys", &keys)],
+                        )
                     })
                     .map_err(|refusal| refusal.0),
             );
@@ -1730,7 +1787,7 @@ impl ConnectionForm {
         if self.active_transport() == Transport::Kubernetes {
             let hint = self
                 .k8s_default_namespace(cx)
-                .unwrap_or("Context namespace");
+                .unwrap_or(crate::i18n::t("connection_form.context_namespace"));
             if hint != self.k8s_namespace_hint {
                 self.k8s_namespace_hint = hint.to_owned();
                 self.k8s_namespace.update(cx, |input, cx| {
@@ -1740,7 +1797,7 @@ impl ConnectionForm {
         }
         let beside_a_service = self.typed_service(cx).is_some();
         let root_certificate = if self.uses_oracle_wallet() {
-            "Directory containing ewallet.pem"
+            crate::i18n::t("connection_form.directory_containing_ewallet_pem")
         } else {
             root_certificate_placeholder(self.sslmode, beside_a_service)
         };
@@ -1751,13 +1808,15 @@ impl ConnectionForm {
                 _ if field == SecretField::Password && from_command => {
                     password_placeholder(true, true)
                 }
-                Some(true) if self.removing[at] => "Removed on save",
-                Some(true) => "Saved",
+                Some(true) if self.removing[at] => {
+                    crate::i18n::t("connection_form.removed_on_save")
+                }
+                Some(true) => crate::i18n::t("connection_form.saved"),
                 Some(false)
                     if field == SecretField::Password
                         && self.target().fields() == Fields::Warehouse =>
                 {
-                    "Required"
+                    crate::i18n::t("connection_form.required")
                 }
                 // Nothing saved, so a blank keeps nothing.
                 Some(false) => password_placeholder(false, false),
@@ -1794,16 +1853,16 @@ impl ConnectionForm {
             from_the_service(placeholders(self.target()))
         } else if self.target().fields() == Fields::Server {
             Placeholders {
-                host: "Required",
+                host: crate::i18n::t("connection_form.required"),
                 ..placeholders(self.target())
             }
         } else {
             placeholders(self.target())
         };
         let client = if beside_a_service {
-            FROM_THE_SERVICE
+            service_hint()
         } else {
-            "None"
+            crate::i18n::t("connection_form.none")
         };
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
@@ -1813,9 +1872,9 @@ impl ConnectionForm {
             (
                 &self.warehouse,
                 if self.target().fields() == Fields::Warehouse {
-                    "Required"
+                    crate::i18n::t("connection_form.required")
                 } else {
-                    "Optional"
+                    crate::i18n::t("connection_form.optional")
                 }
                 .into(),
             ),
@@ -2150,18 +2209,17 @@ impl ConnectionForm {
             return match self.sslmode {
                 SslMode::Disable => self.sslmode.explanation(),
                 SslMode::Prefer => {
-                    "Try verified TLS first. If setup fails, retry without encryption."
+                    crate::i18n::t("connection_form.try_verified_tls_first_if_setup_fails")
                 }
                 SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
-                    "Require TLS and verify the server certificate."
+                    crate::i18n::t("connection_form.require_tls_and_verify_the_server_certificate")
                 }
             };
         }
         // An AWS IAM login is made over TLS or not at all.
         match (self.uses_aws_iam(cx), self.sslmode) {
             (true, SslMode::Disable) => {
-                return "Never encrypted, which an AWS IAM login is refused over: it sends AWS \
-                        credentials to the server. Pick another setting.";
+                return crate::i18n::t("connection_form.never_encrypted_which_an_aws_iam_login");
             }
             (true, SslMode::Prefer) => return SslMode::Require.explanation(),
             _ => {}
@@ -2225,9 +2283,9 @@ impl ConnectionForm {
         if value.is_empty() {
             return Ok(0);
         }
-        value
-            .parse()
-            .map_err(|_| "Statement timeout must be a whole number of seconds.".to_string())
+        value.parse().map_err(|_| {
+            crate::i18n::t("connection_form.statement_timeout_must_be_a_whole_number").to_string()
+        })
     }
 
     pub(crate) fn account(&self, cx: &App) -> Result<SnowflakeConfig, String> {
@@ -2240,20 +2298,25 @@ impl ConnectionForm {
         let database = read(&self.database);
 
         for (label, value) in [
-            ("Account", &account),
-            ("Username", &user),
-            ("Private key", &private_key),
-            ("Database", &database),
+            (crate::i18n::t("form.account"), &account),
+            (crate::i18n::t("connection_form.username"), &user),
+            (crate::i18n::t("connection_form.private_key"), &private_key),
+            (crate::i18n::t("form.database"), &database),
         ] {
             if value.is_empty() {
-                return Err(format!("{label} is required."));
+                return Err(crate::i18n::tf(
+                    "connection_form.is_required",
+                    &[("label", &label)],
+                ));
             }
         }
         // Absolute, because a relative one resolves against wherever the app
         // was launched from -- `/` for one opened from Finder -- and `~` is the
         // shell's to expand, not the file system's.
         if !private_key.starts_with('/') {
-            return Err("Private key must be an absolute path to the key file.".into());
+            return Err(
+                crate::i18n::t("connection_form.private_key_must_be_an_absolute_path").into(),
+            );
         }
 
         Ok(SnowflakeConfig {
@@ -2278,17 +2341,19 @@ impl ConnectionForm {
     }
 
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
-        self.server_requiring(&["Username"], cx)
+        self.server_requiring_username(true, cx)
     }
 
-    /// The server fields, with the host and whichever of `required` always
-    /// required: MongoDB asks for no username, since a server without
-    /// authentication is an ordinary one there.
-    fn server_requiring(&self, required: &[&str], cx: &App) -> Result<ServerConfig, String> {
+    /// A server may allow anonymous access. A named service can supply both fields.
+    fn server_requiring_username(
+        &self,
+        require_username: bool,
+        cx: &App,
+    ) -> Result<ServerConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let kubernetes = self.k8s_tunnel(cx)?;
         let host = read(&self.host);
-        let port = parse_port("Port", &read(&self.port))?;
+        let port = parse_port(crate::i18n::t("connection_form.port"), &read(&self.port))?;
         let database = read(&self.database);
         let user = read(&self.user);
         let service = self.typed_service(cx);
@@ -2296,10 +2361,19 @@ impl ConnectionForm {
         // Blank database is the one the server signs the login into, which is
         // what a profile that moves between databases starts on. A service
         // answers for the rest, and says so on connect if it does not.
-        for (label, value) in [("Host", &host), ("Username", &user)] {
-            let needed = label == "Host" || required.contains(&label);
+        for (label, value, needed) in [
+            (crate::i18n::t("form.host"), &host, true),
+            (
+                crate::i18n::t("connection_form.username"),
+                &user,
+                require_username,
+            ),
+        ] {
             if value.is_empty() && needed && service.is_none() {
-                return Err(format!("{label} is required."));
+                return Err(crate::i18n::tf(
+                    "connection_form.is_required",
+                    &[("label", &label)],
+                ));
             }
         }
 
@@ -2354,7 +2428,7 @@ impl ConnectionForm {
             return Ok(server);
         }
         if server.ssm.is_some() && (server.host.starts_with('/') || server.port == Some(0)) {
-            return Err("SSM requires a TCP host and a nonzero database port.".into());
+            return Err(crate::i18n::t("connection_form.ssm_requires_a_tcp_host_and_a").into());
         }
         if let Some(error) = self.target().ssh_socket_error(&server) {
             return Err(error);
@@ -2447,6 +2521,23 @@ pub(crate) struct Placeholders {
     pub(crate) startup_script: &'static str,
 }
 
+fn hint(name: &'static str) -> &'static str {
+    match name {
+        "Named after the database" => crate::i18n::t("connection_form.named_after_the_database"),
+        "Named after the host" => crate::i18n::t("connection_form.named_after_the_host"),
+        "Optional" => crate::i18n::t("connection_form.optional"),
+        "Required" => crate::i18n::t("connection_form.required"),
+        "Service name" => crate::i18n::t("connection_form.service_name"),
+        "Implied by the account" => crate::i18n::t("connection_form.implied_by_the_account"),
+        "Workspace hostname" => crate::i18n::t("connection_form.workspace_hostname"),
+        "Leave blank for a temporary database" => {
+            crate::i18n::t("connection_form.leave_blank_for_a_temporary_database")
+        }
+        "System login name" => crate::i18n::t("connection_form.system_login_name"),
+        other => other,
+    }
+}
+
 /// Read against `ConnectionConfig::server`, `account` and
 /// `default_profile_name`, which decide what blank actually does.
 pub(crate) fn placeholders(target: Target) -> Placeholders {
@@ -2460,39 +2551,41 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
         name: match (target.fields(), plugin) {
             (Fields::ConnectionString, Some(plugin)) => external_name(plugin, engine),
             (Fields::File, _) if target.is_temporary_database("") => {
-                "DuckDB or the file name".into()
+                crate::i18n::t("connection_form.duckdb_or_the_file_name").into()
             }
-            (Fields::File, _) => "Named after the file".into(),
-            _ => hints.name.into(),
+            (Fields::File, _) => crate::i18n::t("connection_form.named_after_the_file").into(),
+            _ => hint(hints.name).into(),
         },
-        host: hints.host,
+        host: hint(hints.host),
         port: engine
             .default_port()
             .map(|port| port.to_string())
             .unwrap_or_default(),
-        database: hints.database,
+        database: hint(hints.database),
         // A plugin's driver decides, and a DSN can carry one of its own.
         user: if plugin.is_some() {
-            "Optional"
+            crate::i18n::t("connection_form.optional")
         } else {
-            hints.user
+            hint(hints.user)
         },
-        path: hints.path,
+        path: hint(hints.path),
         startup_script: hints.startup_script,
     }
 }
 
-const FROM_THE_SERVICE: &str = "From the service";
+fn service_hint() -> &'static str {
+    crate::i18n::t("connection_form.from_the_service")
+}
 
 /// Beside a service, a blank host, port, database or user is its to fill. The
 /// port field is too narrow for the whole phrase.
 fn from_the_service(blank: Placeholders) -> Placeholders {
     Placeholders {
-        name: "Database, else the service".into(),
-        host: FROM_THE_SERVICE,
-        port: "Service".to_string(),
-        database: FROM_THE_SERVICE,
-        user: FROM_THE_SERVICE,
+        name: crate::i18n::t("connection_form.database_else_the_service").into(),
+        host: service_hint(),
+        port: crate::i18n::t("form.service").to_string(),
+        database: service_hint(),
+        user: service_hint(),
         ..blank
     }
 }
@@ -2502,9 +2595,9 @@ fn from_the_service(blank: Placeholders) -> Placeholders {
 /// anything is checked is the service's to say.
 fn root_certificate_placeholder(mode: SslMode, beside_a_service: bool) -> &'static str {
     match (beside_a_service, mode.checks_certificate()) {
-        (false, _) => "System trust store",
-        (true, true) => "Service, else system trust store",
-        (true, false) => FROM_THE_SERVICE,
+        (false, _) => crate::i18n::t("connection_form.system_trust_store"),
+        (true, true) => crate::i18n::t("connection_form.service_else_system_trust_store"),
+        (true, false) => service_hint(),
     }
 }
 
@@ -2514,13 +2607,10 @@ fn root_certificate_placeholder(mode: SslMode, beside_a_service: bool) -> &'stat
 fn encryption_explanation(mode: SslMode, service: Option<&str>) -> &'static str {
     match (mode, service) {
         (SslMode::Prefer, Some(_)) => {
-            "The mode the service or PGSSLMODE sets applies, even disable. If neither \
-             sets one, encrypted when the server offers it, without checking the \
-             certificate, and a root certificate needs Require or stricter."
+            crate::i18n::t("connection_form.the_mode_the_service_or_pgsslmode_sets")
         }
         (SslMode::Require, Some(_)) => {
-            "Always encrypted. A root certificate from here, the service or PGSSLROOTCERT \
-             is checked as Verify CA. Without one, the certificate is not checked."
+            crate::i18n::t("connection_form.always_encrypted_a_root_certificate_from_here")
         }
         _ => mode.explanation(),
     }
@@ -2543,10 +2633,10 @@ fn typed_client_identity(
 ) -> Result<(Option<String>, Option<String>), String> {
     match (certificate, key) {
         (Some(_), None) if !beside_a_service => {
-            Err("Client key is required with a certificate.".into())
+            Err(crate::i18n::t("connection_form.client_key_is_required_with_a_certificate").into())
         }
         (None, Some(_)) if !beside_a_service => {
-            Err("Client certificate is required with a key.".into())
+            Err(crate::i18n::t("connection_form.client_certificate_is_required_with_a_key").into())
         }
         pair => Ok(pair),
     }
@@ -2577,7 +2667,10 @@ pub(crate) struct Typed<'a> {
 pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String> {
     let engine = target.engine;
     let tunnelled = |line: String| match typed.tunnel {
-        Some(tunnel) if !tunnel.is_empty() => format!("{line} via {tunnel}"),
+        Some(tunnel) if !tunnel.is_empty() => crate::i18n::tf(
+            "connection_form.via",
+            &[("line", &line), ("tunnel", &tunnel)],
+        ),
         _ => line,
     };
     let signed_in = |place: String| match typed.user {
@@ -2623,7 +2716,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
             // An SRV name takes no port, so whatever the hidden field holds
             // is not where it points.
             let place = match (typed.host, typed.port, typed.service) {
-                ("", _, Some(service)) => format!("service {service}"),
+                ("", _, Some(service)) => {
+                    crate::i18n::tf("connection_form.service", &[("service", &service)])
+                }
                 (host, port, _) if !(port.is_empty() || srv && engine.resolves_srv()) => {
                     format!("{host}:{port}")
                 }
@@ -2656,7 +2751,7 @@ pub(crate) fn dialects() -> Vec<Engine> {
 /// one host and port can be pointed at the forward.
 fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
     if config.connection.is_empty() {
-        return Err("DSN or connection string is required.".into());
+        return Err(crate::i18n::t("connection_form.dsn_or_connection_string_is_required").into());
     }
     odbc_string::storable(&config.connection).map_err(|refusal| refusal.0)?;
     if config.ssh.is_some()
@@ -2673,16 +2768,23 @@ fn checked_external(config: ExternalConfig) -> Result<ExternalConfig, String> {
 pub(crate) fn tunnel_line(connection: &str) -> Result<String, String> {
     let endpoint = odbc_string::endpoint(connection).map_err(|refusal| refusal.0)?;
     let keys = endpoint_keys_phrase(&endpoint.keys);
-    Ok(format!(
-        "The tunnel forwards to {}:{}; {keys} pointed at it when connecting.",
-        endpoint.host, endpoint.port
+    Ok(crate::i18n::tf(
+        "connection_form.the_tunnel_forwards_to_pointed_at_it",
+        &[
+            ("endpoint_host", &endpoint.host),
+            ("endpoint_port", &endpoint.port),
+            ("keys", &keys),
+        ],
     ))
 }
 
 fn endpoint_keys_phrase(keys: &[String]) -> String {
     match keys {
-        [key] => format!("{key} is"),
-        [leading @ .., last] => format!("{} and {last} are", leading.join(", ")),
+        [key] => crate::i18n::tf("connection_form.is", &[("key", &key)]),
+        [leading @ .., last] => crate::i18n::tf(
+            "connection_form.and_are",
+            &[("leading_join", &(leading.join(", "))), ("last", &last)],
+        ),
         [] => unreachable!("an endpoint is found in at least one key"),
     }
 }
@@ -2717,10 +2819,10 @@ fn ssh_tunnel(
         return Ok(None);
     }
     if host.is_empty() {
-        return Err("SSH host is required.".into());
+        return Err(crate::i18n::t("connection_form.ssh_host_is_required").into());
     }
     if host.starts_with('-') {
-        return Err("SSH host must not start with '-'.".into());
+        return Err(crate::i18n::t("connection_form.ssh_host_must_not_start_with").into());
     }
     let identity_file = Some(identity_file).filter(|path| !path.is_empty());
     if let Some(error) = identity_file
@@ -2731,7 +2833,7 @@ fn ssh_tunnel(
     }
     Ok(Some(SshTunnel {
         host,
-        port: parse_port("SSH port", &port)?,
+        port: parse_port(crate::i18n::t("connection_form.ssh_port"), &port)?,
         user,
         identity_file,
         run_as: Some(run_as).filter(|user| takes_run_as && !user.is_empty()),
@@ -2766,12 +2868,12 @@ fn proxy_tunnel(
         return Ok(None);
     }
     if host.is_empty() {
-        return Err("Proxy host is required.".into());
+        return Err(crate::i18n::t("connection_form.proxy_host_is_required").into());
     }
     let proxy = Proxy {
         kind,
         host,
-        port: parse_port("Proxy port", &port)?.unwrap_or_default(),
+        port: parse_port(crate::i18n::t("connection_form.proxy_port"), &port)?.unwrap_or_default(),
         user,
         password: Some(password).filter(|password| !password.is_empty()),
     };
@@ -2799,9 +2901,9 @@ fn login(
     };
     let expires = match expires {
         "" => 0,
-        seconds => seconds
-            .parse()
-            .map_err(|_| "Expires after must be a whole number of seconds.".to_string())?,
+        seconds => seconds.parse().map_err(|_| {
+            crate::i18n::t("connection_form.expires_after_must_be_a_whole_number").to_string()
+        })?,
     };
     Ok((String::new(), Some(PasswordCommand { command, expires })))
 }
@@ -2810,9 +2912,9 @@ fn login(
 /// password saved for it.
 fn password_placeholder(from_command: bool, editing: bool) -> &'static str {
     match (from_command, editing) {
-        (true, _) => "From the command",
-        (false, true) => "Unchanged",
-        (false, false) => "Optional",
+        (true, _) => crate::i18n::t("connection_form.from_the_command"),
+        (false, true) => crate::i18n::t("connection_form.unchanged"),
+        (false, false) => crate::i18n::t("connection_form.optional"),
     }
 }
 
@@ -2841,8 +2943,12 @@ fn typed_keep_alive(target: Target, text: &str) -> Result<Option<u32>, String> {
     match text.parse::<u32>() {
         Ok(0) => Ok(None),
         Ok(seconds) if (MIN_KEEP_ALIVE..=MAX_KEEP_ALIVE).contains(&seconds) => Ok(Some(seconds)),
-        _ => Err(format!(
-            "Keep-alive must be a whole number of seconds, from {MIN_KEEP_ALIVE} to {MAX_KEEP_ALIVE}."
+        _ => Err(crate::i18n::tf(
+            "connection_form.keep_alive_must_be_a_whole_number",
+            &[
+                ("MIN_KEEP_ALIVE", &MIN_KEEP_ALIVE),
+                ("MAX_KEEP_ALIVE", &MAX_KEEP_ALIVE),
+            ],
         )),
     }
 }
@@ -2859,8 +2965,9 @@ fn typed_idle_timeout(text: &str) -> Result<Option<u32>, String> {
     match text.parse::<u32>() {
         Ok(0) => Ok(None),
         Ok(minutes) if minutes <= MAX_IDLE_TIMEOUT => Ok(Some(minutes)),
-        _ => Err(format!(
-            "Idle timeout must be a whole number of minutes, at most {MAX_IDLE_TIMEOUT}."
+        _ => Err(crate::i18n::tf(
+            "connection_form.idle_timeout_must_be_a_whole_number",
+            &[("MAX_IDLE_TIMEOUT", &MAX_IDLE_TIMEOUT)],
         )),
     }
 }
@@ -2881,7 +2988,10 @@ fn parse_port(label: &str, value: &str) -> Result<Option<u16>, String> {
         return Ok(None);
     }
     match value.parse() {
-        Ok(0) | Err(_) => Err(format!("{label} must be a number from 1 to 65535.")),
+        Ok(0) | Err(_) => Err(crate::i18n::tf(
+            "connection_form.must_be_a_number_from_1_to",
+            &[("label", &label)],
+        )),
         Ok(port) => Ok(Some(port)),
     }
 }
@@ -2910,7 +3020,10 @@ impl Reported {
     }
 
     pub(crate) fn sentence(&self) -> String {
-        format!("Connected to {} through {}.", self.dbms, self.driver)
+        crate::i18n::tf(
+            "connection_form.connected_to_through",
+            &[("self_dbms", &self.dbms), ("self_driver", &self.driver)],
+        )
     }
 }
 

@@ -900,6 +900,8 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    // dbdelve patch: keep the application opt-out independent of OS updates.
+    animations_enabled: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
@@ -1007,6 +1009,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                animations_enabled: true, // dbdelve patch
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
 
@@ -1291,7 +1294,22 @@ impl App {
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
+        // dbdelve patch: gpui-base checks its last OS reading outside a draw
+        // to decide whether to keep following the portal. Do not mask it there.
+        self.reduce_motion || (!self.animations_enabled && crate::window::draw_in_progress())
+    }
+
+    /// Whether both the application and the system allow animation.
+    pub fn animations_enabled(&self) -> bool {
+        self.animations_enabled && !self.reduce_motion
+    }
+
+    /// Disable motion during rendering without overwriting the OS preference.
+    pub fn set_animations_enabled(&mut self, enabled: bool) {
+        if self.animations_enabled != enabled {
+            self.animations_enabled = enabled;
+            self.refresh_windows();
+        }
     }
 
     /// Sets whether non-essential animations (e.g. loading spinners) should be

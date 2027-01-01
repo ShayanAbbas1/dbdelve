@@ -6,10 +6,10 @@ impl Adapter {
         label: "Custom ACP",
         program: "",
         args: &[],
-        missing: "Cannot find the custom executable. Start a new chat and edit Custom ACP.",
+        missing: "acp.setup.missing.custom_acp",
         guide: "",
         sign_in_command: "",
-        sign_in: "Sign in with your custom agent outside DBDelve, then start a new chat.",
+        sign_in: "acp.setup.sign_in.custom_acp",
     };
 }
 
@@ -30,44 +30,52 @@ impl Custom {
             || self.name.contains(char::is_control)
             || crate::ui::visible(&self.name).display != self.name
         {
-            return Err("Enter a visible provider name of up to 64 bytes.");
+            return Err(crate::i18n::t(
+                "acp.custom.enter_a_visible_provider_name_of_up",
+            ));
         }
         if !Path::new(&self.path).is_absolute()
             || self.path.contains(char::is_control)
             || crate::ui::visible(&self.path).display != self.path
         {
-            return Err("Enter the full path to the agent executable.");
+            return Err(crate::i18n::t(
+                "acp.custom.enter_the_full_path_to_the_agent",
+            ));
         }
         #[cfg(windows)]
         if !self.path.to_ascii_lowercase().ends_with(".exe") {
-            return Err(
-                "Choose an .exe file. For a script, use the interpreter and pass the script as an argument.",
-            );
+            return Err(crate::i18n::t("acp.custom.choose_an_exe_file_for_a_script"));
         }
         if self.args.contains('\0')
             || self.environment.contains('\0')
             || self.path.len() + self.args.len() + self.environment.len() > 32 * 1024
         {
-            return Err("Remove null characters and keep the configuration below 32 KiB.");
+            return Err(crate::i18n::t(
+                "acp.custom.remove_null_characters_and_keep_the_configuration",
+            ));
         }
         let mut keys = std::collections::HashSet::new();
         for line in self.environment.lines().filter(|s| !s.is_empty()) {
-            let (key, _) = line
-                .split_once('=')
-                .ok_or("Enter one NAME=value pair per line.")?;
+            let (key, _) = line.split_once('=').ok_or(crate::i18n::t(
+                "acp.custom.enter_one_name_value_pair_per_line",
+            ))?;
             if !key.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
                 || !key.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
             {
-                return Err(
-                    "Use letters, digits and underscores for environment names. Start with a letter or underscore.",
-                );
+                return Err(crate::i18n::t(
+                    "acp.custom.use_letters_digits_and_underscores_for_environment",
+                ));
             }
             let key = key.to_ascii_uppercase();
             if key == "PATH" || key.starts_with("DBDELVE_") {
-                return Err("PATH and DBDELVE_ variables are reserved.");
+                return Err(crate::i18n::t(
+                    "acp.custom.path_and_dbdelve_variables_are_reserved",
+                ));
             }
             if !keys.insert(key) {
-                return Err("Use each environment name only once.");
+                return Err(crate::i18n::t(
+                    "acp.custom.use_each_environment_name_only_once",
+                ));
             }
         }
         Ok(())
@@ -83,7 +91,7 @@ impl Custom {
         command
             .env(
                 "PATH",
-                env::join_paths(Adapter::trusted_dirs(dirs)).map_err(|_| INVALID)?,
+                env::join_paths(Adapter::trusted_dirs(dirs)).map_err(|_| invalid_message())?,
             )
             .env_remove("DBDELVE_CHAT_SESSION")
             .args(self.args.lines().filter(|s| !s.is_empty()))
@@ -125,7 +133,7 @@ impl Custom {
                         tokio::select! {
                             _ = answer.closed() => Ok(()),
                             _ = tokio::time::sleep(Duration::from_secs(15)) => {
-                                Err("The agent did not respond within 15 seconds.")
+                                Err(crate::i18n::t("acp.custom.the_agent_did_not_respond_within_15"))
                             }
                         }
                     };
@@ -133,7 +141,7 @@ impl Custom {
                     _ = answer.send(checked);
                 });
             })
-            .map_err(|_| "Could not start the connection test.")?;
+            .map_err(|_| crate::i18n::t("acp.custom.could_not_start_the_connection_test"))?;
         Ok(result)
     }
 }

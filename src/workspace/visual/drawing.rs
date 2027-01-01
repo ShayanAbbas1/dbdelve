@@ -291,7 +291,9 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<P
     if let Some(input) = inputs.get(dataset) {
         resolve_columns(&mut shape, &["filter"], &input.data.columns)?;
     }
-    let fields = shape.as_object_mut().ok_or("Supply a shape object.")?;
+    let fields = shape
+        .as_object_mut()
+        .ok_or(crate::i18n::t("visual.drawing.supply_a_shape_object"))?;
     let tone = take(fields, "tone")?;
     let fill = take::<bool>(fields, "fill")?;
     let stroke = take::<f32>(fields, "stroke")?;
@@ -299,7 +301,7 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<P
     let opacity = take::<f32>(fields, "opacity")?.unwrap_or(1.);
     let tooltip = take::<String>(fields, "tooltip")?;
     if tooltip.as_deref().is_some_and(|s| !label_ok(s)) {
-        return Err("Use a nonempty single-line tooltip.".into());
+        return Err(crate::i18n::t("visual.drawing.use_a_nonempty_single_line_tooltip").into());
     }
     let filter = match (
         take::<usize>(fields, "filter")?,
@@ -307,19 +309,23 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<P
     ) {
         (None, None) => None,
         (Some(column), Some(value)) => {
-            let input = inputs
-                .get(dataset)
-                .ok_or("Set a click filter on a source dataset.")?;
+            let input = inputs.get(dataset).ok_or(crate::i18n::t(
+                "visual.drawing.set_a_click_filter_on_a_source",
+            ))?;
             if column >= input.data.columns.len() {
-                return Err("Unknown click filter column.".into());
+                return Err(crate::i18n::t("visual.drawing.unknown_click_filter_column").into());
             }
             Some((column, value))
         }
-        _ => return Err("Supply both filter and value for a clickable shape.".into()),
+        _ => {
+            return Err(crate::i18n::t("visual.drawing.supply_both_filter_and_value_for_a").into());
+        }
     };
     let geometry: Geometry = serde_json::from_value(shape).map_err(invalid_layout)?;
     if !geometry.valid() {
-        return Err("Use coordinates in 0–100, positive sizes, sweeps up to 360°, inner radii smaller than r, single-line labels and horizontal or vertical axes.".into());
+        return Err(
+            crate::i18n::t("visual.drawing.use_coordinates_in_0_100_positive_sizes").into(),
+        );
     }
     let open = matches!(
         geometry,
@@ -327,18 +333,18 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<P
     );
     let text = matches!(geometry, Geometry::Text { .. });
     if (open || text) && fill.is_some() || text && (stroke.is_some() || stroke_tone.is_some()) {
-        return Err("Use fill on areas and stroke on non-text shapes.".into());
+        return Err(crate::i18n::t("visual.drawing.use_fill_on_areas_and_stroke_on").into());
     }
     let fill = fill.unwrap_or(!open && !matches!(geometry, Geometry::Path { .. }));
     if let Geometry::Polygon { points } | Geometry::Path { points } = &geometry
         && (fill || matches!(geometry, Geometry::Polygon { .. }))
     {
         if points.len() < 3 {
-            return Err("A closed path needs at least three points.".into());
+            return Err(crate::i18n::t("visual.drawing.a_closed_path_needs_at_least_three").into());
         }
         if fill && !bounded_fill(points) {
             return Err(
-                "Too many crossing edges to fill. Simplify the polygon or use an outline.".into(),
+                crate::i18n::t("visual.drawing.too_many_crossing_edges_to_fill_simplify").into(),
             );
         }
     }
@@ -346,7 +352,7 @@ fn decode(mut shape: Json, dataset: usize, inputs: &[script::Input]) -> Result<P
         || opacity == 0.
         || stroke.is_some_and(|n| !(0.0..=24.).contains(&n) || n == 0.)
     {
-        return Err("Use positive opacity up to 1 and a positive stroke up to 24 pixels.".into());
+        return Err(crate::i18n::t("visual.drawing.use_positive_opacity_up_to_1_and").into());
     }
     Ok(Parsed {
         click: filter,
@@ -373,7 +379,7 @@ pub(super) fn parse(
     inputs: &[script::Input],
 ) -> Result<Arc<[Shape]>, String> {
     let Json::Array(items) = shapes else {
-        return Err("Supply shapes for a drawing.".into());
+        return Err(crate::i18n::t("visual.drawing.supply_shapes_for_a_drawing").into());
     };
     // Many marks can target the same value. Resolve the requested values
     // together in one pass per column, preserving first-visible-row order.
@@ -382,8 +388,9 @@ pub(super) fn parse(
     let mut clicks = HashMap::<usize, HashMap<String, Vec<usize>>>::new();
     let mut shapes = Vec::with_capacity(items.len());
     for (i, item) in items.into_iter().enumerate() {
-        let Parsed { shape, click } =
-            decode(item, dataset, inputs).map_err(|e| format!("Shape {} · {e}", i + 1))?;
+        let Parsed { shape, click } = decode(item, dataset, inputs).map_err(|e| {
+            crate::i18n::tf("visual.drawing.shape", &[("i_1", &(i + 1)), ("e", &e)])
+        })?;
         if let Some((column, value)) = click {
             clicks
                 .entry(column)
@@ -415,9 +422,9 @@ pub(super) fn parse(
             .min();
     }
     if let Some(i) = missing {
-        return Err(format!(
-            "Shape {} · Click filters must match a visible source cell.",
-            i + 1
+        return Err(crate::i18n::tf(
+            "visual.drawing.shape_click_filters_must_match_a_visible",
+            &[("i_1", &(i + 1))],
         ));
     }
     Ok(shapes.into())

@@ -18,7 +18,9 @@ const SAMPLE_ROWS: usize = 5;
 
 const CUSTOM_DELIMITER_WIDTH: f32 = 44.0;
 
-pub(crate) const NO_ROWS: &str = "No rows to preview";
+pub(crate) fn no_rows() -> &'static str {
+    crate::i18n::t("csv_options.no_rows")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum DelimiterPick {
@@ -68,7 +70,10 @@ impl CsvOptionsDialog {
             delimiter: DelimiterPick::Preset(','),
             delimiter_input: cx.new(|cx| InputState::new(window, cx)),
             null_custom: false,
-            null_input: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. NULL or \\N")),
+            null_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(crate::i18n::t("exports.csv_options.e_g_null_or_n"))
+            }),
             header: true,
             quote: Quoting::default(),
             line_end: LineEnd::default(),
@@ -111,7 +116,11 @@ impl CsvOptionsDialog {
                 let mut chars = typed.chars();
                 match (chars.next(), chars.next()) {
                     (Some(delimiter), None) => delimiter,
-                    _ => return Err("Type exactly one character."),
+                    _ => {
+                        return Err(crate::i18n::t(
+                            "exports.csv_options.type_exactly_one_character",
+                        ));
+                    }
                 }
             }
         };
@@ -263,7 +272,7 @@ fn delimiter_label(pick: &DelimiterPick) -> SharedString {
                 None => name.into(),
             }
         }
-        DelimiterPick::Custom => "Custom…".into(),
+        DelimiterPick::Custom => crate::i18n::t("row_limit.custom").into(),
     }
 }
 
@@ -345,9 +354,7 @@ impl Workspace {
         // would not outlive it, and so are not put in force.
         if self.store_unreadable {
             self.note(
-                "The CSV options were not applied: this session is not saving to \
-                 profiles.toml, which it could not read in full at launch."
-                    .into(),
+                crate::i18n::t("exports.csv_options.the_csv_options_were_not_applied_this").into(),
                 cx,
             );
             cx.notify();
@@ -361,8 +368,7 @@ impl Workspace {
                 let held = saved.insert(workspace.settings.csv_export.clone());
                 let options = merged(&opened, draft, held);
                 options.check().map_err(|_| {
-                    "The CSV options were not applied: they were changed in another window, \
-                     and no longer fit with the ones set here. Reopen CSV Options to see them."
+                    crate::i18n::t("exports.csv_options.the_csv_options_were_not_applied_they")
                         .to_string()
                 })?;
                 workspace.csv_export_choice = Some(options.clone());
@@ -437,8 +443,8 @@ impl Workspace {
                 open.null_custom,
                 vec![vec![false, true]],
                 |custom| match custom {
-                    false => "Empty field".into(),
-                    true => "Custom text".into(),
+                    false => crate::i18n::t("exports.csv_options.empty_field").into(),
+                    true => crate::i18n::t("exports.csv_options.custom_text").into(),
                 },
                 |_| None,
                 |workspace, custom, _, cx| {
@@ -457,8 +463,8 @@ impl Workspace {
             open.quote,
             vec![vec![Quoting::AsNeeded, Quoting::All]],
             |quote| match quote {
-                Quoting::AsNeeded => "As needed".into(),
-                Quoting::All => "All fields".into(),
+                Quoting::AsNeeded => crate::i18n::t("exports.csv_options.as_needed").into(),
+                Quoting::All => crate::i18n::t("exports.csv_options.all_fields").into(),
             },
             |_| None,
             |workspace, quote, _, cx| {
@@ -471,8 +477,8 @@ impl Workspace {
             open.line_end,
             vec![vec![LineEnd::Lf, LineEnd::CrLf]],
             |line_end| match line_end {
-                LineEnd::Lf => "LF (macOS, Linux)".into(),
-                LineEnd::CrLf => "CRLF (Windows)".into(),
+                LineEnd::Lf => crate::i18n::t("exports.csv_options.lf_macos_linux").into(),
+                LineEnd::CrLf => crate::i18n::t("exports.csv_options.crlf_windows").into(),
             },
             |_| None,
             |workspace, line_end, _, cx| {
@@ -483,7 +489,7 @@ impl Workspace {
         let header = Checkbox::new("csv-options-header")
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .font_weight(FontWeight::MEDIUM)
-            .label("Include column names")
+            .label(crate::i18n::t("exports.csv_options.include_column_names"))
             .checked(open.header)
             .on_click(cx.listener(|workspace, on: &bool, _, cx| {
                 let on = *on;
@@ -498,7 +504,7 @@ impl Workspace {
         };
         let lines: Vec<String> = match &preview.text {
             Some(text) => text.lines().map(str::to_string).collect(),
-            None => vec![NO_ROWS.to_string()],
+            None => vec![no_rows().to_string()],
         };
         let valid = draft.is_ok();
 
@@ -516,25 +522,47 @@ impl Workspace {
                         // Three buttons and a preview line do not fit the
                         // standard card.
                         .w(px(layout::EXPORT_CHOICE_DIALOG_WIDTH))
-                        .child(section_label(t, "CSV Options"))
-                        .child(pair(
-                            self.labelled_field("Delimiter", delimiter, cx)
-                                .into_any_element(),
-                            self.labelled_field("NULL values", null, cx)
-                                .into_any_element(),
+                        .child(section_label(
+                            t,
+                            crate::i18n::t("exports.csv_options.csv_options"),
                         ))
                         .child(pair(
-                            self.labelled_field("Quoting", quote, cx).into_any_element(),
-                            self.labelled_field("Line endings", line_end, cx)
-                                .into_any_element(),
+                            self.labelled_field(
+                                crate::i18n::t("exports.csv_options.delimiter"),
+                                delimiter,
+                                cx,
+                            )
+                            .into_any_element(),
+                            self.labelled_field(
+                                crate::i18n::t("exports.csv_options.null_values"),
+                                null,
+                                cx,
+                            )
+                            .into_any_element(),
+                        ))
+                        .child(pair(
+                            self.labelled_field(
+                                crate::i18n::t("exports.csv_options.quoting"),
+                                quote,
+                                cx,
+                            )
+                            .into_any_element(),
+                            self.labelled_field(
+                                crate::i18n::t("exports.csv_options.line_endings"),
+                                line_end,
+                                cx,
+                            )
+                            .into_any_element(),
                         ))
                         .child(header)
                         .children(draft.err().map(|reason| muted(reason).text_color(t.danger)))
                         .child(
                             self.labelled_field(
                                 match preview.stale {
-                                    true => "Preview (out of date)",
-                                    false => "Preview",
+                                    true => {
+                                        crate::i18n::t("exports.csv_options.preview_out_of_date")
+                                    }
+                                    false => crate::i18n::t("exports.csv_options.preview"),
                                 },
                                 div()
                                     .id("csv-options-preview")
@@ -557,10 +585,9 @@ impl Workspace {
                                 cx,
                             ),
                         )
-                        .child(muted(
-                            "Applies to CSV and TSV files. TSV always uses a tab. Copying to \
-                             the clipboard is not affected.",
-                        ))
+                        .child(muted(crate::i18n::t(
+                            "exports.csv_options.applies_to_csv_and_tsv_files_tsv",
+                        )))
                         .child(
                             div()
                                 .flex()
@@ -569,7 +596,7 @@ impl Workspace {
                                 .child(
                                     button(
                                         "csv-options-reset",
-                                        "Reset to defaults",
+                                        crate::i18n::t("exports.csv_options.reset_to_defaults"),
                                         Tone::Quiet,
                                         Control::Standard,
                                         t,
@@ -593,7 +620,7 @@ impl Workspace {
                                         .child(
                                             button(
                                                 "csv-options-cancel",
-                                                "Cancel",
+                                                crate::i18n::t("menu.cancel"),
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 t,
@@ -609,7 +636,7 @@ impl Workspace {
                                         .child(
                                             button(
                                                 "csv-options-apply",
-                                                "Apply",
+                                                crate::i18n::t("chat.history.apply"),
                                                 if valid { Tone::Primary } else { Tone::Quiet },
                                                 Control::Standard,
                                                 t,

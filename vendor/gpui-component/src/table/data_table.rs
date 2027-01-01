@@ -31,6 +31,8 @@ pub(super) fn init(cx: &mut App) {
 
 pub(super) struct TableOptions {
     pub(super) scroll_bounce: Option<bool>,
+    // dbdelve patch: fade the thumb without changing the reserved gutter.
+    pub(super) horizontal_scrollbar_opacity: f32,
     pub(super) scrollbar_visible: Edges<bool>,
     /// Set stripe style of the table.
     pub(super) stripe: bool,
@@ -48,6 +50,7 @@ impl Default for TableOptions {
     fn default() -> Self {
         Self {
             scroll_bounce: None,
+            horizontal_scrollbar_opacity: 1.,
             scrollbar_visible: Edges::all(true),
             stripe: false,
             bordered: true,
@@ -153,6 +156,12 @@ where
     /// boundary is not drawn twice.
     pub fn fixed_cols_border(mut self, fixed_cols_border: bool) -> Self {
         self.options.fixed_cols_border = fixed_cols_border;
+        self
+    }
+
+    /// dbdelve patch: controls paint only, preserving layout and hit testing.
+    pub fn horizontal_scrollbar_opacity(mut self, opacity: f32) -> Self {
+        self.options.horizontal_scrollbar_opacity = opacity;
         self
     }
 

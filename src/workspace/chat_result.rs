@@ -251,22 +251,30 @@ impl Workspace {
         }
         if tag.turn.is_some() {
             if self.chat_turn_has_grid() {
-                return Some("this message uses an attached grid instead of query results");
+                return Some(crate::i18n::t(
+                    "chat_result.this_message_uses_an_attached_grid_instead",
+                ));
             }
             if self.chat_read_session() != Some(tag.session.as_str())
                 || self.chat_read_turn() != tag.turn
             {
-                return Some("chat or read permission changed");
+                return Some(crate::i18n::t(
+                    "chat_result.chat_or_read_permission_changed",
+                ));
             }
         } else if !self.chat_tools_available() || !self.chat_dashboard_available() {
-            return Some("connection or read permission changed");
+            return Some(crate::i18n::t(
+                "chat_result.connection_or_read_permission_changed",
+            ));
         }
         if self
             .profile()
             .is_none_or(|p| p.id != profile_id || !p.agent_accessible())
             || self.sole_profile(profile_id).is_none()
         {
-            return Some("the queried connection must be active and shared");
+            return Some(crate::i18n::t(
+                "chat_result.the_queried_connection_must_be_active_and",
+            ));
         }
         None
     }

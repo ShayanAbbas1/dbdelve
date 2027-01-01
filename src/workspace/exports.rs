@@ -67,7 +67,7 @@ impl Workspace {
             return;
         };
         let Some(showing) = short.showing() else {
-            self.note(short.refusal("exporting"), cx);
+            self.note(short.refusal(crate::i18n::t("exports.exporting")), cx);
             return;
         };
         let every_row = self.refetch();
@@ -118,7 +118,10 @@ impl Workspace {
         let refetch = match refetch {
             Ok(refetch) => refetch,
             Err(reason) => {
-                self.note(format!("All rows were not exported: {reason}"), cx);
+                self.note(
+                    crate::i18n::tf("exports.all_rows_were_not_exported", &[("reason", &reason)]),
+                    cx,
+                );
                 return;
             }
         };
@@ -203,18 +206,20 @@ impl Workspace {
     /// The statement that fetches every row of the grid in front again, or
     /// why there is none to run.
     pub(super) fn refetch(&self) -> Result<Refetch, &'static str> {
-        let profile = self.profile().ok_or("the connection is gone.")?;
+        let profile = self
+            .profile()
+            .ok_or(crate::i18n::t("exports.the_connection_is_gone"))?;
         let engine = profile.config.engine();
         let refetch = match profile.session.active {
             Tab::Query(id) => {
-                let tab = profile.session.query_tab(id).ok_or("the tab is gone.")?;
+                let tab = profile
+                    .session
+                    .query_tab(id)
+                    .ok_or(crate::i18n::t("exports.the_tab_is_gone"))?;
                 // The rows came from the session of the tab's database, and
                 // every row is fetched again on the profile's own.
                 if tab.binding.is_some() {
-                    return Err(
-                        "this tab runs on the session of the database it is bound to, \
-                         and every row would be fetched on the connection's own.",
-                    );
+                    return Err(crate::i18n::t("exports.this_tab_runs_on_the_session_of"));
                 }
                 // Which statement Refresh would run: on a queue, the one
                 // behind the result the switcher shows.
@@ -226,13 +231,12 @@ impl Workspace {
                     Some((queue, finished))
                         if queue.lane(finished.start) != Some(queue.showing) =>
                     {
-                        return Err("these rows are one of several sets a batch returned.");
+                        return Err(crate::i18n::t("exports.these_rows_are_one_of_several_sets"));
                     }
                     Some((_, finished)) => finished.sql.clone(),
-                    None => tab
-                        .last_query
-                        .clone()
-                        .ok_or("the statement behind these rows is not known.")?,
+                    None => tab.last_query.clone().ok_or(crate::i18n::t(
+                        "exports.the_statement_behind_these_rows_is_not",
+                    ))?,
                 };
                 Refetch {
                     sql,
@@ -241,7 +245,10 @@ impl Workspace {
                 }
             }
             Tab::Object(_) => {
-                let tab = profile.session.active_object().ok_or("the tab is gone.")?;
+                let tab = profile
+                    .session
+                    .active_object()
+                    .ok_or(crate::i18n::t("exports.the_tab_is_gone"))?;
                 let ObjectBody::Relation {
                     sort,
                     filter,
@@ -249,7 +256,7 @@ impl Workspace {
                     ..
                 } = &tab.body
                 else {
-                    return Err("this tab has no rows of a relation.");
+                    return Err(crate::i18n::t("exports.this_tab_has_no_rows_of_a"));
                 };
                 let key = match structure {
                     StructureState::Loaded(structure) => structure.row_key(),
@@ -266,9 +273,13 @@ impl Workspace {
 
     /// `refetch`, or why this connection may not run it now.
     fn cleared(&self, refetch: Refetch) -> Result<Refetch, &'static str> {
-        let profile = self.profile().ok_or("the connection is gone.")?;
+        let profile = self
+            .profile()
+            .ok_or(crate::i18n::t("exports.the_connection_is_gone"))?;
         if profile.session.exporting.is_some() {
-            return Err("an export of every row is already running on this connection.");
+            return Err(crate::i18n::t(
+                "exports.schema.an_export_of_every_row_is_already",
+            ));
         }
         match refetch_refusal(
             profile.config.engine(),
@@ -469,11 +480,13 @@ impl Workspace {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let message = format!(
-            "{file} ends like a {} file, but the rows are written as {}. The extension does \
-             not change the format.",
-            warning.named.label(),
-            warning.format.label()
+        let message = crate::i18n::tf(
+            "exports.ends_like_a_file_but_the_rows",
+            &[
+                ("file", &file),
+                ("warning_named_label", &(warning.named.label())),
+                ("warning_format_label", &(warning.format.label())),
+            ],
         );
         let workspace = cx.entity().downgrade();
         let (back, save) = (workspace.clone(), workspace);
@@ -487,7 +500,7 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "File Extension"))
+                        .child(section_label(t, crate::i18n::t("exports.file_extension")))
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -505,7 +518,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "save-anyway",
-                                            "Save anyway",
+                                            crate::i18n::t("exports.save_anyway"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -526,7 +539,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "go-back",
-                                            "Go back",
+                                            crate::i18n::t("exports.go_back"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -581,11 +594,14 @@ impl Workspace {
         }
         if self.shown_grid(cx).map(ResultGrid::rows_id) != Some(pending.rows_id) {
             let done = match pending.to {
-                ExportTo::File { .. } => "exported",
-                ExportTo::Clipboard { .. } => "copied",
+                ExportTo::File { .. } => crate::i18n::t("exports.exported"),
+                ExportTo::Clipboard { .. } => crate::i18n::t("exports.copied"),
             };
             self.note(
-                format!("The result changed while the dialog was open, so nothing was {done}."),
+                crate::i18n::tf(
+                    "exports.the_result_changed_while_the_dialog_was",
+                    &[("done", &done)],
+                ),
                 cx,
             );
             return;
@@ -659,7 +675,9 @@ impl Workspace {
         };
         let engine = profile.config.engine();
         let refusal = match &profile.session.exporting {
-            Some(_) => Some("an export of every row is already running on this connection."),
+            Some(_) => Some(crate::i18n::t(
+                "exports.schema.an_export_of_every_row_is_already",
+            )),
             None => refetch_refusal(
                 engine,
                 &refetch,
@@ -669,9 +687,13 @@ impl Workspace {
             ),
         };
         let routed = profile.route(refetch.binding.clone());
-        let refusal = refusal.or((!routed.is_available()).then_some("the connection is not open."));
+        let refusal = refusal.or((!routed.is_available())
+            .then_some(crate::i18n::t("exports.schema.the_connection_is_not_open")));
         if let Some(reason) = refusal {
-            profile.session.notice = Some(format!("All rows were not exported: {reason}"));
+            profile.session.notice = Some(crate::i18n::tf(
+                "exports.all_rows_were_not_exported",
+                &[("reason", &reason)],
+            ));
             cx.notify();
             return;
         }
@@ -838,21 +860,29 @@ impl Workspace {
         let syntax = profile.config.engine().syntax();
         let code = fonts(cx).editor.clone();
         let verb = match pending.to {
-            ExportTo::File { .. } => "Export",
-            ExportTo::Clipboard { .. } => "Copy",
+            ExportTo::File { .. } => crate::i18n::t("diagram_view.export"),
+            ExportTo::Clipboard { .. } => crate::i18n::t("result_grid.copy"),
         };
-        let shown = format!(
-            "{verb} {} {} Shown",
-            group_thousands(pending.showing as u64),
-            if pending.showing == 1 { "Row" } else { "Rows" }
+        let shown = crate::i18n::tf(
+            "exports.shown",
+            &[
+                ("verb", &verb),
+                ("value1", &(group_thousands(pending.showing as u64))),
+                (
+                    "value2",
+                    &(if pending.showing == 1 {
+                        crate::i18n::t("edit_mode.row")
+                    } else {
+                        crate::i18n::t("palette.group.rows")
+                    }),
+                ),
+            ],
         );
         let (note, sql) = match &pending.to {
             ExportTo::File {
                 every_row: Ok(refetch),
             } => (
-                "Export All Rows runs this statement again, without the row limit, on a \
-                 connection of its own, and writes each row as it arrives."
-                    .to_string(),
+                crate::i18n::t("exports.export_all_rows_runs_this_statement_again").to_string(),
                 Some(code_lines(
                     &refetch.sql,
                     syntax,
@@ -861,8 +891,17 @@ impl Workspace {
             ),
             ExportTo::File {
                 every_row: Err(reason),
-            } => (format!("All rows cannot be exported: {reason}"), None),
-            ExportTo::Clipboard { remedy } => (format!("{remedy} to copy every row."), None),
+            } => (
+                crate::i18n::tf(
+                    "exports.all_rows_cannot_be_exported",
+                    &[("reason", &reason)],
+                ),
+                None,
+            ),
+            ExportTo::Clipboard { remedy } => (
+                crate::i18n::tf("exports.to_copy_every_row", &[("remedy", &remedy)]),
+                None,
+            ),
         };
         let all = pending.offers_every_row();
         let workspace = cx.entity().downgrade();
@@ -920,7 +959,7 @@ impl Workspace {
                                         if all { 2 } else { 1 },
                                         button(
                                             "cancel-pending-export",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -962,7 +1001,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "export-all",
-                                            "Export All Rows",
+                                            crate::i18n::t("exports.export_all_rows"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -1041,9 +1080,12 @@ pub(super) fn prompt_for_export(
 
 fn save_dialog_error(reason: &str) -> String {
     if reason.contains("org.freedesktop.portal.Desktop") {
-        return "Could not open the save dialog. Check that xdg-desktop-portal and a file picker for your desktop are running.".into();
+        return crate::i18n::t("exports.could_not_open_the_save_dialog_check").into();
     }
-    format!("Could not open the save dialog. {reason}")
+    crate::i18n::tf(
+        "exports.could_not_open_the_save_dialog",
+        &[("reason", &reason)],
+    )
 }
 
 #[test]
@@ -1069,7 +1111,9 @@ pub(super) fn relation_refetch(
     let sql = sql::is_generated_select(engine, &sql)
         .then(|| sql::paged(engine, &sql, key))
         .flatten()
-        .ok_or("dbdelve cannot read this tab's filter as one query.")?;
+        .ok_or(crate::i18n::t(
+            "exports.dbdelve_cannot_read_this_tab_s_filter",
+        ))?;
     Ok(Refetch {
         sql,
         generated: true,
@@ -1110,30 +1154,39 @@ pub(crate) fn refetch_refusal(
     let verdict = sql::classify(engine, sql);
     if !refetch.generated {
         if verdict.destructive.contains(&Destructive::Unreadable) {
-            return Some("dbdelve can't parse the statement, so it can't tell that it only reads.");
+            return Some(crate::i18n::t(
+                "exports.dbdelve_can_t_parse_the_statement_so",
+            ));
         }
         if verdict.mode != Mode::ReadOnly
             || !verdict.destructive.is_empty()
             || !sql::rerunnable(engine, sql)
         {
-            return Some("the statement writes, and running it again would write again.");
+            return Some(crate::i18n::t(
+                "exports.the_statement_writes_and_running_it_again",
+            ));
         }
         if !sql::plain_read(engine, sql) {
-            return Some("the statement reads or changes what only its own session holds.");
+            return Some(crate::i18n::t(
+                "exports.the_statement_reads_or_changes_what_only",
+            ));
         }
         // One statement, as both parsers count: a file holds one result set.
         if !sql::stoppable(engine, sql) {
-            return Some("more than one statement ran together to produce these rows.");
+            return Some(crate::i18n::t(
+                "exports.more_than_one_statement_ran_together_to",
+            ));
         }
     }
     if sql::gate(&verdict, mode, confirmed).is_some() {
-        return Some("this connection's mode would stop the statement.");
+        return Some(crate::i18n::t(
+            "exports.this_connection_s_mode_would_stop_the",
+        ));
     }
     if in_turn {
-        return Some(
-            "this connection has a transaction open or changed session settings, which a \
-             connection of its own would not see.",
-        );
+        return Some(crate::i18n::t(
+            "exports.this_connection_has_a_transaction_open_or",
+        ));
     }
     None
 }
@@ -1158,21 +1211,32 @@ fn exported(rows: Option<usize>, format: ExportFormat, path: &Path) -> String {
             format!(
                 "{} {}",
                 group_thousands(rows as u64),
-                if rows == 1 { "row" } else { "rows" }
+                if rows == 1 {
+                    crate::i18n::t("palette.row")
+                } else {
+                    crate::i18n::t("palette.rows_2")
+                }
             ),
             format.label(),
         ),
-        None => ("the structure".to_string(), "SQL"),
+        None => (crate::i18n::t("exports.the_structure").to_string(), "SQL"),
     };
-    format!("Exported {what} as {label} to {}.", path.display())
+    crate::i18n::tf(
+        "exports.exported_as_to",
+        &[
+            ("what", &what),
+            ("label", &label),
+            ("path", &(path.display())),
+        ],
+    )
 }
 
 impl Ended {
     pub(super) fn notice(&self, path: &Path) -> String {
         match self {
-            Ended::Cancelled => format!(
-                "The export was cancelled. Nothing was written to {}.",
-                path.display()
+            Ended::Cancelled => crate::i18n::tf(
+                "exports.the_export_was_cancelled_nothing_was_written",
+                &[("path", &(path.display()))],
             ),
             Ended::Failed(error) => error.clone(),
         }
@@ -1180,7 +1244,12 @@ impl Ended {
 }
 
 pub(super) fn could_not_write(path: &Path) -> impl Fn(io::Error) -> Ended + '_ {
-    move |error| Ended::Failed(format!("Could not write {}: {error}", path.display()))
+    move |error| {
+        Ended::Failed(crate::i18n::tf(
+            "exports.could_not_write",
+            &[("path", &(path.display())), ("error", &error)],
+        ))
+    }
 }
 
 /// Write a file through a hidden sibling, renamed onto `path` only once
@@ -1405,7 +1474,7 @@ fn stream(
             let own = stops.get_or_init(|| own);
             if progress.cancelled.load(Ordering::Relaxed) {
                 return Err(DbError {
-                    message: "Cancelled before it was sent.".into(),
+                    message: crate::i18n::t("exports.cancelled_before_it_was_sent").into(),
                     position: None,
                 });
             }
@@ -1463,7 +1532,7 @@ fn stream(
         }
         if result.stopped.is_some() {
             return Err(Ended::Failed(
-                "The statement was stopped before it finished, so nothing was written.".into(),
+                crate::i18n::t("exports.the_statement_was_stopped_before_it_finished").into(),
             ));
         }
         // ponytail: MongoDB and Redis push nothing to a feed, so their rows
@@ -1475,11 +1544,7 @@ fn stream(
 }
 
 fn several_sets() -> Ended {
-    Ended::Failed(
-        "The statement returned more than one result set, and a file holds one, so nothing was \
-         written."
-            .into(),
-    )
+    Ended::Failed(crate::i18n::t("exports.the_statement_returned_more_than_one_result").into())
 }
 
 /// Where an export's rows go: the file, behind a writer made once the first
@@ -1614,8 +1679,9 @@ mod round_trip;
 fn export_moved_refusal(listed: Option<&str>, active: Option<String>) -> Option<String> {
     let listed = listed?;
     (active.as_deref() != Some(listed)).then(|| {
-        format!(
-            "Nothing was exported: the row is in {listed}, and the connection is no longer on it."
+        crate::i18n::tf(
+            "exports.nothing_was_exported_the_row_is_in",
+            &[("listed", &listed)],
         )
     })
 }
@@ -1655,7 +1721,7 @@ mod tests {
     #[test]
     fn the_export_menu_holds_the_two_actions_of_the_selector_and_the_csv_options() {
         assert_eq!(
-            [ExportMenu::COPY, ExportMenu::FILE, ExportMenu::CSV_OPTIONS],
+            [ExportMenu::COPY, ExportMenu::FILE, ExportMenu::CSV_OPTIONS].map(crate::i18n::t),
             [
                 "Copy to clipboard",
                 "Export to file\u{2026}",
@@ -2236,9 +2302,9 @@ pub(super) struct ExportMenu {
 }
 
 impl ExportMenu {
-    pub(super) const COPY: &'static str = "Copy to clipboard";
-    pub(super) const FILE: &'static str = "Export to file…";
-    pub(super) const CSV_OPTIONS: &'static str = "CSV Options…";
+    pub(super) const COPY: &'static str = "exports.menu.copy";
+    pub(super) const FILE: &'static str = "exports.menu.file";
+    pub(super) const CSV_OPTIONS: &'static str = "exports.menu.csv_options";
 
     pub(super) fn build(
         &self,
@@ -2248,18 +2314,22 @@ impl ExportMenu {
     ) -> PopupMenu {
         let (copy, file) = (self.workspace.clone(), self.workspace.clone());
         let menu = menu
-            .item(PopupMenuItem::new(Self::COPY).on_click(move |_, _, cx| {
-                _ = copy.update(cx, |workspace, cx| {
-                    let format = workspace.effective_export_format(cx);
-                    workspace.copy_picked_or_results(format, cx);
-                });
-            }))
-            .item(PopupMenuItem::new(Self::FILE).on_click(move |_, _, cx| {
-                _ = file.update(cx, |workspace, cx| {
-                    let format = workspace.effective_export_format(cx);
-                    workspace.export_results(format, cx);
-                });
-            }));
+            .item(
+                PopupMenuItem::new(crate::i18n::t(Self::COPY)).on_click(move |_, _, cx| {
+                    _ = copy.update(cx, |workspace, cx| {
+                        let format = workspace.effective_export_format(cx);
+                        workspace.copy_picked_or_results(format, cx);
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(crate::i18n::t(Self::FILE)).on_click(move |_, _, cx| {
+                    _ = file.update(cx, |workspace, cx| {
+                        let format = workspace.effective_export_format(cx);
+                        workspace.export_results(format, cx);
+                    });
+                }),
+            );
         csv_options_item(menu, self.workspace.clone())
     }
 }
@@ -2267,12 +2337,13 @@ impl ExportMenu {
 /// The CSV Options entry both export menus end on, below a separator: the
 /// options shape the file either menu writes.
 fn csv_options_item(menu: PopupMenu, workspace: WeakEntity<Workspace>) -> PopupMenu {
-    menu.separator()
-        .item(
-            PopupMenuItem::new(ExportMenu::CSV_OPTIONS).on_click(move |_, window, cx| {
+    menu.separator().item(
+        PopupMenuItem::new(crate::i18n::t(ExportMenu::CSV_OPTIONS)).on_click(
+            move |_, window, cx| {
                 _ = workspace.update(cx, |workspace, cx| workspace.open_csv_options(window, cx));
-            }),
-        )
+            },
+        ),
+    )
 }
 
 /// The "Export as" selector's name for `format`, marked while the options in
@@ -2284,8 +2355,8 @@ pub(super) fn export_label(format: ExportFormat, csv: &Delimited) -> String {
     match format {
         ExportFormat::Csv => match csv.delimiter {
             ',' => {}
-            '\t' => label.push_str(" Tab"),
-            ' ' => label.push_str(" Space"),
+            '\t' => label.push_str(crate::i18n::t("exports.tab")),
+            ' ' => label.push_str(crate::i18n::t("exports.space")),
             delimiter => {
                 label.push(' ');
                 label.push(delimiter);

@@ -452,17 +452,20 @@ fn with_markers(runs: Highlights, markers: &[Range<usize>], marker: HighlightSty
 /// How big a statement is as the reader sees it: the lines drawn, and its bytes
 /// as UTF-8, which is what the server is sent.
 pub(crate) fn size_fact(text: &str) -> String {
-    let count = |n: usize, noun: &str| {
-        format!(
-            "{} {noun}{}",
-            group_digits(&n.to_string()),
-            if n == 1 { "" } else { "s" }
-        )
+    let lines = text.split('\n').count();
+    let bytes = text.len();
+    let key = match (lines, bytes) {
+        (1, 1) => "ui.line_byte",
+        (1, _) => "ui.line_bytes",
+        (_, 1) => "ui.lines_byte",
+        _ => "ui.lines_bytes",
     };
-    format!(
-        "{}, {}",
-        count(text.split('\n').count(), "line"),
-        count(text.len(), "byte")
+    crate::i18n::tf(
+        key,
+        &[
+            ("lines", &group_digits(&lines.to_string())),
+            ("bytes", &group_digits(&bytes.to_string())),
+        ],
     )
 }
 
@@ -572,7 +575,14 @@ pub(crate) fn dot(fill: Srgb) -> Div {
 /// The way back from a failed or dropped connection, wherever that failure is
 /// on screen: beside the status bar's message and under a query's error.
 pub(crate) fn reconnect_button(id: &'static str, t: Theme) -> Button {
-    button(id, "Reconnect", Tone::Quiet, Control::Compact, t).on_click(|_, window, cx| {
+    button(
+        id,
+        crate::i18n::t("palette.reconnect"),
+        Tone::Quiet,
+        Control::Compact,
+        t,
+    )
+    .on_click(|_, window, cx| {
         window.dispatch_action(Box::new(RefreshConnection), cx);
     })
 }
@@ -610,7 +620,7 @@ pub(crate) fn mode_pill(t: Theme, mode: Option<Mode>) -> Button {
                 .text_color(t.text)
                 .font_weight(FontWeight::MEDIUM)
                 .child(row_icon_tinted(t, path, Some(color)))
-                .child(mode.map_or("Retry mode", Mode::label))
+                .child(mode.map_or(crate::i18n::t("ui.retry_mode"), Mode::label))
                 .child(row_icon(t, icon::CHEVRON_DOWN)),
         )
 }
@@ -1541,7 +1551,10 @@ pub(crate) fn swatch(
         .size(px(ring))
         .p_0()
         .rounded_full()
-        .tooltip(color.map_or("None", ConnectionColor::label))
+        .tooltip(color.map_or(
+            crate::i18n::t("connection_form.none"),
+            ConnectionColor::label,
+        ))
         .child(
             div()
                 .size_full()
@@ -1845,7 +1858,10 @@ pub(crate) fn choices_text(choices: &[String]) -> SharedString {
     let mut lines: Vec<String> = choices.iter().take(TOOLTIP_CHOICES).map(line).collect();
     let more = choices.len().saturating_sub(TOOLTIP_CHOICES);
     if more > 0 {
-        lines.push(format!("… and {} more", group_thousands(more as u64)));
+        lines.push(crate::i18n::tf(
+            "ui.and_more",
+            &[("value1", &(group_thousands(more as u64)))],
+        ));
     }
     lines.join("\n").into()
 }
@@ -1885,12 +1901,19 @@ pub(crate) fn rows_label(rows: usize) -> String {
 /// and "20,000 rows" over 5,000 of them is a number nobody can act on. Every
 /// other result reads as the plain count it always did.
 pub(crate) fn row_readout(showing: usize, total: usize) -> String {
-    let unit = if total == 1 { "row" } else { "rows" };
+    let unit = if total == 1 {
+        crate::i18n::t("palette.row")
+    } else {
+        crate::i18n::t("palette.rows_2")
+    };
     if showing < total {
-        return format!(
-            "{} of {} {unit}",
-            group_thousands(showing as u64),
-            group_thousands(total as u64)
+        return crate::i18n::tf(
+            "ui.of",
+            &[
+                ("value1", &(group_thousands(showing as u64))),
+                ("value2", &(group_thousands(total as u64))),
+                ("unit", &unit),
+            ],
         );
     }
     format!("{} {unit}", group_thousands(total as u64))
@@ -1901,10 +1924,10 @@ pub(crate) fn row_readout(showing: usize, total: usize) -> String {
 /// difference between 121 and 122 minutes.
 pub(crate) fn relative_age(seconds: u64) -> String {
     match seconds {
-        ..60 => "moments".to_string(),
-        60..3_600 => format!("{}m", seconds / 60),
-        3_600..86_400 => format!("{}h", seconds / 3_600),
-        _ => format!("{}d", seconds / 86_400),
+        ..60 => crate::i18n::t("ui.moments").to_string(),
+        60..3_600 => crate::i18n::tf("ui.minutes_short", &[("count", &(seconds / 60))]),
+        3_600..86_400 => crate::i18n::tf("ui.hours_short", &[("count", &(seconds / 3_600))]),
+        _ => crate::i18n::tf("ui.days_short", &[("count", &(seconds / 86_400))]),
     }
 }
 

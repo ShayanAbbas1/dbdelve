@@ -23,7 +23,7 @@ impl Chat {
     pub(super) fn provider_label(&self) -> String {
         self.active_custom().map_or_else(
             || self.adapter.label().to_owned(),
-            |agent| format!("Custom ACP · {}", agent.name),
+            |agent| crate::i18n::tf("chat.custom.custom_acp", &[("agent_name", &agent.name)]),
         )
     }
 
@@ -49,7 +49,7 @@ impl Editor {
     ) -> Self {
         let name = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("My agent")
+                .placeholder(crate::i18n::t("chat.custom.my_agent"))
                 .default_value(saved.map(|a| a.name.clone()).unwrap_or_default())
         });
         let path = cx.new(|cx| {
@@ -132,42 +132,179 @@ impl Editor {
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .child(text)
         };
-        div().track_focus(&self.focus)
+        div()
+            .track_focus(&self.focus)
             .debug_selector(|| "custom-acp-editor".into())
-            .flex().flex_col().flex_1().min_h_0().min_w_0()
-            .capture_action(cx.listener(|w, _: &ShowEditor, window, cx| w.cancel_custom(window, cx)))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .capture_action(
+                cx.listener(|w, _: &ShowEditor, window, cx| w.cancel_custom(window, cx)),
+            )
             .capture_action(cx.listener(|w, _: &Escape, window, cx| w.cancel_custom(window, cx)))
-            .child(div().flex().items_center().gap(px(layout::SPACE_SM))
-                .px(px(layout::SPACE_MD)).py(px(layout::SPACE_SM)).border_b_1().border_color(t.border)
-                .child(Chat::provider_mark(t, layout::ICON_SIZE))
-                .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Custom ACP provider"))
-                .child(icon_button("custom-acp-close", icon::CLOSE, Tone::Quiet, Control::Compact, t)
-                    .accessibility_label("Cancel configuration").tooltip("Cancel configuration")
-                    .on_click(cx.listener(|w, _, window, cx| w.cancel_custom(window, cx)))))
-            .child(div().id("custom-acp-fields").flex_1().min_h_0().overflow_y_scroll()
-                .child(div().flex().flex_col().min_w_0().gap(px(layout::SPACE_MD))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(layout::SPACE_SM))
+                    .px(px(layout::SPACE_MD))
+                    .py(px(layout::SPACE_SM))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(Chat::provider_mark(t, layout::ICON_SIZE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(crate::i18n::t("chat.custom.custom_acp_provider")),
+                    )
+                    .child(
+                        icon_button(
+                            "custom-acp-close",
+                            icon::CLOSE,
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .accessibility_label(crate::i18n::t("chat.custom.cancel_configuration"))
+                        .tooltip(crate::i18n::t("chat.custom.cancel_configuration"))
+                        .on_click(cx.listener(|w, _, window, cx| w.cancel_custom(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("custom-acp-fields")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap(px(layout::SPACE_MD))
+                            .p(px(layout::SPACE_MD))
+                            .child(info(crate::i18n::t(
+                                "chat.custom.choose_a_trusted_local_agent_that_speaks",
+                            )))
+                            .child(field(
+                                "custom-acp-name",
+                                crate::i18n::t("chat.custom.provider_name"),
+                                Input::new(&self.name)
+                                    .aria_label(crate::i18n::t("chat.custom.provider_name"))
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "custom-acp-path",
+                                crate::i18n::t("chat.custom.executable_path"),
+                                Input::new(&self.path)
+                                    .aria_label(crate::i18n::t("chat.custom.executable_path"))
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "custom-acp-args",
+                                crate::i18n::t("chat.custom.arguments_one_per_line"),
+                                Textarea::new(&self.args)
+                                    .aria_label(crate::i18n::t(
+                                        "chat.custom.arguments_one_per_line_2",
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "custom-acp-env",
+                                crate::i18n::t("chat.custom.environment_one_name_value_per_line"),
+                                Textarea::new(&self.environment)
+                                    .aria_label(crate::i18n::t(
+                                        "chat.custom.environment_variables_one_per_line",
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(info(crate::i18n::t(
+                                "chat.custom.arguments_and_environment_variables_are_optional_and",
+                            )))
+                            .child(info(crate::i18n::t(
+                                "chat.custom.test_opens_an_empty_session_without_a",
+                            ))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::SPACE_SM))
+                    .border_t_1()
+                    .border_color(t.border)
                     .p(px(layout::SPACE_MD))
-                    .child(info("Choose a trusted local agent that speaks ACP v1 over stdio. Testing or sending runs it with your computer account’s permissions."))
-                    .child(field("custom-acp-name", "Provider name", Input::new(&self.name).aria_label("Provider name").into_any_element()))
-                    .child(field("custom-acp-path", "Executable path", Input::new(&self.path).aria_label("Executable path").into_any_element()))
-                    .child(field("custom-acp-args", "Arguments · one per line", Textarea::new(&self.args).aria_label("Arguments, one per line").into_any_element()))
-                    .child(field("custom-acp-env", "Environment · one NAME=value per line", Textarea::new(&self.environment).aria_label("Environment variables, one per line").into_any_element()))
-                    .child(info("Arguments and environment variables are optional and visible here. Keep secrets in your agent’s own settings. Launch settings last for this workspace session. Chat history can retain the provider name."))
-                    .child(info("Test opens an empty session without a prompt or database tools. Using this agent clears existing attachments and database access."))))
-            .child(div().flex().flex_col().gap(px(layout::SPACE_SM))
-                .border_t_1().border_color(t.border).p(px(layout::SPACE_MD))
-                .when_some(self.result, |pane, result| pane.child(
-                    div().debug_selector(move || if result.is_ok() { "custom-acp-ok" } else { "custom-acp-error" }.into())
-                        .text_color(if result.is_ok() { t.text } else { t.danger })
-                        .whitespace_normal().child(result.err().unwrap_or("Connected to the ACP agent."))))
-                .child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
-                    .child(button("custom-acp-test", if testing { "Testing…" } else { "Test connection" }, Tone::Quiet, Control::Standard, t)
-                        .debug_selector(|| "custom-acp-test".into()).disabled(testing)
-                        .on_click(cx.listener(|w, _, window, cx| w.apply_custom(true, window, cx))))
-                    .child(div().flex_1())
-                    .child(button("custom-acp-save", "Use agent", Tone::Primary, Control::Standard, t)
-                        .debug_selector(|| "custom-acp-save".into()).disabled(testing)
-                        .on_click(cx.listener(|w, _, window, cx| w.apply_custom(false, window, cx))))))
+                    .when_some(self.result, |pane, result| {
+                        pane.child(
+                            div()
+                                .debug_selector(move || {
+                                    if result.is_ok() {
+                                        "custom-acp-ok"
+                                    } else {
+                                        "custom-acp-error"
+                                    }
+                                    .into()
+                                })
+                                .text_color(if result.is_ok() { t.text } else { t.danger })
+                                .whitespace_normal()
+                                .child(
+                                    result
+                                        .err()
+                                        .map(|error| Adapter::CUSTOM.display_error(error))
+                                        .unwrap_or(crate::i18n::t(
+                                            "chat.custom.connected_to_the_acp_agent",
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(layout::SPACE_SM))
+                            .child(
+                                button(
+                                    "custom-acp-test",
+                                    if testing {
+                                        crate::i18n::t("chat.custom.testing")
+                                    } else {
+                                        crate::i18n::t("chat.custom.test_connection")
+                                    },
+                                    Tone::Quiet,
+                                    Control::Standard,
+                                    t,
+                                )
+                                .debug_selector(|| "custom-acp-test".into())
+                                .disabled(testing)
+                                .on_click(
+                                    cx.listener(|w, _, window, cx| {
+                                        w.apply_custom(true, window, cx)
+                                    }),
+                                ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                button(
+                                    "custom-acp-save",
+                                    crate::i18n::t("chat.custom.use_agent"),
+                                    Tone::Primary,
+                                    Control::Standard,
+                                    t,
+                                )
+                                .debug_selector(|| "custom-acp-save".into())
+                                .disabled(testing)
+                                .on_click(
+                                    cx.listener(|w, _, window, cx| {
+                                        w.apply_custom(false, window, cx)
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 }
@@ -219,7 +356,9 @@ impl Workspace {
                 Err(error) => editor.result = Some(Err(error)),
                 Ok(check) => {
                     editor.testing = Some(cx.spawn(async move |workspace, cx| {
-                        let result = check.await.unwrap_or(Err("The connection test stopped."));
+                        let result = check.await.unwrap_or(Err(crate::i18n::t(
+                            "chat.custom.the_connection_test_stopped",
+                        )));
                         _ = workspace.update(cx, |w, cx| {
                             if let Some(editor) =
                                 w.chat.as_mut().and_then(|c| c.custom_editor.as_mut())

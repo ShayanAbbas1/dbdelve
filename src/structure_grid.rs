@@ -44,11 +44,11 @@ impl Section {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Section::Columns => "Columns",
-            Section::Indexes => "Indexes",
-            Section::Constraints => "Constraints",
-            Section::ForeignKeys => "Foreign keys",
-            Section::ReferencedBy => "Referenced by",
+            Section::Columns => crate::i18n::t("palette.columns"),
+            Section::Indexes => crate::i18n::t("structure_grid.indexes"),
+            Section::Constraints => crate::i18n::t("structure_grid.constraints"),
+            Section::ForeignKeys => crate::i18n::t("structure_grid.foreign_keys"),
+            Section::ReferencedBy => crate::i18n::t("palette.referenced_by"),
         }
     }
 
@@ -126,7 +126,7 @@ impl Section {
                             if column.nullable {
                                 "nullable"
                             } else {
-                                "not null"
+                                crate::i18n::t("structure_grid.not_null")
                             }
                             .into(),
                             column.default.clone().unwrap_or_default().into(),
@@ -373,7 +373,7 @@ impl TableDelegate for StructureGrid {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let (name, width) = self.headers[col_ix];
-        Column::new(name, name)
+        Column::new(name, header_label(name))
             .width(px(width))
             .min_width(px(80.))
             .max_width(px(f32::MAX))
@@ -424,7 +424,7 @@ impl TableDelegate for StructureGrid {
             .text_size(px(layout::grid(layout::TEXT_SM)))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme(cx).text)
-            .child(self.headers[col_ix].0)
+            .child(header_label(self.headers[col_ix].0))
     }
 
     fn render_td(
@@ -555,8 +555,8 @@ impl TableDelegate for StructureGrid {
                         }
                     })
                 };
-                menu.item(copy("Copy Cell", Some(col_ix)))
-                    .item(copy("Copy Row", None))
+                menu.item(copy(crate::i18n::t("result_grid.copy_cell"), Some(col_ix)))
+                    .item(copy(crate::i18n::t("structure_grid.copy_row"), None))
             })
     }
 
@@ -566,6 +566,25 @@ impl TableDelegate for StructureGrid {
             .and_then(|row| row.get(col_ix))
             .map(ToString::to_string)
             .unwrap_or_default()
+    }
+}
+
+fn header_label(name: &'static str) -> &'static str {
+    match name {
+        "name" => crate::i18n::t("structure_grid.header.name"),
+        "type" => crate::i18n::t("structure_grid.header.type"),
+        "nullable" => crate::i18n::t("structure_grid.header.nullable"),
+        "default" => crate::i18n::t("structure_grid.header.default"),
+        "comment" => crate::i18n::t("structure_grid.header.comment"),
+        "kind" => crate::i18n::t("structure_grid.header.kind"),
+        "columns" => crate::i18n::t("structure_grid.header.columns"),
+        "where" => crate::i18n::t("structure_grid.header.where"),
+        "definition" => crate::i18n::t("structure_grid.header.definition"),
+        "column" => crate::i18n::t("structure_grid.header.column"),
+        "references" => crate::i18n::t("structure_grid.header.references"),
+        "table" => crate::i18n::t("structure_grid.header.table"),
+        "referenced column" => crate::i18n::t("structure_grid.header.referenced_column"),
+        other => other,
     }
 }
 

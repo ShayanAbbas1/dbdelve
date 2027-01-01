@@ -23,6 +23,7 @@ use crate::{
     actions::{CheckForUpdates, LimitTarget},
     channel::Channel,
     fuzzy::{Fuzzy, Query},
+    i18n::{self, Language},
     icons::icon,
     keybindings::{self, KeybindingSpec},
     map::tiles::MapTiles,
@@ -69,12 +70,12 @@ impl SettingsTab {
 
     fn name(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Fonts => "Fonts",
-            Self::Keyboard => "Keyboard",
-            Self::AiFeatures => "AI Features",
-            Self::Drivers => "Drivers",
+            Self::General => i18n::t("settings.tab.general"),
+            Self::Appearance => i18n::t("settings.tab.appearance"),
+            Self::Fonts => i18n::t("settings.tab.fonts"),
+            Self::Keyboard => i18n::t("settings.tab.keyboard"),
+            Self::AiFeatures => i18n::t("settings.tab.ai"),
+            Self::Drivers => i18n::t("settings.tab.drivers"),
         }
     }
 
@@ -91,12 +92,12 @@ impl SettingsTab {
 
     fn notice(self) -> Option<&'static str> {
         match self {
-            Self::AiFeatures => Some(
-                "AI access is off by default. Agents can only see connections you share over MCP.",
-            ),
-            Self::Drivers => Some(
-                "Installed drivers update with DBDelve. Removing a driver keeps your connections and passwords.",
-            ),
+            Self::AiFeatures => Some(crate::i18n::t(
+                "settings_panel.ai_access_is_off_by_default_agents",
+            )),
+            Self::Drivers => Some(crate::i18n::t(
+                "settings_panel.installed_drivers_update_with_dbdelve_removing_a",
+            )),
             _ => None,
         }
     }
@@ -111,6 +112,7 @@ impl SettingsTab {
 /// One setting, by what it sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingId {
+    Language,
     RowLimit,
     DefaultSorting,
     DefaultEditMode,
@@ -136,6 +138,7 @@ enum SettingId {
     SidebarShowHost,
     SidebarShowSizes,
     SidebarShowCounts,
+    UseAnimations,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -169,8 +172,13 @@ const FONT_KEYWORDS: &[&str] = &["font", "family", "face", "typeface", "size"];
 /// Every row the panel can show, in the order it shows them: by category,
 /// then by group, then as listed.
 fn setting_rows() -> &'static [SettingRow] {
-    static ROWS: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
-    &ROWS
+    // Search hits hold references to rows, so keep each language's rows alive.
+    static EN: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
+    static ZH_CN: LazyLock<Vec<SettingRow>> = LazyLock::new(build_rows);
+    match i18n::current_locale() {
+        i18n::Locale::En => &EN,
+        i18n::Locale::ZhCn => &ZH_CN,
+    }
 }
 
 fn build_rows() -> Vec<SettingRow> {
@@ -184,45 +192,53 @@ fn build_rows() -> Vec<SettingRow> {
     };
     let mut rows = vec![
         row(
+            SettingId::Language,
+            SettingsTab::General,
+            i18n::t("settings.group.language"),
+            i18n::t("settings.row.language.title"),
+            i18n::t("settings.row.language.description"),
+            &[
+                "language", "locale", "i18n", "english", "chinese", "中文", "语言",
+            ],
+        ),
+        row(
             SettingId::RowLimit,
             SettingsTab::General,
-            "Results",
-            "Row limit",
-            "Maximum rows per statement in new tabs.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.row_limit.title"),
+            i18n::t("settings.row.row_limit.description"),
             &["rows", "limit", "default", "page"],
         ),
         row(
             SettingId::DefaultSorting,
             SettingsTab::General,
-            "Results",
-            "Default sorting",
-            "New tabs use this setting. Server reruns the query. Client sorts only the loaded rows. Change sorting per tab in the status bar.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.default_sorting.title"),
+            i18n::t("settings.row.default_sorting.description"),
             &["sort", "order", "server", "client"],
         ),
         row(
             SettingId::DefaultEditMode,
             SettingsTab::General,
-            "Results",
-            "Default edit mode",
-            "New table tabs use this mode. Classic previews cell updates on Save. Draft previews all changes on Apply. Row saves immediately when you leave or save a row, without confirmation.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.default_edit_mode.title"),
+            i18n::t("settings.row.default_edit_mode.description"),
             &["edit", "row", "draft", "classic", "save"],
         ),
         row(
             SettingId::ShowColumnTypes,
             SettingsTab::General,
-            "Results",
-            "Show column types",
-            "Show data types in grid headers.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.show_column_types.title"),
+            i18n::t("settings.row.show_column_types.description"),
             &["data type", "header", "grid", "label", "hide"],
         ),
         row(
             SettingId::StreetMap,
             SettingsTab::General,
-            "Results",
-            "Street map",
-            "Shows a street map under a geometry or geography value in the row \
-             panel. Tiles load from openstreetmap.org, which sees your address \
-             and the area you look at. Nothing is requested until this is on.",
+            i18n::t("settings.group.results"),
+            i18n::t("settings.row.street_map.title"),
+            crate::i18n::t("settings_panel.shows_a_street_map_under_a_geometry"),
             &[
                 "map",
                 "tiles",
@@ -239,10 +255,9 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::QualifyCompletions,
             SettingsTab::General,
-            "Editor",
-            "Qualify table names",
-            "Completing a table name inserts it with its schema, as \
-             schema.table.",
+            i18n::t("settings.group.editor"),
+            i18n::t("settings.row.qualify_completions.title"),
+            i18n::t("settings.row.qualify_completions.description"),
             &[
                 "autocomplete",
                 "completion",
@@ -254,23 +269,17 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::AliasCompletions,
             SettingsTab::General,
-            "Editor",
-            "Alias tables and suggest joins",
-            "Completing a table after FROM or JOIN adds a short alias, and \
-             after JOIN offers the condition its foreign keys imply.",
+            i18n::t("settings.group.editor"),
+            i18n::t("settings.row.alias_completions.title"),
+            i18n::t("settings.row.alias_completions.description"),
             &["autocomplete", "completion", "alias", "join", "foreign key"],
         ),
         row(
             SettingId::RunUnreadable,
             SettingsTab::General,
-            "Queries",
-            "Run statements DBDelve can't parse",
-            "Runs a statement DBDelve can't parse without asking first. \
-             DBDelve can't tell whether such a statement reads, writes or \
-             drops, so it can't check it against the connection's mode: in \
-             Read-write or Full, that includes writes and drops. Where nothing \
-             on the server holds a connection to Read-only, it still asks to \
-             switch to Read-write.",
+            i18n::t("settings.group.queries"),
+            i18n::t("settings.row.run_unreadable.title"),
+            i18n::t("settings.row.run_unreadable.description"),
             &[
                 "parse",
                 "unparseable",
@@ -284,27 +293,25 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::SidebarEveryConnection,
             SettingsTab::General,
-            "Sidebar",
-            "Every connection in the sidebar",
-            "List every connection as a tree under its project. Off, the \
-             sidebar shows the connection in front.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_every_connection.title"),
+            i18n::t("settings.row.sidebar_every_connection.description"),
             &["sidebar", "tree", "connections", "project", "explorer"],
         ),
         row(
             SettingId::SidebarCurrentProject,
             SettingsTab::General,
-            "Sidebar",
-            "Only the current project",
-            "List only the connections of the project in front.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_current_project.title"),
+            i18n::t("settings.row.sidebar_current_project.description"),
             &["sidebar", "tree", "connections", "project", "explorer"],
         ),
         row(
             SettingId::SidebarDensity,
             SettingsTab::General,
-            "Sidebar",
-            "Density",
-            "How tall the rows of the connections tree are. The tree for the \
-             connection in front keeps its own.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_density.title"),
+            i18n::t("settings.row.sidebar_density.description"),
             &[
                 "sidebar",
                 "tree",
@@ -317,59 +324,50 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::SidebarShowHost,
             SettingsTab::General,
-            "Sidebar",
-            "Show host",
-            "Connection rows show the host and port, or the file path.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_host.title"),
+            i18n::t("settings.row.sidebar_show_host.description"),
             &["sidebar", "tree", "endpoint", "address", "port", "path"],
         ),
         row(
             SettingId::SidebarShowSizes,
             SettingsTab::General,
-            "Sidebar",
-            "Show sizes",
-            "Rows show each table's size on disk, in this tree and in the tree \
-             for the connection in front. Off, DBDelve does not read sizes at \
-             all.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_sizes.title"),
+            i18n::t("settings.row.sidebar_show_sizes.description"),
             &["sidebar", "tree", "bytes", "disk", "statistics"],
         ),
         row(
             SettingId::SidebarShowCounts,
             SettingsTab::General,
-            "Sidebar",
-            "Show counts",
-            "Rows in the connections tree show how many items they hold, in \
-             parentheses after the name, as (3 of 10) where a filter hides \
-             some.",
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.sidebar_show_counts.title"),
+            crate::i18n::t("settings_panel.rows_in_the_connections_tree_show_how"),
             &["sidebar", "tree", "number", "total", "filter"],
         ),
         row(
             SettingId::CheckForUpdates,
             SettingsTab::General,
-            "Updates",
-            "Check for updates",
-            "One request to GitHub at launch to see whether a newer release \
-             exists. Nothing is sent about you or your databases.",
+            i18n::t("settings.group.updates"),
+            i18n::t("settings.row.check_for_updates.title"),
+            i18n::t("settings.row.check_for_updates.description"),
             &["update", "release", "version", "github"],
         ),
         // Described by the build it is on, which no `&'static str` can say.
         SettingRow {
             id: SettingId::Version,
             tab: SettingsTab::General,
-            group: "Updates",
-            title: "Version",
+            group: i18n::t("settings.group.updates"),
+            title: crate::i18n::t("settings_panel.version"),
             description: None,
             keywords: &["update", "release", "about", "check", "build"],
         },
         row(
             SettingId::VerboseLogging,
             SettingsTab::General,
-            "Diagnostics",
-            "Verbose logging",
-            "Adds hostnames, database names, connection errors (which \
-             can include the username) and database drivers' own messages \
-             to the log, from the moment it is switched on. Driver messages \
-             aren't filtered and can contain anything the server sends. \
-             Open Logs Folder in the Help menu shows the files.",
+            i18n::t("settings.group.diagnostics"),
+            i18n::t("settings.row.verbose_logging.title"),
+            i18n::t("settings.row.verbose_logging.description"),
             &[
                 "log",
                 "logs",
@@ -383,11 +381,9 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::ImportFromStable,
             SettingsTab::General,
-            "Data",
-            "Import from DBDelve",
-            "Replaces DBDelve Nightly's connections, saved passwords, queries \
-             and settings with DBDelve's, then restarts. What is here now is \
-             kept in a folder beside it.",
+            i18n::t("settings.group.data"),
+            i18n::t("settings.row.import_from_stable.title"),
+            i18n::t("settings.row.import_from_stable.description"),
             &[
                 "import",
                 "stable",
@@ -401,75 +397,89 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::MatchSystemAppearance,
             SettingsTab::Appearance,
-            "Theme",
-            "Match system appearance",
-            "Switch themes when the system turns light or dark.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.match_system_appearance.title"),
+            i18n::t("settings.row.match_system_appearance.description"),
             &["auto", "automatic", "follow", "mode", "dark", "light", "os"],
         ),
         row(
             SettingId::Theme,
             SettingsTab::Appearance,
-            "Theme",
-            "Theme",
-            "Moving through the list previews each theme.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.theme.title"),
+            i18n::t("settings.row.theme.description"),
             &["color", "colour", "dark", "light"],
         ),
         row(
             SettingId::SystemTheme(Appearance::Light),
             SettingsTab::Appearance,
-            "Theme",
-            Appearance::Light.theme_label(),
-            "Used while the system is light.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.light_theme.title"),
+            i18n::t("settings.row.light_theme.description"),
             &["color", "colour", "system", "appearance"],
         ),
         row(
             SettingId::SystemTheme(Appearance::Dark),
             SettingsTab::Appearance,
-            "Theme",
-            Appearance::Dark.theme_label(),
-            "Used while the system is dark.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.dark_theme.title"),
+            i18n::t("settings.row.dark_theme.description"),
             &["color", "colour", "system", "appearance"],
         ),
         row(
             SettingId::Opacity,
             SettingsTab::Appearance,
-            "Theme",
-            "Opacity",
-            "Everything else is relative to this. The chrome, the editor and \
-             the results grid are tints over the frost set here, so they move \
-             with it rather than being set apiece.",
+            i18n::t("settings.group.theme"),
+            i18n::t("settings.row.opacity.title"),
+            i18n::t("settings.row.opacity.description"),
             &["transparency", "translucent", "glass", "frost", "blur"],
         ),
         row(
             SettingId::ColorTitlebar,
             SettingsTab::Appearance,
-            "Window",
-            "Color the titlebar",
-            "Paint the titlebar in the connection's color.",
+            i18n::t("settings.group.window"),
+            i18n::t("settings.row.color_titlebar.title"),
+            i18n::t("settings.row.color_titlebar.description"),
             &["colour", "connection", "band", "tint"],
+        ),
+        row(
+            SettingId::UseAnimations,
+            SettingsTab::Appearance,
+            i18n::t("settings.group.window"),
+            i18n::t("settings.row.use_animations.title"),
+            i18n::t("settings.row.use_animations.description"),
+            &[
+                "motion",
+                "animation",
+                "transition",
+                "sidebar",
+                "charts",
+                "dashboard",
+                "Luau",
+            ],
         ),
         row(
             SettingId::Font(FontSlot::Chrome),
             SettingsTab::Fonts,
-            "Faces",
-            "Chrome",
-            "Sidebar, tabs, titlebar and status bar.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.chrome"),
+            i18n::t("settings.font.chrome.description"),
             FONT_KEYWORDS,
         ),
         row(
             SettingId::Font(FontSlot::Editor),
             SettingsTab::Fonts,
-            "Faces",
-            "Editor",
-            "The query buffer and the other views that show code.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.editor"),
+            i18n::t("settings.font.editor.description"),
             FONT_KEYWORDS,
         ),
         row(
             SettingId::Font(FontSlot::Grid),
             SettingsTab::Fonts,
-            "Faces",
-            "Grid",
-            "Result cells, their headers and the row inspector.",
+            i18n::t("settings.tab.fonts.title"),
+            i18n::t("settings.font.grid"),
+            i18n::t("settings.font.grid.description"),
             FONT_KEYWORDS,
         ),
     ];
@@ -491,7 +501,7 @@ fn build_rows() -> Vec<SettingRow> {
                     id: SettingId::Keybinding(spec.id),
                     tab: SettingsTab::Keyboard,
                     group,
-                    title: spec.label,
+                    title: spec.label(),
                     description: None,
                     keywords: &[],
                 }),
@@ -502,32 +512,32 @@ fn build_rows() -> Vec<SettingRow> {
             SettingId::AiFeatures,
             SettingsTab::AiFeatures,
             "",
-            "AI Features",
-            "Off. No server runs and no agent can reach a connection.",
+            crate::i18n::t("settings.tab.ai"),
+            crate::i18n::t("settings_panel.off_no_server_runs_and_no_agent"),
             &["ai", "agent", "mcp", "claude", "features"],
         ),
         row(
             SettingId::McpServer,
             SettingsTab::AiFeatures,
             "",
-            "MCP server",
-            "Listening. Claude Code can attach.",
+            crate::i18n::t("settings_panel.mcp_server"),
+            crate::i18n::t("settings_panel.listening_claude_code_can_attach"),
             &["ai", "agent", "mcp", "server", "bridge", "claude"],
         ),
         row(
             SettingId::AiConnections,
             SettingsTab::AiFeatures,
-            "Connections agents can reach",
-            "Connections agents can reach",
-            "Hidden until switched on. The connection's mode still limits what runs.",
+            crate::i18n::t("settings_panel.connections_agents_can_reach"),
+            crate::i18n::t("settings_panel.connections_agents_can_reach"),
+            crate::i18n::t("settings_panel.hidden_until_switched_on_the_connection_s"),
             &["ai", "agent", "mcp", "connections", "share", "visible"],
         ),
         row(
             SettingId::AgentPolicy,
             SettingsTab::AiFeatures,
-            "What agents may do",
-            "What agents may do",
-            "Which calls run, which wait for your approval, and which are refused.",
+            crate::i18n::t("settings_panel.what_agents_may_do"),
+            crate::i18n::t("settings_panel.what_agents_may_do"),
+            crate::i18n::t("settings_panel.which_calls_run_which_wait_for_your"),
             &[
                 "ai", "agent", "mcp", "policy", "approve", "approval", "ask", "deny", "auto",
             ],
@@ -535,9 +545,9 @@ fn build_rows() -> Vec<SettingRow> {
         row(
             SettingId::ConnectClaudeCode,
             SettingsTab::AiFeatures,
-            "Connect an agent",
-            "Connect an agent",
-            "DBDelve cannot register an agent for you. Run this once in your terminal.",
+            crate::i18n::t("settings_panel.connect_an_agent"),
+            crate::i18n::t("settings_panel.connect_an_agent"),
+            crate::i18n::t("settings_panel.dbdelve_cannot_register_an_agent_for_you"),
             &[
                 "ai",
                 "agent",
@@ -562,9 +572,9 @@ fn build_rows() -> Vec<SettingRow> {
                     id: SettingId::Driver(engine),
                     tab: SettingsTab::Drivers,
                     group: if bundled {
-                        "Included with DBDelve"
+                        crate::i18n::t("settings_panel.included_with_dbdelve")
                     } else {
-                        "Optional"
+                        crate::i18n::t("connection_form.optional")
                     },
                     title: engine.label(),
                     description: None,
@@ -578,12 +588,14 @@ fn build_rows() -> Vec<SettingRow> {
 /// A binding's context as the place it works, in words.
 fn keyboard_group(context: Option<&'static str>) -> &'static str {
     match context {
-        None => "Everywhere",
-        Some("Palette > Input") => "Palette",
-        Some("DataTable") => "Results grid",
-        Some("Editor > Input" | "Input && mode == editor") => "Editor",
-        Some("ConnectionForm") => "Connection form",
-        Some("Dialog") => "Dialogs",
+        None => i18n::t("settings.keyboard.group.everywhere"),
+        Some("Palette > Input") => i18n::t("settings.keyboard.group.palette"),
+        Some("DataTable") => i18n::t("settings.keyboard.group.results_grid"),
+        Some("Editor > Input" | "Input && mode == editor") => {
+            i18n::t("settings.keyboard.group.editor")
+        }
+        Some("ConnectionForm") => i18n::t("settings.keyboard.group.connection_form"),
+        Some("Dialog") => i18n::t("settings.keyboard.group.dialogs"),
         Some(other) => other,
     }
 }
@@ -882,7 +894,7 @@ fn settings_title(t: Theme) -> gpui::Div {
         )
         .text_size(px(layout::chrome(layout::TEXT_LG)))
         .font_weight(FontWeight::MEDIUM)
-        .child("Settings")
+        .child(i18n::t("settings.title"))
 }
 
 fn render_header(
@@ -893,8 +905,8 @@ fn render_header(
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let close = match chord_hint("show_editor", &workspace.settings.custom_keybindings) {
-        hint if hint.is_empty() => "Close".to_string(),
-        hint => format!("Close ({hint})"),
+        hint if hint.is_empty() => crate::i18n::t("palette.close").to_string(),
+        hint => crate::i18n::tf("settings_panel.close", &[("hint", &hint)]),
     };
     div()
         .flex_shrink_0()
@@ -910,7 +922,7 @@ fn render_header(
                 .text_size(px(layout::chrome(layout::TEXT_LG + 2.)))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(if matches.is_some() {
-                    "Search results"
+                    crate::i18n::t("settings_panel.search_results")
                 } else {
                     workspace.settings_tab.name()
                 })
@@ -928,9 +940,13 @@ fn render_header(
                         .shortcut_error
                         .clone()
                         .unwrap_or_else(|| match matches {
-                            None => "Saves automatically".to_string(),
-                            Some(1) => "1 match".to_string(),
-                            Some(count) => format!("{count} matches"),
+                            None => {
+                                crate::i18n::t("settings_panel.saves_automatically").to_string()
+                            }
+                            Some(1) => crate::i18n::t("settings_panel.1_match").to_string(),
+                            Some(count) => {
+                                crate::i18n::tf("settings_panel.matches", &[("count", &count)])
+                            }
                         }),
                 ),
         )
@@ -942,7 +958,7 @@ fn render_header(
                 Control::Compact,
                 t,
             )
-            .accessibility_label("Close settings")
+            .accessibility_label(i18n::t("settings.close"))
             .tab_stop(!wide || matches.is_none())
             .tooltip(close)
             .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
@@ -1022,12 +1038,12 @@ fn render_no_match(t: Theme) -> impl IntoElement {
         .flex_col()
         .items_center()
         .gap(px(layout::SPACE_XS))
-        .child("No settings match")
+        .child(i18n::t("settings.no_matches"))
         .child(
             div()
                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.text_muted)
-                .child("Try a category, setting name or keyboard shortcut."),
+                .child(i18n::t("settings.search_hint")),
         )
 }
 
@@ -1226,21 +1242,25 @@ fn render_row(
             crate::channel::VERSION
         ))),
         SettingId::AiFeatures => Some(SharedString::from(if workspace.settings.ai_features {
-            "On. Agents can reach the connections you share below."
+            crate::i18n::t("settings_panel.on_agents_can_reach_the_connections_you")
         } else {
-            "Off. No server runs and no agent can reach a connection."
+            crate::i18n::t("settings_panel.off_no_server_runs_and_no_agent")
         })),
         SettingId::McpServer => Some(SharedString::from(if workspace.agent.bridge.is_some() {
-            "Listening. Claude Code can attach."
+            crate::i18n::t("settings_panel.listening_claude_code_can_attach")
         } else {
-            "Off. No server is listening."
+            crate::i18n::t("settings_panel.off_no_server_is_listening")
         })),
         _ => row.description.map(|description| {
             if glass_only {
-                SharedString::from(format!("{description} Glass themes only."))
+                SharedString::from(crate::i18n::tf(
+                    "settings_panel.glass_themes_only",
+                    &[("description", &description)],
+                ))
             } else if nothing_to_import {
-                SharedString::from(format!(
-                    "{description} DBDelve has no connections on this computer."
+                SharedString::from(crate::i18n::tf(
+                    "settings_panel.dbdelve_has_no_connections_on_this_computer",
+                    &[("description", &description)],
                 ))
             } else {
                 SharedString::from(description)
@@ -1285,6 +1305,25 @@ fn render_control(
                 .text_color(t.text_muted)
                 .into_any_element(),
         },
+        SettingId::Language => {
+            let active = settings.language;
+            segmented(t)
+                .children(Language::ALL.map(|language| {
+                    segmented_choice(
+                        ("display-language", language as usize),
+                        language.label(),
+                        language == active,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |workspace, _: &ClickEvent, window, cx| {
+                            workspace.set_language(language, window, cx);
+                        },
+                    ))
+                }))
+                .into_any_element()
+        }
         SettingId::RowLimit => row_limit_menu(
             LimitTarget::Default,
             settings.row_limit,
@@ -1299,7 +1338,11 @@ fn render_control(
             let client_sort = settings.client_sort;
             segmented(t)
                 .children(
-                    [(false, "Server"), (true, "Client")].map(|(client, label)| {
+                    [
+                        (false, i18n::t("settings.sorting.server")),
+                        (true, i18n::t("settings.sorting.client")),
+                    ]
+                    .map(|(client, label)| {
                         segmented_choice(
                             ("default-sorting", client as usize),
                             label,
@@ -1349,7 +1392,7 @@ fn render_control(
             .into_any_element(),
         SettingId::ImportFromStable => button(
             "import-from-stable",
-            "Import",
+            i18n::t("settings.button.import"),
             Tone::Quiet,
             Control::Compact,
             t,
@@ -1359,12 +1402,18 @@ fn render_control(
             workspace.import_from_stable(cx);
         }))
         .into_any_element(),
-        SettingId::Version => button("check-now", "Check now", Tone::Quiet, Control::Compact, t)
-            .disabled(workspace.manual_check.is_some())
-            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                workspace.check_now(&CheckForUpdates, window, cx);
-            }))
-            .into_any_element(),
+        SettingId::Version => button(
+            "check-now",
+            crate::i18n::t("settings_panel.check_now"),
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .disabled(workspace.manual_check.is_some())
+        .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+            workspace.check_now(&CheckForUpdates, window, cx);
+        }))
+        .into_any_element(),
         SettingId::QualifyCompletions => {
             switch("qualify-completions", settings.qualify_completions, t)
                 .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -1480,6 +1529,12 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::UseAnimations => switch("use-animations", settings.use_animations, t)
+            .debug_selector(|| "use-animations".into())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                workspace.set_use_animations(!workspace.settings.use_animations, cx);
+            }))
+            .into_any_element(),
         SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let show = !workspace.settings.show_counts;
@@ -1537,7 +1592,11 @@ fn render_control(
                 .children(
                     [
                         (true, "On", "settings-mcp-on"),
-                        (false, "Off", "settings-mcp-off"),
+                        (
+                            false,
+                            crate::i18n::t("settings_panel.off"),
+                            "settings-mcp-off",
+                        ),
                     ]
                     .map(|(on, label, selector)| {
                         div().debug_selector(move || selector.into()).child(
@@ -1699,7 +1758,7 @@ fn render_ai_connections(
                     row.child(
                         button(
                             ("share-open-files", index),
-                            "Share open files…",
+                            crate::i18n::t("settings_panel.share_open_files"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
@@ -1741,7 +1800,7 @@ fn render_ai_connections(
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Remove from list")
+                    .tooltip(crate::i18n::t("settings_panel.remove_from_list"))
                     .on_click(cx.listener(
                         move |workspace, _: &ClickEvent, _, cx| {
                             workspace.ai_listed_profiles.remove(&remove_id);
@@ -1787,16 +1846,21 @@ fn render_ai_connections(
                                 .text_ellipsis_middle()
                                 .child(title.clone()),
                         )
-                        .when(!ready, |row| row.child("Reattach in chat"))
+                        .when(!ready, |row| {
+                            row.child(crate::i18n::t("settings_panel.reattach_in_chat"))
+                        })
                         .child(
                             button(
                                 gpui::SharedString::from(format!("unshare-data-file-{index}-{n}")),
-                                "Remove",
+                                crate::i18n::t("palette.verb.remove"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
                             )
-                            .accessibility_label(format!("Remove {title}"))
+                            .accessibility_label(crate::i18n::tf(
+                                "settings_panel.remove",
+                                &[("title", &title)],
+                            ))
                             .tooltip(title)
                             .debug_selector(move || format!("remove-data-file-{index}-{n}"))
                             .on_click(cx.listener(
@@ -1816,9 +1880,12 @@ fn render_ai_connections(
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(if checking == 1 {
-                        "Verifying 1 file…".to_string()
+                        crate::i18n::t("settings_panel.verifying_1_file").to_string()
                     } else {
-                        format!("Verifying {checking} files…")
+                        crate::i18n::tf(
+                            "settings_panel.verifying_files",
+                            &[("checking", &checking)],
+                        )
                     })
                     .into_any_element(),
             );
@@ -1836,16 +1903,14 @@ fn render_ai_connections(
                         .px(px(layout::SPACE_MD))
                         .py(px(layout::SPACE_XS))
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(format!("{count} disconnected file tabs")),
-                        )
+                        .child(div().flex_1().min_w_0().child(crate::i18n::tf(
+                            "settings_panel.disconnected_file_tabs",
+                            &[("count", &count)],
+                        )))
                         .child(
                             button(
                                 ("reconnect-all", index),
-                                "Reconnect all…",
+                                crate::i18n::t("settings_panel.reconnect_all"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -1870,7 +1935,7 @@ fn render_ai_connections(
                 let editor = tab.editor.entity_id();
                 let id = profile.id.clone();
                 let number = tab.id + 1;
-                let mut title = format!("Query {number}");
+                let mut title = crate::i18n::tf("settings_panel.query", &[("number", &number)]);
                 if let Some(path) = tab.data_file_hint() {
                     title.push_str(" · ");
                     title.push_str(&crate::ui::visible(&crate::sql_file::file_name(path)).display);
@@ -1892,7 +1957,7 @@ fn render_ai_connections(
                                 .child(
                                     button(
                                         ("reconnect", editor),
-                                        "Reconnect file…",
+                                        crate::i18n::t("settings_panel.reconnect_file"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -1921,7 +1986,7 @@ fn render_ai_connections(
     let entity = cx.entity().downgrade();
     let add_button = button(
         "settings-ai-add-connection",
-        "Add connection",
+        crate::i18n::t("settings_panel.add_connection"),
         Tone::Quiet,
         Control::Compact,
         t,
@@ -1953,9 +2018,9 @@ fn render_ai_connections(
                     .min_w_0()
                     .text_size(px(layout::chrome(layout::TEXT_XS)))
                     .text_color(t.text_muted)
-                    .child(
-                        "Hidden until switched on. The connection's mode still limits what runs.",
-                    ),
+                    .child(crate::i18n::t(
+                        "settings_panel.hidden_until_switched_on_the_connection_s",
+                    )),
             )
             .child(add_button)
             .map(|row| {
@@ -1982,9 +2047,9 @@ fn render_connect_claude_code(
 
     let mono = fonts(cx).family(FontSlot::Editor).clone();
     let client = workspace.agent_client;
-    let command = workspace
-        .agent_registration_command()
-        .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
+    let command = workspace.agent_registration_command().unwrap_or_else(|| {
+        crate::i18n::t("settings_panel.claude_mcp_add_dbdelve_dbdelve_mcp").to_string()
+    });
     let row = div()
         .flex()
         .flex_col()
@@ -2043,7 +2108,7 @@ fn render_connect_claude_code(
                 .child(
                     button(
                         "settings-copy-mcp",
-                        "Copy",
+                        crate::i18n::t("result_grid.copy"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -2111,11 +2176,17 @@ fn render_opacity(workspace: &Workspace, t: Theme, cx: &mut Context<Workspace>) 
                 })),
         )
         .child(
-            button("opacity-reset", "Reset", Tone::Quiet, Control::Compact, t)
-                .disabled(!t.is_glass)
-                .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-                    workspace.set_opacity(default_opacity, window, cx);
-                })),
+            button(
+                "opacity-reset",
+                i18n::t("settings.button.reset"),
+                Tone::Quiet,
+                Control::Compact,
+                t,
+            )
+            .disabled(!t.is_glass)
+            .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+                workspace.set_opacity(default_opacity, window, cx);
+            })),
         )
         .into_any_element()
 }
@@ -2184,7 +2255,10 @@ fn render_font(
         t,
     )
     .disabled(size == default)
-    .tooltip(format!("Reset to {default}"))
+    .tooltip(crate::i18n::tf(
+        "settings_panel.reset_to",
+        &[("default", &default)],
+    ))
     .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
         workspace.set_font_size(slot, default, cx);
     }));
@@ -2228,9 +2302,12 @@ fn render_keybinding(
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.accent)
             .child(if prefix.is_empty() {
-                "Press any key… (Esc to cancel)".to_string()
+                crate::i18n::t("settings_panel.press_any_key_esc_to_cancel").to_string()
             } else {
-                format!("{prefix} … Next key, Enter to save, Esc to cancel")
+                crate::i18n::tf(
+                    "settings_panel.next_key_enter_to_save_esc_to",
+                    &[("prefix", &prefix)],
+                )
             })
             .into_any_element();
     }
@@ -2240,7 +2317,7 @@ fn render_keybinding(
         div()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.text_faint)
-            .child("Unbound")
+            .child(i18n::t("settings.keyboard.unbound"))
     } else {
         div()
             .flex()
@@ -2256,7 +2333,7 @@ fn render_keybinding(
         .child(
             button(
                 SharedString::from(format!("keybind-edit-{id}")),
-                "Edit",
+                i18n::t("settings.keyboard.edit"),
                 Tone::Quiet,
                 Control::Compact,
                 t,
@@ -2270,7 +2347,7 @@ fn render_keybinding(
             div().track_focus(focus).child(
                 button(
                     SharedString::from(format!("keybind-reset-{id}")),
-                    "Reset",
+                    i18n::t("settings.button.reset"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -2315,6 +2392,13 @@ mod tests {
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
         assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn animation_search_reaches_the_app_preference() {
+        for word in ["animations", "motion", "sidebar", "dashboard", "Luau"] {
+            assert!(found(word).contains(&SettingId::UseAnimations));
+        }
     }
 
     #[test]
@@ -2498,5 +2582,29 @@ mod tests {
     fn the_eyebrow_numbers_the_category() {
         assert_eq!(SettingsTab::General.eyebrow(), "01 · GENERAL");
         assert_eq!(SettingsTab::Keyboard.eyebrow(), "04 · KEYBOARD");
+    }
+
+    #[test]
+    fn switching_language_refreshes_cached_settings() {
+        let title = || {
+            setting_rows()
+                .iter()
+                .find(|row| row.id == SettingId::Language)
+                .unwrap()
+                .title
+        };
+        assert_eq!(title(), "Display language");
+        i18n::set_language(Language::ZhCn);
+        assert_eq!(title(), i18n::t("settings.row.language.title"));
+        assert_ne!(title(), "Display language");
+        i18n::set_language(Language::En);
+        assert_eq!(title(), "Display language");
+    }
+
+    #[test]
+    fn language_setting_is_found_by_english_and_chinese_keywords() {
+        for word in ["language", "locale", "语言", "中文"] {
+            assert!(found(word).contains(&SettingId::Language), "{word}");
+        }
     }
 }

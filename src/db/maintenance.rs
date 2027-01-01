@@ -13,35 +13,33 @@ pub(crate) enum TableMaintenance {
 impl TableMaintenance {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Analyze => "Analyze Table…",
-            Self::Vacuum => "Vacuum Table…",
-            Self::Optimize => "Optimize Table…",
-            Self::Check => "Check Table…",
-            Self::Integrity => "Check Table Integrity…",
+            Self::Analyze => crate::i18n::t("db.maintenance.analyze_table"),
+            Self::Vacuum => crate::i18n::t("db.maintenance.vacuum_table"),
+            Self::Optimize => crate::i18n::t("db.maintenance.optimize_table"),
+            Self::Check => crate::i18n::t("db.maintenance.check_table"),
+            Self::Integrity => crate::i18n::t("db.maintenance.check_table_integrity"),
         }
     }
 
     pub(crate) fn advice(self, target: Target) -> &'static str {
         match self {
             Self::Integrity if target.engine == Engine::SqlServer => {
-                "Review before running. Checking the table and its indexes can use substantial disk space and take locks."
+                crate::i18n::t("db.maintenance.review_before_running_checking_the_table_and")
             }
-            Self::Integrity => {
-                "Review the SQL, then run it to check this table and its indexes. A healthy table returns “ok”."
-            }
-            Self::Vacuum => {
-                "Review the SQL, then run outside a transaction to reclaim space for reuse."
-            }
+            Self::Integrity => crate::i18n::t("db.maintenance.review_the_sql_then_run_it_to"),
+            Self::Vacuum => crate::i18n::t("db.maintenance.review_the_sql_then_run_outside_a"),
             Self::Optimize => {
-                "Review before running. Optimization can rebuild and lock the table and commit an open transaction."
+                crate::i18n::t("db.maintenance.review_before_running_optimization_can_rebuild_and")
             }
             Self::Check => {
-                "Review before running. Checking the table can lock it and commit an open transaction."
+                crate::i18n::t("db.maintenance.review_before_running_checking_the_table_can")
             }
             Self::Analyze if matches!(target.engine, Engine::MySql | Engine::MariaDb) => {
-                "Review before running. Updating statistics can commit an open transaction."
+                crate::i18n::t(
+                    "db.maintenance.review_before_running_updating_statistics_can_commit",
+                )
             }
-            Self::Analyze => "Review the SQL, then run it to update query planner statistics.",
+            Self::Analyze => crate::i18n::t("db.maintenance.review_the_sql_then_run_it_to_2"),
         }
     }
 }

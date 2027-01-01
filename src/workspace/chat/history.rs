@@ -7,11 +7,11 @@ use gpui_component::{Sizable, checkbox::Checkbox};
 
 const PAGE: usize = 40;
 const OPTIONS: [(Retention, &str); 5] = [
-    (Retention::Window, "This window only"),
-    (Retention::Week, "7 days"),
-    (Retention::Month, "30 days"),
-    (Retention::Quarter, "90 days"),
-    (Retention::Forever, "Until deleted"),
+    (Retention::Window, "options.this_window_only"),
+    (Retention::Week, "options.7_days"),
+    (Retention::Month, "options.30_days"),
+    (Retention::Quarter, "options.90_days"),
+    (Retention::Forever, "options.until_deleted"),
 ];
 
 // Queue the connection itself. Only one operation at a time can touch it,
@@ -351,12 +351,21 @@ impl History {
         }
         if let Some(resume) = &self.resume {
             let label = if resume.count == 0 {
-                "Previous turn too large to share".to_string()
+                crate::i18n::t("chat.history.previous_turn_too_large_to_share").to_string()
             } else {
-                format!(
-                    "Include last {} {} in next message",
-                    resume.count,
-                    if resume.count == 1 { "turn" } else { "turns" }
+                crate::i18n::tf(
+                    "chat.history.include_last_in_next_message",
+                    &[
+                        ("resume_count", &resume.count),
+                        (
+                            "value2",
+                            &(if resume.count == 1 {
+                                crate::i18n::t("chat.history.turn")
+                            } else {
+                                crate::i18n::t("chat.history.turns")
+                            }),
+                        ),
+                    ],
                 )
             };
             row = row.child(
@@ -384,9 +393,14 @@ impl History {
 
 impl List {
     fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search titles and messages"));
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Conversation title"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("chat.history.search_titles_and_messages"))
+        });
+        let title = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("chat.history.conversation_title"))
+        });
         for input in [&search, &title] {
             cx.subscribe_in(input, window, |w, field, event: &InputEvent, window, cx| {
                 let Some(list) = w.chat.as_ref().and_then(|c| c.history.list.as_ref()) else {
@@ -497,7 +511,10 @@ impl Workspace {
                 if !unchanged {
                     chat.history.unshare();
                     w.note(
-                        "Chat settings changed. Review your choices and send again.".into(),
+                        crate::i18n::t(
+                            "chat.history.chat_settings_changed_review_your_choices_and",
+                        )
+                        .into(),
                         cx,
                     );
                     cx.notify();
@@ -730,7 +747,9 @@ fn export(title: String, messages: Vec<Message>, cx: &mut Context<Workspace>) {
         _ = workspace.update(cx, |w, cx| {
             w.note(
                 match result {
-                    Ok(()) => "Exported conversation as Markdown.".into(),
+                    Ok(()) => {
+                        crate::i18n::t("chat.history.exported_conversation_as_markdown").into()
+                    }
                     Err(error) => error,
                 },
                 cx,
@@ -770,9 +789,9 @@ impl List {
                 .on_click(cx.listener(move |w, _, window, cx| w.history_action(action, window, cx)))
         };
         let back = if self.editing.is_some() {
-            "Back to history"
+            crate::i18n::t("chat.history.back_to_history")
         } else {
-            "Back to chat"
+            crate::i18n::t("chat.history.back_to_chat")
         };
         let heading = row()
             .child(
@@ -795,7 +814,7 @@ impl List {
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Chat history"),
+                    .child(crate::i18n::t("chat.history.chat_history")),
             );
         let mut body = div()
             .flex()
@@ -818,7 +837,7 @@ impl List {
             }))
             .child(heading);
         if self.busy {
-            return body.child("Updating history…");
+            return body.child(crate::i18n::t("chat.history.updating_history"));
         }
         if let Some(error) = self.error.or(h.notice) {
             body = body.child(div().text_color(t.danger).whitespace_normal().child(error));
@@ -831,17 +850,22 @@ impl List {
                 .whitespace_normal()
         };
         let Some(retain) = self.retention else {
-            return body.child(Input::new(&self.search).small().aria_label("Search chats"));
+            return body.child(
+                Input::new(&self.search)
+                    .small()
+                    .aria_label(crate::i18n::t("chat.history.search_chats")),
+            );
         };
-        let name = |r| OPTIONS.iter().find(|(k, _)| *k == r).unwrap().1;
+        let name = |r| crate::i18n::t(OPTIONS.iter().find(|(k, _)| *k == r).unwrap().1);
         let owner = cx.weak_entity();
         let trigger = self.search.clone();
         let menu = button("chat-keep", name(retain), Tone::Quiet, Control::Compact, t)
             .debug_selector(|| "chat-keep".into())
-            .accessibility_label("Choose chat retention")
+            .accessibility_label(crate::i18n::t("chat.history.choose_chat_retention"))
             .child(ui::row_icon(t, icon::CHEVRON_DOWN))
             .dropdown_menu(move |mut menu, _, _| {
-                for (keep, label) in OPTIONS {
+                for (keep, key) in OPTIONS {
+                    let label = crate::i18n::t(key);
                     let owner = owner.clone();
                     let input = trigger.clone();
                     menu = menu.item(PopupMenuItem::new(label).checked(retain == keep).on_click(
@@ -862,11 +886,15 @@ impl List {
                 menu
             });
         let mut body = body
-            .child(row().child(muted().child("Keep chats")).child(menu))
+            .child(
+                row()
+                    .child(muted().child(crate::i18n::t("chat.history.keep_chats")))
+                    .child(menu),
+            )
             .child(muted().child(if retain == Retention::Window {
-                "Chats stay in memory. Choose a duration to save them on this device."
+                crate::i18n::t("chat.history.chats_stay_in_memory_choose_a_duration")
             } else {
-                "Saved locally as plain text. Messages may contain sensitive data."
+                crate::i18n::t("chat.history.saved_locally_as_plain_text_messages_may")
             }));
         if let Some(edit) = self.editing {
             let title = |id| {
@@ -877,35 +905,38 @@ impl List {
                     .unwrap_or_default()
             };
             let (detail, label, tone) = match edit {
-                Edit::Rename(_) => ("Rename conversation".into(), "Save", Tone::Primary),
+                Edit::Rename(_) => (
+                    crate::i18n::t("chat.history.rename_conversation").into(),
+                    crate::i18n::t("toolbar.save"),
+                    Tone::Primary,
+                ),
                 Edit::Delete(Some(id)) => (
-                    format!(
-                        "Delete “{}” and all its messages? This cannot be undone.",
-                        title(id)
+                    crate::i18n::tf(
+                        "chat.history.delete_and_all_its_messages_this_cannot",
+                        &[("title_id", &(title(id)))],
                     ),
-                    "Delete",
+                    crate::i18n::t("palette.verb.delete"),
                     Tone::Danger,
                 ),
                 Edit::Delete(None) => (
-                    "Delete all chats, including the current conversation? This cannot be undone."
-                        .into(),
-                    "Delete all",
+                    crate::i18n::t(
+                        "chat.history.delete_all_chats_including_the_current_conversation",
+                    )
+                    .into(),
+                    crate::i18n::t("chat.history.delete_all"),
                     Tone::Danger,
                 ),
                 Edit::Retain(Retention::Window) => (
-                    "Delete all saved chats and keep new chats in memory? This cannot be undone."
-                        .into(),
-                    "Delete saved chats",
+                    crate::i18n::t("chat.history.delete_all_saved_chats_and_keep_new").into(),
+                    crate::i18n::t("chat.history.delete_saved_chats"),
                     Tone::Danger,
                 ),
                 Edit::Retain(keep) => (
-                    format!(
-                        "Save questions and replies on this device as plain text, including existing chats? \
-                        Messages may include database values. Retention is based on the last reply. \
-                        Expired chats will be deleted.\n\nKeep chats · {}",
-                        name(keep)
+                    crate::i18n::tf(
+                        "chat.history.save_questions_and_replies_on_this_device",
+                        &[("name_keep", &(name(keep)))],
                     ),
-                    "Apply",
+                    crate::i18n::t("chat.history.apply"),
                     Tone::Primary,
                 ),
             };
@@ -923,7 +954,7 @@ impl List {
                     body.child(
                         Input::new(&self.title)
                             .small()
-                            .aria_label("Conversation title"),
+                            .aria_label(crate::i18n::t("chat.history.conversation_title")),
                     )
                 })
                 .child(
@@ -931,7 +962,7 @@ impl List {
                         .flex_wrap()
                         .child(control(
                             "chat-history-cancel",
-                            "Cancel",
+                            crate::i18n::t("menu.cancel"),
                             Tone::Quiet,
                             Action::Back,
                         ))
@@ -950,11 +981,11 @@ impl List {
             .overflow_y_scroll();
         if self.entries.is_empty() {
             results = results.child(muted().child(if self.search_task.is_some() {
-                "Searching…"
+                crate::i18n::t("chat.history.searching")
             } else if self.search.read(cx).value().trim().is_empty() {
-                "Completed conversations will appear here."
+                crate::i18n::t("chat.history.completed_conversations_will_appear_here")
             } else {
-                "No matching conversations."
+                crate::i18n::t("chat.history.no_matching_conversations")
             }));
         }
         for (index, item) in self.entries.iter().take(self.limit).enumerate() {
@@ -981,7 +1012,10 @@ impl List {
                             .px(px(layout::SPACE_XS))
                             .selected(h.saved().is_some_and(|p| p.0 == id))
                             .debug_selector(move || format!("chat-open-{index}"))
-                            .accessibility_label(format!("Open {title}"))
+                            .accessibility_label(crate::i18n::tf(
+                                "chat.history.open",
+                                &[("title", &title)],
+                            ))
                             .tooltip(title.clone())
                             .child(
                                 div()
@@ -1004,45 +1038,56 @@ impl List {
                                         "{} · {} {}",
                                         item.agent,
                                         item.count,
-                                        if item.count == 1 { "turn" } else { "turns" }
+                                        if item.count == 1 {
+                                            crate::i18n::t("chat.history.turn")
+                                        } else {
+                                            crate::i18n::t("chat.history.turns")
+                                        }
                                     )))
                                     .child(div().truncate().child(format!("{} UTC", item.updated))),
                             )
                             .child(action(
                                 "chat-rename",
                                 icon::EDIT,
-                                "Rename chat",
+                                crate::i18n::t("chat.history.rename_chat"),
                                 Action::Edit(Edit::Rename(id)),
                             ))
                             .child(action(
                                 "chat-export",
                                 icon::EXPORT,
-                                "Export as Markdown",
+                                crate::i18n::t("chat.history.export_as_markdown"),
                                 Action::Export(id),
                             ))
                             .child(action(
                                 "chat-delete",
                                 icon::DELETE,
-                                "Delete chat",
+                                crate::i18n::t("chat.history.delete_chat"),
                                 Action::Edit(Edit::Delete(Some(id))),
                             )),
                     ),
             );
         }
         if self.entries.len() > self.limit {
-            results = results.child(control("chat-more", "Show more", Tone::Quiet, Action::More));
+            results = results.child(control(
+                "chat-more",
+                crate::i18n::t("chat.history.show_more"),
+                Tone::Quiet,
+                Action::More,
+            ));
         }
         body = body
             .child(
-                div()
-                    .debug_selector(|| "chat-search".into())
-                    .child(Input::new(&self.search).small().aria_label("Search chats")),
+                div().debug_selector(|| "chat-search".into()).child(
+                    Input::new(&self.search)
+                        .small()
+                        .aria_label(crate::i18n::t("chat.history.search_chats")),
+                ),
             )
             .child(results);
         if !self.entries.is_empty() && self.search.read(cx).value().trim().is_empty() {
             body = body.child(row().child(control(
                 "chat-delete-all",
-                "Delete all chats",
+                crate::i18n::t("chat.history.delete_all_chats"),
                 Tone::Quiet,
                 Action::Edit(Edit::Delete(None)),
             )));

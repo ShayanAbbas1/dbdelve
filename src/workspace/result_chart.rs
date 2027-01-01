@@ -496,24 +496,32 @@ impl Snapshot {
             }
         }
         let [x, y] = axis_names(result, spec);
-        let title = format!("{y} by {x}");
+        let title = crate::i18n::tf("result_chart.by", &[("y", &y), ("x", &x)]);
         let total = result.rows.len();
         let mut coverage = row_readout(used, inspected);
         if total > inspected {
-            coverage.push_str(&format!(
-                " · first {} of {} fetched",
-                group_thousands(inspected as u64),
-                group_thousands(total as u64)
+            coverage.push_str(&crate::i18n::tf(
+                "result_chart.first_of_fetched",
+                &[
+                    ("value1", &(group_thousands(inspected as u64))),
+                    ("value2", &(group_thousands(total as u64))),
+                ],
             ));
         }
         if omitted > 0 {
-            coverage.push_str(&format!(" · first {LIMIT} categories · {omitted} skipped"));
+            coverage.push_str(&crate::i18n::tf(
+                "result_chart.first_categories_skipped",
+                &[("LIMIT", &LIMIT), ("omitted", &omitted)],
+            ));
         }
         if oversized > 0 {
-            coverage.push_str(&format!(" · {oversized} oversized labels skipped"));
+            coverage.push_str(&crate::i18n::tf(
+                "result_chart.oversized_labels_skipped",
+                &[("oversized", &oversized)],
+            ));
         }
         if result.capped_from.is_some() || result.stopped.is_some() {
-            coverage.push_str(" · partial result");
+            coverage.push_str(crate::i18n::t("result_chart.partial_result"));
         }
         Self {
             kind: spec.kind,
@@ -573,9 +581,9 @@ impl Snapshot {
         if self.points.is_empty() {
             return div()
                 .child(if self.kind == Kind::Scatter {
-                    "No numeric pairs to plot. Choose two numeric columns."
+                    crate::i18n::t("result_chart.no_numeric_pairs_to_plot_choose_two")
                 } else {
-                    "No rows to plot. Choose another column or try Row count."
+                    crate::i18n::t("result_chart.no_rows_to_plot_choose_another_column")
                 })
                 .into_any_element();
         }
@@ -695,7 +703,10 @@ impl Snapshot {
 fn axis_names(result: &db::QueryResult, spec: Spec) -> [String; 2] {
     let name = |i: usize| short(&result.columns[i].name);
     let mut x = name(spec.x);
-    let mut y = spec.y.map(name).unwrap_or_else(|| "Row count".into());
+    let mut y = spec
+        .y
+        .map(name)
+        .unwrap_or_else(|| crate::i18n::t("boards.row_count").into());
     if x == y {
         x = format!("{} · {x}", spec.x + 1);
         if let Some(i) = spec.y {
@@ -740,7 +751,7 @@ pub(crate) fn render_chart(
     let result = grid.result();
     if result.columns.is_empty() {
         return div()
-            .child("This result has no columns.")
+            .child(crate::i18n::t("result_chart.this_result_has_no_columns"))
             .into_any_element();
     }
     let revision = grid.fetched_revision();
@@ -751,10 +762,22 @@ pub(crate) fn render_chart(
         .projection(grid);
     let mut kinds = ui::segmented(t);
     for (kind, label, id) in [
-        (Kind::Bar, "Bar", "chart-bar"),
-        (Kind::Line, "Line", "chart-line"),
-        (Kind::Area, "Area", "chart-area"),
-        (Kind::Scatter, "Scatter", "chart-scatter"),
+        (Kind::Bar, crate::i18n::t("result_chart.bar"), "chart-bar"),
+        (
+            Kind::Line,
+            crate::i18n::t("import_dialog.line"),
+            "chart-line",
+        ),
+        (
+            Kind::Area,
+            crate::i18n::t("result_chart.area"),
+            "chart-area",
+        ),
+        (
+            Kind::Scatter,
+            crate::i18n::t("result_chart.scatter"),
+            "chart-scatter",
+        ),
     ] {
         let source = grid.shared_result();
         kinds = kinds.child(
@@ -796,7 +819,10 @@ pub(crate) fn render_chart(
                             })
                     };
                     if axis == "Y" && spec.kind != Kind::Scatter {
-                        menu = menu.item(item("Row count".into(), Spec { y: None, ..spec }));
+                        menu = menu.item(item(
+                            crate::i18n::t("boards.row_count").into(),
+                            Spec { y: None, ..spec },
+                        ));
                     }
                     for (i, col) in source.columns.iter().enumerate() {
                         let choice = spec.with_axis(axis == "X", i);
@@ -816,7 +842,15 @@ pub(crate) fn render_chart(
             Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))))
         })
         .filter(|(lo, hi)| lo < hi)
-        .map(|(lo, hi)| format!("Min {}    Max {}", tooltip_number(lo), tooltip_number(hi)))
+        .map(|(lo, hi)| {
+            crate::i18n::tf(
+                "result_chart.min_max",
+                &[
+                    ("tooltip_number_lo", &(tooltip_number(lo))),
+                    ("tooltip_number_hi", &(tooltip_number(hi))),
+                ],
+            )
+        })
         .filter(|label| label.len() <= 38);
     let title = snapshot.title.clone();
     let coverage = snapshot.coverage.clone();
@@ -826,13 +860,15 @@ pub(crate) fn render_chart(
             ui::icon_label_button(
                 "new-board",
                 icon::PLUS,
-                "New board",
+                crate::i18n::t("result_chart.new_board"),
                 Tone::Quiet,
                 Control::Compact,
                 t,
             )
             .debug_selector(|| "new-board".into())
-            .tooltip("Build a dashboard from these rows. Edit it in JSON or Luau")
+            .tooltip(crate::i18n::t(
+                "result_chart.build_a_dashboard_from_these_rows_edit",
+            ))
             .on_click(cx.listener(move |w, _, window, cx| {
                 if w.profile()
                     .and_then(|p| p.session.active_results())
@@ -846,14 +882,16 @@ pub(crate) fn render_chart(
             ui::icon_label_button(
                 "pin-chart",
                 icon::PIN,
-                "Save snapshot",
+                crate::i18n::t("forms.save_snapshot"),
                 Tone::Primary,
                 Control::Compact,
                 t,
             )
             .debug_selector(|| "pin-chart".into())
             .disabled(snapshot.points.is_empty())
-            .tooltip("Save plotted labels and values locally on this connection’s dashboard")
+            .tooltip(crate::i18n::t(
+                "result_chart.save_plotted_labels_and_values_locally_on",
+            ))
             .on_click(cx.listener(move |w, _, window, cx| {
                 if w.profile()
                     .and_then(|p| p.session.active_results())
@@ -924,8 +962,9 @@ impl Dashboard {
         let mut cards = read_cards(&path)?;
         if let Some(card) = add {
             if cards.len() >= MAX_CARDS {
-                return Err(format!(
-                    "This dashboard holds {MAX_CARDS} snapshots. Remove one to save another."
+                return Err(crate::i18n::tf(
+                    "result_chart.this_dashboard_holds_snapshots_remove_one_to",
+                    &[("MAX_CARDS", &MAX_CARDS)],
                 ));
             }
             cards.insert(0, card);
@@ -947,7 +986,10 @@ impl Dashboard {
         let _lock = self.owner.lock()?;
         let mut saved = read_cards(&self.path)?;
         if saved != self.cards {
-            return Err("Dashboard changed. Reopen it before removing a snapshot.".into());
+            return Err(crate::i18n::t(
+                "result_chart.dashboard_changed_reopen_it_before_removing_a",
+            )
+            .into());
         }
         saved.remove(index);
         save_cards(&self.path, &saved)?;
@@ -1007,7 +1049,9 @@ impl Workspace {
                 div()
                     .p(px(layout::SPACE_LG))
                     .text_color(t.text_muted)
-                    .child("Open Chart on a table or query and choose Save snapshot."),
+                    .child(crate::i18n::t(
+                        "result_chart.open_chart_on_a_table_or_query",
+                    )),
             );
         }
         let frame = board.entrance.sample(window, cx);
@@ -1031,7 +1075,7 @@ impl Workspace {
                     bar.child(
                         button(
                             ("confirm-remove-card", i),
-                            "Remove",
+                            crate::i18n::t("palette.verb.remove"),
                             Tone::Danger,
                             Control::Compact,
                             t,
@@ -1056,9 +1100,9 @@ impl Workspace {
                         t,
                     )
                     .tooltip(if removing {
-                        "Cancel"
+                        crate::i18n::t("menu.cancel")
                     } else {
-                        "Remove snapshot"
+                        crate::i18n::t("result_chart.remove_snapshot")
                     })
                     .on_click(cx.listener(move |w, _, _, cx| {
                         if let Some(board) = &mut w.dashboard {
@@ -1106,7 +1150,7 @@ impl Workspace {
                                 .flex_1()
                                 .text_size(px(layout::chrome(layout::TEXT_LG)))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Dashboard"),
+                                .child(crate::i18n::t("chat.answer.dashboard")),
                         )
                         .child(
                             icon_button(
@@ -1117,7 +1161,7 @@ impl Workspace {
                                 t,
                             )
                             .debug_selector(|| "dashboard-close".into())
-                            .tooltip("Close dashboard")
+                            .tooltip(crate::i18n::t("result_chart.close_dashboard"))
                             .on_click(cx.listener(|w, _, _, cx| {
                                 w.dashboard = None;
                                 cx.notify();
@@ -1128,16 +1172,16 @@ impl Workspace {
                     div()
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
-                        .child(format!(
-                            "{} · Local snapshots · No auto-refresh",
-                            short(&profile.name)
+                        .child(crate::i18n::tf(
+                            "result_chart.local_snapshots_no_auto_refresh",
+                            &[("short_profile_name", &(short(&profile.name)))],
                         )),
                 )
                 .child(
                     ui::icon_label_button(
                         "open-boards",
                         icon::FOLDER,
-                        "Interactive boards",
+                        crate::i18n::t("result_chart.interactive_boards"),
                         Tone::Quiet,
                         Control::Standard,
                         t,
@@ -1152,7 +1196,7 @@ impl Workspace {
 }
 
 fn read_cards(path: &std::path::Path) -> Result<Vec<Snapshot>, String> {
-    let invalid = "Could not read this dashboard. Its file was left unchanged.";
+    let invalid = crate::i18n::t("result_chart.could_not_read_this_dashboard_its_file");
     if std::fs::metadata(path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
         return Err(invalid.into());
     }
