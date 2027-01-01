@@ -1,7 +1,0 @@
- pid |        state        | wait_event | blocked_by |                                                   request                                                    
------+---------------------+------------+------------+--------------------------------------------------------------------------------------------------------------
- 224 | idle in transaction | ClientRead | {}         | LOCK TABLE pg_catalog.pg_inherits IN ACCESS EXCLUSIVE MODE;
- 225 | active              | relation   | {224}      |  SELECT namespace.nspname AS schema_name, class.relname AS relation_name, CASE class.relkind WHEN 'r' THEN '
- 226 | idle                | ClientRead | {}         | SET default_transaction_read_only = on
-(3 rows)
-
