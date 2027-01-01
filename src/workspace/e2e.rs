@@ -61739,6 +61739,38 @@ pub(super) fn save_dashboard_profile(id: &str, path: &str) -> ConnectionConfig {
 }
 
 #[gpui::test]
+fn a_desktop_file_cannot_restore_a_removed_dashboard_connection(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = a_in_front_of_b(cx, "");
+        run_in_front(&workspace, cx, "select 'wren' as name, 1 as id");
+        workspace.update_in(cx, |w, window, cx| w.open_board(String::new(), window, cx));
+        settle(cx);
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some()));
+        let mut saved = store::peek_profiles(&[]).unwrap();
+        saved.profiles.retain(|p| p.id != "a");
+        saved.active = Some("b".into());
+        store::save_profiles(&saved).unwrap();
+        store::delete_queries("a").unwrap();
+
+        let file = store::home().unwrap().join("visits.tab");
+        std::fs::write(&file, "site\tvisits\nPark\t42\n").unwrap();
+        let database = file.with_extension("sqlite");
+        std::fs::write(&database, "").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            let refused = w.open_data_tabs(vec![file.clone()], window, cx);
+            assert!(refused[0].contains("saved connection is missing"));
+            w.open_sorted(vec![file, database], Vec::new(), Vec::new(), window, cx);
+        });
+        drive_until(cx, |cx| {
+            shown_notice(&workspace, cx).is_some_and(|s| s.contains("saved connection is missing"))
+        });
+        assert!(workspace.read_with(cx, |w, _| w.board().is_some() && w.profiles.len() == 2));
+        quit(workspace, cx);
+        assert_eq!(store::peek_profiles(&[]).unwrap(), saved);
+    });
+}
+
+#[gpui::test]
 fn switching_panes_from_a_dashboard_does_not_restore_a_removed_connection(cx: &mut TestAppContext) {
     leave_removed_dashboard(cx, true);
 }

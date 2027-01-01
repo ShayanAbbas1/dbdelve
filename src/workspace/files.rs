@@ -1062,6 +1062,12 @@ impl Workspace {
         if statements.is_empty() {
             return refused;
         }
+        // A picker or a data-only drop reaches this point without opening
+        // a database. Keep the outgoing board until its owner is verified.
+        if let Err(message) = self.check_file_board_owner() {
+            refused.push(message);
+            return refused;
+        }
 
         let index = match self.profiles.iter().position(|profile| {
             matches!(&profile.config, ConnectionConfig::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY)
@@ -1071,7 +1077,8 @@ impl Workspace {
                 refused.push("Finish editing the row, then reopen the data files.".into());
                 return refused;
             }
-            None => self.create_profile(
+            // Activation saves under the dashboard ownership check.
+            None => self.append_profile(
                 "Files".to_string(),
                 ConnectionConfig::duckdb(DUCKDB_IN_MEMORY.to_string(), 0),
                 None,

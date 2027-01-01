@@ -329,6 +329,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> (Option<usize>, Vec<PathBuf>, Vec<String>) {
         let Resolved { handed, mut saved } = resolved;
+        // Creating even the first profile can write the whole list back.
+        // Do not restore a dashboard's connection removed in another window.
+        if !handed.is_empty()
+            && let Err(message) = self.check_file_board_owner()
+        {
+            return (None, Vec::new(), vec![message]);
+        }
         let mut front = None;
         let mut data = Vec::new();
         let mut refused = Vec::new();
