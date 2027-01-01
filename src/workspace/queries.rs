@@ -3301,6 +3301,8 @@ impl Workspace {
                     // Whether an ordered apply stopped after writing some of the
                     // draft, which is then no longer the draft the review shows.
                     let mut part_way = false;
+                    // Whether the rows that came back were left off the grid.
+                    let mut rows_held = false;
                     // A review closed while this run was out held its grid
                     // against staging until now (`Session::draft_out`).
                     if let Some(profile) =
@@ -3557,6 +3559,13 @@ impl Workspace {
                         let fetched_in = fetched_in.filter(|scope| {
                             board_data::grid_scope(profile).as_ref() == Some(scope)
                         });
+                        // Of a read alone: transaction control keeps the rows
+                        // on screen too, and answers with none.
+                        let rereads =
+                            refreshing_snapshot || keep_rows && matches!(tab, Tab::Object(_));
+                        let typed_over = (profile.session.text_editors.iter())
+                            .filter(|open| rereads && open.tab == tab)
+                            .find_map(|open| open.unsaved_rows(cx));
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
                             // A role change whose Users tab closed under it
@@ -3745,15 +3754,19 @@ impl Workspace {
                                 }
                                 (true, false, None, Vec::new(), notice, landed)
                             }
+                            // Typed in the text editor, or staged, while the
+                            // read was out.
                             Ok(result)
-                                if refreshing_snapshot
-                                    && results.read(cx).delegate().has_pending() =>
+                                if typed_over == Some((results.clone(), results.read(cx).delegate().rows_id()))
+                                    || refreshing_snapshot
+                                        && results.read(cx).delegate().has_pending() =>
                             {
+                                rows_held = true;
                                 if let Some(previous) = restored {
                                     *state = previous;
                                 }
                                 let notice =
-                                    "The refreshed rows were not shown: this result has unapplied edits.";
+                                    "The refreshed rows were not shown: this tab has unapplied edits or unsaved text.";
                                 let landed =
                                     recorded.as_ref().map(|entry| entry.succeeded(&result));
                                 (true, false, None, Vec::new(), Some(notice.into()), landed)
@@ -4060,6 +4073,12 @@ impl Workspace {
                         } else {
                             profile.session.tab_notice = Some((tab, notice));
                         }
+                    }
+                    if rows_held
+                        && let Tab::Object(object) = tab
+                        && let Some(profile) = workspace.issued_to(&id, generation)
+                    {
+                        profile.session.mark_stale(object);
                     }
                     let in_front_now = workspace.profile().is_some_and(|profile| {
                         profile.id == id && profile.generation == generation

@@ -9495,6 +9495,12 @@ mod tests {
             (Oracle, "BLOB", None),
             (ClickHouse, "LowCardinality(Nullable(String))", PLAIN),
             (ClickHouse, "JSON", JSON),
+            (
+                ClickHouse,
+                "SimpleAggregateFunction(anyLast, Nullable(String))",
+                PLAIN,
+            ),
+            (ClickHouse, "SimpleAggregateFunction(max, UInt64)", None),
             (ClickHouse, "Array(String)", None),
             (MongoDb, "string", None),
             (Redis, "string", None),

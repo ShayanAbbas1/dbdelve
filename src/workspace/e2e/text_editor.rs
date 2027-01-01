@@ -664,8 +664,28 @@ fn two_tabs_keep_their_text_and_a_close_asks_first(cx: &mut TestAppContext) {
         assert_eq!(text(&workspace, cx), "text of b");
 
         // Cancelled, nothing is lost.
+        let question = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let session = &workspace.profile().unwrap().session;
+                let pending = session.pending_discard.as_ref().unwrap();
+                workspace.discard_question(pending, cx).1
+            })
+        };
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_tabs(vec![first, second], window, cx)
+        });
+        settle(cx);
+        assert_eq!(
+            question(cx),
+            "2 tabs have unsaved text or cell edits. Closing them discards them."
+        );
+        press(cx, "escape");
         close(&workspace, cx, second);
         assert_eq!(front_dialog(&workspace, cx), Some("discard"));
+        assert_eq!(
+            question(cx),
+            "This tab has unsaved text or cell edits. Closing it discards them."
+        );
         press(cx, "escape");
         assert_eq!(text(&workspace, cx), "text of b");
 
@@ -909,6 +929,48 @@ fn unsaved_text_holds_off_a_read_nobody_asked_for(cx: &mut TestAppContext) {
         press(cx, "secondary-enter");
         assert_eq!(staged(&grid, cx, 1, 1), value("typed"));
 
+        // Typed while a read is out, the text keeps the rows it came from, and
+        // the tab is still owed the read.
+        grid.update(cx, |grid, _| grid.delegate_mut().discard_pending());
+        on_cell(&grid, cx, (1, 1), EditText);
+        let rows = grid.read_with(cx, |grid, _| grid.delegate().rows_id());
+        // In one update, so the read cannot land before the text is there.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace.profile_mut().unwrap();
+            let Tab::Object(id) = profile.session.active else {
+                panic!("the table is in front");
+            };
+            profile.session.mark_stale(id);
+            workspace.load_relation(id, cx);
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.running(Tab::Object(id)));
+            let editor = workspace.text_editor_in_front().unwrap().editor.clone();
+            editor.update(cx, |editor, cx| editor.set_value("meanwhile", window, cx));
+            // Refused until the read is back, which leaves the text there.
+            workspace.save_text(window, cx);
+        });
+        settle(cx);
+        assert_eq!(
+            grid.read_with(cx, |grid, _| grid.delegate().rows_id()),
+            rows
+        );
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("were not shown"), "{notice}");
+        press(cx, "secondary-enter");
+        assert_eq!(staged(&grid, cx, 1, 1), value("meanwhile"));
+        grid.update(cx, |grid, _| grid.delegate_mut().discard_pending());
+        workspace.update(cx, |workspace, cx| {
+            let Tab::Object(id) = workspace.profile().unwrap().session.active else {
+                panic!("the table is in front");
+            };
+            workspace.load_relation(id, cx)
+        });
+        settle(cx);
+        assert_ne!(
+            grid.read_with(cx, |grid, _| grid.delegate().rows_id()),
+            rows
+        );
+
         // Read again all the same, the index can be another record.
         grid.update(cx, |grid, _| grid.delegate_mut().discard_pending());
         on_cell(&grid, cx, (1, 1), EditText);
@@ -917,7 +979,7 @@ fn unsaved_text_holds_off_a_read_nobody_asked_for(cx: &mut TestAppContext) {
             let Tab::Object(id) = workspace.profile().unwrap().session.active else {
                 panic!("the table is in front");
             };
-            workspace.refresh_relation(id, cx)
+            workspace.requery_relation(id, |_, _, _, _| true, cx)
         });
         settle(cx);
         press(cx, "secondary-enter");

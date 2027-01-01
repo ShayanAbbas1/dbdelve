@@ -253,7 +253,13 @@ impl EngineSpec {
         if self.syntax != Syntax::Sql || self.is_binary_type(data_type) {
             return None;
         }
-        let name = self.unwrapped_type(data_type);
+        let mut name = self.unwrapped_type(data_type);
+        // `SimpleAggregateFunction(anyLast, String)` holds a plain `String`.
+        if let Some(args) = unwrap_type_wrapper(&name, "simpleaggregatefunction")
+            && let Some(at) = super::clickhouse::first_top_level_comma(args)
+        {
+            name = self.unwrapped_type(args[at + 1..].trim());
+        }
         if name.contains('[') {
             return None;
         }

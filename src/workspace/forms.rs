@@ -3652,12 +3652,12 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn render_discard_confirmation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = popup_theme(cx);
-        let pending = self.profile()?.session.pending_discard.as_ref()?;
-        if pending.unsaved {
-            return None;
-        }
+    /// The discard prompt's title and its sentence.
+    pub(crate) fn discard_question(
+        &self,
+        pending: &crate::session::PendingDiscard,
+        cx: &App,
+    ) -> (&'static str, String) {
         // Close All Tabs holds the unsaved files with them, for the question
         // after this one.
         let held = 1 + pending
@@ -3665,17 +3665,38 @@ impl Workspace {
             .iter()
             .filter(|tab| self.would_lose_on_close(**tab, cx))
             .count();
-        let (title, sentence) = match pending.row {
+        // Only a close drops a text editor's text.
+        let text = matches!(pending.then, crate::session::AfterEdits::Close { .. })
+            && self.profile().is_some_and(|profile| {
+                pending
+                    .tabs()
+                    .any(|tab| profile.session.has_unsaved_text(Some(tab), cx))
+            });
+        let what = match text {
+            true => "unsaved text or cell edits",
+            false => "cell edits that have not been applied",
+        };
+        match pending.row {
             _ if held > 1 => (
                 "Close tabs",
-                format!(
-                    "{held} tabs have cell edits that have not been applied. \
-                     Closing them discards them."
-                ),
+                format!("{held} tabs have {what}. Closing them discards them."),
             ),
             Some(_) => pending.then.discards_refused_row(),
+            None if text => (
+                "Close tab",
+                format!("This tab has {what}. Closing it discards them."),
+            ),
             None => pending.then.discards(),
-        };
+        }
+    }
+
+    pub(crate) fn render_discard_confirmation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let pending = self.profile()?.session.pending_discard.as_ref()?;
+        if pending.unsaved {
+            return None;
+        }
+        let (title, sentence) = self.discard_question(pending, cx);
         let cancel_workspace = cx.entity().downgrade();
         let discard_workspace = cancel_workspace.clone();
 

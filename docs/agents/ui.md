@@ -300,7 +300,9 @@ the editor is in front, the covered tab's shortcuts, the palette and Import Rows
 are off. What can still change the rows under it was started elsewhere: a
 reconnect, a Row send or an import landing. Unsaved text
 therefore holds off every read of the rows nobody asked for
-(`Workspace::keeps_rows`), the idle close and a database switch. An editor
+(`Workspace::keeps_rows`), the idle close and a database switch. A read already
+out that kept its rows on screen leaves them there when text was typed
+meanwhile, and the tab is still owed it. An editor
 nothing was typed in holds nothing off, and closes once its rows were read again
 or its form is gone (`drop_outdated_text_editor`). A save onto other rows than
 it opened on is refused, and pointing the connection at another target closes

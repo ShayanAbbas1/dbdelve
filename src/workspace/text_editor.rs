@@ -63,6 +63,17 @@ enum Place {
 }
 
 impl TextEditor {
+    /// The grid and the `rows_id` unsaved text was typed for: a cell's, and
+    /// not a New row field's, which no read of the rows takes anything from.
+    pub(crate) fn unsaved_rows(&self, cx: &App) -> Option<(Entity<TableState<ResultGrid>>, u64)> {
+        match &self.place {
+            Place::Cell { grid, rows_id, .. } if self.is_unsaved(cx) => {
+                Some((grid.clone(), *rows_id))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether closing it would lose text, what the input it was opened from
     /// handed over included.
     pub(crate) fn is_unsaved(&self, cx: &App) -> bool {
