@@ -250,9 +250,14 @@ impl Editor {
                                 })
                                 .text_color(if result.is_ok() { t.text } else { t.danger })
                                 .whitespace_normal()
-                                .child(result.err().unwrap_or(crate::i18n::t(
-                                    "chat.custom.connected_to_the_acp_agent",
-                                ))),
+                                .child(
+                                    result
+                                        .err()
+                                        .map(|error| Adapter::CUSTOM.display_error(error))
+                                        .unwrap_or(crate::i18n::t(
+                                            "chat.custom.connected_to_the_acp_agent",
+                                        )),
+                                ),
                         )
                     })
                     .child(

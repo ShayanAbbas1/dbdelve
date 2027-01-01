@@ -82,15 +82,15 @@ impl Status {
     /// How a person reads the outcome, in the window's activity log.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Status::Executed => "ran",
-            Status::Rejected => "denied",
+            Status::Executed => crate::i18n::t("agent.status.ran"),
+            Status::Rejected => crate::i18n::t("agent.status.denied"),
             Status::RefusedByGate => crate::i18n::t("agent.blocked_by_dbdelve_s_safety_rules"),
             Status::RefusedByPolicy => crate::i18n::t("agent.blocked_by_your_ai_settings"),
             Status::Cancelled => crate::i18n::t("agent.cancelled_by_the_agent"),
             Status::Expired => crate::i18n::t("agent.nobody_answered"),
             Status::AppNotRunning => crate::i18n::t("agent.not_running"),
             Status::NoAnswer => crate::i18n::t("agent.outcome_not_known"),
-            Status::Failed => "failed",
+            Status::Failed => crate::i18n::t("agent.status.failed"),
         }
     }
 }

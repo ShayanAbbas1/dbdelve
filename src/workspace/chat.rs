@@ -1605,7 +1605,11 @@ impl Chat {
             .py(px(layout::SPACE_SM))
             .border_t_1()
             .border_color(t.border)
-            .child(div().text_color(t.danger).child(error))
+            .child(
+                div()
+                    .text_color(t.danger)
+                    .child(self.adapter.display_error(error)),
+            )
             .when(
                 self.adapter != Adapter::CUSTOM
                     && self.login.is_none()

@@ -6,10 +6,10 @@ impl Adapter {
         label: "Custom ACP",
         program: "",
         args: &[],
-        missing: "Cannot find the custom executable. Start a new chat and edit Custom ACP.",
+        missing: "acp.setup.missing.custom_acp",
         guide: "",
         sign_in_command: "",
-        sign_in: "Sign in with your custom agent outside DBDelve, then start a new chat.",
+        sign_in: "acp.setup.sign_in.custom_acp",
     };
 }
 

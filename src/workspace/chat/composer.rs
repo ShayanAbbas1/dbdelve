@@ -260,7 +260,7 @@ impl Chat {
                         let detail = format!(
                             "{} · {}{current}",
                             profile.config.engine().label(),
-                            workspace.agent_access_label(profile)
+                            workspace.agent_access_mode(profile).label()
                         );
                         available.insert(profile.id.clone());
                         menu = menu.item(option(

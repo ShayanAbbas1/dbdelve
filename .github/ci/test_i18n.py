@@ -38,6 +38,13 @@ class CatalogChecks(unittest.TestCase):
         self.assertTrue(self.errors('i18n::t("view.open")'))
         self.assertTrue(self.errors('i18n::t("view.missing")'))
 
+    def test_generated_sql_and_agent_data_are_locale_independent(self):
+        for path, name in checker["STABLE_OUTPUT"].items():
+            with self.subTest(path=path):
+                code = f'fn {name}() {{\n    crate::i18n::t("view.close")\n}}'
+                self.assertTrue(self.errors(code, path))
+                self.assertFalse(self.errors(code.replace('crate::i18n::t("view.close")', 'value'), path))
+
     def test_checks_indirect_keys(self):
         self.assertTrue(self.errors('let key = "boards.table.rows_range";'))
 

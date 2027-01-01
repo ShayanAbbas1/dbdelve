@@ -53,7 +53,7 @@ SHORTCUT = re.compile(r'^\s*\("[a-z0-9_]+",\s*"([^"]+)",', re.M)
 # Some keys are selected by a match or held in a static table before lookup.
 # Limit this to message families so file names and dot-separated IDs can coexist.
 INDIRECT = re.compile(
-    r'"((?:boards\.table\.|editing\.draft_|exports\.menu\.|forms\.import_connections?_from|'
+    r'"((?:acp\.setup\.(?:missing|sign_in)\.|boards\.table\.|editing\.draft_|exports\.menu\.|forms\.import_connections?_from|'
     r'forms\.reveal_|grants\.count_|import_rows\.(?:one_field|fields)|intervals\.|'
     r'language\.auto|options\.|sidebar\.hidden_|ui\.lines?_byte)[a-z0-9_]*)"'
 )
@@ -88,7 +88,32 @@ def arguments(code, start):
     return None
 
 
+# These producers emit SQL, audit records or protocol data. A display lookup
+# here can change persisted bytes or even insert new lines into SQL comments.
+STABLE_OUTPUT = {
+    "src/workspace/exports/schema.rs": "header",
+    "src/grants.rs": "review_text",
+    "src/agent/mod.rs": "as_str",
+    "src/workspace/agent.rs": "audit_line",
+    "src/sql.rs": "audit_label",
+    "src/workspace/agent_workspace.rs": "connections_json",
+}
+
+
+def stable_output_errors(code, path):
+    name = STABLE_OUTPUT.get(path.as_posix())
+    if not name:
+        return
+    # rustfmt puts the closing brace at the function's own indentation.
+    function = re.search(
+        rf"(?ms)^( *)[^\n]*?\bfn {name}\(.*?^\1\}}", code
+    )
+    if function and re.search(r"\bi18n::|\.label\(\)", function[0]):
+        yield f"{path}: keep {name} independent of the display language"
+
+
 def source_errors(code, path, source):
+    yield from stable_output_errors(code, path)
     for match in KEY.finditer(code):
         method, key = match.groups()
         if key not in source:

@@ -1583,7 +1583,12 @@ pub(crate) fn review_text(batches: &[GrantBatch], own: Option<&str>) -> String {
         .map(|batch| match headed {
             true => format!(
                 "-- in database {}\n{}",
-                database_name(batch.database.as_deref(), own),
+                batch
+                    .database
+                    .as_deref()
+                    .or(own)
+                    .unwrap_or("the connection's database")
+                    .replace(['\n', '\r'], " "),
                 batch.sql
             ),
             false => batch.sql.clone(),

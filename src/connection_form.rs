@@ -1394,7 +1394,7 @@ impl ConnectionForm {
             Engine::DuckDb => ConnectionConfig::duckdb(read(&self.path), statement_timeout),
             // A blank username signs in as the system login, as psql does.
             Engine::Postgres => ConnectionConfig::Postgres(PostgresConfig {
-                server: self.server_requiring(&[], cx)?,
+                server: self.server_requiring_username(false, cx)?,
                 service: self.typed_service(cx),
             }),
             Engine::MySql => ConnectionConfig::MySql(self.server(cx)?),
@@ -1402,7 +1402,9 @@ impl ConnectionForm {
             Engine::SqlServer => ConnectionConfig::SqlServer(self.server(cx)?),
             Engine::Oracle => ConnectionConfig::Oracle(self.server(cx)?),
             // A blank username sends none, and the server signs in `default`.
-            Engine::ClickHouse => ConnectionConfig::ClickHouse(self.server_requiring(&[], cx)?),
+            Engine::ClickHouse => {
+                ConnectionConfig::ClickHouse(self.server_requiring_username(false, cx)?)
+            }
             Engine::Snowflake => ConnectionConfig::Snowflake(self.account(cx)?),
             Engine::Databricks => {
                 let config = crate::db::DatabricksConfig {
@@ -1424,7 +1426,7 @@ impl ConnectionForm {
                 ConnectionConfig::Databricks(config)
             }
             Engine::MongoDb => {
-                let mut server = self.server_requiring(&[], cx)?;
+                let mut server = self.server_requiring_username(false, cx)?;
                 // Hidden while SRV is on, so whatever it held is not asked for.
                 if self.srv {
                     server.port = None;
@@ -1461,7 +1463,7 @@ impl ConnectionForm {
             }
             // An ACL user and a password are both optional: a server with
             // neither configured takes any connection.
-            Engine::Redis => ConnectionConfig::Redis(self.server_requiring(&[], cx)?),
+            Engine::Redis => ConnectionConfig::Redis(self.server_requiring_username(false, cx)?),
             engine @ Engine::Generic => {
                 return Err(crate::db::no_driver_refusal(engine));
             }
@@ -2044,13 +2046,15 @@ impl ConnectionForm {
     }
 
     pub(crate) fn server(&self, cx: &App) -> Result<ServerConfig, String> {
-        self.server_requiring(&[crate::i18n::t("connection_form.username")], cx)
+        self.server_requiring_username(true, cx)
     }
 
-    /// The server fields, with the host and whichever of `required` always
-    /// required: MongoDB asks for no username, since a server without
-    /// authentication is an ordinary one there.
-    fn server_requiring(&self, required: &[&str], cx: &App) -> Result<ServerConfig, String> {
+    /// A server may allow anonymous access. A named service can supply both fields.
+    fn server_requiring_username(
+        &self,
+        require_username: bool,
+        cx: &App,
+    ) -> Result<ServerConfig, String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let kubernetes = self.k8s_tunnel(cx)?;
         let host = read(&self.host);
@@ -2062,11 +2066,14 @@ impl ConnectionForm {
         // Blank database is the one the server signs the login into, which is
         // what a profile that moves between databases starts on. A service
         // answers for the rest, and says so on connect if it does not.
-        for (label, value) in [
-            (crate::i18n::t("form.host"), &host),
-            (crate::i18n::t("connection_form.username"), &user),
+        for (label, value, needed) in [
+            (crate::i18n::t("form.host"), &host, true),
+            (
+                crate::i18n::t("connection_form.username"),
+                &user,
+                require_username,
+            ),
         ] {
-            let needed = label == crate::i18n::t("form.host") || required.contains(&label);
             if value.is_empty() && needed && service.is_none() {
                 return Err(crate::i18n::tf(
                     "connection_form.is_required",

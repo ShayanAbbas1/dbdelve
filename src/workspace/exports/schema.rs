@@ -432,7 +432,7 @@ fn header(schema: &str, request: &SchemaRequest, ordered: &Ordered, sequences: b
     };
     let count = match ordered.order.len() {
         1 => "1 table".to_string(),
-        tables => crate::i18n::tf("exports.schema.tables", &[("tables", &tables)]),
+        tables => format!("{tables} tables"),
     };
     let what = match (request.structure, request.rows) {
         (true, true) => "structure and rows",

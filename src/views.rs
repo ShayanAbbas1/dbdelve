@@ -2686,7 +2686,14 @@ fn result_view_tabs(session: &Session, cx: &mut Context<Workspace>) -> Option<An
         .filter(|view| session.offers(*view, cx))
         .map(|view| {
             let blocked = session.view_blocked(view, cx);
-            let selector = format!("{}-results", view.label().to_lowercase());
+            let selector = match view {
+                ResultView::Table => "table-results",
+                ResultView::Json => "json-results",
+                ResultView::Chart => "chart-results",
+                ResultView::Map => "map-results",
+                ResultView::Compare => "compare-results",
+            }
+            .to_string();
             choice_button(selector.clone(), view.label(), shown == view, t, cx)
                 .accessibility_label(crate::i18n::tf(
                     "views.show_results",
@@ -4565,6 +4572,7 @@ fn json_highlights(
 /// toggles now -- an object tab's data and structure, and a query tab's rows
 /// and plan -- and a label is not what tells them apart.
 fn preview_tab(
+    id: &'static str,
     label: &'static str,
     path: &'static str,
     selected: bool,
@@ -4573,8 +4581,8 @@ fn preview_tab(
 ) -> impl IntoElement {
     let t = *theme(cx);
     div()
-        .id(label)
-        .debug_selector(move || label.into())
+        .id(id)
+        .debug_selector(move || id.into())
         .flex()
         .items_center()
         .gap(px(layout::SPACE_XS))
@@ -4741,7 +4749,7 @@ fn render_structure(
             .map(|section| {
                 let selected = section == shown;
                 div()
-                    .id(section.label())
+                    .id(("structure-section", section as usize))
                     .flex()
                     .items_center()
                     .gap(px(layout::SPACE_XS))
@@ -6129,6 +6137,7 @@ fn render_query_toolbar(
                 .flex()
                 .gap(px(layout::SPACE_XS))
                 .child(preview_tab(
+                    "Data",
                     crate::i18n::t("toolbar.data"),
                     icon::TABLE,
                     tab.plan_shown().is_none() && !tab.messages_shown(),
@@ -6136,6 +6145,7 @@ fn render_query_toolbar(
                     cx,
                 ))
                 .child(preview_tab(
+                    "Plan",
                     crate::i18n::t("views.plan"),
                     icon::PLAN,
                     tab.plan_shown().is_some(),
@@ -6349,6 +6359,7 @@ fn relation_controls(
                     .items_center()
                     .gap(px(layout::SPACE_XS))
                     .child(preview_tab(
+                        "Flat",
                         crate::i18n::t("views.flat"),
                         icon::TABLE,
                         !tree_enabled,
@@ -6356,6 +6367,7 @@ fn relation_controls(
                         cx,
                     ))
                     .child(preview_tab(
+                        "Tree",
                         crate::i18n::t("views.tree"),
                         icon::FOLDER,
                         tree_enabled,
@@ -6374,6 +6386,7 @@ fn relation_controls(
                 .flex()
                 .gap(px(layout::SPACE_XS))
                 .child(preview_tab(
+                    "Data",
                     crate::i18n::t("toolbar.data"),
                     icon::TABLE,
                     !structure,
@@ -6381,6 +6394,7 @@ fn relation_controls(
                     cx,
                 ))
                 .child(preview_tab(
+                    "Structure",
                     crate::i18n::t("toolbar.structure"),
                     icon::STRUCTURE,
                     structure,

@@ -208,6 +208,21 @@ pub(crate) enum AuditVerdict {
 }
 
 impl AuditVerdict {
+    /// On-disk audit records keep the original wording across display languages.
+    fn audit_line(&self) -> String {
+        match self {
+            Self::Run => "Ran".into(),
+            Self::Approve { mode, expiry } => {
+                let mode = mode.audit_label();
+                match expiry {
+                    Some(expiry) => format!("Needs approval at {mode}. {expiry}"),
+                    None => format!("Needs approval at {mode}"),
+                }
+            }
+            Self::Refuse(reason) => format!("Refused: {reason}"),
+        }
+    }
+
     /// The line the Agent activity dialog shows for it.
     pub(crate) fn line(&self) -> String {
         match self {
@@ -417,7 +432,7 @@ impl AgentState {
             tool,
             profile: resolved.as_deref(),
             engine: facts.engine.map(Engine::as_str),
-            verdict: facts.verdict.as_ref().map(AuditVerdict::line),
+            verdict: facts.verdict.as_ref().map(AuditVerdict::audit_line),
             decision: facts.decision,
             status: Some(status),
             requester_gone: facts.requester_gone,
@@ -497,7 +512,7 @@ impl AgentState {
             tool,
             profile: Some(profile),
             engine: Some(engine.as_str()),
-            verdict: sql.map(|_| AuditVerdict::Run.line()),
+            verdict: sql.map(|_| AuditVerdict::Run.audit_line()),
             decision: None,
             status: None,
             requester_gone: false,
@@ -830,15 +845,6 @@ fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
 /// What a pending call is told when the kill switch ends it.
 pub(super) const TURNED_OFF: &str = "Agent access was turned off in DBDelve.";
 
-/// Said when the kill switch could not save `agent_access = false`: calls are
-/// refused, but the socket stays bound, and so does the lock, until it can.
-const NOT_TURNED_OFF: &str = "Agent access could not be saved as off, so DBDelve keeps the socket and refuses every call; use the kill switch again to retry.";
-
-/// What the kill switch says in a window that is not serving while another
-/// window of the variant is. Its sentence is what stays true: that window's
-/// agents are not disconnected.
-const STILL_SERVED_ELSEWHERE: &str = "Agent access was turned off. Another DBDelve window is still serving agents; they stay connected until that window closes or its own kill switch is used.";
-
 /// What every call waiting on a profile is told when it is hidden or removed.
 /// One sentence for both, so the agent cannot tell which happened.
 pub(super) const NO_LONGER_AVAILABLE: &str = "The connection is no longer available to agents.";
@@ -923,7 +929,7 @@ pub(crate) fn visibility_facts(
     privileged_account: bool,
 ) -> Vec<String> {
     let mut facts = vec![
-        format!("This connection's access level is {}.", mode.label()),
+        crate::i18n::tf("agent.access_level", &[("mode", &mode.label())]),
         engine.read_only_hold().to_string(),
         crate::i18n::t("agent.rows_the_agent_reads_leave_this_machine").to_string(),
     ];
@@ -1638,8 +1644,8 @@ impl Workspace {
                             engine: Some(engine.as_str()),
                             verdict: held
                                 .as_ref()
-                                .map(AuditVerdict::line)
-                                .or_else(|| Some(AuditVerdict::Run.line())),
+                                .map(AuditVerdict::audit_line)
+                                .or_else(|| Some(AuditVerdict::Run.audit_line())),
                             decision: Some(Decision::Approved),
                             status: None,
                             requester_gone: false,
@@ -2263,11 +2269,11 @@ impl Workspace {
 
     // Write refusals also apply to profiles configured for writes. Keep the
     // configured mode for the SQL gate's stricter checks on unlisted calls.
-    pub(super) fn agent_access_label(&self, profile: &Profile) -> &'static str {
+    pub(super) fn agent_access_mode(&self, profile: &Profile) -> Mode {
         if profile.config.agent_write_refusal().is_some() {
-            Mode::ReadOnly.label()
+            Mode::ReadOnly
         } else {
-            self.agent_mode(profile).label()
+            self.agent_mode(profile)
         }
     }
 
@@ -2515,7 +2521,10 @@ impl Workspace {
             self.agent.access_choice = Some(false);
             if let Err(error) = self.remember_profiles_or_fail(cx) {
                 if was_serving {
-                    self.note(format!("{NOT_TURNED_OFF} {error}"), cx);
+                    self.note(
+                        crate::i18n::tf("agent.not_turned_off", &[("error", &error)]),
+                        cx,
+                    );
                 } else {
                     self.note(error, cx);
                 }
@@ -2525,7 +2534,10 @@ impl Workspace {
         }
         self.drop_bridge();
         if !was_serving && crate::agent::socket_is_live() {
-            self.note(STILL_SERVED_ELSEWHERE.to_string(), cx);
+            self.note(
+                crate::i18n::t("agent.still_served_elsewhere").to_string(),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -2995,7 +3007,7 @@ impl Workspace {
                                     tool: Tool::ExecuteSql,
                                     profile: Some(&resolved.name),
                                     engine: Some(engine.as_str()),
-                                    verdict: held.as_ref().map(AuditVerdict::line),
+                                    verdict: held.as_ref().map(AuditVerdict::audit_line),
                                     decision: None,
                                     status: None,
                                     requester_gone: false,
@@ -4142,6 +4154,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn switching_languages_only_translates_the_display_verdict() {
+        use crate::i18n::{Language, set_language};
+        let verdict = AuditVerdict::Approve {
+            mode: Mode::ReadWrite,
+            expiry: None,
+        };
+        set_language(Language::ZhCn);
+        let display = verdict.line();
+        let stored = verdict.audit_line();
+        set_language(Language::En);
+        assert!(display.contains("读写"));
+        assert_eq!(stored, "Needs approval at Read-write");
+        assert_eq!(stored, verdict.audit_line());
     }
 
     #[test]

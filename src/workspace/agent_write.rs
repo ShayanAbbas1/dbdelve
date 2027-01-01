@@ -400,10 +400,7 @@ impl Workspace {
             text
         } else {
             self.note(
-                format!(
-                    "Agent write {}. {AUDIT_WARNING} See Agent activity.",
-                    status.label()
-                ),
+                crate::i18n::tf("agent.write_audit_warning", &[("status", &status.label())]),
                 cx,
             );
             write_audit_warning(status, &text)

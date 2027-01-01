@@ -4163,6 +4163,15 @@ impl Mode {
         }
     }
 
+    /// Stable, human-readable spelling in the MCP connection list and on-disk audit.
+    pub(crate) fn audit_label(self) -> &'static str {
+        match self {
+            Mode::ReadOnly => "Read-only",
+            Mode::ReadWrite => "Read-write",
+            Mode::Full => "Full",
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Mode::ReadOnly => crate::i18n::t("mode.read_only"),

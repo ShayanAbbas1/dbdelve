@@ -1950,6 +1950,17 @@ impl Workspace {
         ] {
             input.update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
+        for profile in &self.profiles {
+            profile.session.explorer_filter.update(cx, |input, cx| {
+                input.set_placeholder(crate::i18n::t("session.filter"), window, cx);
+            });
+            let syntax = profile.config.engine().syntax();
+            for tab in &profile.session.queries {
+                tab.editor.update(cx, |editor, cx| {
+                    editor.set_placeholder(syntax.placeholder(), window, cx);
+                });
+            }
+        }
         self.search_settings(cx);
         cx.set_menus(crate::app_menus(self.menu_imports_rows));
         self.refresh_explorer_labels(cx);

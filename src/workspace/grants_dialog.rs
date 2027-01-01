@@ -1343,7 +1343,7 @@ fn who_icon(who: Who, row: &str, size: f32, t: Theme) -> impl IntoElement {
         Who::Note => (icon::TABLE, t.text_faint),
     };
     div()
-        .id(SharedString::from(format!("who-{}-{row}", who.label())))
+        .id(SharedString::from(format!("who-{who:?}-{row}")))
         .flex_none()
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(who.label()).build(window, cx)

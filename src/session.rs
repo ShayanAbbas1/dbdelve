@@ -3424,7 +3424,7 @@ impl ResultView {
         Self::Compare,
     ];
 
-    /// The switch's word for it, which also names its debug selector.
+    /// The switch's display label.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Table => crate::i18n::t("session.table"),

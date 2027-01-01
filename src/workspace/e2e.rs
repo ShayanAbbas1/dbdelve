@@ -57293,6 +57293,9 @@ fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestApp
         let (workspace, cx) = agent_sqlite(cx, ORDERS_SCHEMA, "mode = \"read-only\"");
         cx.executor().allow_parking();
 
+        // The UI can change language without changing MCP values.
+        crate::i18n::set_language(crate::i18n::Language::ZhCn);
+        assert_eq!(crate::sql::Mode::ReadOnly.label(), "只读");
         // 0. While the hidden "Secret" connection is active, list_connections
         //    marks no connection active and never discloses "Secret".
         let (_, answers) = inject_call_with(
@@ -57309,6 +57312,7 @@ fn workspace_tools_respect_visibility_boundary_and_inspect_tabs(cx: &mut TestApp
         assert_eq!(initial["connections"].as_array().map(Vec::len), Some(1));
         assert_eq!(initial["connections"][0]["name"], "Orders");
         assert_eq!(initial["connections"][0]["active"], false, "{initial}");
+        crate::i18n::set_language(crate::i18n::Language::En);
         assert_eq!(initial["connections"][0]["mode"], "Read-only", "{initial}");
 
         workspace.update(cx, |workspace, cx| workspace.activate(1, cx));

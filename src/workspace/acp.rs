@@ -48,54 +48,54 @@ impl Adapter {
             program: "codex-acp",
             guide: "https://developers.openai.com/codex/cli/",
             args: &[],
-            missing: "DBDelve couldn’t find Codex. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.codex",
             sign_in_command: "codex-acp cli login",
-            sign_in: "Sign in to Codex with “codex-acp cli login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.codex",
         },
         Self {
             label: "Claude Code",
             program: "claude-agent-acp",
             guide: "https://code.claude.com/docs/en/setup",
             args: &[],
-            missing: "DBDelve couldn’t find Claude Code. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.claude_code",
             sign_in_command: "claude-agent-acp --cli auth login",
-            sign_in: "Sign in to Claude Code with “claude-agent-acp --cli auth login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.claude_code",
         },
         Self {
             label: "OpenCode",
             program: "opencode",
             guide: "https://opencode.ai/docs/",
             args: &["acp"],
-            missing: "DBDelve couldn’t find OpenCode. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.opencode",
             sign_in_command: "opencode auth login",
-            sign_in: "Run “opencode auth login” in a terminal to connect OpenCode to a provider, then start a new chat.",
+            sign_in: "acp.setup.sign_in.opencode",
         },
         Self {
             label: "Antigravity",
             program: "agy",
             guide: "https://antigravity.google/docs/cli/overview",
             args: &["acp", "--process-per-session"],
-            missing: "DBDelve couldn’t find the Antigravity CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.antigravity",
             sign_in_command: "agy acp --login",
-            sign_in: "Sign in to Antigravity with “agy acp --login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.antigravity",
         },
         Self {
             label: "Cursor",
             program: "cursor-agent",
             guide: "https://cursor.com/docs/cli/installation",
             args: &["--trust", "acp"],
-            missing: "DBDelve couldn’t find the Cursor CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.cursor",
             sign_in_command: "cursor-agent login",
-            sign_in: "Sign in to Cursor with “cursor-agent login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.cursor",
         },
         Self {
             label: "GitHub Copilot",
             program: "copilot",
             guide: "https://docs.github.com/en/copilot/how-tos/copilot-cli/install-copilot-cli",
             args: &["--acp"],
-            missing: "DBDelve couldn’t find GitHub Copilot CLI. Follow the setup steps and check again.",
+            missing: "acp.setup.missing.github_copilot",
             sign_in_command: "copilot login",
-            sign_in: "Sign in to GitHub Copilot with “copilot login” in a terminal, then start a new chat.",
+            sign_in: "acp.setup.sign_in.github_copilot",
         },
     ];
 
@@ -113,6 +113,16 @@ impl Adapter {
         self.command_in(&search_dirs())
             .ok()
             .map(|_| Source::External)
+    }
+
+    /// Keep setup errors identifiable across language switches. Other errors
+    /// already carry their text from the adapter.
+    pub(super) fn display_error(self, message: &'static str) -> &'static str {
+        if message == self.missing || message == self.sign_in {
+            crate::i18n::t(message)
+        } else {
+            message
+        }
     }
 
     pub(super) fn is_missing(self, message: &str) -> bool {
@@ -1209,8 +1219,8 @@ mod tests {
                 format!("{program} {}", args.join(" ")).trim()
             );
             let missing = adapter.launch_error(std::io::ErrorKind::NotFound);
-            assert!(adapter.is_missing(missing) && missing.contains(label));
-            assert!(missing.contains("setup"));
+            assert!(adapter.is_missing(missing) && adapter.display_error(missing).contains(label));
+            assert!(adapter.display_error(missing).contains("setup"));
             assert_ne!(
                 missing,
                 adapter.launch_error(std::io::ErrorKind::PermissionDenied)
@@ -1596,8 +1606,16 @@ mod tests {
                     peer.call(2, "session/new", json!({})).await,
                     Err(adapter.sign_in)
                 );
-                assert!(adapter.sign_in.contains(adapter.label()));
-                assert!(adapter.sign_in.contains(adapter.sign_in_command));
+                assert!(
+                    adapter
+                        .display_error(adapter.sign_in)
+                        .contains(adapter.label())
+                );
+                assert!(
+                    adapter
+                        .display_error(adapter.sign_in)
+                        .contains(adapter.sign_in_command)
+                );
             }
         }
     }

@@ -669,6 +669,8 @@ pub(crate) struct Item {
     /// Muted, at the far end: what kind of object this is, or which row is the
     /// one in force.
     hint: SharedString,
+    /// Selection is independent of the display hint, which can also be user data.
+    selected: bool,
     /// The chord the action holds, drawn as a keycap per key.
     keys: Option<String>,
     icon: &'static str,
@@ -835,6 +837,7 @@ impl Item {
             also: Vec::new(),
             detail: None,
             hint: SharedString::default(),
+            selected: false,
             keys: None,
             icon,
             tint: None,
@@ -855,6 +858,20 @@ impl Item {
     fn object_identity(mut self, routine: bool, schema: &str, name: &str) -> Self {
         self.object_identity = Some((routine, schema.to_string(), name.to_string()));
         self
+    }
+
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn current(self, selected: bool) -> Self {
+        let item = self.selected(selected);
+        if selected {
+            item.hint(i18n::t("palette.language.current"))
+        } else {
+            item
+        }
     }
 
     fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -3469,7 +3486,7 @@ fn listed_connections(
             .tint(connection.color)
             .agent_visible(connection.agent_visible)
             .status(index)
-            .hint(if Some(index) == active { "current" } else { "" })
+            .current(Some(index) == active)
             .also(vec![connection.host.clone()])
             .scope(Scope::Connections)
             .group(header.clone())
@@ -3530,7 +3547,7 @@ fn action_menu(
         menu = menu.item(
             PopupMenuItem::new(item.label)
                 .icon(glyph)
-                .checked(matches!(item.hint.as_ref(), "current" | "active"))
+                .checked(item.selected)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     run(command.clone(), window, cx);
@@ -3639,7 +3656,6 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
     let name = project.name.as_str();
     let view = ViewMode::parse(project.view_mode.as_deref());
     let scope = ListingScope::parse(project.listing_scope.as_deref());
-    let hint = |here: bool| if here { "current" } else { "" };
     [
         Item::new(
             crate::i18n::tf("palette.new_connection_in", &[("name", &name)]),
@@ -3671,7 +3687,7 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, None),
         )
-        .hint(hint(view.is_none())),
+        .current(view.is_none()),
         Item::new(
             crate::i18n::tf(
                 "palette.sidebar_in_the_connection_in_front",
@@ -3680,13 +3696,13 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Simple)),
         )
-        .hint(hint(view == Some(ViewMode::Simple))),
+        .current(view == Some(ViewMode::Simple)),
         Item::new(
             crate::i18n::tf("palette.sidebar_in_every_connection", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectViewMode(at, Some(ViewMode::Complex)),
         )
-        .hint(hint(view == Some(ViewMode::Complex))),
+        .current(view == Some(ViewMode::Complex)),
         Item::new(
             crate::i18n::tf(
                 "palette.connections_in_follow_the_setting",
@@ -3695,7 +3711,7 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
             icon::SIDEBAR,
             Command::SetProjectListing(at, None),
         )
-        .hint(hint(scope.is_none())),
+        .current(scope.is_none()),
         Item::new(
             crate::i18n::tf(
                 "palette.connections_in_only_this_project",
@@ -3704,13 +3720,13 @@ fn project_action_items(at: usize, projects: &[StoredProject], group: Group) -> 
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::Current)),
         )
-        .hint(hint(scope == Some(ListingScope::Current))),
+        .current(scope == Some(ListingScope::Current)),
         Item::new(
             crate::i18n::tf("palette.connections_in_every_project", &[("name", &name)]),
             icon::SIDEBAR,
             Command::SetProjectListing(at, Some(ListingScope::All)),
         )
-        .hint(hint(scope == Some(ListingScope::All))),
+        .current(scope == Some(ListingScope::All)),
     ]
     .into_iter()
     // With no other project there is nowhere to move it.
@@ -3725,14 +3741,13 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
     let current = projects
         .iter()
         .position(|project| project.connections.iter().any(|member| member == id));
-    let hint = |here: bool| if here { "current" } else { "" };
     std::iter::once(
         Item::new(
             group_title(NO_PROJECT),
             icon::LEAVE_PROJECT,
             Command::MoveToProject(index, None),
         )
-        .hint(hint(current.is_none())),
+        .current(current.is_none()),
     )
     .chain(projects.iter().enumerate().map(|(at, project)| {
         Item::new(
@@ -3740,7 +3755,7 @@ fn move_items(index: usize, id: &str, projects: &[StoredProject]) -> Vec<Item> {
             icon::PROJECT,
             Command::MoveToProject(index, Some(project.name.clone())),
         )
-        .hint(hint(current == Some(at)))
+        .current(current == Some(at))
     }))
     .collect()
 }
@@ -3760,7 +3775,7 @@ fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
             icon,
             Command::RenameProject(name.to_string(), project_placed(own, above, projects)),
         )
-        .hint(if here { "current" } else { "" })
+        .current(here)
     };
     std::iter::once(row(
         group_title(TOP_LEVEL),
@@ -3790,7 +3805,7 @@ fn nest_items(at: usize, projects: &[StoredProject]) -> Vec<Item> {
 pub(crate) fn current_parent_row(at: usize, projects: &[StoredProject]) -> Option<usize> {
     nest_items(at, projects)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// Where an import's connections can go, as its dialog's list offers them.
@@ -3805,11 +3820,7 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
         .into_iter()
         .flatten()
         .map(|project| {
-            let hint = if picked.as_ref() == Some(&project) {
-                "current"
-            } else {
-                ""
-            };
+            let selected = picked.as_ref() == Some(&project);
             let (label, icon) = match &project {
                 None => (group_title(NO_PROJECT).to_string(), icon::LEAVE_PROJECT),
                 Some(name) if workspace.import_makes(&project) => (
@@ -3818,7 +3829,7 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
                 ),
                 Some(name) => (name.clone(), icon::PROJECT),
             };
-            Item::new(label, icon, Command::SetImportProject(project)).hint(hint)
+            Item::new(label, icon, Command::SetImportProject(project)).current(selected)
         })
         .collect()
 }
@@ -3828,7 +3839,7 @@ fn import_project_items(workspace: &Workspace) -> Vec<Item> {
 pub(crate) fn picked_import_row(workspace: &Workspace) -> Option<usize> {
     import_project_items(workspace)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// The relations the last reference check found rows in. One whose check
@@ -3868,7 +3879,7 @@ pub(crate) fn current_project_row(
 ) -> Option<usize> {
     move_items(index, id, projects)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 /// Every project, with how many connections it holds.
@@ -4189,8 +4200,8 @@ fn font_items_from(slot: FontSlot, current: &str, mut names: Vec<String>) -> Vec
         .into_iter()
         .filter(|name| !name.starts_with('.'))
         .map(|name| {
-            let hint = if name == current { "current" } else { "" };
-            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).hint(hint)
+            let selected = name == current;
+            Item::new(name.clone(), icon::FONT, Command::SetFont(slot, name)).current(selected)
         });
     std::iter::once(Item::new(
         crate::i18n::tf("palette.default", &[("default", &default)]),
@@ -4230,15 +4241,12 @@ pub(crate) fn listed_themes(side: Option<Appearance>) -> impl Iterator<Item = Th
 /// header, so the list opens on a theme and reads as themes first.
 fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> Vec<Item> {
     let automatic = Item::new(
-        crate::theme::system::LABEL,
+        crate::i18n::t("palette.match_system_colors"),
         icon::THEME,
         Command::MatchSystemColors,
     )
-    .hint(if system_colors {
-        "current"
-    } else {
-        crate::i18n::t("palette.use_the_desktop_accent")
-    })
+    .hint(crate::i18n::t("palette.use_the_desktop_accent"))
+    .current(system_colors)
     .group(Group::Named(crate::i18n::t("palette.themes")));
     let files = user::files();
     let themes = listed_themes(side).map(|candidate| {
@@ -4260,6 +4268,7 @@ fn theme_items(side: Option<Appearance>, picked: &str, system_colors: bool) -> V
             Command::SetTheme(side, Box::new(candidate)),
         )
         .hint(hint)
+        .selected(current)
         .group(Group::Named(crate::i18n::t("palette.themes")))
     });
     let imports = user::Source::ALL.into_iter().map(|source| {
@@ -4384,6 +4393,7 @@ fn language_items(current: Language) -> Vec<Item> {
                 Command::SetLanguage(language),
             )
             .hint(hint)
+            .selected(language == current)
             .group(Group::Named(i18n::t("settings.group.language")))
         })
         .collect()
@@ -4438,9 +4448,7 @@ fn database_items(profile: &Profile) -> Vec<Item> {
         .names
         .iter()
         .map(|name| {
-            let hint = if databases.current.as_ref() == Some(name) {
-                "current"
-            } else if engine.is_system_database(name) {
+            let hint = if engine.is_system_database(name) {
                 crate::i18n::t("palette.system")
             } else {
                 ""
@@ -4451,6 +4459,7 @@ fn database_items(profile: &Profile) -> Vec<Item> {
                 Command::SetDatabase(name.clone()),
             )
             .hint(hint)
+            .current(databases.current.as_ref() == Some(name))
         })
         .collect()
 }
@@ -4462,8 +4471,7 @@ fn engine_items(workspace: &Workspace) -> Vec<Item> {
     crate::db::Target::tiles(&workspace.plugins)
         .map(|target| {
             let picked = current.is_some_and(|current| target.is_tile_of(current));
-            let hint = if picked { "current" } else { "" };
-            Item::new(target.label(), target.logo(), Command::SetTarget(target)).hint(hint)
+            Item::new(target.label(), target.logo(), Command::SetTarget(target)).current(picked)
         })
         .collect()
 }
@@ -4565,7 +4573,7 @@ fn k8s_items(picker: K8sPicker, workspace: &Workspace, cx: &App) -> Vec<Item> {
                     let current = summary.current_context.as_deref() == Some(ctx.name.as_str());
                     let mut hint_parts = Vec::new();
                     if current {
-                        hint_parts.push("current");
+                        hint_parts.push(i18n::t("palette.language.current"));
                     }
                     if let Some(ns) = &ctx.namespace {
                         hint_parts.push(ns.as_str());
@@ -4700,7 +4708,7 @@ fn configured_k8s_item(
 pub(crate) fn active_schema_row(profile: &Profile, pick: SchemaPick) -> Option<usize> {
     schema_items(profile, pick)
         .iter()
-        .position(|item| item.hint.as_ref() == crate::i18n::t("palette.active"))
+        .position(|item| item.selected)
 }
 
 /// The catalog's schemas by name, the active one marked as the current
@@ -4730,8 +4738,9 @@ fn schema_items_from<'a>(
 ) -> Vec<Item> {
     names
         .map(|name| {
-            let hint = if active == Some(name.as_str()) {
-                "active"
+            let selected = active == Some(name.as_str());
+            let hint = if selected {
+                i18n::t("palette.active")
             } else {
                 ""
             };
@@ -4741,7 +4750,9 @@ fn schema_items_from<'a>(
                     Command::ExportSchema(database.map(str::to_string), name.clone())
                 }
             };
-            Item::new(name.clone(), icon::SCHEMA, command).hint(hint)
+            Item::new(name.clone(), icon::SCHEMA, command)
+                .hint(hint)
+                .selected(selected)
         })
         .collect()
 }
@@ -4768,7 +4779,6 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
     let Some((_, limit)) = row_limit_target(session) else {
         return Vec::new();
     };
-    let current = |rows: Option<usize>| if limit == rows { "current" } else { "" };
     let custom = limit.filter(|rows| !ROW_LIMITS.contains(rows));
     let custom_label = match custom {
         Some(rows) => crate::i18n::tf(
@@ -4783,7 +4793,7 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
             icon::TABLE,
             Command::SetRowLimit(None),
         )
-        .hint(current(None)),
+        .current(limit.is_none()),
     )
     .chain(ROW_LIMITS.into_iter().map(|rows| {
         Item::new(
@@ -4791,14 +4801,10 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
             icon::TABLE,
             Command::SetRowLimit(Some(rows)),
         )
-        .hint(current(Some(rows)))
+        .current(limit == Some(rows))
     }))
     .chain(std::iter::once(
-        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).hint(if custom.is_some() {
-            "current"
-        } else {
-            ""
-        }),
+        Item::new(custom_label, icon::RENAME, Command::CustomRowLimit).current(custom.is_some()),
     ))
     .collect()
 }
@@ -4808,7 +4814,7 @@ fn row_limit_items(session: &Session) -> Vec<Item> {
 pub(crate) fn active_row_limit_row(profile: &Profile) -> Option<usize> {
     row_limit_items(&profile.session)
         .iter()
-        .position(|item| item.hint.as_ref() == "current")
+        .position(|item| item.selected)
 }
 
 fn mode_icon(mode: sql::Mode) -> &'static str {
@@ -6179,7 +6185,7 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                 Command::SetMode(mode),
                 CONNECTION,
             )
-            .hint(if mode == profile.mode { "current" } else { "" }),
+            .current(mode == profile.mode),
             id,
         ));
     }
@@ -7498,6 +7504,19 @@ mod tests {
         );
         assert!(open(Mode::Confirm(Target::Connection(0)), true).is_none());
         assert!(open(Mode::Schema(SchemaPick::Activate), true).is_none());
+    }
+
+    #[test]
+    fn a_translated_selection_mark_is_independent_of_hint_text() {
+        i18n::set_language(Language::ZhCn);
+        let items = language_items(Language::ZhCn);
+        let active = items.iter().find(|item| item.selected).unwrap();
+        let same_hint = Item::new("Test", icon::SETTINGS, Command::SetLanguage(Language::En))
+            .hint(active.hint.clone());
+        i18n::set_language(Language::En);
+        assert_eq!(active.label.as_str(), "简体中文");
+        assert_ne!(active.hint.as_ref(), "current");
+        assert!(!same_hint.selected);
     }
 
     #[test]
