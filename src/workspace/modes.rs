@@ -17,6 +17,19 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
+        if mode != profile.mode
+            && profile
+                .session
+                .native_job
+                .as_ref()
+                .is_some_and(|job| job.tool == db::NativeTool::Restore)
+        {
+            self.note(
+                "Wait for the restore to finish before changing access.".into(),
+                cx,
+            );
+            return;
+        }
         // The drivers replay the connect-time startup statements on every
         // later session, so a script the lowered mode refuses must not stay on
         // the live connection: the profile reconnects, and that connect fails
@@ -48,6 +61,7 @@ impl Workspace {
                     ObjectBody::Users { query, .. } => matches!(query, QueryState::Running { .. }),
                     ObjectBody::Routine(_)
                     | ObjectBody::Structure { .. }
+                    | ObjectBody::Board(_)
                     | ObjectBody::Diagram { .. } => false,
                 }));
         if busy && (regate || (mode == Mode::ReadOnly) != (profile.mode == Mode::ReadOnly)) {

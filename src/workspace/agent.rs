@@ -1,14 +1,17 @@
-//! The one place a profile's agent visibility changes.
+//! Agent visibility, file grants and the bridge.
 //!
 //! One door, because the sweep of the agent calls still pending against a
 //! profile has to run exactly when the profile is hidden, and a second writer
 //! would be one more path to tell about it. Granting is the asymmetric half:
 //! it needs the owner's confirmation, so it is refused unless the visibility
-//! dialog is open for that very profile.
+//! dialog is open for that very profile. The dedicated chat files profile
+//! has its own file confirmation and uses the same locked save and sweep.
 //!
 //! The other half is the bridge: what an agent's call becomes once the socket
 //! thread has handed it over. Everything a call does happens here, on the
 //! foreground, reached only through [`Workspace::on_agent_message`].
+
+mod samples;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,7 +34,7 @@ use crate::{
         tools::Tool,
     },
     db::ConnectionConfig,
-    sql::{AgentVerdict, ApprovalKind, agent_gate_on, approval_kind, creates_index_concurrently},
+    sql::{AgentVerdict, ApprovalKind, agent_gate_for, approval_kind, creates_index_concurrently},
     ui::size_fact,
 };
 
@@ -43,9 +46,22 @@ pub(super) struct SavedChoices {
     pub(super) keybindings: HashMap<String, String>,
 }
 
+/// Status of a local temporary profile during the locked settings read.
+/// Ambiguous, unavailable and retargeted IDs have no entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileTarget {
+    Vacant,
+    Matching,
+}
+
 /// What the agent bridge holds while it is running.
 #[derive(Default)]
 pub(crate) struct AgentState {
+    /// Exactly the data tabs offered when the visibility dialog opened.
+    pub(super) visibility_files: Vec<(u64, String)>,
+    pub(super) remember_files: bool,
+    file_prompt: Option<(gpui::EntityId, bool, Vec<store::FileGrant>)>,
+    saved_file_profiles: HashMap<String, FileTarget>,
     /// The socket and the task that drains it, or nothing when no bridge runs.
     /// Dropping it is what stops listening.
     pub(crate) bridge: Option<Bridge>,
@@ -94,6 +110,25 @@ pub(crate) struct AgentState {
     pub(crate) visibility_stamp: Option<(std::time::SystemTime, u64)>,
     /// The agent's own connections, by profile id: never the user's.
     pub(crate) lanes: HashMap<String, agent_read::Lane>,
+    /// Unfinished requests from the panel's current turn, including requests
+    /// for approval and edits being validated off-thread. External MCP calls
+    /// are independent of the panel.
+    pub(super) chat_calls: HashSet<u64>,
+    /// Per-call session tags, retained only until the call is recorded.
+    pub(super) chat_reads: HashMap<u64, chat_result::Tag>,
+    /// Recent replies awaiting confirmation from their socket writers.
+    pub(super) pending_chat: VecDeque<(CallId, chat_result::Tag, chat_result::ResultSet)>,
+    // Each shim can reuse only its own delivered previews. Session and
+    // per-session limits are enforced together in chat_result::remember.
+    pub(super) mcp_results: VecDeque<(String, chat_result::ResultSet)>,
+    pub(super) dashboard_jobs: HashSet<String>,
+    /// The sessions whose files the user approved, with the profile that
+    /// holds them: they may open dashboards from those without a second ask.
+    pub(super) file_dashboards: HashSet<(String, String)>,
+    // Testing is cancellable like an approval but never appears in the queue.
+    testing: Vec<PendingCall>,
+    test_slots: std::sync::Arc<()>,
+    pub(super) sample_reports: HashMap<u64, String>,
     /// What opens an agent's connection; `None` is the real open. Tests put
     /// one here to stand in for an open that never returns.
     pub(crate) opener: Option<agent_read::Opener>,
@@ -128,7 +163,6 @@ pub(crate) struct AgentState {
     /// id is the counter of its connection, which starts again each run.
     pub(crate) session: u64,
     /// The file approved statements are recorded in.
-    #[cfg(unix)]
     audit: store::AuditLog,
 }
 
@@ -142,6 +176,8 @@ pub(crate) const ARM_DELAY: Duration = Duration::from_millis(1500);
 /// about to run could not be written. Nothing was opened.
 pub(super) const NOT_RECORDED: &str =
     "DBDelve could not record the statement before running it, so it was not run.";
+
+pub(super) const AUDIT_WARNING: &str = "DBDelve could not save the outcome to the audit file.";
 
 /// What an approval that was approved is told when the statement, the
 /// connection or the profile's access level is not what it was when the person
@@ -309,7 +345,8 @@ pub(crate) struct LogEntry {
     pub(crate) total: Option<Total>,
     pub(crate) elapsed_ms: u64,
     /// The error of a call that failed, as [`CallFacts::error`] has it, cut at
-    /// [`AUDIT_SQL_CAP`] characters.
+    /// [`AUDIT_SQL_CAP`] characters. An audit warning can also appear here
+    /// even when the call succeeded.
     pub(crate) error: Option<String>,
     /// What the person decided, for a call that waited for one.
     pub(crate) decision: Option<Decision>,
@@ -345,7 +382,7 @@ impl AgentState {
     /// Write one ended call at the front of the log. Called once per call, from
     /// the places that answer it. Entries are ordered by insertion and never by
     /// their time, so two calls that end in the same millisecond keep the order
-    /// they ended in.
+    /// they ended in. Returns whether the persistent outcome was saved.
     pub(super) fn record(
         &mut self,
         id: CallId,
@@ -354,7 +391,10 @@ impl AgentState {
         asked: Option<&str>,
         status: Status,
         facts: CallFacts,
-    ) {
+    ) -> bool {
+        self.sample_reports.remove(&id.0);
+        self.chat_calls.remove(&id.0);
+        self.chat_reads.remove(&id.0);
         // What the in-memory log keeps of the statement and of an error that
         // may echo it, cut so the dialog stays cheap to draw.
         let cut_sql = facts.sql.clone().map(clipped);
@@ -390,12 +430,18 @@ impl AgentState {
                 cut_sql.as_deref()
             },
         };
-        if let Err(error) = self.persist(&line) {
-            // The call has ended and nothing can un-run it, so the only thing
-            // left to do is say that its record is missing. The error names
-            // the file and never the statement.
-            eprintln!("{error}");
-        }
+        let saved = self.persist(&line).is_ok();
+        // Keep the database result intact. A file error can name local paths,
+        // so the activity log and caller get only the audit warning.
+        let error = if saved {
+            cut_error
+        } else {
+            tracing::warn!("could not save agent audit outcome");
+            Some(match cut_error {
+                Some(error) => format!("{error}\n{AUDIT_WARNING}"),
+                None => AUDIT_WARNING.to_string(),
+            })
+        };
         self.log.push_front(LogEntry {
             at: unix_millis(),
             id,
@@ -414,10 +460,11 @@ impl AgentState {
             shown: facts.shown,
             total: facts.total,
             elapsed_ms: facts.elapsed_ms,
-            error: cut_error,
+            error,
             decision: facts.decision,
         });
         self.log.truncate(AUDIT_CAP);
+        saved
     }
 }
 
@@ -462,17 +509,10 @@ impl AgentState {
 
     /// Write one line to the audit file. The one door to it, so the writes of
     /// the two phases cannot disagree about the file.
-    #[cfg(unix)]
     pub(super) fn persist(&mut self, line: &AuditLine) -> Result<(), String> {
         let json = serde_json::to_string(line)
             .map_err(|error| format!("Could not encode the audit line: {error}"))?;
         self.audit.append(&json)
-    }
-
-    /// No agent call reaches a window here: the bridge listens only on Unix.
-    #[cfg(not(unix))]
-    pub(super) fn persist(&mut self, _line: &AuditLine) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -527,19 +567,23 @@ pub(crate) struct PendingCall {
     pub(crate) profile_id: Option<String>,
     /// The profile's own name when the call resolved, kept so the log can name
     /// it after the profile is gone.
-    profile_name: Option<String>,
-    reply: std::sync::mpsc::SyncSender<Reply>,
+    pub(super) profile_name: Option<String>,
+    pub(super) reply: std::sync::mpsc::SyncSender<Reply>,
     /// When the call reached [`Workspace::on_agent_message`].
-    arrived: Instant,
+    pub(super) arrived: Instant,
     /// What the person is asked to approve: either a SQL statement or a schema
     /// tool call held by an `Ask` policy row.
     pub(crate) approval: Approval,
     /// Ends the call as `expired` when it fires. Dropped with the call, which
     /// is what cancels it.
-    _expiry: gpui::Task<()>,
+    pub(super) _expiry: gpui::Task<()>,
 }
 
 /// What a held call asks the human to approve.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per call waiting on the user, so a handful at most"
+)]
 pub(crate) enum Approval {
     Sql(SqlApproval),
     Tool(ToolApproval),
@@ -591,6 +635,7 @@ impl Approval {
 /// for the screen.
 pub(crate) struct SqlApproval {
     pub(crate) sql: String,
+    pub(super) larger_preview: Option<usize>,
     /// The gate's answer at arrival, which the re-gate at Approve must
     /// reproduce.
     pub(crate) verdict: AgentVerdict,
@@ -708,6 +753,20 @@ pub(crate) fn tool_approval_args(tool: Tool, args: &CallArgs) -> Vec<(&'static s
     if tool == Tool::DescribeTable && args.ddl == Some(true) {
         rows.push(("ddl", "true".to_string()));
     }
+    if tool == Tool::RenderDashboard {
+        if let Some(ids) = &args.result_ids {
+            rows.push(("result_ids", ids.join(" ")));
+        }
+        if let Some(layout) = &args.layout {
+            rows.push(("layout", layout.clone()));
+        }
+    }
+    rows.extend(
+        args.paths
+            .iter()
+            .flatten()
+            .map(|path| ("file", path.clone())),
+    );
     if tool == Tool::OpenTable {
         rows.push(("view", args.view.unwrap_or_default().name().to_string()));
     }
@@ -725,6 +784,19 @@ pub(crate) fn tool_approval_source(tool: Tool, args: &CallArgs) -> String {
         out.push_str(&value);
     }
     out
+}
+
+// A successful execution after approval still need not be a plain read.
+fn snapshot_refusal(engine: Engine, sql: &str, verdict: &AgentVerdict) -> Option<&'static str> {
+    match verdict {
+        AgentVerdict::Run => None,
+        AgentVerdict::Approve(held, _) => Some(match approval_kind(engine, sql, held) {
+            ApprovalKind::EgressRead => "reads outside the database cannot supply a snapshot",
+            ApprovalKind::UnlistedCall => "the engine could not verify a function as built-in",
+            ApprovalKind::Write => "writes cannot supply a snapshot",
+        }),
+        AgentVerdict::Refuse(_) => Some("read refused"),
+    }
 }
 
 fn schema_tool_work(tool: Tool, args: CallArgs) -> AgentWork {
@@ -970,6 +1042,15 @@ impl Workspace {
             .then_some(PRIVILEGED_ACCOUNT_WARNING)
     }
 
+    pub(super) fn file_target_matches(&self, id: &str, new: bool) -> bool {
+        let expected = if new {
+            FileTarget::Vacant
+        } else {
+            FileTarget::Matching
+        };
+        self.agent.saved_file_profiles.get(id) == Some(&expected)
+    }
+
     /// Put up the dialog that makes a profile visible to agents. Changes no
     /// flag: only [`Workspace::confirm_agent_visibility`] does. The index is
     /// resolved to the profile's id here, once, because the dialog outlives
@@ -985,6 +1066,20 @@ impl Workspace {
             );
             return;
         }
+        self.agent.remember_files = false;
+        self.agent.file_prompt = profile.config.lives_with_its_connection().then(|| {
+            (
+                profile.session.explorer_filter.entity_id(),
+                profile.agent_visible,
+                profile.file_grants.clone(),
+            )
+        });
+        self.agent.visibility_files = profile
+            .session
+            .queries
+            .iter()
+            .filter_map(|tab| Some((tab.id, tab.data_file()?.stamp.clone())))
+            .collect();
         self.agent_visibility_blocks_commits = profile.config.commit_wait_on_file();
         self.agent_visibility_prompt = Some(profile.id.clone());
         cx.notify();
@@ -1061,9 +1156,121 @@ impl Workspace {
         if !profile.agent_session_available() {
             return;
         }
+        if profile.config.lives_with_its_connection() {
+            let requested = std::mem::take(&mut self.agent.visibility_files);
+            let remember = self.agent.remember_files;
+            let prompt = self.agent.file_prompt.take();
+            let mut backup = None;
+            let result = self.remember_profiles_after(
+                |w, _| {
+                    if w.store_unreadable || w.sole_profile(id).is_none() {
+                        return Err("Unable to save file access.".into());
+                    }
+                    let matches = w.file_target_matches(id, false);
+                    let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                    if !matches
+                        || prompt
+                            != Some((
+                                p.session.explorer_filter.entity_id(),
+                                p.agent_visible,
+                                p.file_grants.clone(),
+                            ))
+                    {
+                        return Err("File access changed. Review the files and try again.".into());
+                    }
+                    backup = Some((
+                        p.agent_visible,
+                        p.file_grants.clone(),
+                        p.session
+                            .queries
+                            .iter()
+                            .map(|t| t.file_shared)
+                            .collect::<Vec<_>>(),
+                    ));
+                    p.agent_visible = true;
+                    for (tab_id, stamp) in requested {
+                        if let Some(tab) = p.session.query_tab_mut(tab_id)
+                            && let Some(file) = tab.data_file()
+                            && file.stamp == stamp
+                        {
+                            if remember && file.path().to_str().is_some() {
+                                let grant = store::FileGrant {
+                                    path: file.path().to_owned(),
+                                    stamp,
+                                    tab: Some(tab_id),
+                                };
+                                p.file_grants.retain(|g| g.tab != Some(tab_id));
+                                p.file_grants.push(grant);
+                            } else if !tab.file_shared {
+                                // A newly reconnected tab can still have an old
+                                // grant pending removal on the next profile save.
+                                p.file_grants.retain(|g| g.tab != Some(tab_id));
+                            }
+                            tab.file_shared = true;
+                        }
+                    }
+                    Ok(())
+                },
+                cx,
+            );
+            if let Err(message) = result {
+                if let Some((visible, grants, shared)) = backup
+                    && let Some(p) = self.profiles.iter_mut().find(|p| p.id == id)
+                {
+                    p.agent_visible = visible;
+                    p.file_grants = grants;
+                    for (tab, was_shared) in p.session.queries.iter_mut().zip(shared) {
+                        tab.file_shared = was_shared;
+                    }
+                }
+                self.note(message, cx);
+            }
+            self.reject_calls_for(id, cx);
+            cx.notify();
+            return;
+        }
         profile.agent_visible = true;
         self.agent.visibility_choices.insert(id.to_string());
         self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_attached_file(
+        &mut self,
+        id: &str,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.remember_profiles_after(
+            |w, _| {
+                if w.store_unreadable
+                    || w.sole_profile(id).is_none()
+                    || !w.file_target_matches(id, false)
+                {
+                    return Err("Unable to save file access.".into());
+                }
+                let p = w.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                p.attached_files.retain(|file| file.path() != path);
+                p.file_grants.retain(|g| g.path != path);
+                for tab in &mut p.session.queries {
+                    if tab.data_file_hint() == Some(path) {
+                        tab.file_shared = false;
+                    }
+                }
+                Ok(())
+            },
+            cx,
+        );
+        if let Err(message) = result {
+            // A failed revocation must still stop local reads, including
+            // those through a second tab for the same file.
+            self.withdraw_agent_visibility(id, cx);
+            self.note(
+                format!("File access disabled in this window. {message}"),
+                cx,
+            );
+        }
+        self.reject_calls_for(id, cx);
         cx.notify();
     }
 
@@ -1090,6 +1297,7 @@ impl Workspace {
             self.agent_visibility_prompt = None;
         }
         profile.agent_visible = false;
+        profile.clear_file_grants();
         self.agent.visibility_choices.insert(id.to_string());
         self.reject_calls_for(id, cx);
         true
@@ -1101,10 +1309,12 @@ impl Workspace {
     /// an approved write already running on this one: it finishes and is
     /// audited (D-16).
     pub(crate) fn reject_calls_for(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        self.revoke_dashboard_access(Some(profile_id));
         let waiting: Vec<CallId> = self
             .agent
             .calls
             .iter()
+            .chain(&self.agent.testing)
             .filter(|call| call.profile_id.as_deref() == Some(profile_id))
             .map(|call| call.id)
             .collect();
@@ -1220,7 +1430,7 @@ impl Workspace {
 
     /// The timer that ends a call nobody answered as `expired`. Dropping it
     /// with the call is what cancels it.
-    fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
+    pub(super) fn expiry_of(&self, id: CallId, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |workspace, cx| {
             cx.background_executor().timer(EXPIRY).await;
             _ = workspace.update(cx, |workspace, cx| {
@@ -1283,6 +1493,23 @@ impl Workspace {
     /// is the `started` line written and the write started, on a connection of
     /// its own, with the very `String` the dialog was drawn from.
     pub(crate) fn approve_call(&mut self, id: CallId, cx: &mut Context<Self>) {
+        self.approve_with_preview(id, true, cx);
+    }
+
+    pub(super) fn ask_for_aggregation(&mut self, id: CallId, cx: &mut Context<Self>) {
+        if self.front_approval_id() == Some(id) && self.agent.armed == Some(id) {
+            self.end_call(id, Status::Rejected,
+                "The user chose SQL aggregation. The statement was not run. Submit a grouped or summarized read instead, within 2,000 rows. Do not retry the larger preview.".into(),
+                Some(Decision::Rejected), cx);
+        }
+    }
+
+    pub(super) fn approve_with_preview(
+        &mut self,
+        id: CallId,
+        allow_more: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.agent.armed != Some(id) {
             return;
         }
@@ -1307,6 +1534,16 @@ impl Workspace {
         match approval {
             Approval::Sql(approval) => {
                 let engine = approval.config.engine();
+                // The grant travels with just this request through the read lane.
+                // Nothing is persisted on a profile, conversation or refresh.
+                if let Some(rows) = approval.larger_preview
+                    && let Some(tag) = self.agent.chat_reads.get_mut(&id.0)
+                {
+                    tag.kept_default = !allow_more;
+                    if allow_more {
+                        tag.limit = rows;
+                    }
+                }
                 let profile_id = profile_id.unwrap_or_default();
                 let profile_name = profile_name.unwrap_or_default();
                 if approval.gone.load(std::sync::atomic::Ordering::Acquire) {
@@ -1348,9 +1585,8 @@ impl Workspace {
                         (Status::RefusedByGate, CHANGED_SINCE_SHOWN.to_string(), None)
                     }
                     Some(profile)
-                        if agent_gate_on(
-                            profile.config.engine(),
-                            profile.config.agent_reads_are_held(),
+                        if agent_gate_for(
+                            &profile.config,
                             approval.server_version,
                             &approval.sql,
                             self.agent_mode(profile),
@@ -1546,24 +1782,36 @@ impl Workspace {
                     self.finish_approval(was_in_front, cx);
                     return;
                 }
-                if tool == Tool::ListConnections {
+                if matches!(tool, Tool::ListConnections | Tool::GetTheme) {
                     self.adopt_saved_visibility(cx);
-                    let text = self.connections_json();
+                    let answer = self.agent_metadata(tool, &approval.args, cx);
                     self.agent_answered(
                         id,
-                        Tool::ListConnections,
+                        tool,
                         None,
                         None,
                         &reply,
-                        Reply {
-                            status: Status::Executed,
-                            text,
-                        },
+                        answer,
                         CallFacts {
                             elapsed_ms: elapsed_ms(arrived),
                             decision: Some(Decision::Approved),
                             ..CallFacts::default()
                         },
+                    );
+                    self.finish_approval(was_in_front, cx);
+                    return;
+                }
+                if tool == Tool::OpenFiles {
+                    self.open_approved_files(
+                        super::open_files::FilesCall {
+                            id,
+                            args: approval.args,
+                            reply,
+                            arrived,
+                            gone: approval.gone,
+                        },
+                        Some(Decision::Approved),
+                        cx,
                     );
                     self.finish_approval(was_in_front, cx);
                     return;
@@ -1840,9 +2088,10 @@ impl Workspace {
         }
         // Turned off in another window: this one stops serving as if its own
         // switch were used, without writing what the file already says.
-        let turned_off = self.agent.bridge.is_some()
-            && self.agent.access_choice.is_none()
-            && (!self.settings.ai_features || self.saved_agent_access() == Some(false));
+        let turned_off = (!self.settings.ai_features && self.chat.is_some())
+            || (self.agent.bridge.is_some()
+                && self.agent.access_choice.is_none()
+                && (!self.settings.ai_features || self.saved_agent_access() == Some(false)));
         if turned_off {
             self.stop_serving(cx);
         }
@@ -1865,11 +2114,18 @@ impl Workspace {
                 .and_then(|settings| settings.ai_features)
                 .unwrap_or(false)
         });
+        let open_tabs = self.settings.agent_policy.get(PolicyRow::OpenTabs);
         self.settings.agent_policy = crate::agent::policy::AgentPolicy::from_stored(
             settings.and_then(|settings| settings.agent_policy.as_ref()),
         );
         for (row, level) in &self.agent.policy_choices {
             self.settings.agent_policy.set(*row, *level);
+        }
+        if self.settings.agent_policy.get(PolicyRow::OpenTabs) != open_tabs {
+            self.agent.file_dashboards.clear();
+        }
+        if !self.live_policy_allows_editing() {
+            self.revoke_dashboard_permissions();
         }
         self.settings.csv_export = self.csv_export_choice.clone().unwrap_or_else(|| {
             super::read_csv_export(settings.and_then(|settings| settings.csv_export.as_ref())).0
@@ -1879,6 +2135,17 @@ impl Workspace {
             .iter()
             .map(|stored| (stored.id.clone(), profiles::stored_mode(stored)))
             .collect();
+        let mut by_id = HashMap::with_capacity(saved.profiles.len());
+        for entry in &saved.profiles {
+            by_id
+                .entry(entry.id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(entry));
+        }
+        for unavailable in &saved.unavailable {
+            by_id.insert(unavailable.id.as_str(), None);
+        }
+        self.agent.saved_file_profiles.clear();
         let mut hidden = Vec::new();
         for profile in &mut self.profiles {
             if self.agent.visibility_choices.contains(&profile.id) {
@@ -1890,24 +2157,50 @@ impl Workspace {
             // one's list, but nothing granted it any more. A grant is for the
             // target it was given on, so one saved for a target this window's
             // copy does not reach is not taken on either.
-            let mut same = saved
-                .profiles
-                .iter()
-                .filter(|stored| stored.id == profile.id);
-            let sole = match (same.next(), same.next()) {
-                (Some(stored), None) => Some(stored),
-                _ => None,
-            };
-            let visible = sole.is_some_and(|stored| {
-                (if profile.config.session_only_visibility() {
+            let sole = by_id.get(profile.id.as_str()).copied().flatten();
+            let matching = sole.filter(|stored| {
+                profiles::stored_target(stored, &self.plugins)
+                    .is_some_and(|target| !profile.config.retargets(&target))
+            });
+            if profile.config.lives_with_its_connection() {
+                if matching.is_some() {
+                    self.agent
+                        .saved_file_profiles
+                        .insert(profile.id.clone(), FileTarget::Matching);
+                } else if !by_id.contains_key(profile.id.as_str()) {
+                    self.agent
+                        .saved_file_profiles
+                        .insert(profile.id.clone(), FileTarget::Vacant);
+                }
+            }
+            let visible = matching.is_some_and(|stored| {
+                if profile.config.session_only_visibility() {
                     profile.agent_accessible()
                 } else {
                     stored.agent_visible
-                }) && profiles::stored_target(stored, &self.plugins)
-                    .is_some_and(|target| !profile.config.retargets(&target))
+                }
             });
             if profile.agent_visible && !visible {
+                profile.clear_file_grants();
                 hidden.push(profile.id.clone());
+            } else if visible && profile.config.lives_with_its_connection() {
+                let saved = &sole.unwrap().file_grants;
+                // Another window can revoke a file while leaving this profile
+                // visible. Adopt narrowing immediately. A new grant still
+                // requires local verification before it can become live.
+                if profile.file_grants != *saved {
+                    for revoked in profile.file_grants.iter().filter(|g| !saved.contains(g)) {
+                        if let Some(tab) = revoked.tab {
+                            if let Some(tab) = profile.session.query_tab_mut(tab) {
+                                tab.file_shared = false;
+                            }
+                        } else {
+                            profile.attached_files.retain(|f| f.stamp != revoked.stamp);
+                        }
+                    }
+                    hidden.push(profile.id.clone());
+                    profile.file_grants.clone_from(saved);
+                }
             }
             profile.agent_visible = visible;
         }
@@ -1940,9 +2233,22 @@ impl Workspace {
         self.adopt_saved_visibility(cx)
     }
 
-    /// The mode an agent's call to `profile` is judged under: the lower of the
-    /// window's own and the one the file held at the last read.
+    // Write refusals also apply to profiles configured for writes. Keep the
+    // configured mode for the SQL gate's stricter checks on unlisted calls.
+    pub(super) fn agent_access_label(&self, profile: &Profile) -> &'static str {
+        if profile.config.agent_write_refusal().is_some() {
+            Mode::ReadOnly.label()
+        } else {
+            self.agent_mode(profile).label()
+        }
+    }
+
+    /// File grants are always read-only. Otherwise take the lower of the
+    /// window's mode and the one the file held at the last read.
     pub(crate) fn agent_mode(&self, profile: &Profile) -> Mode {
+        if profile.config.lives_with_its_connection() {
+            return Mode::ReadOnly;
+        }
         let mode = profile.effective_mode();
         self.agent
             .saved_modes
@@ -2017,6 +2323,13 @@ impl Workspace {
             return;
         }
         self.choose_agent_policy(row, level);
+        if row == PolicyRow::OpenTabs {
+            // Set to Ask, it asks, whatever was approved with files before.
+            self.agent.file_dashboards.clear();
+        }
+        if !self.live_policy_allows_editing() {
+            self.revoke_dashboard_permissions();
+        }
         self.remember_profiles(cx);
         cx.notify();
     }
@@ -2077,7 +2390,7 @@ impl Workspace {
     /// The registration command or config snippet for the selected agent client.
     pub(crate) fn agent_registration_command(&self) -> Option<String> {
         let executable = std::env::current_exe().ok()?;
-        let appimage = std::env::var_os("APPIMAGE");
+        let appimage = crate::agent::shim::appimage_path();
         let variant = std::env::var("DBDELVE_VARIANT").ok();
         crate::agent::shim::registration_snippet(
             self.agent_client,
@@ -2126,6 +2439,11 @@ impl Workspace {
     // trace an interrupted call leaves. The upgrade is a confirmation on quit,
     // which the owner declined (D-31).
     pub(crate) fn drop_bridge(&mut self) {
+        self.end_chat();
+        self.revoke_dashboard_access(None);
+        self.agent.chat_calls.clear();
+        self.agent.chat_reads.clear();
+        self.agent.pending_chat.clear();
         self.agent.bridge = None;
         self.agent.presence.clear();
     }
@@ -2153,6 +2471,8 @@ impl Workspace {
     ///    another window to stop; what it can do is save the choice and say
     ///    that. The notice repeats on every press, since it stays true.
     pub(crate) fn disconnect_agents(&mut self, cx: &mut Context<Self>) {
+        self.end_chat();
+        self.revoke_dashboard_access(None);
         self.reject_every_call(cx);
         let was_serving = self.agent.bridge.is_some();
         // Saved while the bridge still holds the serving lock: a launch that
@@ -2183,7 +2503,13 @@ impl Workspace {
     /// Every waiting call and queued action answered as turned off, and every
     /// agent connection closed.
     fn reject_every_call(&mut self, cx: &mut Context<Self>) {
-        let pending: Vec<CallId> = self.agent.calls.iter().map(|call| call.id).collect();
+        let pending: Vec<CallId> = self
+            .agent
+            .calls
+            .iter()
+            .chain(&self.agent.testing)
+            .map(|call| call.id)
+            .collect();
         for id in pending {
             self.finish_call(id, Status::Rejected, TURNED_OFF.to_string(), cx);
         }
@@ -2234,6 +2560,54 @@ impl Workspace {
         })
     }
 
+    fn agent_metadata(&self, tool: Tool, args: &CallArgs, cx: &App) -> Reply {
+        if tool == Tool::ListConnections {
+            return Reply {
+                status: Status::Executed,
+                text: self.connections_json(args),
+            };
+        }
+        if !self.dashboard_session_matches(args) {
+            return Reply {
+                status: Status::RefusedByGate,
+                text: "This tool requires an active DBDelve agent session.".into(),
+            };
+        }
+        let t = crate::theme::theme(cx);
+        Reply {
+            status: Status::Executed,
+            text: serde_json::json!({
+                "active":t.name, "appearance":t.appearance.name(), "glass":t.is_glass,
+                "follow_system":self.settings.match_system_appearance,
+                "light":self.settings.light_theme, "dark":self.settings.dark_theme,
+                "tones":["accent","positive","warning","danger"]
+            })
+            .to_string(),
+        }
+    }
+
+    fn track_chat_call(&mut self, id: CallId, args: &CallArgs) {
+        if args.chat_session.is_some() {
+            self.agent.chat_calls.insert(id.0);
+        }
+    }
+
+    /// A stopped or completed turn can no longer authorize a queued request.
+    /// Withdraw the waiting calls first, since cancelling a running read
+    /// advances its queue. Writes already sent keep their normal audit path.
+    pub(super) fn end_chat_turn(&mut self, cx: &mut Context<Self>) {
+        let mut calls: Vec<_> = self.agent.chat_calls.drain().map(CallId).collect();
+        calls.sort_unstable_by_key(|id| {
+            self.agent
+                .lanes
+                .values()
+                .any(|lane| lane.running.as_ref().is_some_and(|read| read.id == *id))
+        });
+        for id in calls {
+            self.finish_call(id, Status::Rejected, "This chat turn has ended.".into(), cx);
+        }
+    }
+
     /// What an agent asked for. Opens no connection and starts no database
     /// work: the answer is read from the profile list as it stands.
     pub(crate) fn on_agent_message(&mut self, message: Inbound, cx: &mut Context<Self>) {
@@ -2268,6 +2642,50 @@ impl Workspace {
             );
             return;
         }
+        if let Inbound::Call {
+            id,
+            tool,
+            connection,
+            args,
+            reply,
+            ..
+        } = &message
+        {
+            // Check the requested name before any tool can enqueue work or
+            // reveal whether a connection outside this chat exists.
+            let expired =
+                (args.chat_session.is_some() || tool.is_dashboard() || args.preview == Some(true))
+                    && !self.dashboard_session_matches(args);
+            let outside = args.chat_session.is_some()
+                && connection.as_deref().is_some_and(|name| {
+                    !self
+                        .agent_profile(name)
+                        .is_ok_and(|p| self.in_chat_scope(args, &p.id))
+                });
+            if expired || outside {
+                self.agent_answered(
+                    *id,
+                    *tool,
+                    None,
+                    None,
+                    reply,
+                    Reply {
+                        status: Status::RefusedByGate,
+                        text: if expired {
+                            "This tool requires an active DBDelve agent session.".into()
+                        } else {
+                            AgentLookup::NotAvailable.to_string()
+                        },
+                    },
+                    CallFacts {
+                        elapsed_ms: elapsed_ms(arrived),
+                        ..CallFacts::default()
+                    },
+                );
+                return;
+            }
+            self.track_chat_call(*id, args);
+        }
         match message {
             Inbound::PresenceOpened { conn } => {
                 self.agent.presence.push(conn);
@@ -2278,7 +2696,8 @@ impl Workspace {
                 cx.notify();
             }
             Inbound::Call {
-                tool: Tool::ListConnections,
+                tool: tool @ (Tool::ListConnections | Tool::GetTheme),
+                args,
                 id,
                 reply,
                 gone,
@@ -2288,13 +2707,13 @@ impl Workspace {
                     PolicyLevel::Deny => {
                         self.agent_answered(
                             id,
-                            Tool::ListConnections,
+                            tool,
                             None,
                             None,
                             &reply,
                             Reply {
                                 status: Status::RefusedByPolicy,
-                                text: tool_denied_text(Tool::ListConnections),
+                                text: tool_denied_text(tool),
                             },
                             CallFacts {
                                 elapsed_ms: elapsed_ms(arrived),
@@ -2307,13 +2726,13 @@ impl Workspace {
                         let expiry = self.expiry_of(id, cx);
                         self.agent.calls.push(PendingCall {
                             id,
-                            tool: Tool::ListConnections,
+                            tool,
                             profile_id: None,
                             profile_name: None,
                             reply,
                             arrived,
                             approval: Approval::Tool(ToolApproval {
-                                args: CallArgs::default(),
+                                args,
                                 config: None,
                                 server_version: None,
                                 gone,
@@ -2326,18 +2745,14 @@ impl Workspace {
                     PolicyLevel::Auto => {}
                 }
                 self.adopt_saved_visibility(cx);
-                let text = self.connections_json();
-                // The caller may have hung up, and then nobody reads this.
-                let _ = reply.send(Reply {
-                    status: Status::Executed,
-                    text,
-                });
-                self.agent.record(
+                let answer = self.agent_metadata(tool, &args, cx);
+                self.agent_answered(
                     id,
-                    Tool::ListConnections,
+                    tool,
                     None,
                     None,
-                    Status::Executed,
+                    &reply,
+                    answer,
                     CallFacts {
                         elapsed_ms: elapsed_ms(arrived),
                         ..CallFacts::default()
@@ -2381,6 +2796,8 @@ impl Workspace {
                 };
                 // The schema requires a statement, so only an injected call
                 // has none; it is the empty statement.
+                let standalone = args.mcp_session.is_some() && args.preview == Some(true);
+                let capture = standalone || self.chat_session_matches(&args);
                 let reason = args.reason.filter(|reason| !reason.trim().is_empty());
                 let client = args.client.map(|client| {
                     client
@@ -2392,14 +2809,52 @@ impl Workspace {
                 let sql = args.sql.unwrap_or_default();
                 let engine = resolved.config.engine();
                 let server_version = self.known_server_version(&resolved.id, &resolved.config);
-                let verdict = agent_gate_on(
-                    engine,
-                    resolved.config.agent_reads_are_held(),
-                    server_version,
-                    &sql,
-                    mode,
-                );
-                let decision = resolve_sql(&self.settings.agent_policy, &verdict);
+                let verdict = agent_gate_for(&resolved.config, server_version, &sql, mode);
+                // Only ordinary reads may supply local chat data. Policy still
+                // decides whether they run automatically, wait or are denied.
+                if capture
+                    && let Some(session) = args.chat_session.or(args.mcp_session)
+                    && let Some(mut tag) = self.chat_read_tag(
+                        session,
+                        standalone,
+                        &resolved.id,
+                        snapshot_refusal(engine, &sql, &verdict),
+                        args.preview == Some(true),
+                    )
+                {
+                    if let Some(rows) = args.preview_rows {
+                        tag.limit = rows.min(board_data::LIMIT);
+                    }
+                    self.agent.chat_reads.insert(id.0, tag);
+                }
+                let mut decision = resolve_sql(&self.settings.agent_policy, &verdict);
+                let larger_preview = args.preview_rows.filter(|&n| n > board_data::LIMIT);
+                if args.preview_rows.is_some()
+                    && !matches!(
+                        decision,
+                        SqlPolicyDecision::RefuseByGate(_) | SqlPolicyDecision::RefuseByPolicy(_)
+                    )
+                {
+                    // A size request must never turn into a write or a read on a
+                    // transport that cannot enforce the local byte budget.
+                    let eligible = self.agent.chat_reads.get(&id.0).is_some_and(|tag| {
+                        tag.preview && self.chat_read_issue(tag, &resolved.id).is_none()
+                    }) && resolved.config.supports_dashboard_preview()
+                        && crate::sql::stoppable(engine, &sql)
+                        && crate::sql::agent_snapshot_read(&resolved.config, &sql).is_ok();
+                    if !eligible {
+                        self.agent_answered(id, Tool::ExecuteSql, Some(resolved.name), None, &reply,
+                            Reply { status: Status::RefusedByGate, text: "Only eligible local dashboard reads support preview_rows. Aggregate in SQL and use the default preview.".into() },
+                            CallFacts { elapsed_ms: elapsed_ms(arrived), engine: Some(engine), sql: Some(sql), ..CallFacts::default() });
+                        return;
+                    }
+                    if larger_preview.is_some() && decision == SqlPolicyDecision::RunRead {
+                        decision = SqlPolicyDecision::Ask {
+                            row: PolicyRow::ExecuteSqlReads,
+                            is_write: false,
+                        };
+                    }
+                }
                 let (status, refused, audited) = match decision {
                     SqlPolicyDecision::RunRead => {
                         self.run_agent_sql(id, resolved, sql, reply, arrived, cx);
@@ -2416,9 +2871,9 @@ impl Workspace {
                         AuditVerdict::held_by(verdict),
                     ),
                     SqlPolicyDecision::Ask { is_write, .. } => {
-                        let refusal = resolved
-                            .config
-                            .agent_refusal()
+                        let refusal = self
+                            .sole_profile(&resolved.id)
+                            .and_then(Profile::checked_agent_refusal)
                             .or_else(|| resolved.config.agent_write_refusal().filter(|_| is_write));
                         match refusal {
                             Some(refusal) => (
@@ -2451,6 +2906,7 @@ impl Workspace {
                                     arrived,
                                     approval: Approval::Sql(SqlApproval {
                                         sql,
+                                        larger_preview,
                                         verdict,
                                         locks_the_file: resolved
                                             .config
@@ -2471,10 +2927,7 @@ impl Workspace {
                         }
                     }
                     SqlPolicyDecision::RunWrite => {
-                        let refusal = resolved
-                            .config
-                            .agent_refusal()
-                            .or_else(|| resolved.config.agent_write_refusal());
+                        let refusal = resolved.config.agent_write_refusal();
                         if let Some(refusal) = refusal {
                             (
                                 Status::RefusedByGate,
@@ -2493,9 +2946,8 @@ impl Workspace {
                                 })
                                 .is_some_and(|profile| {
                                     profile.config == resolved.config
-                                        && agent_gate_on(
-                                            profile.config.engine(),
-                                            profile.config.agent_reads_are_held(),
+                                        && agent_gate_for(
+                                            &profile.config,
                                             server_version,
                                             &sql,
                                             self.agent_mode(profile),
@@ -2585,6 +3037,23 @@ impl Workspace {
                     },
                 );
             }
+            Inbound::Call {
+                tool: Tool::OpenFiles,
+                id,
+                args,
+                reply,
+                gone,
+                ..
+            } => self.request_files(
+                super::open_files::FilesCall {
+                    id,
+                    args,
+                    reply,
+                    arrived,
+                    gone,
+                },
+                cx,
+            ),
             Inbound::Call {
                 tool: Tool::ExplainQuery,
                 id,
@@ -2788,8 +3257,34 @@ impl Workspace {
                 self.run_agent_work(id, resolved, work, reply, arrived, cx);
             }
             Inbound::Call {
+                tool: tool @ (Tool::ListDashboards | Tool::InspectDashboard | Tool::UpdateDashboard),
+                id,
+                connection,
+                args,
+                reply,
+                gone,
+            } => {
+                self.handle_dashboard_call(
+                    dashboard_agent::Call {
+                        session: self.agent.session,
+                        id,
+                        tool,
+                        connection,
+                        args,
+                        reply,
+                        gone,
+                        arrived,
+                    },
+                    cx,
+                );
+            }
+            Inbound::Call {
                 tool:
-                    tool @ (Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenQueryTab | Tool::OpenTable),
+                    tool @ (Tool::ListTabs
+                    | Tool::ReadQueryTab
+                    | Tool::OpenQueryTab
+                    | Tool::OpenTable
+                    | Tool::RenderDashboard),
                 id,
                 connection,
                 args,
@@ -2846,7 +3341,76 @@ impl Workspace {
                         return;
                     }
                 };
-                if policy == PolicyLevel::Ask {
+                // A restored buffer can still contain a generated path,
+                // and object previews would execute on the user's instance.
+                if resolved.config.lives_with_its_connection()
+                    && matches!(tool, Tool::ListTabs | Tool::ReadQueryTab | Tool::OpenTable)
+                {
+                    let text = "Tabs and editor SQL are private here. Use list_tables and execute_sql on shared files.";
+                    self.agent_answered(
+                        id,
+                        tool,
+                        Some(resolved.name),
+                        None,
+                        &reply,
+                        Reply {
+                            status: Status::RefusedByGate,
+                            text: text.into(),
+                        },
+                        CallFacts {
+                            elapsed_ms: elapsed_ms(arrived),
+                            ..Default::default()
+                        },
+                    );
+                    return;
+                }
+                if tool == Tool::RenderDashboard {
+                    match self.prepare_dashboard_tool(&resolved.id, &args) {
+                        Ok(None) => {}
+                        Ok(Some(inputs)) => {
+                            let call = PendingCall {
+                                id,
+                                tool,
+                                profile_id: Some(resolved.id),
+                                profile_name: Some(resolved.name),
+                                reply,
+                                arrived,
+                                _expiry: self.expiry_of(id, cx),
+                                approval: Approval::Tool(ToolApproval {
+                                    args,
+                                    config: Some(resolved.config),
+                                    server_version: None,
+                                    gone,
+                                }),
+                            };
+                            self.test_dashboard(call, inputs, cx);
+                            return;
+                        }
+                        Err(text) => {
+                            self.agent_answered(
+                                id,
+                                tool,
+                                Some(resolved.name),
+                                None,
+                                &reply,
+                                Reply {
+                                    status: Status::Failed,
+                                    text,
+                                },
+                                CallFacts {
+                                    elapsed_ms: elapsed_ms(arrived),
+                                    ..Default::default()
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+                // A script never gets here unasked: it was handed to
+                // `test_dashboard` above, whose approval nothing stands in for.
+                let approved_with_files =
+                    tool == Tool::RenderDashboard && self.approved_with_files(&args, &resolved.id);
+                if policy == PolicyLevel::Ask && !approved_with_files {
                     let expiry = self.expiry_of(id, cx);
                     self.agent.calls.push(PendingCall {
                         id,
@@ -2875,7 +3439,7 @@ impl Workspace {
                     args,
                     reply,
                     arrived,
-                    None,
+                    approved_with_files.then_some(Decision::Approved),
                     gone,
                     cx,
                 );
@@ -2883,7 +3447,9 @@ impl Workspace {
             Inbound::Hangup { id } => {
                 self.finish_call(id, Status::Cancelled, String::new(), cx);
             }
+            Inbound::ChatDelivered { id } => self.finish_chat_delivery(id, true),
             Inbound::Undelivered { id } => {
+                self.finish_chat_delivery(id, false);
                 // Only the in-memory entry: the audit file is append-only and an
                 // outcome line already written is not rewritten. A write's own
                 // line says the caller was gone from the socket's flag, known
@@ -2915,7 +3481,7 @@ impl Workspace {
     ) {
         let status = answer.status;
         // The caller may have hung up, and then nobody reads this.
-        let _ = reply.send(answer);
+        let _ = reply.send(self.with_sample_report(id, answer));
         self.agent.record(id, tool, resolved, asked, status, facts);
     }
 
@@ -2980,6 +3546,11 @@ impl Workspace {
         decision: Option<Decision>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(i) = self.agent.testing.iter().position(|c| c.id == id) {
+            let call = self.agent.testing.swap_remove(i);
+            self.finish_test(call, Reply { status, text });
+            return true;
+        }
         let Some(index) = self.agent.calls.iter().position(|call| call.id == id) else {
             if let Some(pos) = self
                 .agent
@@ -2989,7 +3560,9 @@ impl Workspace {
                 && let Some(action) = self.agent.pending_ui_actions.remove(pos)
             {
                 if status != Status::Cancelled {
-                    let _ = action.reply.send(Reply { status, text });
+                    let _ = action
+                        .reply
+                        .send(self.with_sample_report(id, Reply { status, text }));
                 }
                 self.agent.record(
                     id,
@@ -3028,7 +3601,9 @@ impl Workspace {
         let call = self.agent.calls.remove(index);
         if status != Status::Cancelled {
             // The caller may have hung up, and then nobody reads this.
-            let _ = call.reply.send(Reply { status, text });
+            let _ = call
+                .reply
+                .send(self.with_sample_report(id, Reply { status, text }));
         }
         let approval = call.approval;
         let engine = approval.engine();
@@ -3096,6 +3671,9 @@ impl Workspace {
         for profile in &self.profiles {
             *ids.entry(profile.id.as_str()).or_default() += 1;
         }
+        for missing in &self.unavailable {
+            *ids.entry(missing.id.as_str()).or_default() += 1;
+        }
         self.profiles.iter().filter(move |profile| {
             profile.agent_visible
                 && profile.agent_session_available()
@@ -3103,8 +3681,32 @@ impl Workspace {
         })
     }
 
+    /// Keep unavailable entries discoverable without ever offering a
+    /// hidden profile or guessing which of two equal names a caller meant.
+    pub(super) fn agent_choices(&self) -> Vec<(&Profile, Option<&'static str>)> {
+        let profiles: Vec<_> = self.agent_reachable_profiles().collect();
+        let mut names = HashMap::new();
+        for profile in &profiles {
+            *names.entry(profile.name.as_str()).or_insert(0) += 1;
+        }
+        profiles
+            .into_iter()
+            .map(|p| {
+                let reason = if names[p.name.as_str()] > 1 {
+                    Some("More than one shared connection has this name.")
+                } else {
+                    p.agent_refusal()
+                };
+                (p, reason)
+            })
+            .collect()
+    }
+
     /// The profile with this id, when exactly one has it.
     pub(crate) fn sole_profile(&self, id: &str) -> Option<&Profile> {
+        if self.unavailable.iter().any(|entry| entry.id == id) {
+            return None;
+        }
         let mut same = self.profiles.iter().filter(|profile| profile.id == id);
         match (same.next(), same.next()) {
             (Some(profile), None) => Some(profile),
@@ -3269,6 +3871,22 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reasons_distinguish_unknown_functions_from_external_reads() {
+        for (engine, sql, reason) in [
+            (Engine::Postgres, "SELECT least(1, 2)", None),
+            (Engine::Postgres, "SELECT my_udf(1)", Some("function")),
+            (Engine::DuckDb, "SELECT * FROM 'a.csv'", Some("outside")),
+        ] {
+            let verdict = agent_gate(engine, sql, Mode::ReadWrite);
+            let actual = snapshot_refusal(engine, sql, &verdict);
+            assert_eq!(actual.is_some(), reason.is_some(), "{sql}");
+            if let Some(reason) = reason {
+                assert!(actual.unwrap().contains(reason), "{sql}: {actual:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_approved_read_says_whether_the_database_holds_it_to_reads() {
         for (engine, sql) in [
             (Engine::SqlServer, "SELECT dbo.my_udf(1)"),
@@ -3335,7 +3953,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_outcome_names_the_session_its_call_was_accepted_in() {
         crate::store::tests::with_home(|| {

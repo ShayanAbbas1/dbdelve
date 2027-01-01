@@ -87,7 +87,7 @@ use sqlparser::{
     tokenizer::{Token, Tokenizer},
 };
 
-use crate::db::Engine;
+use crate::db::{ConnectionConfig, Engine};
 
 use super::{
     Buffer, Destructive, Mode, Stop, Verdict, dialect, executed_tokens, gate, holds_a_token, parsed,
@@ -224,6 +224,36 @@ pub(crate) fn agent_gate_on(
     sql: &str,
     mode: Mode,
 ) -> AgentVerdict {
+    judge(engine, held, version, sql, mode, false)
+}
+
+/// Use this at admission, approval and dequeue. Only the isolated Files
+/// reader can distinguish harmless punctuation in values from file sources
+/// without depending on the parser as the sole filesystem boundary.
+pub(crate) fn agent_gate_for(
+    config: &ConnectionConfig,
+    version: Option<u32>,
+    sql: &str,
+    mode: Mode,
+) -> AgentVerdict {
+    judge(
+        config.engine(),
+        config.agent_reads_are_held(),
+        version,
+        sql,
+        mode,
+        config.lives_with_its_connection(),
+    )
+}
+
+fn judge(
+    engine: Engine,
+    held: bool,
+    version: Option<u32>,
+    sql: &str,
+    mode: Mode,
+    isolated_files: bool,
+) -> AgentVerdict {
     let read = parsed(engine, sql);
     let verdict = read.verdict;
 
@@ -328,7 +358,7 @@ pub(crate) fn agent_gate_on(
     // a function that writes. Where the hold is, it stops a write and a read
     // runs.
     if super::calls_listed(engine, sql, engine.spec().sql.egress_functions, &[])
-        || reads_a_bare_path(engine, sql)
+        || (reads_a_bare_path(engine, sql) && !(isolated_files && only_named_sources(engine, sql)))
         || ((mode >= Mode::ReadWrite || !held)
             && (read.unlisted_call || calls_a_newer_built_in(engine, version, sql)))
     {
@@ -460,6 +490,58 @@ pub(crate) fn matched_rows_sql(engine: Engine, version: Option<u32>, sql: &str) 
     .then_some(count)
 }
 
+/// DuckDB accepts quoted paths as tables. A slash in a CSV column name
+/// or a dot in a filter value is harmless when every source is a plain
+/// relation or a nested SELECT. Check all CTEs, joins and subqueries. A
+/// parse failure, a table function or an unfamiliar form keeps the hold.
+fn only_named_sources(engine: Engine, sql: &str) -> bool {
+    use sqlparser::ast::{ObjectNamePart, Query, SetExpr, TableFactor, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    struct Sources;
+    impl Visitor for Sources {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            // TABLE stores its target as strings outside TableFactor.
+            let mut bodies = vec![query.body.as_ref()];
+            while let Some(body) = bodies.pop() {
+                match body {
+                    SetExpr::SetOperation { left, right, .. } => {
+                        bodies.extend([left.as_ref(), right.as_ref()])
+                    }
+                    SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Query(_) => {}
+                    _ => return ControlFlow::Break(()),
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Table {
+                    name, args: None, ..
+                } if name.0.iter().all(|part| {
+                    matches!(part,
+                        ObjectNamePart::Identifier(id)
+                            if matches!(id.quote_style, None | Some('"'))
+                                && id.value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    )
+                }) =>
+                {
+                    ControlFlow::Continue(())
+                }
+                TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => {
+                    ControlFlow::Continue(())
+                }
+                _ => ControlFlow::Break(()),
+            }
+        }
+    }
+    matches!(typed_statements(engine, sql).as_slice(),
+        [Statement::Query(query)] if query.visit(&mut Sources).is_continue())
+}
+
 /// Whether `sql`, on an engine that reads a quoted string in a table position
 /// as a file or a URL (`SELECT * FROM 'data.csv'`), holds a string literal or a
 /// `"`-quoted word with a `.`, `/` or `\` in it. False on every other engine.
@@ -470,8 +552,8 @@ pub(crate) fn matched_rows_sql(engine: Engine, version: Option<u32>, sql: &str) 
 /// on DuckDB is approved though it reads no file; the corpus records it. This
 /// is a superset of the positions DuckDB reads a path from (`FROM`, `JOIN`, a
 /// comma join, a subquery anywhere), which is the safe direction. The upgrade
-/// path is a table-position reading over every table factor of the parse,
-/// which is a second reading of DuckDB's grammar kept in step by hand.
+/// path is taken only for the isolated Files reader, where DuckDB itself
+/// also blocks external access. See [only_named_sources].
 fn reads_a_bare_path(engine: Engine, sql: &str) -> bool {
     if !engine.spec().sql.bare_path_reads {
         return false;
@@ -904,6 +986,52 @@ mod tests {
         ] {
             assert_eq!(classify(Engine::Postgres, text).mode, Mode::Full, "{text}");
             always(Engine::Postgres, text, refused(Refusal::NeedsFull));
+        }
+    }
+
+    #[test]
+    fn agent_files_only_treat_paths_in_sources_as_sensitive() {
+        let files = ConnectionConfig::duckdb(":memory:".into(), 0);
+        let normal = ConnectionConfig::duckdb("other.duckdb".into(), 0);
+        let gate = |config, sql| agent_gate_for(config, None, sql, Mode::ReadOnly);
+        let projection = "SELECT unnest([1, 2]) FROM file_data";
+        assert!(crate::sql::agent_snapshot_read(&files, projection).is_ok());
+        assert!(crate::sql::agent_snapshot_read(&normal, projection).is_err());
+        assert!(
+            crate::sql::agent_snapshot_read(&files, "SELECT unnest([unknown_function(1)])")
+                .is_err()
+        );
+        for sql in [
+            r#"SELECT trim("Division/ District") FROM main.file_data WHERE name LIKE '%Divn.%'"#,
+            r#"WITH t AS (SELECT "a.b" FROM "file_data") SELECT * FROM t WHERE "a.b" = '1.2'"#,
+            "SELECT * FROM (SELECT 'A/B' AS label FROM file_a UNION SELECT 'C.D' FROM file_b)",
+        ] {
+            assert_eq!(gate(&files, sql), AgentVerdict::Run, "{sql}");
+            assert!(
+                matches!(gate(&normal, sql), AgentVerdict::Approve(..)),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM 'file.csv'",
+            r#"SELECT * FROM "file.csv""#,
+            "SELECT * FROM 'https://example.invalid/data.parquet'",
+            "SELECT * FROM main.file_a, 'file.csv'",
+            "SELECT * FROM file_a JOIN 'file.csv' b ON true",
+            "SELECT * FROM file_a WHERE id IN (SELECT id FROM 'file.csv')",
+            "WITH t AS (SELECT * FROM 'file.csv') SELECT * FROM t",
+            "SELECT * FROM file_a UNION ALL SELECT * FROM 'file.csv'",
+            "SELECT * FROM read_csv('file.csv')",
+            "SELECT * FROM read_xlsx('other')",
+            "SELECT * FROM read_parquet('https://example.invalid/x')",
+            "SELECT * FROM glob('other*')",
+            "ATTACH 'other.db' AS other",
+            "COPY file_a TO 'out.csv'",
+            "LOAD httpfs",
+            "UPDATE file_a SET amount = 0",
+        ] {
+            assert_ne!(gate(&files, sql), AgentVerdict::Run, "{sql}");
+            assert_eq!(gate(&files, sql), gate(&normal, sql), "{sql}");
         }
     }
 

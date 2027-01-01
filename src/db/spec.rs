@@ -218,6 +218,35 @@ impl EngineSpec {
         super::is_numeric_type(&name) || self.numeric_types.contains(&base)
     }
 
+    /// [`Engine::temporal`](super::Engine::temporal). By the name's first word,
+    /// which a precision, a zone (`DateTime('UTC')`) or `with time zone` follows.
+    pub fn temporal(&self, data_type: &str) -> Option<Temporal> {
+        if self.syntax != Syntax::Sql || self.is_binary_type(data_type) {
+            return None;
+        }
+        let name = self.unwrapped_type(data_type);
+        if name.contains('[') {
+            return None;
+        }
+        let word = name.split(['(', ' ']).next()?;
+        let zoned = name.ends_with("with time zone")
+            || matches!(
+                word,
+                "timetz" | "timestamptz" | "timestamp_tz" | "timestamp_ltz" | "datetimeoffset"
+            )
+            || word == "timestamp" && self.sql.timestamp_is_instant;
+        match word {
+            "date" | "date32" => Some(Temporal::Date),
+            "time" | "timetz" | "time64" => Some(Temporal::Time { zoned }),
+            "datetime" | "datetime2" | "datetime64" | "datetimeoffset" | "smalldatetime"
+            | "timestamp" | "timestamptz" | "timestamp_s" | "timestamp_ms" | "timestamp_ns"
+            | "timestamp_ntz" | "timestamp_ltz" | "timestamp_tz" => {
+                Some(Temporal::DateTime { zoned })
+            }
+            _ => None,
+        }
+    }
+
     /// [`Engine::boolean_values`](super::Engine::boolean_values).
     pub fn boolean_values(&self, data_type: &str) -> Option<[&'static str; 2]> {
         let name = self.unwrapped_type(data_type);
@@ -485,6 +514,9 @@ pub struct SqlSpec {
     pub national_strings: bool,
     /// Whether a date literal may carry a UTC offset.
     pub literal_offsets: bool,
+    /// Whether a bare `timestamp` keeps an instant, read in the session's zone
+    /// where a literal has no offset, rather than a wall clock.
+    pub timestamp_is_instant: bool,
     /// How a boolean is spelled as an Import Rows value. MySQL reads `'true'`
     /// into a `tinyint` as an error in strict mode, and SQL Server's `bit` and
     /// SQLite's integers take `1` and `0` only.
@@ -632,6 +664,7 @@ impl SqlSpec {
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
+        timestamp_is_instant: false,
         boolean_literal: BooleanLiteral::TrueFalse,
         boolean_types: &["bool", "boolean"],
         boolean_cells: ["true", "false"],
@@ -888,6 +921,15 @@ impl IdentifierQuote {
     }
 }
 
+/// Which parts of a date and time a column's values have. `zoned` where the
+/// type takes a UTC offset with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Temporal {
+    Date,
+    Time { zoned: bool },
+    DateTime { zoned: bool },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BooleanLiteral {
     TrueFalse,
@@ -1033,6 +1075,9 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// Semicolon-separated statements unless a client-side `DELIMITER <token>`
+    /// directive changes the active delimiter.
+    Delimiter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1619,6 +1664,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        timestamp_is_instant: true,
         null_terms: true,
         drafts: true,
         double_quoted_strings: true,
@@ -1635,6 +1681,8 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
@@ -1645,6 +1693,7 @@ pub(crate) const MYSQL: EngineSpec = EngineSpec {
         explain_analyze: Some(ExplainPrefix::ExplainAnalyze),
         typed_explain: TypedExplain::MySql,
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpLike,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
@@ -1754,6 +1803,8 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         skip_duplicates: SkipDuplicates::OnDuplicateKey,
         generated_defaults: &[
             DefaultMarker::Exact("AUTO_INCREMENT"),
+            DefaultMarker::Exact("VIRTUAL GENERATED"),
+            DefaultMarker::Exact("STORED GENERATED"),
             DefaultMarker::Prefix("GENERATED ALWAYS AS ("),
         ],
         identity_defaults: &[DefaultMarker::Exact("AUTO_INCREMENT")],
@@ -1762,6 +1813,7 @@ pub(crate) const MARIADB: EngineSpec = EngineSpec {
         // with no `EXPLAIN`.
         explain_analyze: Some(ExplainPrefix::Analyze),
         parser_dialect: ParserDialect::MySql,
+        statement_split: StatementSplit::Delimiter,
         regex: RegexMatch::RegexpInstr,
         read_only_session: ReadOnlySession::SessionTransaction,
         session_time_zone: SessionTimeZone::TimeZoneVariable,
@@ -1996,7 +2048,7 @@ pub(crate) const DUCKDB: EngineSpec = EngineSpec {
     numeric_types: &[],
     type_wrappers: &[],
     hints: Hints {
-        path: "Blank for a database in memory",
+        path: "Leave blank for a temporary database",
         startup_script: "SET threads = 4;",
         ..Hints::DEFAULT
     },
@@ -2292,6 +2344,7 @@ pub(crate) const DATABRICKS: EngineSpec = EngineSpec {
         stateless_requests: true,
         transactions: false,
         substring: SubstringMatch::Contains,
+        timestamp_is_instant: true,
         // A warehouse can call external services. Never treat those calls
         // as ordinary scalar functions on the agent path.
         denied_functions: &["http_request", "reflect", "java_method"],

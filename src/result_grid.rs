@@ -20,6 +20,7 @@ use gpui_component::{
 use crate::{
     ShowReferences, Workspace,
     choices::{Choice, Choices},
+    date_card::{self, DateCard, DateCardEvent, holds_keyboard},
     db::{self, EditTarget, QueryResult},
     export::{self, ExportFormat, FixedCopy},
     icons::icon,
@@ -30,7 +31,7 @@ use crate::{
         color::{Rgba, Srgb},
         fonts, layout, theme,
     },
-    ui::{Control, Tone, choices_text, icon_button},
+    ui::{Control, Tone, choices_text, clipped_line, icon_button},
 };
 
 pub use crate::export::COPIED_ROWS_TEXT_LIMIT;
@@ -118,6 +119,12 @@ const MIN_COLUMN_WIDTH: f32 = 60.0;
 /// long text column would otherwise take the screen to show one value, which
 /// the row inspector shows better.
 const MAX_FITTED_WIDTH: f32 = 400.0;
+/// How wide a header's tooltip grows before it wraps, and how much of a
+/// comment it holds, on one paragraph: a tooltip has no width of its own and
+/// does not scroll, and a comment can be any length and any number of lines.
+/// The Structure tab keeps all of it.
+const TOOLTIP_MAX_WIDTH: f32 = 480.0;
+const TOOLTIP_COMMENT_CHARS: usize = 300;
 /// How many of the first rows a column is fitted to: a screenful and then
 /// some, so a column is sized by what is seen first, and fitting stops costing
 /// anything once they are in.
@@ -403,7 +410,18 @@ pub enum Picked {
     Value(String),
 }
 
+/// The live session and name resolution under which a grid was fetched.
+/// Restored snapshots have no evidence of the original session.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ResultScope {
+    pub(crate) generation: u64,
+    pub(crate) revision: u64,
+    pub(crate) database: Option<String>,
+    pub(crate) schema: Option<String>,
+}
+
 pub struct ResultGrid {
+    pub(crate) fetched_in: Option<ResultScope>,
     /// Which rows sit at which index: new with every grid and every reorder,
     /// so whatever holds a row by its index can tell it now names another.
     rows_id: u64,
@@ -559,6 +577,10 @@ pub struct ResultGrid {
     /// it does. For showing only: `result.columns` keeps the type the driver
     /// gave, which filtering, editing and export read.
     enums: Option<Vec<(usize, EnumColumn)>>,
+    /// What hovering a column's header says, by index into `columns`: its
+    /// comment, clipped, then an enum's values. Marked where the structure
+    /// arrives. Keep the sections separate so only the gap between them is styled.
+    tooltips: Vec<(usize, Arc<[SharedString]>)>,
     /// The hover group each key column's cells share, one per key column and
     /// built where the keys are marked. `render_td` runs for every visible cell
     /// every frame, and a group named there would be a `format!` per cell per
@@ -751,6 +773,16 @@ struct OpenInput {
     seed: SharedString,
     /// The values offered under the input, where the column has any.
     choices: Option<Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times.
+    date_card: Option<Entity<DateCard>>,
+}
+
+impl OpenInput {
+    /// The text the edit takes from the input.
+    fn text(&self, cx: &App) -> SharedString {
+        date_card::taken(&self.date_card, self.input.read(cx).value(), cx)
+    }
 }
 
 /// One row's worth of pending edits, resolved to real column names and ready
@@ -823,6 +855,7 @@ impl ResultGrid {
             marked: self.marked.clone(),
             primary_key: self.primary_key.clone(),
             enums: self.enums.clone(),
+            tooltips: self.tooltips.clone(),
             engine: self.engine,
             binary_forms: self.binary_forms.clone(),
             ..Self::empty()
@@ -856,6 +889,7 @@ impl ResultGrid {
             .collect();
 
         let mut grid = Self {
+            fetched_in: None,
             rows_id: next_rows_id(),
             replaced: 0,
             view: (0..result.columns.len()).collect(),
@@ -896,6 +930,7 @@ impl ResultGrid {
             marked: std::collections::BTreeSet::new(),
             generated: Vec::new(),
             enums: None,
+            tooltips: Vec::new(),
             follow_groups: Vec::new(),
             reference_menus: Vec::new(),
             primary_key: Vec::new(),
@@ -1392,15 +1427,19 @@ impl ResultGrid {
         if position < self.pinned {
             self.pinned -= 1;
         }
+        self.leave_hidden_columns(|active| active == col);
+    }
+
+    fn leave_hidden_columns(&mut self, hidden: impl Fn(usize) -> bool) {
         // The ring on a hidden column would act on a cell nobody can see, and
         // an input there would keep the keyboard for a cell nobody can see.
-        if self.active.is_some_and(|(_, active)| active == col) {
+        if self.active.is_some_and(|(_, active)| hidden(active)) {
             self.active = None;
         }
         if self
             .editing
             .as_ref()
-            .is_some_and(|editing| editing.col == col)
+            .is_some_and(|editing| hidden(editing.col))
         {
             self.editing = None;
         }
@@ -1494,6 +1533,50 @@ impl ResultGrid {
             .map(|(col, _)| col)
     }
 
+    fn hide_columns(&mut self, hidden: &[ColumnKey]) {
+        // As in column_view, avoid an index for just a few keys.
+        if hidden.len() <= 32 {
+            for key in hidden {
+                if let Some(col) = self.column_keyed(key) {
+                    self.hide_column(col);
+                }
+            }
+            return;
+        }
+
+        // Names repeat in joins. Resolve occurrences in fetch order, then
+        // compact the drawn columns once, without disturbing the pins.
+        let mut positions =
+            std::collections::HashMap::<_, Vec<usize>>::with_capacity(self.result.columns.len());
+        for (col, column) in self.result.columns.iter().enumerate() {
+            positions.entry(column.name.as_str()).or_default().push(col);
+        }
+        let mut visible = vec![false; self.result.columns.len()];
+        for &col in &self.view {
+            visible[col] = true;
+        }
+        // The new result may have lost every column we used to show.
+        // Keep the same last survivor as successive hide_column calls.
+        let mut left = self.view.len();
+        for (name, nth) in hidden {
+            if left <= 1 {
+                break;
+            }
+            if let Some(&col) = positions.get(name.as_str()).and_then(|cols| cols.get(*nth))
+                && visible[col]
+            {
+                visible[col] = false;
+                left -= 1;
+            }
+        }
+        self.pinned = self.view[..self.pinned]
+            .iter()
+            .filter(|&&col| visible[col])
+            .count();
+        self.view.retain(|&col| visible[col]);
+        self.leave_hidden_columns(|col| visible.get(col) == Some(&false));
+    }
+
     /// What a later result keeps of this one's hidden, pinned and parsed
     /// columns, by name, so a refresh or the next page does not undo them.
     pub fn column_view(&self) -> ColumnView {
@@ -1556,11 +1639,7 @@ impl ResultGrid {
                 self.toggle_pinned(col);
             }
         }
-        for key in &view.hidden {
-            if let Some(col) = self.column_keyed(key) {
-                self.hide_column(col);
-            }
-        }
+        self.hide_columns(&view.hidden);
         self.binary_forms = view
             .parsed
             .iter()
@@ -2281,6 +2360,14 @@ impl ResultGrid {
         Choices::boolean(values, null, default, seed)
     }
 
+    /// What the card under an input on this cell picks: a date, a time or
+    /// both. `None` for a cell of any other type.
+    pub fn temporal(&self, row: usize, col: usize) -> Option<db::Temporal> {
+        self.cell_type(row, col)
+            .or_else(|| self.column_type(col))
+            .and_then(|data_type| self.engine.temporal(data_type))
+    }
+
     /// Record which columns are enums and what they hold, by name for the
     /// reason [`ResultGrid::mark_foreign_keys`] is.
     pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
@@ -2338,6 +2425,37 @@ impl ResultGrid {
             .flatten()
             .find(|(column, _)| *column == col)
             .map(|(_, shown)| shown)
+    }
+
+    /// Record what each column's header says on hover, by name for the reason
+    /// [`ResultGrid::mark_foreign_keys`] is.
+    pub fn mark_tooltips(&mut self, columns: &[db::ColumnDefinition]) {
+        let mut tooltips = std::collections::HashMap::new();
+        for column in columns {
+            let comment = column.comment.as_deref().unwrap_or_default();
+            let comment = clipped_line(comment, TOOLTIP_COMMENT_CHARS);
+            let choices = choices_text(&column.choices);
+            if comment.is_empty() && choices.is_empty() {
+                continue;
+            }
+            let sections: Arc<[SharedString]> = [SharedString::from(comment), choices]
+                .into_iter()
+                .filter(|section| !section.is_empty())
+                .collect();
+            tooltips.entry(&column.name).or_insert(sections);
+        }
+        self.tooltips = self
+            .result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col, column)| Some((col, tooltips.get(&column.name)?.clone())))
+            .collect();
+    }
+
+    pub(crate) fn header_tooltip(&self, col: usize) -> Option<Arc<[SharedString]>> {
+        let tooltip = self.tooltips.iter().find(|(index, _)| *index == col);
+        tooltip.map(|(_, text)| text.clone())
     }
 
     /// The type to show for a column, never one to act on: see `enums`.
@@ -3399,7 +3517,7 @@ impl ResultGrid {
     /// row and the reason come back for the caller to say and to send nothing.
     pub(crate) fn commit_closed_input(&mut self, cx: &App) -> Option<(usize, &'static str)> {
         let (row, col, open) = self.closed_input.take()?;
-        let text = open.input.read(cx).value().clone();
+        let text = open.text(cx);
         if text != open.seed
             && let Some(reason) = self.staging_refusal(row, col, &NewValue::Value(text.clone()))
         {
@@ -3855,14 +3973,14 @@ impl ResultGrid {
             editing
                 .input
                 .as_ref()
-                .is_some_and(|open| open.input.read(cx).value().as_str() != open.seed.as_str())
+                .is_some_and(|open| open.text(cx) != open.seed)
         })
     }
 
     /// What the open input holds would be refused by [`Self::staging_refusal`].
     pub(crate) fn commit_refusal(&self, cx: &App) -> Option<&'static str> {
         let editing = self.editing.as_ref()?;
-        let text = editing.input.as_ref()?.input.read(cx).value().clone();
+        let text = editing.input.as_ref()?.text(cx);
         self.staging_refusal(editing.row, editing.col, &NewValue::Value(text))
     }
 
@@ -4921,7 +5039,9 @@ impl ResultGrid {
                 && let Some(choices) = self.choices_for(col, open.seed.clone())
             {
                 follow_choices(&input, cx);
-                self.editing.as_mut()?.input.as_mut()?.choices = Some(choices);
+                let open = self.editing.as_mut()?.input.as_mut()?;
+                open.choices = Some(choices);
+                open.date_card = None;
             }
             // And under a list the result's type opened, which then learns
             // the keywords the column takes.
@@ -4947,10 +5067,18 @@ impl ResultGrid {
         if choices.is_some() {
             follow_choices(&input, cx);
         }
+        let date_card = self
+            .temporal(row, col)
+            .filter(|_| choices.is_none())
+            .map(|kind| {
+                follow_choices(&input, cx);
+                open_date_card(kind, seed.clone(), window, cx)
+            });
         self.editing.as_mut()?.input = Some(OpenInput {
             input: input.clone(),
             seed,
             choices,
+            date_card,
         });
         Some(input)
     }
@@ -4967,7 +5095,7 @@ impl ResultGrid {
             self.editing = None;
             return true;
         };
-        if !self.commit_text(row, col, open.input.read(cx).value().clone(), &open.seed) {
+        if !self.commit_text(row, col, open.text(cx), &open.seed) {
             return false;
         }
         self.editing = None;
@@ -5002,9 +5130,18 @@ impl ResultGrid {
         choices.is_shown().then_some(choices)
     }
 
-    /// Put the open input's list away until its text changes. `false` where
-    /// none shows.
-    fn close_choices(&mut self, cx: &App) -> bool {
+    /// The open input's date card, where its column has one.
+    fn open_card(&self) -> Option<Entity<DateCard>> {
+        self.editing.as_ref()?.input.as_ref()?.date_card.clone()
+    }
+
+    /// Put the open input's list or date card away until its text changes.
+    /// `false` where none shows.
+    fn close_choices(&mut self, window: &Window, cx: &mut App) -> bool {
+        if let Some(card) = self.open_card().filter(|card| card.read(cx).is_shown()) {
+            card.update(cx, |card, cx| card.close(window, cx));
+            return true;
+        }
         let Some(open) = self.editing.as_mut().and_then(|edit| edit.input.as_mut()) else {
             return false;
         };
@@ -5093,6 +5230,46 @@ pub(crate) fn commit_from_input(
 fn follow_choices(input: &Entity<InputState>, cx: &mut Context<TableState<ResultGrid>>) {
     cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
         .detach();
+}
+
+/// The card under an input just opened on a date or time, holding `seed`.
+fn open_date_card(
+    kind: db::Temporal,
+    seed: SharedString,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultGrid>>,
+) -> Entity<DateCard> {
+    let card = cx.new(|cx| DateCard::new(kind, seed, window, cx));
+    cx.observe(&card, |_, _, cx| cx.notify()).detach();
+    cx.subscribe_in(&card, window, |table, card, event, window, cx| {
+        // An event of a card whose edit has closed since is nobody's.
+        let Some(open) = table
+            .delegate()
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.input.as_ref())
+            .filter(|open| open.date_card.as_ref() == Some(card))
+        else {
+            return;
+        };
+        let input = open.input.clone();
+        match event {
+            DateCardEvent::Picked(text) => {
+                input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                cx.notify();
+            }
+            // Refused, a prompt goes up. The card is not drawn under it, so
+            // the keyboard has to be the input's for the prompt to hand back.
+            DateCardEvent::Entered => {
+                if !commit_from_input(table, window, cx) {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            }
+            DateCardEvent::Left => input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    })
+    .detach();
+    card
 }
 
 /// Put the highlighted value of the open input's list into the input, where
@@ -5224,10 +5401,12 @@ fn commit_and_step(
 pub(crate) fn step_col(
     table: &mut TableState<ResultGrid>,
     by: isize,
+    window: &Window,
     cx: &mut Context<TableState<ResultGrid>>,
 ) {
     let grid = table.delegate();
-    if grid.active().is_none() {
+    // The time field under an open input steps its own segments by these.
+    if grid.active().is_none() || holds_keyboard(&grid.open_card(), window, cx) {
         return;
     }
     cx.stop_propagation();
@@ -6091,7 +6270,7 @@ impl ResultGrid {
             .position(|(column, _)| *column == col_ix)
             .map(|position| (position, self.sort[position].1));
         let numeric = self.is_numeric_column(col_ix);
-        let choices = self.enum_column(col_ix).map(|shown| shown.choices.clone());
+        let tooltip = self.header_tooltip(col_ix);
 
         let base = div()
             .id(("column-header", col_ix))
@@ -6125,8 +6304,22 @@ impl ResultGrid {
             })
             // On the whole header, since the type can be hidden, or squeezed
             // out by the name.
-            .when_some(choices, |header, choices| {
-                header.tooltip(move |window, cx| Tooltip::new(choices.clone()).build(window, cx))
+            .when_some(tooltip, |header, text| {
+                header.tooltip(move |window, cx| {
+                    let text = text.clone();
+                    // Bounded in here because the tooltip's own `max_w` cuts
+                    // its text off rather than wrapping it.
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(|| "header-tooltip".into())
+                            .max_w(px(layout::chrome(TOOLTIP_MAX_WIDTH)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(layout::SPACE_XS))
+                            .children(text.iter().cloned())
+                    })
+                    .build(window, cx)
+                })
             });
 
         base.children(self.key_icon(col_ix, ConnectionColor::Yellow.swatch()))
@@ -6338,6 +6531,13 @@ impl ResultGrid {
             // palette, a dialog or the editor takes that, and the list is
             // painted over everything.
             let focused = input.focus_handle(cx).is_focused(window);
+            let card = self.open_card().filter(|card| {
+                let text = input.read(cx).value();
+                card.update(cx, |card, cx| {
+                    card.follow(&text, window, cx);
+                    card.is_shown() && (focused || card.has_focus(window, cx))
+                })
+            });
             let choices = focused.then(|| self.open_choices(cx)).flatten();
             let list = choices.map(|choices| {
                 let pick = cx.listener(|table, nth: &usize, window, cx| {
@@ -6350,6 +6550,7 @@ impl ResultGrid {
             });
             return base
                 .children(list)
+                .children(card.map(|card| crate::date_card::under_input(&card, &palette, cx)))
                 .bg(edited_bg)
                 .gap(px(layout::SPACE_SM))
                 .child(
@@ -6387,7 +6588,7 @@ impl ResultGrid {
                         cx.notify();
                         // The list goes first and alone, as in the row panel
                         // and the form; the edit goes with the next.
-                        if table.delegate_mut().close_choices(cx) {
+                        if table.delegate_mut().close_choices(window, cx) {
                             return;
                         }
                         table.delegate_mut().cancel_edit();
@@ -9895,6 +10096,23 @@ mod tests {
     }
 
     #[test]
+    fn restoring_many_hidden_columns_keeps_the_last_distinct_column() {
+        let mut view = ColumnView {
+            pinned: vec![("x".into(), 39), ("x".into(), 2)],
+            hidden: (0..40).rev().map(|i| ("x".into(), i)).collect(),
+            ..Default::default()
+        };
+        view.hidden.insert(1, ("x".into(), 39));
+        view.hidden.insert(2, ("gone".into(), 0));
+        let mut grid = filled(&["x"; 40]);
+        grid.set_active(0, 1);
+        let restored = grid.with_column_view(&view);
+        assert_eq!(restored.view, [0]);
+        assert_eq!(restored.pinned, 0);
+        assert_eq!(restored.active, None);
+    }
+
+    #[test]
     fn hidden_columns_keep_fetch_order_even_when_duplicates_are_pinned() {
         let mut grid = filled(&["x", "y", "x", "x"]);
         grid.toggle_pinned(2);
@@ -10442,6 +10660,41 @@ mod tests {
         grid.mark_enums(&[]);
         assert!(grid.enums_marked());
         assert!(grid.enum_column(0).is_none());
+    }
+
+    #[test]
+    fn a_header_tooltip_holds_the_comment_and_an_enums_values_within_bounds() {
+        let names = ["id", "mood", "note", "id", "blank", "only_choices"];
+        let mut grid = measured(names.map(column).to_vec(), Vec::new());
+        let defined = |name: &str, comment: &str, choices: &[&str]| db::ColumnDefinition {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: false,
+            default: None,
+            comment: Some(comment.into()),
+            choices: choices.iter().map(ToString::to_string).collect(),
+        };
+        let long = "x".repeat(TOOLTIP_COMMENT_CHARS + 1);
+        let structure = [
+            defined("id", "The row's\r\n  own key", &[]),
+            defined("mood", "How it felt", &["sad", "ok"]),
+            defined("note", &long, &[]),
+            defined("blank", " \n", &[]),
+            defined("only_choices", " ", &["a", "b"]),
+        ];
+        grid.mark_tooltips(&structure);
+        // What an unfocused pane draws.
+        let grid = grid.preview();
+        let shown = |col| {
+            grid.header_tooltip(col)
+                .map(|sections| sections.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(shown(0).unwrap(), ["The row's own key"]);
+        assert_eq!(shown(1).unwrap(), ["How it felt", "sad\nok"]);
+        assert_eq!(shown(2).unwrap(), [format!("{}…", &long[1..])]);
+        assert_eq!(shown(3), shown(0));
+        assert_eq!(shown(4), None);
+        assert_eq!(shown(5).unwrap(), ["a\nb"]);
     }
 
     #[test]

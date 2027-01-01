@@ -14,6 +14,7 @@ use crate::db::{
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
+pub(crate) mod chats;
 pub(crate) mod driver_migrations;
 pub(crate) mod secrets;
 pub(crate) mod stable_import;
@@ -245,6 +246,8 @@ pub struct StoredProfile {
     /// so it comes before `ssh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_alive_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_reconnect: bool,
     /// Whole minutes without use after which this profile closes its
     /// sessions. Absent is off, which is every profile written
     /// before the setting existed; 0 reads as off. The unit is in the name so a
@@ -279,11 +282,24 @@ pub struct StoredProfile {
     pub kubernetes: Option<crate::db::K8sTunnel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_sql: Option<crate::db::CloudSqlTunnel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_files: bool,
+    /// Read-only file grants, explicit even when the profile is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_grants: Vec<FileGrant>,
     /// The query buffers this profile had open, in strip order.
     #[serde(default)]
     pub open_queries: Vec<StoredQueryTab>,
     #[serde(default)]
     pub open_objects: Vec<StoredObject>,
+    /// The saved dashboards left open. A list of their own, since a build
+    /// that does not know it would open one among the objects as a table.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "readable_entries"
+    )]
+    pub open_boards: Vec<StoredBoard>,
     /// The explorer's folders and pins, both after the tables above. Left out
     /// when empty, so a profile without any is written as it always was.
     #[serde(
@@ -552,6 +568,14 @@ pub struct StoredShortcut {
     pub kind: Option<String>,
 }
 
+/// A chat attachment has no query tab. A tab grant ends with that tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileGrant {
+    pub path: PathBuf,
+    pub stamp: String,
+    pub tab: Option<u64>,
+}
+
 /// One query buffer in the strip. The SQL itself is not here: a file tab's
 /// is in its file, an untitled one's in its scratch file, and a file tab's
 /// unsaved text in its scratch file too.
@@ -566,6 +590,12 @@ pub struct StoredQueryTab {
     /// The file this tab is bound to, or absent for an untitled one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// For a reconnect prompt only. Never a SQL file binding or a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_hint: Option<PathBuf>,
+    /// Reconnect an unchanged local file without granting agent access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_file_stamp: Option<String>,
     #[serde(default)]
     pub active: bool,
     /// How many of this buffer's queued results are on disk, under
@@ -669,6 +699,15 @@ pub struct StoredObject {
     /// cannot read costs only itself, and the diagram opens fitted.
     #[serde(default, deserialize_with = "readable_or_none")]
     pub diagram_view: Option<StoredDiagram>,
+}
+
+/// An open dashboard, by the name it was saved under. Its rows stay in the
+/// connection's saved boards and are read when the tab is first shown.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StoredBoard {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active: bool,
 }
 
 /// How a diagram tab was being looked at. Where its cards were moved and
@@ -1109,6 +1148,8 @@ impl StoredSettings {
 /// project.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredProject {
+    /// Unique, and where it is nested: `Clients/Acme` sits in a project called
+    /// `Clients` if there is one.
     pub name: String,
     /// Profile ids, in the order they were added.
     #[serde(default)]
@@ -1165,6 +1206,18 @@ pub struct UnavailableProfile {
 }
 
 impl UnavailableProfile {
+    /// Removing a preceding profile can move this entry without changing
+    /// it. Compare everything it stores, including keys we cannot read.
+    pub(crate) fn same_entry(&self, other: &Self) -> bool {
+        // Saving a legacy transport can add its downgrade guard to
+        // `engine`. Compare the two tables as they would be saved now.
+        self.table == other.table
+            || matches!(
+                (toml::Table::try_from(self), toml::Table::try_from(other)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+
     fn from_table(table: toml::Table, follows: Vec<(String, usize)>) -> Result<Self, String> {
         let text = |key: &str| {
             table
@@ -2912,6 +2965,15 @@ fn query_path(profile_id: &str, name: &str) -> Result<PathBuf, String> {
     Ok(query_directory(profile_id)?.join(format!("{name}.sql")))
 }
 
+/// A profile's queries and dashboards share a lifecycle. Removing a
+/// profile removes both, even when its ID is reused on the next launch.
+pub(crate) fn dashboard_path(
+    profile_id: &str,
+    config: &crate::db::ConnectionConfig,
+) -> Result<PathBuf, String> {
+    Ok(query_directory(profile_id)?.join(format!(".dashboard-{}.json", config.snapshot_key())))
+}
+
 fn grids_directory(profile_id: &str) -> Result<PathBuf, String> {
     if let Some(reason) = unsafe_component(profile_id) {
         return Err(format!("Profile id {reason}."));
@@ -2996,7 +3058,7 @@ pub(crate) fn write_file(path: &Path, contents: &str) -> Result<(), String> {
     )
 }
 
-fn write_file_with(
+pub(crate) fn write_file_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
@@ -3223,7 +3285,6 @@ fn secure(path: &Path) -> Result<(), String> {
 
 /// Where what an agent's approved statements did is recorded, beside
 /// `profiles.toml`.
-#[cfg(unix)]
 pub(crate) const AGENT_AUDIT_FILE: &str = "agent-audit.jsonl";
 
 // ponytail: the audit is rewritten to its newest `AUDIT_KEEP` lines once it
@@ -3234,37 +3295,29 @@ pub(crate) const AGENT_AUDIT_FILE: &str = "agent-audit.jsonl";
 // outlives the bridge that started it), so every append and rewrite holds
 // [`AGENT_AUDIT_LOCK`], and a kept count is trusted only while the file is the
 // one it was counted on.
-#[cfg(unix)]
 pub(crate) const AUDIT_KEEP: usize = 2_000;
 /// Locked for the whole of an append and the rewrite it may make, beside the
 /// audit and not the audit itself: a rewrite replaces the audit's file, and a
 /// lock on the old one would no longer keep anyone out.
-#[cfg(unix)]
 const AGENT_AUDIT_LOCK: &str = ".agent-audit.lock";
-#[cfg(unix)]
 pub(crate) const AUDIT_SLACK: usize = 4_000;
 
 /// The record of agent calls: append-only, one JSON object per line, never a
 /// row value.
-///
-/// Unix only, as the bridge that feeds it is: on Windows nothing reads it, and
-/// CI's Windows clippy denies dead code.
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct AuditLog {
     /// How many lines the file holds, read from it by the first append and
-    /// kept from then on, with the length and inode the file had when it was
+    /// kept from then on, with the length and file stamp the file had when it was
     /// last written here: a file another window has written since is counted
     /// again. `None` until then, and again after a write that failed, which
     /// may have left the end of the file cut.
     lines: Option<(usize, u64, u64)>,
 }
 
-#[cfg(unix)]
 impl AuditLog {
     /// Append `line`, which must hold no newline, as one line of the file.
     ///
-    /// Created `0600` and kept there. The line and its newline go out in a
+    /// Private as profiles.toml is. The line and its newline go out in a
     /// single `write_all`: two writes could leave a line without its end. A
     /// file whose last line a crash left without one is ended first, so the
     /// two never run together, and the cut line stays where it is: lines are
@@ -3282,6 +3335,7 @@ impl AuditLog {
     /// and its decision. The upgrade is moving the cut back to the first line
     /// no earlier unmatched `started` line precedes.
     pub(crate) fn append(&mut self, line: &str) -> Result<(), String> {
+        #[cfg(unix)]
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let directory = dbdelve_directory()?;
@@ -3290,10 +3344,17 @@ impl AuditLog {
         // Held to the end of this call, the rewrite included.
         let _locked = lock_audit(&directory.join(AGENT_AUDIT_LOCK))?;
         let path = directory.join(AGENT_AUDIT_FILE);
-        let stamp = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.len(), meta.ino()));
+        let stamp = || {
+            let meta = fs::metadata(&path).ok()?;
+            #[cfg(unix)]
+            let version = meta.ino();
+            #[cfg(windows)]
+            let version = std::os::windows::fs::MetadataExt::last_write_time(&meta);
+            Some((meta.len(), version))
+        };
         let known = self
             .lines
-            .filter(|&(_, len, ino)| stamp(&path) == Some((len, ino)));
+            .filter(|&(_, len, version)| stamp() == Some((len, version)));
         let (mut lines, cut) = match known {
             Some((lines, _, _)) => (lines, false),
             None => match fs::read(&path) {
@@ -3308,10 +3369,12 @@ impl AuditLog {
                 }
             },
         };
-        let mut file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(&path)
             .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
         // A file that existed before with looser bits keeps none of them.
@@ -3326,38 +3389,34 @@ impl AuditLog {
             self.lines = None;
             return Err(format!("Could not write {}: {error}", path.display()));
         }
+        drop(file);
         lines += 1;
         if lines > AUDIT_SLACK
             && let Some(kept) = keep_newest_audit_lines(&path)
         {
             lines = kept;
         }
-        self.lines = stamp(&path).map(|(len, ino)| (lines, len, ino));
+        self.lines = stamp().map(|(len, version)| (lines, len, version));
         Ok(())
     }
 }
 
-/// Open `path` and hold an exclusive `flock` on it until the file is dropped.
-#[cfg(unix)]
 fn lock_audit(path: &Path) -> Result<fs::File, String> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-
-    let file = fs::OpenOptions::new()
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
         .create(true)
-        .append(true)
-        .mode(0o600)
+        .truncate(false)
+        .write(true)
         .open(path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-    loop {
-        // SAFETY: `file` is an open descriptor for the length of the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(format!("Could not lock {}: {error}", path.display()));
-        }
-    }
+    file.lock()
+        .map_err(|error| format!("Could not lock {}: {error}", path.display()))?;
+    Ok(file)
 }
 
 /// Rewrite the audit to its newest [`AUDIT_KEEP`] lines, through
@@ -3368,7 +3427,6 @@ fn lock_audit(path: &Path) -> Result<fs::File, String> {
 ///
 /// The text is read lossily: only a line cut by a crash can end in half a
 /// character, and it is not a line anything reads.
-#[cfg(unix)]
 fn keep_newest_audit_lines(path: &Path) -> Option<usize> {
     let bytes = fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -4340,7 +4398,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_counts_again_a_file_another_window_wrote() {
         with_home(|| {
@@ -4357,21 +4414,19 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     fn audit_path() -> PathBuf {
         dbdelve_directory()
             .expect("the test home has a data directory")
             .join(AGENT_AUDIT_FILE)
     }
 
-    #[cfg(unix)]
     fn audit_text() -> String {
         fs::read_to_string(audit_path()).expect("the audit is readable")
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_keeps_its_newest_lines_once_past_its_slack() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         with_home(|| {
@@ -4388,6 +4443,7 @@ user = ""
             assert_eq!(lines.len(), AUDIT_KEEP);
             // Not `assert_eq!`: its failure would print two thousand lines.
             assert!(lines == kept, "the newest lines, in order and verbatim");
+            #[cfg(unix)]
             assert_eq!(
                 fs::metadata(audit_path())
                     .expect("the file exists")
@@ -4406,7 +4462,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_counts_an_existing_file_once() {
         with_home(|| {
@@ -4432,7 +4487,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_ends_a_cut_line_before_the_next() {
         with_home(|| {
@@ -4447,7 +4501,6 @@ user = ""
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn agent_audit_starts_a_missing_file() {
         with_home(|| {
@@ -4665,6 +4718,8 @@ user = "shayan"
                 next_query_id: Some(1),
                 color: None,
                 mode: Some("full".into()),
+                chat_files: false,
+                file_grants: Vec::new(),
                 agent_visible: false,
                 confirmed: vec!["drop".into(), "truncate".into()],
                 open_query: None,
@@ -4682,11 +4737,13 @@ user = "shayan"
                 introspection_depth: None,
                 startup_script: None,
                 keep_alive_seconds: None,
+                auto_reconnect: false,
                 idle_timeout_minutes: None,
                 time_zone: None,
                 driver_properties: Vec::new(),
                 ssh: None,
                 open_queries: Vec::new(),
+                open_boards: Vec::new(),
                 open_objects: Vec::new(),
                 folders: Vec::new(),
                 pins: Vec::new(),
@@ -4745,6 +4802,8 @@ user = "shayan"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -4762,11 +4821,13 @@ user = "shayan"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -5006,6 +5067,8 @@ open_objects = []
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -5023,11 +5086,13 @@ open_objects = []
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -5342,6 +5407,7 @@ open_objects = []
     fn the_keep_alive_round_trips_before_ssh() {
         let mut profile = a_stored_profile();
         profile.keep_alive_seconds = Some(120);
+        profile.auto_reconnect = true;
         profile.ssh = Some(SshTunnel {
             host: "bastion".into(),
             ..Default::default()
@@ -5357,6 +5423,7 @@ open_objects = []
         );
         let decoded = decode_profiles(&text, &[]).expect("the file loads");
         assert_eq!(decoded.profiles[0].keep_alive_seconds, Some(120));
+        assert!(decoded.profiles[0].auto_reconnect);
         assert_eq!(
             written_alone(decoded.profiles[0].clone()),
             text,
@@ -5365,7 +5432,7 @@ open_objects = []
 
         let bare = written_alone(a_stored_profile());
         assert!(
-            !bare.contains("keep_alive"),
+            !bare.contains("keep_alive") && !bare.contains("auto_reconnect"),
             "a profile with none is written as it always was:\n{bare}"
         );
         let golden = include_str!("testdata/every-engine.resaved.toml");
@@ -5483,6 +5550,7 @@ open_objects = []
             ..StoredShortcut::default()
         };
         let profile = StoredProfile {
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -5737,6 +5805,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let original: toml::Table = toml::from_str(&text).unwrap();
         let written: toml::Table = toml::from_str(&saved).unwrap();
         let mut guarded = written["profiles"][0].as_table().unwrap().clone();
@@ -5890,6 +5960,8 @@ folder = "Hot"
         let unavailable = decode_profiles(&text, &[]).unwrap();
         assert!(unavailable.profiles.is_empty());
         let saved = encode_profiles(&unavailable).unwrap();
+        let guarded = decode_profiles(&saved, &[]).unwrap();
+        assert!(unavailable.unavailable[0].same_entry(&guarded.unavailable[0]));
         let written: toml::Table = toml::from_str(&saved).unwrap();
         assert!(written["profiles"][0]["engine"]["proxy"].is_table());
         let plugins = [odbc_plugin()];
@@ -5941,6 +6013,7 @@ folder = "Hot"
                 passphrase: String::new(),
                 password: String::new(),
             }),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 schema: "public".into(),
                 name: "accounts".into(),
@@ -6371,6 +6444,8 @@ folder = "Hot"
             next_query_id: Some(0),
             color: Some(ConnectionColor::Purple.slug().to_string()),
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6388,11 +6463,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -6478,6 +6555,8 @@ folder = "Hot"
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6495,11 +6574,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6571,6 +6652,8 @@ folder = "Hot"
             next_query_id: Some(1),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6588,11 +6671,13 @@ folder = "Hot"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: Vec::new(),
             folders: Vec::new(),
             pins: Vec::new(),
@@ -6710,6 +6795,8 @@ open_objects = []
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -6727,11 +6814,13 @@ open_objects = []
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "main".into(),
@@ -6898,6 +6987,8 @@ open_objects = []
                     next_query_id: Some(2),
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -6915,11 +7006,13 @@ open_objects = []
                     introspection_depth: None,
                     startup_script: None,
                     keep_alive_seconds: None,
+                    auto_reconnect: false,
                     idle_timeout_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -6958,6 +7051,8 @@ open_objects = []
                     next_query_id: None,
                     color: None,
                     mode: None,
+                    chat_files: false,
+                    file_grants: Vec::new(),
                     agent_visible: false,
                     confirmed: Vec::new(),
                     open_query: None,
@@ -6975,11 +7070,13 @@ open_objects = []
                     introspection_depth: None,
                     startup_script: None,
                     keep_alive_seconds: None,
+                    auto_reconnect: false,
                     idle_timeout_minutes: None,
                     time_zone: None,
                     driver_properties: Vec::new(),
                     ssh: None,
                     open_queries: Vec::new(),
+                    open_boards: Vec::new(),
                     open_objects: Vec::new(),
                     folders: Vec::new(),
                     pins: Vec::new(),
@@ -7974,6 +8071,8 @@ active = true
             next_query_id: Some(7),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: Some("daily".into()),
@@ -7991,6 +8090,7 @@ active = true
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
@@ -8006,6 +8106,8 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 },
                 StoredQueryTab {
@@ -8018,9 +8120,12 @@ active = true
                     schema: None,
                     saved_hash: None,
                     kept_mine: false,
+                    data_file_stamp: None,
+                    data_file_hint: None,
                     asking: false,
                 },
             ],
+            open_boards: Vec::new(),
             open_objects: vec![StoredObject {
                 database: None,
                 schema: "public".into(),
@@ -8639,6 +8744,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -8656,11 +8763,13 @@ name = \"accounts\"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![
                 StoredObject {
                     database: None,
@@ -8788,6 +8897,8 @@ name = \"accounts\"
             next_query_id: Some(0),
             color: None,
             mode: None,
+            chat_files: false,
+            file_grants: Vec::new(),
             agent_visible: false,
             confirmed: Vec::new(),
             open_query: None,
@@ -8805,11 +8916,13 @@ name = \"accounts\"
             introspection_depth: None,
             startup_script: None,
             keep_alive_seconds: None,
+            auto_reconnect: false,
             idle_timeout_minutes: None,
             time_zone: None,
             driver_properties: Vec::new(),
             ssh: None,
             open_queries: Vec::new(),
+            open_boards: Vec::new(),
             open_objects: vec![object],
             folders: Vec::new(),
             pins: Vec::new(),

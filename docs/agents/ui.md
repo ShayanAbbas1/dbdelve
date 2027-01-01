@@ -86,13 +86,15 @@ any other row it confirms leaves focus where its command put it.
 
 Filter Databases (the connection menu's entry, and the palette's `Filter databases…`, which carries the tree's `{shown} of {total}` as its hint; neither is offered on a `Flat` target) opens the filter picker, a dialog that edits one profile's include lists (`workspace/filter_picker.rs`). It reads, unfiltered on open, the databases the tree draws (`Connection::catalog_databases`): on MySQL and MariaDB that is every database but the system ones, the connection's own kept; on ClickHouse it leaves out the system databases and any database holding no relation, so its `Showing {n} of {total}` total is the connection row's, and a name typed into the pattern field still covers a database the list leaves out. It also reads the own database's schemas on a target with both levels, so a name the filter hides can be ticked again. Each list is one set of entries: the ticked names, then the typed patterns of the comma-separated field, written as one list. The rows and the `Showing {n} of {total}` preview ask the stored rule's own matcher (`Include::resolve`), so a name a typed pattern admits draws checked and fixed with `by pattern` before anything is saved; the search box above each list narrows the drawn rows through the one fuzzy matcher and never reaches the stored rule. Select Names and Clear Names act on the rows the search leaves and never touch the field. Save Filter writes the profile and reads the catalog again; it never reconnects, because the lists are not part of the connection. It closes each session opened only for the tree to read a database it now hides (`Profile::release_hidden_sessions`), keeping one a tab or an import is bound to or that holds a transaction or a changed setting. A list that could not be read says so with Retry Listing and leaves its field and Save usable, since patterns need no names. The dialog always says the filter is not an access boundary: it changes what is listed, not what a statement can read, though completion and Go to Object offer only what is listed. The Select and Clear buttons sit under the search box, not in the section header, so `tab` meets them right after it.
 
+The connection form's **List only this database** starts a new profile with that list already written: its own database, as `ConnectionConfig::database_name` spells it, before the first connect reads anything. It is drawn only while creating, on a target that is not `Flat`, and disabled while the database is blank rather than left out, so it can be found before the field is filled in, and while no entry could list its name alone (`lists_only_itself`: a `*` or `?` is read as a glob, and edge whitespace is trimmed when the file is read back; a tooltip says so, and `ConnectionForm::only_database` checks the name again on save); a saved profile's list is the picker's. When an edit moves a profile to another database, a list holding only the old one's name, compared as the filter compares names, is rewritten to the new one's (`Workspace::save_profile`); any other list is left alone, and so is this one where either name is not known, as with a blank database that a service fills in, or no entry could list either alone.
+
 Filter Tables (a schema row's menu entry, the database row's where it holds the objects, and the palette's `Filter tables…` for the schema the front connection is in -- on a database-is-schema target the active database -- carrying that schema row's `{shown} of {total}` as its hint in the complex sidebar, as `Filter databases…` does) puts the same dialog up in a tables mode for one key, `(database, schema)` (`TableScope`, `workspace/filter_picker.rs`): one section, `Tables`, with the same search, tick list, pattern field, Select and Clear Names, `Showing {n} of {total} tables in {schema}` preview, Remove Filter, Save Filter, Discard Changes, Escape and `tab` order, and a boundary sentence naming a hidden table. It lists every relation of the schema (tables, views, materialized views, foreign tables, dictionaries; a view or the like says so in the row) from the catalog the tree holds: the shown relations plus the names the list left out (`Catalog::relations_of`), so it reads nothing, has no Loading or Retry state, and is not offered for a schema whose catalog has not loaded. Save writes only that key (`Include::set_tables`; an empty list removes it, and the database and schema lists are left as they were), saves the profile and reads the affected catalog again without reconnecting: the own one through the refresh, which a read under way hands over to the one that lands, another database's over its own session (`Workspace::reload_database`). The own database being unknown on a shape that keys lists by database means no list applies, so the entry is not offered.
 
 It also does **not** ship the icons its `IconName` names: those are Lucide file
 paths with no files behind them. `src/icons.rs` is DBDelve's `AssetSource`: it
-serves the same paths from `icondata_lu` in memory, so nothing is vendored and
-the library's own widgets get their icons from it too. Add a row to `ICONS`
-when something needs one; an unlisted path draws nothing.
+serves Lucide paths from `icondata_lu` in memory, including those used by
+the library's own widgets. Add a row to `ICONS` for a new Lucide path.
+An unlisted path draws nothing.
 
 Its `Button` is worth using for the mechanism (tooltip, focus ring, disabled
 gate) and nothing else. **Never construct one directly**: go through
@@ -225,13 +227,52 @@ filesystem polling is needed. A control that disappears on success hands off
 focus as soon as it starts work, so a later background completion never steals
 the keyboard from a different field.
 
+### A calendar and time field under an input
+
+A date, time or datetime column has a card under the same three inputs
+(`date_card.rs`): a `Calendar`, a `TimeField` or both, as `Engine::temporal`
+reads the type. It needs only the type, so a query tab's editable cells have it
+too. The text stays the value here as well. The card follows what is typed, and
+a pick replaces only the part it picks: a day keeps the time, its fraction and
+the offset, a time keeps the day and the offset. Nothing is converted between
+zones. Text it cannot read (`infinity`, a BC date, `838:59:59`) is replaced only
+by a pick, and a time picked with no day waits in its field for one, rather than
+the card guessing at today. A day typed under it is taken with that time as the
+input is committed or left, not as it is typed, since a time can be typed after
+it (`date_card::taken`). Enter in the time field does not close the card on a
+time still waiting, which would lose it.
+
+Now (Today on a date) replaces all of it with the user's local clock, with the
+offset where the type takes one or the value had one. It is a button and not
+what an empty field starts from: a day picked means that day, and the zone a
+column without an offset is kept in is not DBDelve's to guess (ClickHouse's
+`DateTime('UTC')` names it, which the card does not read). MySQL's and
+Databricks' bare `timestamp` keeps an instant and takes the offset
+(`SqlSpec::timestamp_is_instant`). Enter in the time field of an empty time
+column takes the time shown, or midnight could not be picked.
+
+It is not the library's `DatePicker`, which is a button and not a text to type
+in, keeps its open state private and drops fractions and offsets. The card owns
+no input, since the three are of two types: it raises a `DateCardEvent` and the
+input's owner acts on it.
+
+The time field takes the keyboard off the input, so "being edited" is either of
+the two having it (`date_card::holds_keyboard`), and whatever puts the card away
+hands the keyboard back, or the window would be left with none. A click on the
+calendar leaves it with the input: the card prevents the default on the way
+down. `escape` in the time field is caught at the card as Dismiss's own action,
+which is unscoped, and the table's own keys (`end`, `secondary-v`) stop there too.
+Scrolled out of sight with its input the card is not drawn, so it gives the
+keyboard back first (`choices::under_input`'s `clipped`). In the row panel a pick
+is staged at once, as one from a list is.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.
 
-The tab, the connections tree's Users and roles row and Show Grants on a relation are offered where the target lists roles (`Target::lists_roles`: Postgres, MySQL, MariaDB); everything that writes (New User…, New Role…, Edit…, Reset Password…, Deactivate…, Reactivate…, Allow Login…, grant Edit mode) only where it manages them (`Target::manages_roles`, Postgres). A login that may not list accounts (`Roles::denied`) is read, not failed: its message stands in the tab's list and as the tree row's one notice row (`RolesListing::Denied`), with no Reports, and nothing reads it again but Refresh.
+The tab, the connections tree's Users and roles row and Show Grants on a relation are offered where the target lists roles (`Target::lists_roles`: Postgres, MySQL, MariaDB); everything that writes (New User…, New Role…, Edit…, Change Password…, Block Login…, Allow Login…, grant Edit mode) only where it manages them (`Target::manages_roles`, Postgres). A login that may not list accounts (`Roles::denied`) is read, not failed: its message stands in the tab's list and as the tree row's one notice row (`RolesListing::Denied`), with no Reports, and nothing reads it again but Refresh.
 
-What a row offers is one list, `users_view::role_actions(role, edits)` (Edit…, Show Grants, Reset Password… on a login, Copy DROP ROLE, and last Deactivate…, Reactivate… or Allow Login… as the buttons' conditions say; where roles are only listed, Show Grants and Copy DROP USER on a login or Copy DROP ROLE on a role), and `new_actions(edits)` (New User…, New Role…, or nothing) for the Users and roles row and its Logins and Roles rows: the detail panel's buttons, a right click on a row of the tab, and a right click on the connections tree's Users and roles rows (`sidebar::role_node_actions`, read where the menu opens) all read them. Both menus are `users_view::action_items`, which adds the icons and the separators. Each is a `UsersEvent`, so every change still goes through the review and `sql::is_generated_role_change`; a sidebar row's action goes through `Workspace::run_role_action`, which brings its connection forward and opens the tab first, as `run_node_action` does. Copy DROP ROLE and Copy DROP USER (`db::roles::drop_text`, spelled by the profile's `Engine`) put the statement on the clipboard and send nothing; on Postgres (`drop_role_text`) that is `REASSIGN OWNED BY`, `DROP OWNED BY` and `DROP ROLE`, as the explorer's Copy DROP is: the connection's user is offered to take over what the role owns (a marked placeholder when unknown or the role itself), the databases the profile already lists go in the note, and the connected role or a superuser gets a warning line, never a refusal. Role rows do not feed the palette: `selected_node` has no node for them.
+What a row offers is one list, `users_view::role_actions(role, edits)` (Edit…, Show Grants, Change Password… on a login, Copy DROP ROLE, and last Block Login… on a role that can log in, else Allow Login…; where roles are only listed, Show Grants and Copy DROP USER on a login or Copy DROP ROLE on a role), and `new_actions(edits)` (New User…, New Role…, or nothing) for the Users and roles row and its Logins and Roles rows: the detail panel's buttons, a right click on a row of the tab, and a right click on the connections tree's Users and roles rows (`sidebar::role_node_actions`, read where the menu opens) all read them. Both menus are `users_view::action_items`, which adds the icons and the separators. Each is a `UsersEvent`, so every change still goes through the review and `sql::is_generated_role_change`; a sidebar row's action goes through `Workspace::run_role_action`, which brings its connection forward and opens the tab first, as `run_node_action` does. Copy DROP ROLE and Copy DROP USER (`db::roles::drop_text`, spelled by the profile's `Engine`) put the statement on the clipboard and send nothing; on Postgres (`drop_role_text`) that is `REASSIGN OWNED BY`, `DROP OWNED BY` and `DROP ROLE`, as the explorer's Copy DROP is: the connection's user is offered to take over what the role owns (a marked placeholder when unknown or the role itself), the databases the profile already lists go in the note, and the connected role or a superuser gets a warning line, never a refusal. Role rows do not feed the palette: `selected_node` has no node for them.
 
 Show Grants of a role (`Workspace::show_role_grants`) lists what the role can do in every database of the server it can `CONNECT` to, not only the connected one: `pg_class`, `pg_namespace` and their ACLs are per database, so one read of the connected database says nothing of the others. `db::roles::database_access_sql` reads the cluster-wide part once (`pg_database`, with `has_database_privilege` for what is effective and the ACL, or `acldefault` where `datacl` is NULL, for where it comes from: owner, direct, through a role, PUBLIC, superuser). `grants::RoleView::plan` then decides what is read inside each database: only one the role can connect to (`datallowconn` and an effective `CONNECT`) and that the profile's database filter shows (`Shown::shows_database`), at most `MAX_DATABASES_READ`, and not for a superuser; every other database is still a row, saying why it was not read (no CONNECT, hidden by the filter, over the limit). Each database read is `Postgres::role_grants` (schemas with `USAGE`/`CREATE` and their sources, the relation and column ACLs, ownership and predefined roles, the default-privilege rules that name the role), one after another: the connected database on the tab's side session, any other over its bound session (`route_in` and `run_routed`, as the sidebar reads that database's catalog) on a connection of its own (`apart`), so a failure lands in that database's section only and never touches a tab's transaction. Each answer carries the dialog's request number and is dropped, and the reading ends, once the dialog was closed or asked again. Sources come from the role's `held` set (itself, then each role it inherits from: per membership by `inherit_option` from Postgres 16, by the member's `rolinherit` before) plus PUBLIC (grantee 0); a grant in a schema the role has no `USAGE` on is listed and marked blocked, because it reaches nothing. What a predefined role (`pg_read_all_data`) or the database owner gives without any ACL entry is named as such, and is read from the server's own `has_*_privilege`, which counts them. What it does not read: `pg_hba.conf`, connection limits and `ALTER ROLE ... SET`, so CONNECT is the privilege, not proof a login gets in. Where the access read already says what is inside each database (`DatabaseAccess::inside`, MySQL's and MariaDB's `SHOW GRANTS`), `plan` lands it at once, hidden databases still skipped, nothing pending and nothing counted against the limit; a `flat` database lists its relations straight under it, with no schema row and no `USAGE` note, and the privileges over the server itself (`RoleAccess::server`) are note rows over every database. On an object, no owner row where the engine records none and no PUBLIC row where it has none (`ObjectGrants::public`); a grantee's line says where a grant is written when not on the object (`on shop.*`) and lists the grants no column shows, a column grant's.
 
@@ -262,7 +303,7 @@ Grants, whose Edit mode has Grant to…, a menu of the roles not listed
 (`grants::grant_candidates`), the one picked listed holding nothing
 (`GrantsView::added`).
 
-Deactivate stays login-only: on Postgres a NOLOGIN role has nothing to switch off, it acts only through membership and grants. Delete…/DROP ROLE is not offered (AGENTS.md, hard rule 1).
+Block Login is a login's alone: on Postgres a NOLOGIN role has nothing to switch off, it acts only through membership and grants. Delete…/DROP ROLE is not offered (AGENTS.md, hard rule 1).
 
 ## Titlebar and appearance
 
@@ -477,6 +518,190 @@ moves it.
   row holds the keyboard, as it does for Table, so the window's chords
   (`secondary-shift-m` back to Table among them) keep working.
 
+## Agent panel and snapshots
+
+The agent panel and saved chart snapshots share the workspace's right split.
+Keep its `ResizableState` on the workspace so a drag survives closing either
+panel. The agent panel inherits the window frost like the sidebar. Keep
+the data tint on code samples and on the composer in glass themes to
+preserve the user's opacity setting. On opaque themes, use a raised card
+for the composer. Let the picker labels wrap onto another row before
+they crowd the send or stop button.
+
+Dashboard pages use the editor's panel tint over the window frost and
+cards use the results tint. Keep both panes on the same surfaces. Luau
+shape opacity is independent of window opacity. Leave the text and chart
+marks at their own opacity and give tooltips a solid backing.
+
+The panel uses GPUI Base’s Markdown view for replies. Its code block
+renderer shares the editor grammars and shows invisible characters.
+Use the same Luau grammar for fenced code, dashboard proposals, tool
+approvals and the source editor. When a paste or undo switches between
+JSON and Luau, change the highlighter on the existing editor to retain
+focus and undo history.
+Copy the original snippet only after the closing fence arrives. Keep
+response copying and proposal validation on the original turn text so
+display formatting cannot alter either. Messages can contain query
+results, so never load embedded images. Only a user click can open a
+web link.
+
+With AI Features enabled, Toggle Agent Panel (`secondary-i`) opens the
+composer or returns to the active tab. A confirmed palette row normally
+requests editor focus, so opening the panel cancels that request. The
+composer consumes Run, Explain, Format and Apply Edits to keep its shortcuts
+from operating on the query beside it.
+
+The first opening checks installed agents concurrently. Prefer a signed-in
+Codex or Claude Code account, then native ACP commands, then separately
+installed connectors. Break ties in catalog order. The picker indicates
+installation alone for OpenCode, Cursor, Antigravity and GitHub Copilot.
+Use the standard agent icon and the provider name. Subsequent checks are
+for the selected provider alone. Replacing a probe cancels its delivery
+so a slow reply cannot overwrite a provider choice. Account checks keep
+the draft, clear permissions if the account changes and never start a
+conversation. Native CLI API key billing requires an explicit choice.
+Only a signed-out Codex or Claude Code CLI offers Sign in. Clicking it
+starts a cancellable CLI process. The CLI handles the browser callback.
+Always recheck status after completion, even on a successful exit.
+
+Keep Custom ACP out of automatic discovery and account checks. Store one
+launch configuration in memory per workspace. Only the display name belongs
+in history. Test connection may initialize an empty session without MCP,
+attachments or a prompt. Use agent clears provider-specific state and
+database grants even when replacing another custom command. Only an explicit
+Test or Send may launch the configured executable.
+
+Chat history keeps only completed question and answer text with the
+agent label. The default store belongs to the panel and lives in memory.
+Only an explicit retention confirmation may copy it to disk. Serialize
+SQLite work on the blocking pool and use the saved exchange count for
+conflict checks. Interrupted turns never advance that count. An expired
+or deleted conversation must never be recreated by a late response.
+Restoring text cannot restore provider sessions, billing, database grants,
+attachments, result references or runnable actions. Sharing prior messages
+requires a fresh opt-in on the next send. Clear it on provider changes.
+Within history, Escape backs out of the current edit before returning to
+the composer and Enter in search opens the first current match.
+
+Database tools start off for each conversation. A provider change, retry or
+new chat clears the grant together with its session. Hiding the panel keeps
+the conversation and its scope. The composer’s database picker captures
+a set of profile IDs before the first message. Even the choice to include
+all listed connections cannot include a later grant. Check the set before
+dispatching named calls, listing connections, attaching result columns or
+sending dashboard context. Standalone clients retain their independent
+access. Do not infer access from the active tab.
+
+Choose the model when creating a conversation. Keep the exact ID separate
+from its display name. The model reported by a running session is for
+display only, since reusing it would pin an alias or a CLI default to a
+particular version. If the adapter cannot
+select it, let the user restore their question without attachments.
+Native Codex and Claude Code requests for our own tools have a
+distinct permission event. Auto-approve forwards that event to the bridge
+where the connection restrictions, SQL gate and AI policy still apply.
+An external ACP permission request always needs its own decision.
+
+Both MCP paths advertise dashboard tools. A result ID identifies a
+delivered snapshot in the last 12 eligible reads of a conversation or
+a single external MCP session. The shim does not keep a socket open
+between calls. Retire the least recent writer when a ninth session needs
+space, including in the outstanding delivery queue. For external
+reads only preview requests capture results. Check the private shim
+session, active shared connection, database, schema and permissions
+again when using a result. JSON can follow the Open tabs policy. For
+a new Luau tool call, run visual::evaluate once on a blocking worker with
+only the delivered cells from the budgeted reply. Never include retained
+rows or full-run errors in the test report. Revalidate the session, target,
+grants and receipts on return and on approval. Script errors end the call.
+Report card errors but allow opening. Chat replies immediately and offers
+the last proposal after successful turn completion. External MCP holds
+the original call through Open dashboard, dismissal or expiry and attaches
+the sample report to the reply. Hangup withdraws it. Fences skip testing.
+Only an explicit Ask agent to fix action drafts full-run errors for review
+in the originating chat.
+
+Live editing is an explicit grant for the open tab and current target.
+It authorizes inspection and in-place edits, including running revised
+Luau against snapshot rows. Recheck the grant and revision after worker
+evaluation. Refuse conflicting or invalid updates without mutating the
+tab. Keep layout undo independent from filter history. Do not persist
+a grant, put source or results in the audit log, or send display data as
+ambient prompt context.
+
+## Dashboard navigation
+
+A card shows a row count only where each row is a mark of its own
+(`Canvas::shown_row_label`). An agent usually groups in SQL, so "1 row" on a
+total reads as the data behind it. Agents still get every count through
+inspection. Name a dataset to the user as "Dataset 1", by its layout index,
+and only where a column name alone is ambiguous. A card on rows a script computed
+looks like any other: how a number was made is for the layout, not a badge.
+
+Interactive dashboards live in ordinary object tabs. Each tab owns its
+snapshot, editor and selections. Switching tabs, opening a saved board and
+splitting the pane never run its SQL. Only the focused copy of a mirrored
+tab mounts the editor and range controls because those widgets keep their
+own focus and measured bounds. Refresh opens a review. Completion finds
+the original tab by its unique pending revision even if another tab is in
+front. Compare the confirmed scope revision as well as the profile and
+target names. Switching databases or schemas invalidates pending refreshes
+and live editing grants, even when the user switches back. Keep every
+SQL statement reachable by scrolling the review while leaving the action
+buttons in view.
+
+A repeat interval requires a new SQL review. Keep the one-shot timer,
+confirmed scope and exact approved sources on the open studio. Re-arm on
+success, skip hidden tabs, and send each round through the same refresh
+path. Dropping the schedule cancels the wait. An in-flight round can finish
+but cannot restart it. No schedule is persisted or granted to an agent.
+
+A dashboard stays out of the profile’s restored catalog objects. A saved one
+left open is kept by name in `open_boards`, its own list because an older
+build would open it among `open_objects` as a table and query it. The name is
+the one it was saved under (`Studio::saved_name`), never the title. It comes
+back as a tab holding only that name. `Workspace::reopen_front_board` reads
+the rows off the UI thread the first time the tab is in front, once per
+launch, so a restart pays for one dashboard however many are open. A read
+that fails keeps the name, since the file may be back at the next launch.
+
+**Open script…** replaces the editor's text through `queries::replace_range`,
+so one Undo takes it back, and never applies it. Only Save
+writes snapshots. Load the library when entering Save or Saved boards so a
+confirmation can account for changes made from other tabs, then compare
+the revision again under the profile lock before replacing anything.
+
+Filter history belongs to the current board canvas because selections refer
+to rows in its result snapshots. The header arrows restore selections and
+range endpoints together, using the same local projections as a new filter.
+Keep the two arrows together when the header wraps. Disable unavailable
+directions so the controls stay in the same place while stepping through
+history. Layout changes retain compatible selections and ranges. When
+undo removes a dataset, transfer linked selections to an unambiguous
+matching column and value in the retained snapshots, then coalesce
+adjacent identical history entries.
+
+Luau boards run on a worker after opening, applying, refreshing and
+changing filters or controls. Each canvas has one job. Mark it dirty to
+supersede stale work. Give the VM visible rows and typed values separately.
+Keep widget identities and focus across runs, even after a script fails.
+Validate control IDs, kinds and order on reruns and reconcile selections
+against new options in the declaring call. Include values in filter history,
+commit slider drags on release, bump the revision on change and leave
+selections out of saved boards. Mirrored panes remain read-only. Its output uses separate
+computed projections and validated drawing instructions. Save the script
+and raw snapshots, leaving all computed rows and drawings transient.
+Keep legacy and version 2 library files bounded. Individual version 3
+JSON Lines snapshots store one summary followed by the board. List only
+summaries, stream the selected board, and check all revisions under the
+profile lock before installing changes. Only user-confirmed refreshes can
+use No limit. Keep agent previews and live editing within their own budgets.
+
+Large boards use a GPUI list of variable-height rows. Preserve the first
+visible card when a pane's width changes. Run `benchmark_full_board` in
+release mode with `--ignored --nocapture --test-threads=1` to compare
+layout strategies at 36 cards, eight datasets and 2,000 rows.
+
 ## Animation hazards
 
 The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". The rest:
@@ -491,13 +716,14 @@ The redraw hazard, the one that costs CPU, is in `AGENTS.md`, "GPUI hazards". Th
   fade plus translate.
 - **`translateY` is a relative-position inset** applied after layout, so siblings
   do not shift.
-- **`.hover()` snaps with no transition**, so hover states are instant
-  everywhere. A colour fade would have to be hand-driven from a wall clock.
+- **`.hover()` snaps with no transition.** Components can animate their
+  own pointer feedback separately. The dashboard range slider uses
+  gpui-component's `ThumbRing` spring on hover and press, independently
+  of the board's `animate` setting.
 
 ## Animation
 
-There is no motion system of DBDelve's own: no transitions, no shared easing
-curves, and hover states are instant. These things move:
+DBDelve has no shared throttled clock for repeating animations.
 
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
@@ -510,6 +736,29 @@ curves, and hover states are instant. These things move:
   an arriving tile notifies it.
 - **The row panel's "copied" check** fades in once over 150ms. It does not
   repeat, so it is not the redraw hazard in `AGENTS.md`.
+- **Dashboard charts and pinned snapshots** (`workspace/chart_motion.rs`)
+  share one clock per dashboard. Chart cards fade and rise on open in
+  up to 340 ms. Reprojected charts move together for 240 ms after a
+  filter change. A slider drag waits for release. Virtual rows sample
+  the current frame, so scrolling does not restart the clock. Explicit
+  `"animate": false` in JSON or `animate = false` in Luau skips board motion.
+- **The chat composer** rises into place over 200 ms and eases the focus
+  border and tint over 140 ms. Typing does not replay the entrance.
+  Reduced motion skips both the composer and dashboard transitions.
+- **Dashboard KPIs and rankings** (`workspace/boards/motion.rs` and
+  `rich.rs`) also interpolate for up to 250 ms when animation is enabled.
+  A drag retargets from the visible value.
+  Numeric KPIs keep their key across redraws and counts stay integral.
+  Ratio cards divide paired sums for the current selection, category or
+  heatmap cell before rendering. An undefined ratio removes a ranking
+  entry or leaves a dash on a KPI or heatmap. A dash has no click target.
+  Ranking bars interpolate widths only when the same categories keep
+  their positions, signs and baseline. Compare original cell values for
+  groups and source rows for ungrouped data. Changes to order, labels,
+  tooltips and click targets take effect immediately. First values
+  and values after gaps also appear immediately. With `reduce_motion`,
+  all changes are immediate. No transition repeats or runs SQL or Luau
+  per frame.
 - **The welcome surface's entrance** (`workspace/welcome.rs`), approved for
   that screen alone. The mark, the title, the card and the engine tiles fade
   and rise a few pixels into place (opacity and a relative `top`, never

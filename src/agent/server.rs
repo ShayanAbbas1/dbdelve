@@ -2,16 +2,14 @@
 //! connection. No async runtime and nothing from the window: a connection
 //! thread sends [`Inbound`] on a channel and blocks until the window answers.
 //!
-//! Every connection is admitted by its peer's uid before a byte is read, then
+//! Every connection is admitted by user identity before a byte is read, then
 //! must open with one frame inside a time and a size. What does not is closed
 //! and is neither a call nor a presence.
 
 use std::{
-    fs::File,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read},
     net::Shutdown,
-    os::unix::{fs::FileTypeExt, fs::MetadataExt, net::UnixListener, net::UnixStream},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -21,6 +19,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use super::ipc::{Acceptor, ServingLock, Stream, write_before};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::FileTypeExt, fs::MetadataExt, net::UnixListener as Acceptor, net::UnixStream as Stream,
+};
+#[cfg(unix)]
+use std::{fs::File as ServingLock, path::PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{CallArgs, CallId, ConnId, Declined, Inbound, Reply, Status, ipc, tools::Tool, wire};
@@ -44,15 +50,17 @@ const PRESENCE_CAP: usize = 16;
 // many do at once, with room for every call and presence to reconnect.
 const PENDING_CAP: usize = 2 * (CALL_CAP + PRESENCE_CAP);
 
-// ponytail: an answer is at most `wire::REPLY_LIMIT`, more than a socket
+// ponytail: an answer can reach `wire::reply_limit`, more than a socket
 // buffer holds on macOS, so a caller that stops reading would park the writer
 // and keep its call's place; a live shim reads it at once.
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+// A dashboard worker may still be finishing after a bridge restart.
+// Its outcome must never touch a later listener's read or receipt.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
+
 struct Shared {
     stop: AtomicBool,
-    /// Numbers every connection. Calls are numbered from it too.
-    next_id: AtomicU64,
     calls: AtomicUsize,
     presences: AtomicUsize,
     /// Connections accepted that have not yet sent their first frame.
@@ -62,11 +70,11 @@ struct Shared {
     /// stopping can wake the readers parked on them. A call's stream is never
     /// here: its own thread closes it after its answer, and closing it first
     /// would show the caller an end with no answer.
-    open: Mutex<Vec<(ConnId, UnixStream)>>,
+    open: Mutex<Vec<(ConnId, Stream)>>,
 }
 
 impl Shared {
-    fn open(&self) -> std::sync::MutexGuard<'_, Vec<(ConnId, UnixStream)>> {
+    fn open(&self) -> std::sync::MutexGuard<'_, Vec<(ConnId, Stream)>> {
         // A thread that panicked holding it left a list that is still a list.
         self.open.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -79,7 +87,7 @@ struct Registered<'a> {
 }
 
 impl<'a> Registered<'a> {
-    fn new(shared: &'a Shared, conn: ConnId, stream: &UnixStream) -> Option<Self> {
+    fn new(shared: &'a Shared, conn: ConnId, stream: &Stream) -> Option<Self> {
         let handle = stream.try_clone().ok()?;
         shared.open().push((conn, handle));
         Some(Self { shared, conn })
@@ -121,11 +129,14 @@ impl Drop for Counted<'_> {
 /// The listening socket. Dropping it stops the accept thread, wakes every
 /// connection that is not waiting on an answer, and removes the socket file.
 pub(crate) struct Listener {
+    #[cfg(unix)]
     path: PathBuf,
     shared: Arc<Shared>,
     /// The serving lock. A field, so it is let go only after `drop` has run:
     /// the path is this window's own for as long as the removal takes.
-    _lock: File,
+    _lock: ServingLock,
+    #[cfg(windows)]
+    stop_accept: ipc::Event,
 }
 
 /// Bind `path` and serve it, sending what arrives on `inbound`.
@@ -154,9 +165,10 @@ fn listen_with(
     permitted: impl FnOnce() -> bool,
 ) -> Result<Listener, Declined> {
     let ipc::Bound { listener, lock } = ipc::bind_if(path, permitted)?;
+    #[cfg(windows)]
+    let stop_accept = listener.stop.clone();
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
-        next_id: AtomicU64::new(0),
         calls: AtomicUsize::new(0),
         presences: AtomicUsize::new(0),
         pending: AtomicUsize::new(0),
@@ -168,41 +180,50 @@ fn listen_with(
         .name("dbdelve-agent-accept".to_string())
         .spawn(move || accept(listener, accepting, inbound))
         .map_err(|error| {
+            #[cfg(unix)]
             let _ = std::fs::remove_file(path);
             Declined::Failed(format!(
                 "The agent socket's accept thread could not start: {error}."
             ))
         })?;
     Ok(Listener {
+        #[cfg(unix)]
         path: path.to_path_buf(),
         shared,
         _lock: lock,
+        #[cfg(windows)]
+        stop_accept,
     })
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        // A listener cannot be closed from another thread, and `accept` does
-        // not return for a flag: one connection of our own wakes it, and it
-        // sees the flag before it spawns anything for it. The lock is still
-        // held, so no other window has bound the path this connects to.
-        let _ = UnixStream::connect(&self.path);
-        // The lock keeps every other window off the path, so a socket here is
-        // this one's; a file that is not a socket of this user's is still left.
-        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
-            && metadata.file_type().is_socket()
-            && metadata.uid() == ipc::current_euid()
+        #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&self.path);
+            // A listener cannot be closed from another thread, and `accept` does
+            // not return for a flag: one connection of our own wakes it, and it
+            // sees the flag before it spawns anything for it. The lock is still
+            // held, so no other window has bound the path this connects to.
+            let _ = Stream::connect(&self.path);
+            // The lock keeps every other window off the path, so a socket here is
+            // this one's; a file that is not a socket of this user's is still left.
+            if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
+                && metadata.file_type().is_socket()
+                && metadata.uid() == ipc::current_euid()
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
+        #[cfg(windows)]
+        self.stop_accept.signal();
         for (_, stream) in self.shared.open().iter() {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
 
-fn accept(listener: UnixListener, shared: Arc<Shared>, inbound: UnboundedSender<Inbound>) {
+fn accept(listener: Acceptor, shared: Arc<Shared>, inbound: UnboundedSender<Inbound>) {
     for stream in listener.incoming() {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -232,14 +253,15 @@ fn accept(listener: UnixListener, shared: Arc<Shared>, inbound: UnboundedSender<
 }
 
 /// One connection, from its first frame to its end.
-fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>) {
+fn serve(stream: Stream, shared: &Shared, inbound: &UnboundedSender<Inbound>) {
     // The place `accept` took for this connection, given back once the first
     // frame is in or the connection ends without one.
     let pending = Counted(&shared.pending);
+    #[cfg(unix)]
     if !ipc::admit(&stream, ipc::current_euid()) {
         return;
     }
-    let conn = ConnId(shared.next_id.fetch_add(1, Ordering::SeqCst));
+    let conn = ConnId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
     let Some(registered) = Registered::new(shared, conn, &stream) else {
         return;
     };
@@ -252,11 +274,12 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
         stream: &stream,
         until: Instant::now() + shared.first_frame_timeout,
     });
-    let Ok(Some(line)) = wire::read_frame(&mut reading, wire::FRAME_LIMIT) else {
+    let Ok(Some(line)) = wire::read_frame(&mut reading) else {
         return;
     };
     drop(reading);
     drop(pending);
+    #[cfg(unix)]
     let _ = stream.set_read_timeout(None);
     match wire::decode_hello(&line) {
         Ok(wire::Hello::Call {
@@ -300,7 +323,7 @@ fn serve(stream: UnixStream, shared: &Shared, inbound: &UnboundedSender<Inbound>
 /// the stream's timeout is set to what is left, so a peer sending a byte at a
 /// time is closed when the first frame's time is up, as a silent one is.
 struct Deadline<'a> {
-    stream: &'a UnixStream,
+    stream: &'a Stream,
     until: Instant,
 }
 
@@ -314,14 +337,19 @@ impl Read for Deadline<'_> {
                 "the first frame did not arrive in time",
             ));
         }
-        self.stream.set_read_timeout(Some(left))?;
-        let mut reader = self.stream;
-        reader.read(buf)
+        #[cfg(windows)]
+        return ipc::read(self.stream, buf, Some(left));
+        #[cfg(unix)]
+        {
+            self.stream.set_read_timeout(Some(left))?;
+            let mut reader = self.stream;
+            reader.read(buf)
+        }
     }
 }
 
 fn call(
-    stream: &UnixStream,
+    stream: &Stream,
     id: CallId,
     tool: Tool,
     connection: Option<String>,
@@ -345,6 +373,9 @@ fn call(
     // Made before the call is sent and shared with the window, so a window
     // that has not yet heard the hangup can still know the caller left.
     let gone = Arc::new(AtomicBool::new(false));
+    let receipt = tool == Tool::ExecuteSql
+        && (args.chat_session.is_some()
+            || (args.mcp_session.is_some() && args.preview == Some(true)));
     let call = Inbound::Call {
         id,
         tool,
@@ -359,10 +390,12 @@ fn call(
     watch_for_hangup(stream, id, &gone, inbound);
     // A dropped sender is a call that ended without an answer: nothing is
     // written, and the stream closing is what the caller sees.
-    if let Ok(reply) = answers.recv()
-        && !deliver(stream, &reply, &gone, REPLY_WRITE_TIMEOUT)
-    {
-        let _ = inbound.send(Inbound::Undelivered { id });
+    if let Ok(reply) = answers.recv() {
+        if !deliver(stream, &reply, &gone, REPLY_WRITE_TIMEOUT) {
+            let _ = inbound.send(Inbound::Undelivered { id });
+        } else if receipt && reply.status == Status::Executed {
+            let _ = inbound.send(Inbound::ChatDelivered { id });
+        }
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -373,7 +406,7 @@ fn call(
 /// when the call's stream is closed. A call this cannot watch still ends by
 /// its expiry.
 fn watch_for_hangup(
-    stream: &UnixStream,
+    stream: &Stream,
     id: CallId,
     gone: &Arc<AtomicBool>,
     inbound: &UnboundedSender<Inbound>,
@@ -409,7 +442,7 @@ fn watch_for_hangup(
 /// hangup. Each send is made non-blocking by its own flag instead
 /// ([`write_before`]); an answer that has not all gone within `within` is one
 /// that did not arrive.
-fn deliver(stream: &UnixStream, reply: &Reply, gone: &AtomicBool, within: Duration) -> bool {
+fn deliver(stream: &Stream, reply: &Reply, gone: &AtomicBool, within: Duration) -> bool {
     if gone.load(Ordering::Acquire) {
         return false;
     }
@@ -428,7 +461,8 @@ fn deliver(stream: &UnixStream, reply: &Reply, gone: &AtomicBool, within: Durati
 /// which leaves the descriptor's own mode, and so the hangup reader, alone,
 /// and the only wait is a `poll` for room given what is left of the one
 /// deadline.
-fn write_before(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> bool {
+#[cfg(unix)]
+fn write_before(stream: &Stream, bytes: &[u8], deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
 
     let fd = stream.as_raw_fd();
@@ -473,6 +507,7 @@ fn write_before(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> bool {
 /// the send without touching how the hangup reader's reads block, and the send
 /// carries no more than the low-water mark, so a caller reading a little at a
 /// time cannot stretch one send far past it either.
+#[cfg(unix)]
 #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
 fn send_now(fd: std::os::fd::RawFd, bytes: &[u8], left: Duration) -> isize {
     #[cfg(target_vendor = "apple")]
@@ -543,20 +578,17 @@ fn low_water_mark(fd: std::os::fd::RawFd) -> usize {
 
 /// A refusal written before the call was ever handed to the window, so there is
 /// no window to tell if nobody reads it.
-fn answer(stream: &UnixStream, reply: &Reply) {
-    let mut writer = stream;
-    // The caller may have hung up already, and then nobody reads this.
-    let _ = writer.write_all(wire::encode(reply).as_bytes());
+fn answer(stream: &Stream, reply: &Reply) {
+    let _ = write_before(
+        stream,
+        wire::encode(reply).as_bytes(),
+        Instant::now() + REPLY_WRITE_TIMEOUT,
+    );
     let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Hold a presence open until the peer or the listener ends it.
-fn presence(
-    stream: &UnixStream,
-    conn: ConnId,
-    shared: &Shared,
-    inbound: &UnboundedSender<Inbound>,
-) {
+fn presence(stream: &Stream, conn: ConnId, shared: &Shared, inbound: &UnboundedSender<Inbound>) {
     let Some(_open) = Counted::take(&shared.presences, PRESENCE_CAP) else {
         return;
     };
@@ -569,8 +601,9 @@ fn presence(
     let _ = inbound.send(Inbound::PresenceClosed { conn });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::io::Write;
     use std::{io::ErrorKind, sync::mpsc::RecvTimeoutError};
 
     use super::*;
@@ -608,8 +641,8 @@ mod tests {
             }
         }
 
-        fn client(&self) -> UnixStream {
-            let stream = UnixStream::connect(&self.path).expect("the socket takes a client");
+        fn client(&self) -> Stream {
+            let stream = Stream::connect(&self.path).expect("the socket takes a client");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("the timeout is set");
@@ -618,7 +651,7 @@ mod tests {
 
         /// Everything the server wrote to `stream` before it closed it. A reset
         /// counts as a close: the server shut a stream with bytes still unread.
-        fn closed_with(stream: &mut UnixStream) -> Vec<u8> {
+        fn closed_with(stream: &mut Stream) -> Vec<u8> {
             let mut bytes = Vec::new();
             match stream.read_to_end(&mut bytes) {
                 Ok(_) => {}
@@ -777,6 +810,75 @@ mod tests {
     }
 
     #[test]
+    fn a_new_listener_never_reuses_an_unfinished_calls_id() {
+        let start = |rig: &Rig| {
+            let mut stream = rig.client();
+            writeln!(
+                stream,
+                "{}",
+                frame(r#""kind":"call","tool":"list_connections""#)
+            )
+            .unwrap();
+            let Ok(Inbound::Call { id, reply, .. }) = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT)
+            else {
+                panic!("missing call")
+            };
+            (id, stream, reply)
+        };
+        let mut first = Rig::new(FIRST_FRAME_TIMEOUT);
+        let old = start(&first);
+        first.listener.take();
+        let second = Rig::new(FIRST_FRAME_TIMEOUT);
+        let new = start(&second);
+        assert_ne!(old.0, new.0);
+    }
+
+    #[test]
+    fn only_a_delivered_preview_or_chat_read_completes_a_receipt() {
+        for (chat, preview, status, receipt) in [
+            (false, true, Status::Executed, true),
+            (false, true, Status::RefusedByGate, false),
+            (false, false, Status::Executed, false),
+            (true, false, Status::Executed, true),
+        ] {
+            let rig = Rig::new(FIRST_FRAME_TIMEOUT);
+            let mut client = rig.client();
+            let request = wire::Hello::Call {
+                v: wire::PROTOCOL_VERSION,
+                tool: Tool::ExecuteSql,
+                connection: Some("Orders".into()),
+                args: CallArgs {
+                    sql: Some("SELECT 1".into()),
+                    preview: preview.then_some(true),
+                    mcp_session: (!chat && preview).then(|| "a".repeat(32)),
+                    chat_session: chat.then(|| "b".repeat(32)),
+                    ..Default::default()
+                },
+            };
+            client.write_all(wire::encode(&request).as_bytes()).unwrap();
+            let Ok(Inbound::Call { id, reply, .. }) = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT)
+            else {
+                panic!("missing call");
+            };
+            reply
+                .send(Reply {
+                    status,
+                    text: "ok".into(),
+                })
+                .unwrap();
+            assert!(!Rig::closed_with(&mut client).is_empty());
+            // A successful writer posts the receipt before shutting down
+            // the socket, which in turn wakes the hangup watcher.
+            let next = rig.inbound.recv_timeout(FIRST_FRAME_TIMEOUT).unwrap();
+            if receipt {
+                assert!(matches!(next, Inbound::ChatDelivered { id: got } if got == id));
+            } else {
+                assert!(matches!(next, Inbound::Hangup { id: got } if got == id));
+            }
+        }
+    }
+
+    #[test]
     fn an_answer_written_to_a_caller_that_left_reports_undelivered() {
         let rig = Rig::new(FIRST_FRAME_TIMEOUT);
         let mut client = rig.client();
@@ -856,7 +958,7 @@ mod tests {
         let frame = wire::encode(&reply);
 
         // Open peer, flag clear: written, and the peer reads the frame.
-        let (server, mut peer) = UnixStream::pair().expect("a pair of sockets");
+        let (server, mut peer) = Stream::pair().expect("a pair of sockets");
         let gone = AtomicBool::new(false);
         assert!(deliver(&server, &reply, &gone, REPLY_WRITE_TIMEOUT));
         let mut read = vec![0u8; frame.len()];
@@ -871,7 +973,7 @@ mod tests {
         assert!(!deliver(&server, &reply, &gone, REPLY_WRITE_TIMEOUT));
 
         // Flag set, peer open: nothing is written.
-        let (server, mut peer) = UnixStream::pair().expect("a pair of sockets");
+        let (server, mut peer) = Stream::pair().expect("a pair of sockets");
         let gone = AtomicBool::new(true);
         assert!(!deliver(&server, &reply, &gone, REPLY_WRITE_TIMEOUT));
         peer.set_read_timeout(Some(Duration::from_millis(100)))
@@ -890,7 +992,7 @@ mod tests {
             status: Status::Executed,
             text: "a".repeat(8 * 1024 * 1024),
         };
-        let (server, _silent) = UnixStream::pair().expect("a pair of sockets");
+        let (server, _silent) = Stream::pair().expect("a pair of sockets");
         let delivered = ended_within(Duration::from_secs(5), move || {
             deliver(
                 &server,
@@ -918,7 +1020,7 @@ mod tests {
 
     #[test]
     fn an_answer_read_a_little_at_a_time_still_gives_up_at_its_deadline() {
-        let (server, mut trickle) = UnixStream::pair().expect("a pair of sockets");
+        let (server, mut trickle) = Stream::pair().expect("a pair of sockets");
         thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             // Every write makes some progress, well inside any one timeout.

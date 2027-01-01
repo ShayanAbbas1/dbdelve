@@ -22,6 +22,7 @@
 			<array>
 				<string>public.comma-separated-values-text</string>
 				<string>public.tab-separated-values-text</string>
+				<string>com.shayanabbas.dbdelve.tab-separated-values</string>
 				<string>org.apache.parquet</string>
 				<string>public.json</string>
 				<string>org.ndjson.ndjson</string>
@@ -39,6 +40,17 @@
 	</array>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>com.shayanabbas.dbdelve.tab-separated-values</string>
+			<key>UTTypeDescription</key><string>Tab-separated values</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.tab-separated-values-text</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key><string>tab</string>
+				<key>public.mime-type</key><string>text/tab-separated-values</string>
+			</dict>
+		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key><string>org.sqlite.sqlite3</string>
 			<key>UTTypeDescription</key><string>SQLite database</string>

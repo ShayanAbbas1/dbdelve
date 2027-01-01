@@ -33,6 +33,10 @@ use crate::db::{
     Column, ColumnDefinition, EditTarget, Engine, IdentityInsert, MISSING, Row, Syntax,
 };
 
+/// Keep a copied table's query queue small, including on SQL Server
+/// where one INSERT can carry at most 1,000 rows.
+pub(crate) const TABLE_COPY_BATCH: usize = 250;
+
 /// Where a result's `INSERT`s write. With no relation they say `table_name`
 /// and leave the naming to whoever runs them; with no columns they write each
 /// result column under its own (possibly aliased) name.
@@ -52,6 +56,9 @@ pub struct InsertTarget {
     /// The table named alone, as the `CREATE` written before these `INSERT`s
     /// names it, so the file fills the tables it creates wherever it is run.
     pub unqualified: bool,
+    /// Query tabs allocate a grid per statement. Batch the rows of a table
+    /// copy while keeping clipboard and file exports one statement per row.
+    pub batch: bool,
 }
 
 impl InsertTarget {
@@ -98,6 +105,8 @@ impl InsertTarget {
 struct Inserts {
     engine: Engine,
     opening: String,
+    batch: bool,
+    auto_increment: Option<usize>,
     /// The result columns that are written, by position.
     written: Vec<(usize, Column)>,
     /// The statements a file holds before its first row and after its last.
@@ -168,6 +177,15 @@ impl Inserts {
         });
         Self {
             engine,
+            batch: target.batch,
+            auto_increment: if target.batch && numbered && engine.renumbers_zero() {
+                written
+                    .iter()
+                    .find(|(_, name, _)| target.numbered.iter().any(|n| n == name))
+                    .map(|(index, _, _)| *index)
+            } else {
+                None
+            },
             opening: format!("INSERT INTO {into} ({names}){overriding} VALUES ("),
             written: written
                 .into_iter()
@@ -177,7 +195,12 @@ impl Inserts {
         }
     }
 
-    fn statement(&self, row: &Row) -> io::Result<String> {
+    fn values(&self, row: &Row) -> io::Result<String> {
+        if self.auto_increment.and_then(|index| row.get(index)) == Some("0") {
+            return Err(io::Error::other(
+                "The destination could renumber a zero AUTO_INCREMENT key. Copy just the structure instead.",
+            ));
+        }
         for (index, column) in &self.written {
             if let (Some(value), Some(ty)) = (row.get(*index), column.data_type.as_deref()) {
                 self.engine
@@ -188,10 +211,19 @@ impl Inserts {
         let values = self
             .written
             .iter()
-            .map(|(index, column)| insert_literal(self.engine, row.get(*index), column, false))
+            .map(|(index, column)| {
+                let value = row.get(*index);
+                if self.batch
+                    && let Some(literal) =
+                        value.and_then(|text| self.engine.copy_text_literal(text))
+                {
+                    return literal;
+                }
+                insert_literal(self.engine, value, column, false)
+            })
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("{}{values});", self.opening))
+        Ok(values)
     }
 }
 
@@ -987,8 +1019,16 @@ impl<W: Write> Writer<W> {
                     if let (0, Some((before, _))) = (self.written, &inserts.around) {
                         out.write_all(before.as_bytes())?;
                     }
-                    out.write_all(inserts.statement(row)?.as_bytes())?;
-                    out.write_all(b"\n")?;
+                    if !inserts.batch || self.written.is_multiple_of(TABLE_COPY_BATCH) {
+                        if inserts.batch && self.written > 0 {
+                            out.write_all(b";\n")?;
+                        }
+                        out.write_all(inserts.opening.as_bytes())?;
+                    } else {
+                        out.write_all(b",\n(")?;
+                    }
+                    out.write_all(inserts.values(row)?.as_bytes())?;
+                    out.write_all(if inserts.batch { b")" } else { b");\n" })?;
                     self.written += 1;
                 }
             }
@@ -1168,10 +1208,14 @@ impl<W: Write> Writer<W> {
                 0 => layout.empty,
                 _ => layout.close,
             })?,
-            Shape::Inserts(Inserts {
-                around: Some((_, after)),
-                ..
-            }) if self.written > 0 => self.out.write_all(after.as_bytes())?,
+            Shape::Inserts(inserts) if self.written > 0 => {
+                if inserts.batch {
+                    self.out.write_all(b";\n")?;
+                }
+                if let Some((_, after)) = &inserts.around {
+                    self.out.write_all(after.as_bytes())?;
+                }
+            }
             Shape::Table(table) => table.finish(&mut self.out, stop)?,
             Shape::Delimited {
                 options,
@@ -1598,6 +1642,65 @@ mod tests {
         let mut writer = writer(Format::Inserts, Engine::Postgres, target, &result.columns);
         writer.rows(&result.rows, &[]).unwrap();
         String::from_utf8(writer.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn review_escapes_are_independent_of_destination_sql_mode() {
+        let target = InsertTarget {
+            batch: true,
+            ..InsertTarget::default()
+        };
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let mut writer = writer(Format::Inserts, engine, &target, &[column("note")]);
+            writer
+                .rows(&rows(vec![vec![Some("a\\b\0李".into())]]), &[])
+                .unwrap();
+            let sql = String::from_utf8(writer.finish().unwrap()).unwrap();
+            assert!(
+                sql.contains("CONVERT(X'615C6200E69D8E' USING utf8mb4)"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_refuses_zero_auto_increment_keys() {
+        let target = InsertTarget {
+            numbered: vec!["id".into()],
+            batch: true,
+            ..InsertTarget::default()
+        };
+        for engine in [Engine::MySql, Engine::MariaDb] {
+            let mut writer = writer(Format::Inserts, engine, &target, &[column("id")]);
+            assert!(
+                writer
+                    .rows(&rows(vec![vec![Some("0".into())]]), &[])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn review_batches_span_feed_boundaries_and_end_cleanly() {
+        let target = InsertTarget {
+            relation: Some(("public".into(), "notes".into())),
+            batch: true,
+            ..InsertTarget::default()
+        };
+        let mut writer = writer(
+            Format::Inserts,
+            Engine::Postgres,
+            &target,
+            &[column("note")],
+        );
+        let batch = rows(vec![vec![Some("it's".into())]; TABLE_COPY_BATCH + 1]);
+        writer.rows(&batch[..1], &[]).unwrap();
+        writer.rows(&batch[1..], &[]).unwrap();
+        let text = String::from_utf8(writer.finish().unwrap()).unwrap();
+        assert_eq!(text.matches("INSERT INTO").count(), 2);
+        assert_eq!(text.matches("('it''s')").count(), TABLE_COPY_BATCH + 1);
+        assert_eq!(text.matches(";\n").count(), 2);
+        assert!(text.ends_with("('it''s');\n"));
     }
 
     #[test]

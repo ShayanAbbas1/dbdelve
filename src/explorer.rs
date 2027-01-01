@@ -15,7 +15,7 @@ use crate::{mql, redis_cmd};
 
 /// The row counts a preview can be asked for besides none at all, and the one
 /// it opens with. The grid shows which one is in effect.
-pub const ROW_LIMITS: [usize; 4] = [100, 1_000, 10_000, 100_000];
+pub const ROW_LIMITS: [usize; 6] = [100, 1_000, 2_000, 10_000, 50_000, 100_000];
 pub const PREVIEW_ROW_LIMIT: usize = ROW_LIMITS[1];
 
 /// The most rows a limit may ask for: a relation's preview writes it into its
@@ -1814,6 +1814,7 @@ mod tests {
                 partition_of: None,
                 size: None,
                 rows: None,
+                comment: None,
             },
         );
 
@@ -1866,6 +1867,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     }],
                     routines: Vec::new(),
                     sequences: Vec::new(),
@@ -1879,6 +1881,7 @@ mod tests {
                             partition_of: None,
                             size: None,
                             rows: None,
+                            comment: None,
                         },
                         Relation {
                             name: "accounts".into(),
@@ -1886,6 +1889,7 @@ mod tests {
                             partition_of: None,
                             size: None,
                             rows: None,
+                            comment: None,
                         },
                     ],
                     routines: vec![
@@ -1950,6 +1954,7 @@ mod tests {
             partition_of: Some(parent.into()),
             size: None,
             rows: None,
+            comment: None,
         };
 
         Catalog {
@@ -1962,6 +1967,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                     partition("measurements_2025", "measurements", RelationKind::Table),
                     partition(
@@ -1980,6 +1986,7 @@ mod tests {
                         partition_of: None,
                         size: None,
                         rows: None,
+                        comment: None,
                     },
                 ],
                 routines: Vec::new(),
@@ -2064,6 +2071,7 @@ mod tests {
             partition_of: None,
             size,
             rows: None,
+            comment: None,
         };
         let public = &mut catalog.schemas[1].relations;
         public[1].size = Some(1_000);

@@ -440,7 +440,7 @@ the entry and its icon. For `dbdelve_dbdelve.desktop`, set
 
 ## Files from the desktop
 
-Offer DBDelve for databases and the data formats `workspace::files::reader`
+Offer DBDelve for databases and the data formats `db::data_file::reader`
 can read, without writing defaults. Only register `.txt` by extension on
 Windows, since plain text on other platforms includes source files.
 Archive suffixes alone cannot distinguish compressed data from unrelated files.
@@ -449,7 +449,7 @@ Archive suffixes alone cannot distinguish compressed data from unrelated files.
   `Exec=dbdelve %F`, so one launch gets every selected file; `%f` would start a
   process per file, each handing its one over (`crate::instance`). Ship
   `dbdelve.xml` under the channel's name for desktops that lack globs for
-  DuckDB, Parquet and newline-delimited JSON. Never claim all binary files.
+  DuckDB, Parquet, `.tab` and newline-delimited JSON. Never claim all binary files.
 - **Windows**: the installer writes separate database and data file ProgIDs
   per channel and lists the matching one in each
   extension's `OpenWithProgids` under `HKA`, the user's classes or the

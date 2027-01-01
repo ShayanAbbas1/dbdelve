@@ -632,6 +632,7 @@ impl Connection {
                     partition_of: None,
                     size: None,
                     rows,
+                    comment: None,
                 }],
                 routines: Vec::new(),
                 sequences: Vec::new(),

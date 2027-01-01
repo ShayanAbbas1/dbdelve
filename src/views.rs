@@ -68,7 +68,7 @@ use crate::{
     palette::Command,
     result_grid,
     result_grid::{NewValue, ResultGrid},
-    scroller::{SmoothScrollable, scroll_to, smooth_for, smooth_scoped},
+    scroller::{SmoothScrollable, in_view, scroll_to, smooth_for, smooth_scoped},
     selectable::SelectableStyledText,
     session::{
         Conflict, EditMode, Explained, FileBinding, ObjectBody, ObjectTab, OpenRoutine, Profile,
@@ -83,7 +83,7 @@ use crate::{
     ui::{
         Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
         compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
-        kind_color, object_icon, reconnect_button, row_icon, section_label,
+        kind_color, object_icon, reconnect_button, row_icon, rows_label, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -123,11 +123,16 @@ pub struct RowPanel {
     /// value typed out of the filter's reach does not take the focused input
     /// off screen with it.
     pub typing: Option<usize>,
-    /// The tab and grid cell the panel last scrolled to, so it scrolls once
-    /// per click or arrow key and then leaves the panel to the wheel. Cleared
-    /// whenever the panel is folded or off screen, so reopening it scrolls
-    /// again.
+    /// The tab and grid cell the panel last followed, so it scrolls at most
+    /// once per click or arrow key and then leaves the panel to the wheel. It
+    /// stays put on a move to another row once the user has scrolled the
+    /// cell's field away. Cleared whenever the panel is folded or off screen,
+    /// so reopening it scrolls again.
     pub revealed: std::cell::RefCell<Option<(String, usize, usize)>>,
+    /// Where the last frame drew that cell's field among the panel's, `None`
+    /// if the filter left it out. The filter matches values, so the next row
+    /// may have it elsewhere.
+    pub revealed_at: std::cell::Cell<Option<usize>>,
     /// The maps of the selected row's spatial fields, built before the frame
     /// by `sync_row_panel_maps`.
     pub maps: Option<RowMaps>,
@@ -201,12 +206,16 @@ pub struct RowInput {
     /// The values offered under the input, where the column has any, from
     /// when the field is first entered.
     pub choices: Option<crate::choices::Choices>,
+    /// The calendar and time field under it, where the column holds dates or
+    /// times, from then too.
+    pub date_card: Option<Entity<crate::date_card::DateCard>>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_main_content(
     profile: &Profile,
     profiles: &[Profile],
+    live_available: bool,
     split: Option<&crate::session::TabSplit>,
     active_pane: usize,
     mode: ViewMode,
@@ -247,6 +256,8 @@ pub fn render_main_content(
                 tab,
                 group,
                 mirrored,
+                live_available && pane == active_pane,
+                custom_limit,
                 profile,
                 // A diagram reads the connection's own database, so a tab of
                 // another one offers none.
@@ -536,6 +547,7 @@ fn inactive_preview(body: AnyElement, pane: usize, cx: &mut Context<Workspace>) 
 fn object_glyph(object: &ObjectTab) -> &'static str {
     match object.body {
         ObjectBody::Structure { .. } => icon::STRUCTURE,
+        ObjectBody::Board(_) => icon::CHART,
         ObjectBody::Diagram { .. } => icon::DIAGRAM,
         ObjectBody::Users { .. } => icon::USERS,
         _ => object.kind.map_or(icon::TABLE, object_icon),
@@ -897,7 +909,14 @@ fn render_query_surface(
         &tab.query,
         tab.file
             .as_ref()
-            .and_then(|file| render_file_banner(tab.id, file, cx)),
+            .and_then(|file| render_file_banner(tab.id, file, cx))
+            .or_else(|| {
+                profile
+                    .config
+                    .lives_with_its_connection()
+                    .then(|| data_file_banner(profile, tab, cx))
+                    .flatten()
+            }),
         if row_panel.is_some() {
             render_query_toolbar(
                 in_split,
@@ -940,6 +959,74 @@ fn render_query_surface(
             bottom.map(|body| inactive_preview(body, pane, cx))
         },
         cx,
+    )
+}
+
+fn data_file_banner(
+    profile: &Profile,
+    tab: &QueryTab,
+    cx: &mut Context<Workspace>,
+) -> Option<AnyElement> {
+    use crate::session::DataSource;
+    let label = match &tab.source {
+        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path, _) => format!(
+            "Disconnected · {}",
+            crate::ui::visible(&crate::sql_file::file_name(path)).display
+        ),
+        // Older scratch tabs have no file identity. Keep the manual
+        // picker in AI Features without labelling ordinary SQL disconnected.
+        DataSource::Reconnect(None) => return None,
+        DataSource::Checking(..) => "Checking data file…".into(),
+        _ => return None,
+    };
+    let t = *theme(cx);
+    let editor = tab.editor.entity_id();
+    Some(
+        control_row()
+            .gap(px(layout::SPACE_SM))
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(px(layout::chrome(layout::TEXT_SM)))
+            .text_color(t.text_muted)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .when(
+                tab.can_reconnect()
+                    && tab.data_file_hint().is_some_and(|path| path.is_absolute())
+                    && profile.reconnectable_files().nth(1).is_some(),
+                |row| {
+                    let owner = profile.session.explorer_filter.entity_id();
+                    row.child(
+                        button(
+                            "reconnect-all",
+                            "Reconnect all…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "reconnect-all".into())
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_files(owner, window, cx)
+                        })),
+                    )
+                },
+            )
+            .when(tab.can_reconnect(), |row| {
+                row.child(
+                    div().debug_selector(|| "reconnect-file".into()).child(
+                        button(
+                            "reconnect-file",
+                            "Reconnect file…",
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            w.reconnect_data_file(editor, window, cx)
+                        })),
+                    ),
+                )
+            })
+            .into_any_element(),
     )
 }
 
@@ -1518,6 +1605,8 @@ fn render_object(
     tab: &ObjectTab,
     group: Option<&crate::session::Pane>,
     mirrored: bool,
+    live_available: bool,
+    custom_limit: Option<&(LimitTarget, Entity<InputState>)>,
     profile: &Profile,
     draws_diagrams: bool,
     disconnected: bool,
@@ -1534,6 +1623,21 @@ fn render_object(
     // Scopes this tab's scroll state to its own id -- see the same line in
     // `render_query_surface`.
     let scope = Tab::Object(tab.id).scroll_scope(&profile.id);
+    if let ObjectBody::Board(studio) = &tab.body {
+        return div()
+            .id(SharedString::from(scope))
+            .size_full()
+            .overflow_hidden()
+            .children(studio.render_board(
+                &profile.name,
+                mirrored && row_panel.is_none(),
+                live_available,
+                custom_limit,
+                window,
+                cx,
+            ))
+            .into_any_element();
+    }
     if let ObjectBody::Diagram { view, .. } = &tab.body {
         view.update(cx, |view, cx| {
             if view.set_window_corners(bottom_corners) {
@@ -2075,6 +2179,15 @@ fn render_new_row_panel(
                         .child(Input::new(&field.input).small())
                         .children(
                             field
+                                .date_card
+                                .as_ref()
+                                .filter(|card| {
+                                    form.typing == Some(index) && card.read(cx).is_shown()
+                                })
+                                .map(|card| crate::date_card::under_input(card, &t, cx)),
+                        )
+                        .children(
+                            field
                                 .choices
                                 .as_ref()
                                 .filter(|choices| form.typing == Some(index) && choices.is_shown())
@@ -2436,6 +2549,12 @@ fn render_results(
     };
     let pane = div().flex_1().min_h_0();
     let pane = match json {
+        None if shown == ResultView::Chart => pane.child(crate::workspace::render_chart(
+            session,
+            results.read(cx).delegate(),
+            t,
+            cx,
+        )),
         None if shown == ResultView::Compare => {
             let current = results.read(cx).delegate().shared_result();
             pane.child(crate::workspace::render_comparison(session, current, t, cx))
@@ -3133,14 +3252,14 @@ fn render_result_body(
                 // handler steps from its stale column.
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectNextColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, 1, cx))
+                    move |_: &SelectNextColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, 1, window, cx))
                     }
                 })
                 .capture_action({
                     let results = results.clone();
-                    move |_: &SelectPrevColumn, _, cx| {
-                        results.update(cx, |table, cx| result_grid::step_col(table, -1, cx))
+                    move |_: &SelectPrevColumn, window, cx| {
+                        results.update(cx, |table, cx| result_grid::step_col(table, -1, window, cx))
                     }
                 })
                 .capture_action(ring_to_library_first::<SelectDown>(results))
@@ -3808,11 +3927,22 @@ fn render_row_inspector(
         .collect();
 
     let reveal = active.map(|(row, col)| (scope.to_owned(), row, col));
-    if *row_panel.revealed.borrow() != reveal {
-        if let Some(ix) = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col)) {
+    let at = active.and_then(|(_, col)| fields.iter().position(|(c, _)| *c == col));
+    let last = row_panel.revealed.replace(reveal.clone());
+    let last_at = row_panel.revealed_at.replace(at);
+    if last != reveal {
+        // Another row, whichever column, with the last cell's field scrolled
+        // out of view: the user is reading other fields, and going from row
+        // to row to compare them.
+        let reading = match (&last, active) {
+            (Some((tab, from, _)), Some((to, _))) if tab == scope && *from != to => {
+                last_at.is_some_and(|ix| !in_view("row-inspector", scope, ix, cx))
+            }
+            _ => false,
+        };
+        if !reading && let Some(ix) = at {
             scroll_to("row-inspector", scope, ix, cx);
         }
-        row_panel.revealed.replace(reveal);
     }
 
     // The inputs in the order they are drawn, each with its place among the
@@ -4006,6 +4136,7 @@ fn render_row_inspector(
                             _ => None,
                         };
                         div()
+                            .debug_selector(move || format!("row-field-{col_ix}"))
                             .group(group)
                             .flex()
                             .flex_col()
@@ -4104,12 +4235,19 @@ fn render_row_inspector(
                                                 pick,
                                             )
                                         });
+                                    let card = inputs
+                                        .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
+                                        .filter(|_| row_panel.typing == Some(col_ix))
+                                        .and_then(|field| field.date_card.as_ref())
+                                        .filter(|card| card.read(cx).is_shown())
+                                        .map(|card| crate::date_card::under_input(card, &t, cx));
                                     // Lines as typed, not as wrapped: a long
                                     // value on one line steps off at once.
                                     row.child(
                                         div()
                                             .relative()
                                             .children(list)
+                                            .children(card)
                                             // Ahead of the field's own keys
                                             // while its list shows: Enter
                                             // takes the highlighted value, and
@@ -4379,7 +4517,6 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let rows_label = |rows: usize| format!("{} rows", group_thousands(rows as u64));
     let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
@@ -4388,12 +4525,16 @@ pub(crate) fn row_limit_menu(
                 choice: QueryChoice::Limit(rows),
             }),
             LimitTarget::Relation(_) => Box::new(SetRowLimit { rows }),
+            LimitTarget::Board(revision) => {
+                Box::new(crate::actions::SetBoardLimit { revision, rows })
+            }
             LimitTarget::Default => Box::new(SetDefaultRowLimit { rows }),
         }
     };
     let id = match target {
         LimitTarget::Query(id) => gpui::ElementId::from(("query-limit", id.as_u64())),
         LimitTarget::Relation(id) => ("relation-limit", id).into(),
+        LimitTarget::Board(revision) => ("board-limit", revision).into(),
         LimitTarget::Default => "default-limit".into(),
     };
     button(id, label, Tone::Quiet, Control::Compact, t)
@@ -4747,6 +4888,7 @@ pub(crate) fn render_paging(
 
     preview.map(|_| {
         div()
+            .debug_selector(|| "table-paging".into())
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -5488,6 +5630,20 @@ fn render_tab_strip(
                 .child(rail_of(this, &group))
                 .child(icon_of(this, object_glyph(object)))
                 .child(name_label(object.label().to_string()))
+                .when(
+                    matches!(&object.body,crate::session::ObjectBody::Board(s) if s.unsaved(cx)),
+                    |chip| {
+                        let name = chip_selector("dirty", pid, this);
+                        chip.child(
+                            div()
+                                .debug_selector(move || name)
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(t.text),
+                        )
+                    },
+                )
                 // One relation can have as many tabs as it has filters (spec §6.3),
                 // so a strip that labelled them all `customers` would cost a click
                 // each to tell apart. Bounded and ellipsized: a filter can be long.

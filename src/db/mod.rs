@@ -26,6 +26,7 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
+pub(crate) mod data_file;
 mod databricks;
 #[cfg(all(test, target_os = "linux"))]
 mod driver_benchmark;
@@ -34,16 +35,19 @@ mod driver_capabilities;
 #[cfg(feature = "desktop")]
 mod duckdb;
 mod duckdb_info;
+mod duplicate_database;
 mod external;
 mod graph;
 use graph::{assemble_schema_graph, schema_literals};
 pub(crate) mod cloudsql;
 mod include;
 pub(crate) mod k8s;
+pub(crate) mod maintenance;
 mod mongo;
 mod mssql;
 mod mysql;
 mod mysql_roles;
+mod native_tools;
 pub(crate) mod odbc_string;
 mod oracle;
 mod password_command;
@@ -55,6 +59,8 @@ mod redis;
 pub(crate) mod remote;
 mod rewrites;
 pub mod roles;
+mod server_activity;
+mod server_status;
 mod snowflake;
 mod spec;
 #[cfg(test)]
@@ -86,16 +92,20 @@ pub use external::{ExternalConfig, SessionOptions as OdbcOptions};
 pub use graph::{GraphColumn, KeyTarget, SchemaGraph};
 #[cfg(test)]
 pub use graph::{GraphKey, GraphTable};
-pub(crate) use include::same_name;
 pub use include::{Include, Shown, TableFilter};
+pub(crate) use include::{is_pattern, lists_only_itself, same_name};
+pub(crate) use native_tools::NativeTool;
 pub use password_command::{PasswordCommand, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
+pub(crate) use server_activity::ServerReport;
 #[cfg(all(test, feature = "native-snowflake"))]
 pub(crate) use snowflake::mock as snowflake_mock;
 #[cfg(test)]
 pub(crate) use sqlite::tests::COMMIT_ANSWER_LOST as SQLITE_COMMIT_ANSWER_LOST;
 pub use ssh::askpass;
+#[cfg(windows)]
+pub(crate) use ssh::kill_on_close_job;
 
 pub use aws::aws_profiles;
 pub use databricks::{DatabricksConfig, normalize_host as databricks_host};
@@ -109,7 +119,7 @@ pub use spec::{Abilities, Hints, Hooks};
 pub use spec::{
     BinaryLiteral, EngineSpec, ExplainPrefix, ForeignTable, FormatDialect, IdentifierQuote,
     MaterializedViewDrop, Paging, Params, ParserDialect, RegexMatch, SelectTop, SkipDuplicates,
-    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Truncate, TypedExplain,
+    SqlSpec, StatementSplit, StringPrefix, SubstringMatch, Temporal, Truncate, TypedExplain,
 };
 pub use spec::{
     ForeignKeyReplay, IdentityInsert, ReadOnlySession, SchemaExport, SessionTimeZone,
@@ -1492,6 +1502,13 @@ impl Engine {
         self.spec().is_numeric_type(data_type)
     }
 
+    /// Whether a column of `data_type` holds dates, times of day or both, and
+    /// so what a picker for one offers. `None` for anything else, and for an
+    /// array of them.
+    pub fn temporal(self, data_type: &str) -> Option<spec::Temporal> {
+        self.spec().temporal(data_type)
+    }
+
     /// True and false as a column of `data_type` shows them and takes them
     /// back, or `None` where that is no boolean type.
     pub fn boolean_values(self, data_type: &str) -> Option<[&'static str; 2]> {
@@ -1897,9 +1914,23 @@ pub enum ConnectionConfig {
 }
 
 /// What an agent is told when its write is aimed at a DuckDB database.
-pub const DUCKDB_WRITE_REFUSED: &str = "An agent's write is not run on a DuckDB database: a write from a second connection to the file is lost.";
+pub const DUCKDB_WRITE_REFUSED: &str = "Agents cannot write to DuckDB. Shared data files are read-only, and writes through a second connection to a database file could be lost.";
 
 impl ConnectionConfig {
+    /// The configured driver must support bounded snapshot fetches. Recheck
+    /// the live transport with Connection::bounds_preview_bytes before use.
+    pub(crate) fn supports_dashboard_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres(_)
+                | Self::MySql(_)
+                | Self::MariaDb(_)
+                | Self::SqlServer(_)
+                | Self::Sqlite { .. }
+                | Self::DuckDb { .. }
+        )
+    }
+
     /// A Postgres profile that names no connection service.
     pub fn postgres(server: ServerConfig) -> Self {
         Self::Postgres(PostgresConfig {
@@ -1911,36 +1942,23 @@ impl ConnectionConfig {
     /// A DuckDB profile on the database `path` opens, with nothing picked.
     pub fn duckdb(path: String, statement_timeout: u32) -> Self {
         Self::DuckDb {
-            path,
+            // A name-only edit must not reconnect and lose the tables of
+            // a stored profile that used a blank or padded temporary path.
+            path: if duckdb_in_memory(&path) {
+                DUCKDB_IN_MEMORY.to_owned()
+            } else {
+                path
+            },
             statement_timeout,
             database: String::new(),
             schema: None,
         }
     }
 
-    /// Whether this is a DuckDB database that lives only inside the user's own
-    /// instance: a blank path or [`DUCKDB_IN_MEMORY`].
-    fn is_duckdb_in_memory(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. }
-            if matches!(path.trim(), "" | DUCKDB_IN_MEMORY))
-    }
-
-    /// Whether an agent's connection is opened for each call and dropped when
-    /// it ends, rather than kept: true only for a DuckDB file. A second DuckDB
-    /// instance's view of the file is frozen at open, so a kept one would read
-    /// a copy that goes stale as the user commits.
+    /// Each DuckDB agent call gets a fresh instance. A file-backed instance
+    /// would otherwise go stale, and file grants belong only to this call.
     pub fn agent_opens_per_call(&self) -> bool {
-        matches!(self, Self::DuckDb { .. }) && !self.is_duckdb_in_memory()
-    }
-
-    /// Why an agent may not read this profile at all, when it may not: an
-    /// in-memory DuckDB database exists only inside the user's own instance,
-    /// so an agent's connection would open an empty one and read it as the
-    /// user's. Asked before anything opens.
-    pub fn agent_refusal(&self) -> Option<&'static str> {
-        self.is_duckdb_in_memory().then_some(
-            "This connection is an in-memory DuckDB database, which has no separate connection an agent can read.",
-        )
+        matches!(self, Self::DuckDb { .. })
     }
 
     /// Whether the agent's read connection to this profile is held to reads by
@@ -2289,10 +2307,11 @@ impl ConnectionConfig {
             Self::Postgres(postgres) if database.is_empty() && postgres.service.is_none() => {
                 Some("postgres".into())
             }
-            Self::Redis(_) => Some(format!(
-                "db{}",
-                if database.is_empty() { "0" } else { database }
-            )),
+            // One that is no number is refused at connect, which names it as typed.
+            Self::Redis(_) => Some(match redis::database_number(database) {
+                Ok(number) => format!("db{number}"),
+                Err(_) => database.to_string(),
+            }),
             _ => Some(database.to_string()).filter(|name| !name.is_empty()),
         }
     }
@@ -2632,6 +2651,19 @@ impl ConnectionConfig {
             || self.reaches() != edited.reaches()
     }
 
+    /// A stable file key for local snapshots. Use the same boundary as
+    /// `retargets`, without putting connection details in a filename.
+    pub(crate) fn snapshot_key(&self) -> String {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(&[u8::from(matches!(self, Self::External(_)))]);
+        let engine = self.engine().as_str();
+        for part in std::iter::once(engine).chain(self.reaches().iter().map(String::as_str)) {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        hex::encode(digest.finish().as_ref())
+    }
+
     /// What [`Self::retargets`] compares, one string per part of the target.
     fn reaches(&self) -> Vec<String> {
         let tunnel = [
@@ -2695,7 +2727,19 @@ impl ConnectionConfig {
                 account.user.clone(),
             ],
             Self::External(external) => {
-                vec![external.plugin.id.to_string(), external.connection.clone()]
+                let mut parts = vec![
+                    external.plugin.id.to_string(),
+                    external.connection.clone(),
+                    // Distinguish even a tunnel-shaped login from an old snapshot
+                    // whose key went straight from connection string to tunnel.
+                    format!("user {}", external.user),
+                ];
+                // A driver can override the DSN's database without changing the
+                // connection string. Keep existing keys for unmodified DSNs.
+                if let Some(database) = self.database().filter(|name| !name.is_empty()) {
+                    parts.push(format!("database {database}"));
+                }
+                parts
             }
         };
         place
@@ -2708,7 +2752,13 @@ impl ConnectionConfig {
     /// a DuckDB in memory does: closing the connection for being idle would
     /// throw away every table in it.
     pub fn lives_with_its_connection(&self) -> bool {
-        matches!(self, Self::DuckDb { path, .. } if duckdb_info::is_in_memory(path))
+        matches!(self, Self::DuckDb { path, .. } if duckdb_in_memory(path))
+    }
+
+    /// A file named memory.duckdb and an attached database on a temporary
+    /// connection must both keep their real names.
+    pub fn is_temporary_catalog(&self, database: &str) -> bool {
+        self.lives_with_its_connection() && database == "memory"
     }
 
     /// The database file the profile opens, as its driver reads what is
@@ -2717,7 +2767,7 @@ impl ConnectionConfig {
         match self {
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => Some(path),
             // DuckDB trims what it opens; SQLite opens a name with spaces.
-            Self::DuckDb { path, .. } if !duckdb_info::is_in_memory(path) => Some(path.trim()),
+            Self::DuckDb { path, .. } if !duckdb_in_memory(path) => Some(path.trim()),
             _ => None,
         }
     }
@@ -2735,7 +2785,7 @@ impl ConnectionConfig {
             Self::MongoDb(mongo) => mongo.endpoint(),
             Self::SshFile { host, path, .. } => format!("{host}:{path}"),
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => path.clone(),
-            Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => "in memory".to_string(),
+            Self::DuckDb { path, .. } if duckdb_in_memory(path) => "Temporary database".to_string(),
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
             Self::Databricks(config) => config.host.clone(),
@@ -2958,6 +3008,25 @@ impl Connection {
             ConnectionConfig::External(external) => {
                 external::Connection::open(&external).map(Self::External)
             }
+        }
+    }
+
+    pub(crate) fn open_agent_files(
+        files: &[data_file::DataFile],
+        sql: Option<&str>,
+        timeout: u32,
+    ) -> Result<(Self, Vec<String>), DbError> {
+        #[cfg(feature = "desktop")]
+        {
+            duckdb::Connection::open_agent_files(files, sql, timeout)
+                .map(|(connection, problems)| (Self::DuckDb(connection), problems))
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = (files, sql, timeout);
+            Err(plain_error(
+                "DuckDB requires the desktop application.".into(),
+            ))
         }
     }
 
@@ -4759,6 +4828,17 @@ impl Connection {
         }
     }
 
+    /// Larger dashboard previews need a byte check as rows arrive. A remote
+    /// worker or plugin would need to enforce the budget on its own end.
+    pub(crate) fn bounds_preview_bytes(&self) -> bool {
+        match self {
+            Self::Postgres(_) | Self::MySql(_) | Self::SqlServer(_) | Self::Sqlite(_) => true,
+            #[cfg(feature = "desktop")]
+            Self::DuckDb(_) => true,
+            _ => false,
+        }
+    }
+
     /// A session-scoped agent grant needs the original live SSH transport.
     pub(crate) fn supports_session_grant(&self) -> bool {
         matches!(self, Self::SshFile(..)) && !self.is_lost()
@@ -5321,6 +5401,9 @@ pub struct Relation {
     /// also wherever the statistics were never gathered. An estimate unless
     /// [`Target::exact_row_estimates`] says otherwise.
     pub rows: Option<u64>,
+    /// As the server stores it; `None` where there is none or the engine's
+    /// catalog reads none, never an empty string.
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -5919,12 +6002,23 @@ pub fn applied(engine: Engine, error: &DbError) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PreviewBudget {
+    pub bytes: usize,
+    pub columns: usize,
+    pub sample_rows: usize,
+}
+
 /// How a user statement's rows are taken: how many are kept, where they go as
 /// they arrive, and whether the statement may be stopped once there are
 /// enough of them.
 #[derive(Clone, Copy, Default)]
 pub struct Fetch<'a> {
     pub limit: Option<usize>,
+    /// On drivers with `bounds_preview_bytes`, keep the row that hits the
+    /// byte budget so oversized snapshots fail validation. If the schema
+    /// alone is too wide, keep only the sample the reply can use.
+    pub preview: Option<PreviewBudget>,
     pub feed: Option<&'a Feed>,
     /// The submission is one statement that only reads, as `sql::stoppable`
     /// judges it, so stopping it at the limit loses nothing it was going to
@@ -5946,6 +6040,20 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
+    fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
+        self.limit.is_some_and(|limit| rows >= limit)
+            || self.preview.is_some_and(|p| {
+                // Even an empty string needs quotes and a separator in a saved
+                // row. Stop impossible snapshots before collecting millions of
+                // cell offsets for empty or NULL values on a wide result.
+                bytes >= p.bytes
+                    || (rows >= p.sample_rows
+                        && (columns > p.columns
+                            || rows.saturating_mul(columns.saturating_mul(3).saturating_add(2))
+                                >= p.bytes))
+            })
+    }
+
     /// [`Fetch::held`], as the error an engine returns before sending. What it
     /// hands back calls [`Fetch::let_go`] when dropped, so it is bound where
     /// it is dropped before the engine's lock on the connection is.
@@ -5982,7 +6090,9 @@ struct Shared {
     fed: Mutex<Fed>,
     /// Signalled whenever rows leave, for a push waiting under `bound`.
     room: Condvar,
+    ready: Condvar,
     bound: Option<usize>,
+    copy_computed: Option<Vec<String>>,
 }
 
 /// What a [`Feed`] holds since it was last taken from.
@@ -6017,6 +6127,16 @@ impl Feed {
     pub fn bounded(rows: usize) -> Self {
         Self(Arc::new(Shared {
             bound: Some(rows),
+            ..Shared::default()
+        }))
+    }
+
+    /// An INSERT draft needs to reject values that cannot be reconstructed
+    /// from the column type before the driver loses their storage class.
+    pub(crate) fn for_table_copy(rows: usize, computed: &[String]) -> Self {
+        Self(Arc::new(Shared {
+            bound: Some(rows),
+            copy_computed: Some(computed.to_vec()),
             ..Shared::default()
         }))
     }
@@ -6057,6 +6177,9 @@ impl Feed {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         fed.rows.push(row);
+        if self.0.bound == Some(fed.rows.len()) {
+            self.0.ready.notify_one();
+        }
     }
 
     /// Keep the consumer's bound even when a worker delivers many rows
@@ -6076,7 +6199,30 @@ impl Feed {
                 .unwrap_or_else(PoisonError::into_inner);
             let room = bound - fed.rows.len();
             fed.rows.extend(rows.by_ref().take(room));
+            if fed.rows.len() == bound {
+                self.0.ready.notify_one();
+            }
         }
+    }
+
+    /// A worker consuming a bounded feed needs neither a copy of the
+    /// column metadata nor a wake-up for each row. Flush partial batches
+    /// on timeout so the worker can also poll for cancellation.
+    pub(crate) fn drain_batch(&self, wait: bool) -> (usize, usize, Vec<Row>) {
+        let mut fed = self.lock();
+        if wait {
+            fed = self
+                .0
+                .ready
+                .wait_timeout_while(fed, std::time::Duration::from_millis(10), |f| {
+                    Some(f.rows.len()) != self.0.bound
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let rows = std::mem::take(&mut fed.rows);
+        self.0.room.notify_all();
+        (fed.set, fed.columns.len(), rows)
     }
 
     /// The rows since the last take, under the set's columns, typed once the
@@ -6154,6 +6300,25 @@ impl Feed {
     pub(crate) fn types(&self) -> Option<Vec<String>> {
         let fed = self.lock();
         (!fed.types.is_empty()).then(|| fed.types.clone())
+    }
+}
+
+/// A dashboard consumes its feed off the UI thread. Once column types
+/// arrive, finish any early spatial rows in place without copying the grid.
+pub(crate) fn render_fed_spatial(engine: Engine, result: &mut QueryResult) {
+    if engine != Engine::Postgres {
+        return;
+    }
+    let spatial: Vec<_> = result
+        .columns
+        .iter()
+        .map(|c| c.data_type.as_deref().is_some_and(is_spatial_type))
+        .collect();
+    if spatial.contains(&true) {
+        for row in &mut result.rows {
+            postgres::format_spatial_row(row, &spatial);
+        }
+        result.bytes = result.rows.iter().map(Row::text_len).sum();
     }
 }
 
@@ -6932,6 +7097,12 @@ pub(super) fn assemble_catalog(
             partition_of: optional_cell(&relations, row, "partition_of").map(str::to_string),
             size: optional_cell(&relations, row, "size_bytes").and_then(|v| v.parse().ok()),
             rows: optional_cell(&relations, row, "row_estimate").and_then(|v| v.parse().ok()),
+            comment: optional_cell(&relations, row, "relation_comment")
+                .map(str::to_string)
+                .or_else(|| {
+                    let encoding = optional_cell(&relations, row, "relation_comment_encoding");
+                    hex_cell(&relations, row, "relation_comment_hex", encoding)
+                }),
         });
     }
 
@@ -7308,6 +7479,40 @@ fn optional_cell<'a>(result: &'a QueryResult, row: &'a Row, column_name: &str) -
     row.get(index).filter(|value| !value.is_empty())
 }
 
+/// Free text a server sent as hex bytes, since it may not be UTF-8 there: a
+/// byte that is no character shows as `�` rather than failing the whole read.
+/// `encoding` is what the bytes are in, as Postgres names it; `None` is UTF-8.
+fn hex_cell(
+    result: &QueryResult,
+    row: &Row,
+    column_name: &str,
+    encoding: Option<&str>,
+) -> Option<String> {
+    let bytes = hex::decode(optional_cell(result, row, column_name)?).ok()?;
+    let encoding = encoding.map_or(encoding_rs::UTF_8, postgres_encoding);
+    Some(encoding.decode_without_bom_handling(&bytes).0.into_owned())
+}
+
+/// UTF-8 for `SQL_ASCII`, which says nothing of its bytes, and for the few
+/// encodings with no decoder here (`EUC_TW`, `MULE_INTERNAL`).
+fn postgres_encoding(name: &str) -> &'static encoding_rs::Encoding {
+    let label = match name {
+        "LATIN7" => "iso-8859-13".into(),
+        "LATIN8" => "iso-8859-14".into(),
+        "LATIN9" => "iso-8859-15".into(),
+        "LATIN10" => "iso-8859-16".into(),
+        "KOI8R" => "koi8-r".into(),
+        "KOI8U" => "koi8-u".into(),
+        "EUC_CN" => "gb2312".into(),
+        "WIN866" => "ibm866".into(),
+        _ => match name.strip_prefix("WIN") {
+            Some(page) => format!("windows-{page}"),
+            None => name.replace('_', "-"),
+        },
+    };
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
 pub(super) fn unexpected_catalog_value(label: &str, value: &str) -> DbError {
     plain_error(format!("Catalog query returned unknown {label} {value}."))
 }
@@ -7613,6 +7818,23 @@ pub(super) fn result(columns: &[&str], rows: &[&[Option<&str>]]) -> QueryResult 
             .collect(),
         ..Default::default()
     }
+}
+
+/// The relations of `schema` the `live_` comment tests make, with the comment
+/// the catalog read for each.
+#[cfg(test)]
+pub(super) fn table_comments<'a>(
+    catalog: &'a Catalog,
+    schema: &str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    catalog
+        .schemas
+        .iter()
+        .filter(|found| found.name == schema)
+        .flat_map(|found| &found.relations)
+        .filter(|relation| relation.name.starts_with("dbdelve_test_comments"))
+        .map(|relation| (relation.name.as_str(), relation.comment.as_deref()))
+        .collect()
 }
 
 /// The live checks every engine's `live_` tests make of a queue run at once,
@@ -9171,6 +9393,57 @@ mod tests {
     }
 
     #[test]
+    fn dates_and_times_are_told_by_type_on_every_sql_engine() {
+        const DATE: Option<Temporal> = Some(Temporal::Date);
+        const TIME: Option<Temporal> = Some(Temporal::Time { zoned: false });
+        const TIME_TZ: Option<Temporal> = Some(Temporal::Time { zoned: true });
+        const BOTH: Option<Temporal> = Some(Temporal::DateTime { zoned: false });
+        const BOTH_TZ: Option<Temporal> = Some(Temporal::DateTime { zoned: true });
+
+        for (engine, data_type, expected) in [
+            (Engine::Postgres, "date", DATE),
+            (Engine::Postgres, "timestamp(3) without time zone", BOTH),
+            (Engine::Postgres, "timestamp(3) with time zone", BOTH_TZ),
+            (Engine::Postgres, "timestamptz", BOTH_TZ),
+            (Engine::Postgres, "time without time zone", TIME),
+            (Engine::Postgres, "time with time zone", TIME_TZ),
+            (Engine::Postgres, "timestamptz[]", None),
+            (Engine::Postgres, "timestamp(3)[]", None),
+            (Engine::Postgres, "_date", None),
+            (Engine::Postgres, "interval", None),
+            (Engine::Postgres, "daterange", None),
+            (Engine::MySql, "datetime(6)", BOTH),
+            (Engine::MySql, "timestamp", BOTH_TZ),
+            // Which refuses an offset in a literal.
+            (Engine::MariaDb, "timestamp", BOTH),
+            (Engine::MySql, "year", None),
+            (Engine::MariaDb, "time", TIME),
+            (Engine::Sqlite, "DATETIME", BOTH),
+            (Engine::DuckDb, "TIMESTAMP WITH TIME ZONE", BOTH_TZ),
+            (Engine::DuckDb, "TIMESTAMP", BOTH),
+            (Engine::DuckDb, "TIMESTAMP_NS", BOTH),
+            (Engine::Snowflake, "TIMESTAMP_NTZ(9)", BOTH),
+            (Engine::Snowflake, "TIMESTAMP_TZ(9)", BOTH_TZ),
+            (Engine::Databricks, "TIMESTAMP", BOTH_TZ),
+            (Engine::Databricks, "TIMESTAMP_NTZ", BOTH),
+            (Engine::SqlServer, "datetimeoffset(7)", BOTH_TZ),
+            (Engine::SqlServer, "smalldatetime", BOTH),
+            // A row version, which is bytes.
+            (Engine::SqlServer, "timestamp", None),
+            (Engine::ClickHouse, "Nullable(DateTime64(3, 'UTC'))", BOTH),
+            (Engine::ClickHouse, "Date32", DATE),
+            (Engine::ClickHouse, "Array(DateTime)", None),
+            (Engine::MongoDb, "date", None),
+        ] {
+            assert_eq!(
+                engine.temporal(data_type),
+                expected,
+                "{engine:?} {data_type}"
+            );
+        }
+    }
+
+    #[test]
     fn a_boolean_column_is_told_by_its_type_and_spelled_as_its_cells_are() {
         use Engine::*;
         for (engine, data_type, values) in [
@@ -9470,6 +9743,50 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_login_retargets_snapshots_even_on_the_same_dsn() {
+        let config = every_shape()
+            .into_iter()
+            .find_map(|config| match config {
+                ConnectionConfig::External(external) => Some(external),
+                _ => None,
+            })
+            .unwrap();
+        let login = |user: &str, password: &str| {
+            ConnectionConfig::External(ExternalConfig {
+                user: user.into(),
+                password: password.into(),
+                ..config.clone()
+            })
+        };
+        let stored = login("alice@example.test", "");
+        let rotated = login("alice@example.test", "new password");
+        assert!(!stored.retargets(&rotated));
+        assert_eq!(stored.snapshot_key(), rotated.snapshot_key());
+        for other in [login("bob", ""), login("", "")] {
+            assert!(stored.retargets(&other));
+            assert_ne!(stored.snapshot_key(), other.snapshot_key());
+        }
+    }
+
+    #[test]
+    fn odbc_snapshot_key_follows_the_selected_database() {
+        let mut profile = every_shape()
+            .into_iter()
+            .find(|c| matches!(c, ConnectionConfig::External(_)))
+            .unwrap();
+        let ConnectionConfig::External(external) = &mut profile else {
+            unreachable!()
+        };
+        external.speaks = Engine::Postgres;
+        let mut other = profile.clone();
+        other.set_database("other".into());
+        let switched = profile.target().switches_database();
+        assert_eq!(other.database() == Some("other"), switched);
+        assert_eq!(profile.retargets(&other), switched);
+        assert_eq!(profile.snapshot_key() != other.snapshot_key(), switched);
+    }
+
+    #[test]
     fn an_edit_retargets_only_for_where_it_connects() {
         let stored = ConnectionConfig::postgres(ServerConfig {
             host: "db.example.test".into(),
@@ -9483,6 +9800,19 @@ mod tests {
             change(&mut server);
             ConnectionConfig::postgres(server)
         };
+
+        assert_eq!(
+            stored.snapshot_key(),
+            edited(|server| server.password = "new password".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.database = "another".into()).snapshot_key()
+        );
+        assert_ne!(
+            stored.snapshot_key(),
+            edited(|server| server.user = "another".into()).snapshot_key()
+        );
 
         // The same server and database, reached another way.
         assert!(!stored.retargets(&stored.clone()));
@@ -10303,6 +10633,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 })
                 .collect(),
             routines: routines
@@ -10436,6 +10767,17 @@ mod tests {
     }
 
     #[test]
+    fn a_redis_database_is_named_as_the_server_lists_it_however_it_was_typed() {
+        for (typed, listed) in [("", "db0"), ("3", "db3"), ("db3", "db3"), ("03", "db3")] {
+            let config = ConnectionConfig::Redis(ServerConfig {
+                database: typed.into(),
+                ..ServerConfig::default()
+            });
+            assert_eq!(config.database_name().as_deref(), Some(listed), "{typed:?}");
+        }
+    }
+
+    #[test]
     fn a_snowflake_profile_picks_its_schema_and_drops_it_with_the_database() {
         let mut config = ConnectionConfig::Snowflake(SnowflakeConfig {
             database: "analytics".into(),
@@ -10511,6 +10853,53 @@ mod tests {
             // function call both have to survive untouched.
             assert_eq!(engine.unquote_identifier("3"), "3");
             assert_eq!(engine.unquote_identifier("lower(name)"), "lower(name)");
+        }
+    }
+
+    #[test]
+    fn a_postgres_encoding_is_decoded_as_itself_and_an_unknown_one_as_utf8() {
+        for (name, decoder) in [
+            ("UTF8", "UTF-8"),
+            ("SQL_ASCII", "UTF-8"),
+            ("EUC_TW", "UTF-8"),
+            ("LATIN1", "windows-1252"),
+            ("LATIN2", "ISO-8859-2"),
+            ("LATIN9", "ISO-8859-15"),
+            ("ISO_8859_5", "ISO-8859-5"),
+            ("WIN1251", "windows-1251"),
+            ("WIN874", "windows-874"),
+            ("WIN866", "IBM866"),
+            ("KOI8R", "KOI8-R"),
+            ("EUC_JP", "EUC-JP"),
+            ("EUC_KR", "EUC-KR"),
+            ("EUC_CN", "GBK"),
+        ] {
+            assert_eq!(postgres_encoding(name).name(), decoder, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_relations_comment_reads_as_text_or_bytes_and_a_blank_one_is_none() {
+        for (column, stored, shown) in [
+            ("relation_comment", "What was said", "What was said"),
+            ("relation_comment_hex", "63697474c3a0", "città"),
+            ("relation_comment_hex", "63616666e8", "caff\u{fffd}"),
+        ] {
+            let relations = result(
+                &["schema_name", "relation_name", "relation_kind", column],
+                &[
+                    &[Some("public"), Some("said"), Some("table"), Some(stored)],
+                    &[Some("public"), Some("blank"), Some("table"), Some("")],
+                    &[Some("public"), Some("none"), Some("table"), None],
+                ],
+            );
+            let catalog = assemble_catalog(relations, QueryResult::default()).unwrap();
+            let comments: Vec<_> = catalog.schemas[0]
+                .relations
+                .iter()
+                .map(|relation| relation.comment.as_deref())
+                .collect();
+            assert_eq!(comments, [Some(shown), None, None]);
         }
     }
 
@@ -10605,6 +10994,7 @@ mod tests {
                     partition_of: None,
                     size: None,
                     rows: None,
+                    comment: None,
                 },
                 Relation {
                     name: "events_2026".into(),
@@ -10612,6 +11002,7 @@ mod tests {
                     partition_of: Some("events".into()),
                     size: Some(8192),
                     rows: Some(1200),
+                    comment: None,
                 },
             ]
         );
@@ -11048,37 +11439,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_duckdb_file_is_opened_per_call_and_only_in_memory_is_refused() {
-        let in_memory = |path: &str| ConnectionConfig::duckdb(path.to_string(), 0);
-        let mut per_call = vec![];
-        let mut refused = vec![];
-        for config in every_shape().into_iter().chain([
-            in_memory(""),
-            in_memory("  "),
-            in_memory(DUCKDB_IN_MEMORY),
-        ]) {
-            let name = format!(
-                "{:?} {}",
-                config.engine(),
-                config.identifying_text().join(",")
+    fn duckdb_is_always_opened_per_call() {
+        for config in every_shape().into_iter().chain(
+            ["", "  ", DUCKDB_IN_MEMORY].map(|path| ConnectionConfig::duckdb(path.into(), 0)),
+        ) {
+            assert_eq!(
+                config.agent_opens_per_call(),
+                matches!(config, ConnectionConfig::DuckDb { .. })
             );
-            if config.agent_opens_per_call() {
-                per_call.push(name.clone());
-            }
-            if config.agent_refusal().is_some() {
-                refused.push(name);
-            }
         }
-        assert_eq!(per_call, ["DuckDb /tmp/c.duckdb"]);
-        assert_eq!(refused.len(), 3, "{refused:?}");
-        assert!(refused.iter().all(|name| name.starts_with("DuckDb")));
-        assert_eq!(
-            in_memory(DUCKDB_IN_MEMORY).agent_refusal(),
-            Some(
-                "This connection is an in-memory DuckDB database, which has no separate connection an agent can read."
-            )
-        );
-        assert!(!in_memory("").agent_opens_per_call());
     }
 
     #[test]

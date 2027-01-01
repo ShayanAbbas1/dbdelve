@@ -18,6 +18,7 @@ use gpui::{AnyWindowHandle, AsyncApp, WeakEntity};
 
 use super::*;
 use crate::connection_form::{default_profile_name, starting_mode};
+use crate::db::data_file;
 use crate::sql_file::{canonical, file_name};
 
 /// What one path handed over at launch comes to.
@@ -130,7 +131,7 @@ pub(crate) fn opening<'a>(
         }
         // Only regular files, after saved profiles and database signatures:
         // a database can have any suffix, and a pipe would stall the reader.
-        None if files::reader(path).is_some() => Opening::Data,
+        None if data_file::reader(path).is_some() => Opening::Data,
         _ => refused("is not a supported database or data file."),
     }
 }
@@ -169,7 +170,7 @@ fn engine_of(path: &Path) -> Option<Engine> {
         // In a data file even {"key":"DUCK"} matches the magic. DuckDB
         // follows it with a little-endian storage version (999 since 2.0)
         // whose third and fourth bytes are both zero.
-        && (files::reader(path).is_none() || header.get(14..16) == Some(&[0, 0]))
+        && (data_file::reader(path).is_none() || header.get(14..16) == Some(&[0, 0]))
     {
         Some(Engine::DuckDb)
     } else {

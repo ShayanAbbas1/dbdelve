@@ -871,6 +871,7 @@ mod tests {
             partition_of: partition_of.map(Into::into),
             size: None,
             rows: None,
+            comment: None,
         };
         let catalog = Catalog {
             schemas: vec![Schema {
@@ -1002,6 +1003,7 @@ mod tests {
                 partition_of: None,
                 size: None,
                 rows: None,
+                comment: None,
             }],
             routines: Vec::new(),
             sequences: Vec::new(),

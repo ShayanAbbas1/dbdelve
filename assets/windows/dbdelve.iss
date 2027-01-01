@@ -175,6 +175,7 @@ Root: HKA; Subkey: "Software\Classes\{#MyDataProgId}\DefaultIcon"; ValueType: st
 Root: HKA; Subkey: "Software\Classes\{#MyDataProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\.csv\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.tsv\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.tab\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.parquet\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.parq\OpenWithProgids"; ValueType: string; ValueName: "{#MyDataProgId}"; ValueData: ""; Flags: uninsdeletevalue

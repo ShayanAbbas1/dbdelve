@@ -42,9 +42,8 @@ use crate::{
     sql::{AgentVerdict, agent_gate_on},
 };
 
-// ponytail: an agent is told the first hundred rows, and the tool takes no
-// count, so what a call can cost the model's context does not depend on what
-// the model asks for. The upgrade is a setting, if a user ever needs one.
+// Ordinary tool replies show up to 100 rows. Dashboard previews keep a
+// separate local snapshot and send at most five rows, regardless of its size.
 pub(crate) const AGENT_ROWS: usize = 100;
 
 // ponytail: the most rows of a plan that are read back. A real plan is tens of
@@ -267,9 +266,26 @@ pub(crate) struct Lane {
     /// its password included). It lives exactly as long as the connection,
     /// which holds the same strings.
     pub(crate) hidden: Vec<String>,
+    /// The shared files the last statement read, for the next one: a dashboard
+    /// is several statements over the same files. Dropped after
+    /// [`FILES_KEPT`], since it holds their rows in memory.
+    files: Option<(KeptFiles, gpui::Task<()>)>,
     pub(crate) running: Option<Running>,
     pub(crate) waiting: VecDeque<Waiting>,
 }
+
+type KeptFiles = (Connection, crate::db::data_file::Snapshot);
+
+/// What opening the shared files for a call came to.
+#[derive(Default)]
+struct FilesRead {
+    /// What is wrong with the ones that could not be read, for the answer.
+    problems: Vec<String>,
+    kept: Option<KeptFiles>,
+}
+
+/// How long rows read from shared files are held for the next statement.
+const FILES_KEPT: Duration = Duration::from_secs(120);
 
 /// The call a lane is working on. Dropping it drops the work, which is what
 /// keeps a result that comes back late from landing.
@@ -356,6 +372,13 @@ pub(crate) enum AgentWork {
     /// The engine's EXPLAIN of the agent's statement, already composed and
     /// already judged by the gate as this exact text.
     Explain { statement: String },
+    /// What `open_files` opened: each file's table, by the name a person gives
+    /// the file, for the tables and columns to be read back.
+    /// `report` is what the user or the agent should also know, a line each.
+    Files {
+        opened: Vec<(String, String)>,
+        report: String,
+    },
 }
 
 impl AgentWork {
@@ -369,6 +392,7 @@ impl AgentWork {
             AgentWork::Search { .. } => Tool::SearchSchema,
             AgentWork::Routine { .. } => Tool::DescribeRoutine,
             AgentWork::Explain { .. } => Tool::ExplainQuery,
+            AgentWork::Files { .. } => Tool::OpenFiles,
         }
     }
 
@@ -388,6 +412,7 @@ impl AgentWork {
             AgentWork::Databases
             | AgentWork::Catalog { .. }
             | AgentWork::Structure { .. }
+            | AgentWork::Files { .. }
             | AgentWork::Search { .. }
             | AgentWork::Routine { .. } => None,
         }
@@ -441,6 +466,7 @@ fn no_longer_admitted(
         | AgentWork::Catalog { .. }
         | AgentWork::Structure { .. }
         | AgentWork::Search { .. }
+        | AgentWork::Files { .. }
         | AgentWork::Routine { .. } => return schema_denied(),
     };
     let version = waiting
@@ -449,13 +475,7 @@ fn no_longer_admitted(
         .map_or(known, |approved| approved.server_version);
     let approved = waiting.work.approved().map(|approved| approved.verdict);
     let was_asked = approved.is_some();
-    let verdict = agent_gate_on(
-        config.engine(),
-        config.agent_reads_are_held(),
-        version,
-        sql,
-        mode,
-    );
+    let verdict = crate::sql::agent_gate_for(config, version, sql, mode);
     let gate = match (approved, AuditVerdict::held_by(verdict.clone())) {
         (Some(AuditVerdict::Run), None) => None,
         (was, now) if was == now => None,
@@ -495,6 +515,7 @@ pub(crate) const NO_SUCH_ROUTINE: &str =
 /// What the audit learns of a read from how it ended, beyond what it sent.
 #[derive(Default)]
 pub(super) struct Ended {
+    capture: Option<Box<chat_result::ResultSet>>,
     /// How many rows went back and how many there were, when it was answered
     /// with a result.
     pub(super) rows: Option<(usize, Total)>,
@@ -585,6 +606,7 @@ impl Ran {
 /// ran the statement: a result can hold one very large cell, and copying it
 /// into text is not work for the thread that draws the window.
 struct Shaped {
+    capture: Option<Box<chat_result::ResultSet>>,
     text: String,
     /// How many rows went back and how many there were; `None` for a plan,
     /// whose input rows are not what is sent.
@@ -649,13 +671,6 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
                 .collect()
         })
         .collect();
-    // A statement stopped at the limit has no known count: the server was not
-    // asked for the rest.
-    let total = if result.stopped.is_some() {
-        result::Total::AtLeast(rows.len())
-    } else {
-        result::Total::Exact(result.capped_from.unwrap_or(rows.len()))
-    };
     result::Table {
         label: "columns",
         heads: result
@@ -667,16 +682,49 @@ pub(super) fn table_of(engine: Engine, result: &QueryResult) -> result::Table {
             })
             .collect(),
         rows,
-        total,
+        total: row_total(result),
+    }
+}
+
+fn row_total(result: &QueryResult) -> Total {
+    if result.stopped.is_some() {
+        Total::AtLeast(result.rows.len())
+    } else {
+        Total::Exact(result.capped_from.unwrap_or(result.rows.len()))
     }
 }
 
 /// A statement's rows as the agent reads them.
-fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
-    let table = table_of(engine, result);
-    let total = table.total;
+fn shaped(
+    engine: Engine,
+    mut result: QueryResult,
+    outcome: Option<Result<Box<chat_result::ResultSet>, String>>,
+    preview: bool,
+    files: Option<&str>,
+    fallback: Option<&str>,
+) -> Shaped {
+    // Keep the audit and coverage based on the original read. Only convert
+    // the sample to JSON and render spatial cells after snapshot capture.
+    let rows = result.rows.len();
+    let total = row_total(&result);
+    let mut prefix = None;
+    if let Some(Ok(read)) = &outcome {
+        let kept = read.data.rows.len();
+        if kept < rows {
+            prefix = Some(format!(
+                "Snapshot size budget reached. Kept the first {kept} of {rows} fetched rows. Prefer SQL aggregation."
+            ));
+            result.rows.truncate(kept);
+        }
+    }
+    let rows = result.rows.len();
+    if preview {
+        result.rows.truncate(board_data::PREVIEW.sample_rows);
+    }
+    let mut table = table_of(engine, &result);
+    table.total = total;
     let more = match total {
-        result::Total::Exact(total) => total > table.rows.len(),
+        result::Total::Exact(total) => total > rows,
         result::Total::AtLeast(_) => true,
     };
     let note = more.then_some(
@@ -684,8 +732,52 @@ fn shaped(engine: Engine, result: &QueryResult) -> Shaped {
          it with your own LIMIT and OFFSET.",
     );
     // The rows the byte budget dropped were not sent, so they are not counted.
-    let (text, shown) = result::text_shown(&[table], result.rest.len(), note);
+    let summary;
+    let note = if rows > table.rows.len() || prefix.is_some() {
+        summary = format!(
+            "Preview only. {} {rows} fetched row{}{}.",
+            if matches!(outcome, Some(Ok(_))) {
+                "Dashboard has"
+            } else {
+                "Showing up to five of"
+            },
+            if rows == 1 { "" } else { "s" },
+            if more { " (capped)" } else { "" }
+        );
+        Some(summary.as_str())
+    } else {
+        note
+    };
+    let combined;
+    let note = if files.is_some() || fallback.is_some() || prefix.is_some() {
+        combined = [files, note, prefix.as_deref(), fallback]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(combined.as_str())
+    } else {
+        note
+    };
+    let mut capture = None;
+    let (text, shown) = match outcome {
+        Some(outcome) => {
+            let receipt = match &outcome {
+                Ok(read) => read.receipt(),
+                Err(reason) => format!("DBDelve result_id: none ({reason})\n"),
+            };
+            let (text, sample) = result::chat_text(table, note, &receipt);
+            let shown = sample.rows.len();
+            if let Ok(mut read) = outcome {
+                read.record_sample(sample);
+                capture = Some(read);
+            }
+            (text, shown)
+        }
+        None => result::text_shown(&[table], result.rest.len(), note),
+    };
     Shaped {
+        capture,
         text,
         rows: Some((shown, total)),
     }
@@ -696,7 +788,11 @@ fn shaped_plan(engine: Engine, result: &QueryResult) -> Shaped {
     let (_, text) = plan_reply(engine, result);
     // The plan's lines are rewritten into findings and a tree, so no count of
     // the server's rows says what the agent was sent.
-    Shaped { text, rows: None }
+    Shaped {
+        text,
+        rows: None,
+        capture: None,
+    }
 }
 
 impl Workspace {
@@ -742,7 +838,10 @@ impl Workspace {
             name: profile_name,
             config,
         } = profile;
-        if let Some(refusal) = config.agent_refusal() {
+        if let Some(refusal) = self
+            .sole_profile(&profile_id)
+            .and_then(Profile::checked_agent_refusal)
+        {
             // Before a lane exists: nothing is opened for a profile an agent
             // cannot read.
             self.agent_answered(
@@ -775,6 +874,7 @@ impl Workspace {
                 opened_from: config,
                 connection: None,
                 hidden: Vec::new(),
+                files: None,
                 running: None,
                 waiting: VecDeque::new(),
             })
@@ -803,7 +903,7 @@ impl Workspace {
             return;
         }
         if lane.waiting.is_empty() {
-            if lane.connection.is_none() {
+            if lane.connection.is_none() && lane.files.is_none() {
                 self.agent.lanes.remove(profile_id);
             }
             return;
@@ -873,7 +973,7 @@ impl Workspace {
             return;
         };
         if lane.waiting.is_empty() {
-            if lane.connection.is_none() {
+            if lane.connection.is_none() && lane.files.is_none() {
                 self.agent.lanes.remove(profile_id);
             }
             cx.notify();
@@ -883,6 +983,7 @@ impl Workspace {
             // ponytail: a changed connection is reopened on the next read
             // rather than on the change, since nothing is read until then.
             lane.connection = None;
+            lane.files = None;
             lane.hidden.clear();
             lane.opened_from = config.clone();
         }
@@ -902,8 +1003,17 @@ impl Workspace {
             .connection
             .clone()
             .map(|connection| (connection, lane.hidden.clone()));
+        let kept = lane.files.take().map(|(kept, _)| kept);
         let engine = config.engine();
         let cancel = CancelToken::default();
+        let capture = self.agent.chat_reads.get(&id.0).map(|tag| {
+            (
+                self.chat_read_issue(tag, profile_id),
+                tag.preview,
+                tag.limit,
+                tag.kept_default,
+            )
+        });
         let sent = work.sql();
         let approved = work.approved();
         if approved.is_none() {
@@ -934,7 +1044,60 @@ impl Workspace {
                 }
             };
         let mut reused = cached.is_some();
+        // Filled by the open, read by the work after it.
+        let files = config
+            .lives_with_its_connection()
+            .then(|| Arc::new(std::sync::OnceLock::<FilesRead>::new()));
         let mut opening = match cached {
+            _ if let Some(read) = files.clone() => {
+                let sql = work.sql();
+                let mut inputs = Vec::new();
+                let mut absent = Vec::new();
+                if let Some(profile) = self.sole_profile(profile_id) {
+                    // A list has to say what it lacks; a query that ran did
+                    // not need it.
+                    if sql.is_none() {
+                        absent.extend(profile.absent_files().map(|name| {
+                            format!("Shared file {name} was missing when DBDelve started. If it is back, call open_files with its path. No approval is needed.")
+                        }));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    inputs.extend(
+                        profile
+                            .agent_files()
+                            .filter(|file| seen.insert(file.path()))
+                            .cloned(),
+                    );
+                }
+                let timeout = agent_timeout(config.statement_timeout());
+                spawn_blocking(cx.background_executor(), move || {
+                    if let (Some(sql), Some((db, snapshot))) = (&sql, &kept)
+                        && snapshot.serves(&inputs, sql)
+                    {
+                        let db = db.clone();
+                        _ = read.set(FilesRead {
+                            kept,
+                            ..FilesRead::default()
+                        });
+                        return Ok((db, Vec::new()));
+                    }
+                    let snapshot = sql
+                        .as_deref()
+                        .and_then(|sql| crate::db::data_file::Snapshot::before(&inputs, sql));
+                    let (db, mut problems) =
+                        Connection::open_agent_files(&inputs, sql.as_deref(), timeout)?;
+                    problems.extend(absent);
+                    _ = read.set(FilesRead {
+                        problems,
+                        // A catalog call reads no rows, so it replaces none.
+                        kept: match sql {
+                            Some(_) => snapshot.map(|snapshot| (db.clone(), snapshot)),
+                            None => kept,
+                        },
+                    });
+                    Ok((db, Vec::new()))
+                })
+            }
             Some(cached) => gpui::Task::ready(Ok(cached)),
             None => open(
                 cx.background_executor(),
@@ -963,8 +1126,25 @@ impl Workspace {
                     }
                     let (ran, lost) = spawn_blocking(cx.background_executor(), {
                         let (work, cancel) = (work.clone(), cancel.clone());
+                        let files = files.clone();
+                        let origin =
+                            capture.map(|(unavailable, preview, limit, kept_default)| ChatRead {
+                                kept_default,
+                                limit,
+                                id: profile_id.clone(),
+                                config: config.clone(),
+                                unavailable,
+                                preview,
+                            });
                         move || {
-                            let ran = run_work(work, connection, hidden, &cancel, engine);
+                            let problems = files.as_ref().map(|read| {
+                                read.get()
+                                    .map(|read| read.problems.as_slice())
+                                    .unwrap_or_default()
+                            });
+                            let ran = run_work(
+                                work, connection, hidden, &cancel, engine, origin, problems,
+                            );
                             // Asked only of a connection that sat idle between
                             // calls and then failed: the driver learns the
                             // server dropped it from the statement that finds
@@ -987,6 +1167,8 @@ impl Workspace {
                 // The window may have closed meanwhile, and then nobody is
                 // left to answer.
                 let _ = workspace.update(cx, |workspace, cx| {
+                    let kept = files.and_then(|read| read.get()?.kept.clone());
+                    workspace.keep_files(id, &profile_id, &ran, kept, cx);
                     workspace.land_agent_read(id, &profile_id, ran, cx);
                 });
             }
@@ -1046,10 +1228,55 @@ impl Workspace {
         }
     }
 
+    /// Hold the files a call read for the next one, unless the call failed: an
+    /// error can end the read-only transaction the rows are held in.
+    fn keep_files(
+        &mut self,
+        id: CallId,
+        profile_id: &str,
+        ran: &Ran,
+        kept: Option<KeptFiles>,
+        cx: &mut Context<Self>,
+    ) {
+        let ended_well = matches!(
+            ran,
+            Ran::Done { result: Ok(_), .. } | Ran::Listed { listed: Ok(_), .. }
+        );
+        let (true, Some(kept)) = (ended_well, kept) else {
+            return;
+        };
+        let Some(lane) = self
+            .agent
+            .lanes
+            .get_mut(profile_id)
+            .filter(|lane| lane.running.as_ref().is_some_and(|call| call.id == id))
+        else {
+            return;
+        };
+        let profile_id = profile_id.to_string();
+        let expiry = cx.spawn(async move |workspace, cx| {
+            cx.background_executor().timer(FILES_KEPT).await;
+            _ = workspace.update(cx, |workspace, cx| {
+                if let Some(lane) = workspace.agent.lanes.get_mut(&profile_id) {
+                    // Freeing many rows takes a while, so not on this thread.
+                    if let Some((kept, expiry)) = lane.files.take() {
+                        expiry.detach();
+                        spawn_blocking(cx.background_executor(), move || drop(kept)).detach();
+                    }
+                    workspace.start_next(&profile_id, cx);
+                }
+            });
+        });
+        lane.files = Some((kept, expiry));
+    }
+
     /// Take what a read came back with: keep its connection and answer. A read
     /// whose call ended meanwhile finds nothing running under its id, and what
     /// it came back with is dropped.
     fn land_agent_read(&mut self, id: CallId, profile_id: &str, ran: Ran, cx: &mut Context<Self>) {
+        // Another window may have withdrawn access during this read, with
+        // no further calls to pick up the change before we deliver the rows.
+        self.adopt_saved_visibility_for_read(cx);
         let Some(lane) = self.agent.lanes.get_mut(profile_id) else {
             return;
         };
@@ -1078,7 +1305,12 @@ impl Workspace {
             Ran::Done {
                 connection,
                 hidden,
-                result: Ok(Shaped { text, rows }),
+                result:
+                    Ok(Shaped {
+                        text,
+                        rows,
+                        capture,
+                    }),
             } => {
                 // A DuckDB connection is let go here, so the next call opens
                 // afresh and sees what the user has committed since.
@@ -1086,6 +1318,7 @@ impl Workspace {
                     lane.connection = Some(connection);
                     lane.hidden = hidden;
                 }
+                ended.capture = capture;
                 ended.rows = rows;
                 (Status::Executed, text)
             }
@@ -1123,7 +1356,13 @@ impl Workspace {
                 // closes it without `is_lost` knowing (D-02). The cost is one
                 // reopen after a failed statement.
                 lane.connection = None;
-                let text = scrubbed(&error.message, &hidden);
+                // Even an error from an extension catalog can name the
+                // user's home directory when external access is disabled.
+                let text = if lane.opened_from.lives_with_its_connection() {
+                    file_error_text(&error.message)
+                } else {
+                    scrubbed(&error.message, &hidden)
+                };
                 ended.error = Some(audited_error(&text));
                 (Status::Failed, text)
             }
@@ -1152,6 +1391,7 @@ impl Workspace {
         mut ended: Ended,
         cx: &mut Context<Self>,
     ) -> bool {
+        let capture = ended.capture.take();
         let found = self.agent.lanes.iter_mut().find_map(|(profile_id, lane)| {
             if lane
                 .running
@@ -1182,6 +1422,7 @@ impl Workspace {
                         std::mem::take(&mut ended),
                     ),
                     stop.filter(|_| early),
+                    true,
                 ));
             }
             let place = lane.waiting.iter().position(|waiting| waiting.id == id)?;
@@ -1198,9 +1439,10 @@ impl Workspace {
                     std::mem::take(&mut ended),
                 ),
                 None,
+                false,
             ))
         });
-        let Some((profile_id, tool, name, reply, mut facts, stop)) = found else {
+        let Some((profile_id, tool, name, reply, mut facts, stop, was_running)) = found else {
             return false;
         };
         // Only a hangup ends a read `Cancelled`: a deadline fails it and a
@@ -1244,11 +1486,36 @@ impl Workspace {
             return true;
         }
         if status != Status::Cancelled {
-            // The caller may have hung up, and then nobody reads this.
-            let _ = reply.send(Reply { status, text });
+            let mut text = text;
+            let pending = capture.and_then(|read| {
+                if let Some(tag) = self.agent.chat_reads.get(&id.0)
+                    && self.chat_read_issue(tag, &profile_id).is_none()
+                    && self.profile().is_some_and(|profile| read.matches(profile))
+                {
+                    return Some((id, tag.clone(), *read));
+                }
+                // The user switched targets or stopped the turn during the
+                // read. The agent still gets the admitted rows, no receipt.
+                if let Some(rows) = text.strip_suffix(&read.receipt()) {
+                    text.truncate(rows.len());
+                    text.push_str("DBDelve result_id: none (chat or connection changed)\n");
+                }
+                None
+            });
+            if reply.send(Reply { status, text }).is_ok()
+                && let Some(pending) = pending
+            {
+                chat_result::remember(&mut self.agent.pending_chat, pending, |item| {
+                    &item.1.session
+                });
+            }
         }
         self.agent.record(id, tool, Some(name), None, status, facts);
-        self.start_next(&profile_id, cx);
+        // Withdrawing a waiter never frees a lane. Its running read (or
+        // pending server cancellation) is responsible for advancing it.
+        if was_running {
+            self.start_next(&profile_id, cx);
+        }
         cx.notify();
         true
     }
@@ -1373,16 +1640,131 @@ pub(super) fn audited_open_error(message: &str, hidden: &[String]) -> String {
     audited_error(&scrubbed(crate::db::loggable_error(message), hidden))
 }
 
-/// The blocking half of any call: what `work` asks, on `connection`.
+struct ChatRead {
+    id: String,
+    config: ConnectionConfig,
+    unavailable: Option<&'static str>,
+    preview: bool,
+    limit: usize,
+    kept_default: bool,
+}
+
+/// What an agent is told of a failed read of shared files. What DuckDB says of
+/// the statement is what lets it correct the statement; anything about the
+/// file system can name a directory of the user's, so none of that is passed on.
+fn file_error_text(message: &str) -> String {
+    let about_the_statement = [
+        "Binder Error",
+        "Catalog Error",
+        "Parser Error",
+        "Conversion Error",
+        "Out of Range Error",
+        "Invalid Input Error",
+    ]
+    .iter()
+    .any(|class| message.starts_with(class));
+    let names_a_place = message.contains("/dev/fd/")
+        || store::home().is_ok_and(|home| message.contains(&*home.to_string_lossy()));
+    if about_the_statement && !names_a_place {
+        return message.to_owned();
+    }
+    format!(
+        "Could not run this read. {} Use list_tables for available names. External access is disabled.",
+        crate::db::data_file::FILES_NOTE
+    )
+}
+
+/// The tables and columns of the files just opened, so an agent can write its
+/// first query without another call. Columns are left out where they would
+/// not fit, and described as such, rather than files.
+fn opened_files(
+    connection: &Connection,
+    opened: &[(String, String)],
+    cancel: &CancelToken,
+) -> Result<Listing, DbError> {
+    let columns = connection.query(
+        "SELECT table_name, column_name, data_type FROM duckdb_columns()
+         WHERE NOT internal AND database_name = current_database() AND schema_name = 'main'
+         ORDER BY table_name, column_index",
+        cancel,
+        Fetch::default(),
+    )?;
+    let mut tables: Vec<(&str, Vec<[&str; 2]>)> = Vec::new();
+    for row in &columns.rows {
+        let cell = |at| row.get(at).unwrap_or_default();
+        if tables.last().is_none_or(|(name, _)| *name != cell(0)) {
+            tables.push((cell(0), Vec::new()));
+        }
+        if let Some((_, columns)) = tables.last_mut() {
+            columns.push([cell(1), cell(2)]);
+        }
+    }
+    let mut lines = Vec::new();
+    let mut spent = 0;
+    let mut left_out = 0;
+    for (relation, label) in opened {
+        // A database's tables are the file's own name and theirs after it.
+        for (table, columns) in tables.iter().filter(|(table, _)| {
+            table
+                .strip_prefix(relation.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        }) {
+            let whole =
+                serde_json::json!({"table": table, "file": label, "columns": columns}).to_string();
+            let short = serde_json::json!({"table": table, "file": label}).to_string();
+            let line = if spent + whole.len() < result::RESULT_BUDGET / 2 {
+                whole
+            } else if spent + short.len() < result::RESULT_BUDGET * 3 / 4 {
+                short
+            } else {
+                left_out += 1;
+                continue;
+            };
+            spent += line.len() + 1;
+            lines.push(line);
+        }
+    }
+    let shown = lines.len();
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if left_out > 0 {
+        text.push_str(&format!(
+            "{left_out} more tables: use list_tables with schema main.\n"
+        ));
+    }
+    Ok(Listing::shown(text, shown, shown + left_out))
+}
+
+/// The blocking half of any call: what `work` asks, on `connection`. `files` is
+/// set for shared files, to what is wrong with the ones that could not be read.
 fn run_work(
     work: AgentWork,
     connection: Connection,
     hidden: Vec<String>,
     cancel: &CancelToken,
     engine: Engine,
+    origin: Option<ChatRead>,
+    files: Option<&[String]>,
 ) -> Ran {
-    match work {
-        AgentWork::Query { sql, .. } => read_on(connection, hidden, &sql, cancel, engine),
+    let files_note = files.map(|problems| {
+        let mut note = crate::db::data_file::FILES_NOTE.to_owned();
+        for problem in problems {
+            note.push(' ');
+            note.push_str(problem);
+        }
+        note
+    });
+    let note = files_note.as_deref().or(engine.agent_catalog_note());
+    let ran = match work {
+        AgentWork::Query { sql, .. } => read_on(
+            connection,
+            hidden,
+            &sql,
+            cancel,
+            engine,
+            origin,
+            files_note.as_deref(),
+        ),
         AgentWork::Databases => {
             let listed = list_databases(&connection, engine, cancel);
             Ran::Listed {
@@ -1391,27 +1773,41 @@ fn run_work(
                 listed,
             }
         }
-        AgentWork::Catalog { schema } => list_on(
-            connection,
-            hidden,
-            schema.as_deref(),
-            engine.agent_catalog_note(),
-            cancel,
-        ),
+        AgentWork::Catalog { schema } => {
+            let listed = list(
+                &connection,
+                schema.as_deref(),
+                note,
+                files.is_some(),
+                cancel,
+            );
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
         AgentWork::Explain { statement } => {
             explain_on(connection, hidden, &statement, cancel, engine)
         }
-        AgentWork::Structure { schema, table, ddl } => describe_on(
-            connection,
-            hidden,
-            &schema,
-            &table,
-            ddl,
-            engine.agent_catalog_note(),
-            cancel,
-        ),
+        AgentWork::Structure { schema, table, ddl } => {
+            describe_on(connection, hidden, &schema, &table, ddl, note, cancel)
+        }
         AgentWork::Search { query } => {
-            let listed = search(&connection, &query, engine.agent_catalog_note(), cancel);
+            let listed = search(&connection, &query, note, cancel);
+            Ran::Listed {
+                connection,
+                hidden,
+                listed,
+            }
+        }
+        AgentWork::Files { opened, report } => {
+            let listed = opened_files(&connection, &opened, cancel).map(|mut listed| {
+                listed.text.push_str(&report);
+                listed.text.push_str(note.unwrap_or_default());
+                listed.text.push('\n');
+                Some(listed)
+            });
             Ran::Listed {
                 connection,
                 hidden,
@@ -1426,6 +1822,16 @@ fn run_work(
                 listed,
             }
         }
+    };
+    match ran {
+        // The file behind a name that is missing says more than the miss.
+        Ran::Listed {
+            listed: Ok(None), ..
+        } if files.is_some_and(|problems| !problems.is_empty()) => Ran::NotOpened(DbError {
+            message: files.unwrap_or_default().join(" "),
+            position: None,
+        }),
+        ran => ran,
     }
 }
 
@@ -1437,19 +1843,54 @@ fn read_on(
     sql: &str,
     cancel: &CancelToken,
     engine: Engine,
+    origin: Option<ChatRead>,
+    files: Option<&str>,
 ) -> Ran {
+    let reads_only = crate::sql::stoppable(engine, sql);
+    let preview = origin.as_ref().is_some_and(|o| o.preview);
+    let snapshot = origin.as_ref().map(|o| {
+        if let Some(reason) = o.unavailable {
+            return Err(reason);
+        }
+        chat_result::SnapshotRead::check(&o.id, &o.config, &connection, sql)
+    });
+    let extended = preview
+        && reads_only
+        && snapshot.as_ref().is_some_and(Result::is_ok)
+        && connection.bounds_preview_bytes();
+    let requested = origin.as_ref().map_or(AGENT_ROWS, |o| o.limit);
+    let reservation = (extended && requested > board_data::LIMIT)
+        .then(|| preview::Reservation::try_new(requested))
+        .flatten();
+    let limit = if extended {
+        preview::limit(requested, reservation.is_some())
+    } else {
+        requested.min(AGENT_ROWS)
+    };
     let result = connection.query(
         sql,
         cancel,
         Fetch {
-            limit: Some(AGENT_ROWS),
-            reads_only: crate::sql::stoppable(engine, sql),
+            limit: Some(limit),
+            preview: extended.then_some(board_data::PREVIEW),
+            reads_only,
             skip_edit_target: true,
             ..Fetch::default()
         },
     );
     let result = result
-        .map(|result| shaped(engine, &result))
+        .map(|result| {
+            let outcome =
+                snapshot.map(|read| read.map_err(String::from)?.capture(&result, limit, preview).map(Box::new));
+            let fallback = if origin.as_ref().is_some_and(|o| o.kept_default) {
+                Some("The user chose the 2,000-row limit. Do not request more again for this plot.")
+            } else if extended && requested > limit {
+                Some("Insufficient or unknown memory headroom. Kept the default limit. Prefer SQL aggregation.")
+            } else {
+                None
+            };
+            shaped(engine, result, outcome, preview, files, fallback)
+        })
         .map_err(|error| with_similar_tables(&connection, error, cancel));
     Ran::Done {
         connection,
@@ -1593,28 +2034,13 @@ fn explain_on(
     }
 }
 
-/// The blocking half of a catalog call: read the catalog on the agent's
-/// connection and write it as the agent reads it. `schema` is `None` for the
-/// schemas and a name for the relations of that one.
-fn list_on(
-    connection: Connection,
-    hidden: Vec<String>,
-    schema: Option<&str>,
-    note: Option<&str>,
-    cancel: &CancelToken,
-) -> Ran {
-    let listed = list(&connection, schema, note, cancel);
-    Ran::Listed {
-        connection,
-        hidden,
-        listed,
-    }
-}
-
+/// The reply for a catalog call: `schema` is `None` for the schemas and a name
+/// for the relations of that one. `on_files` is a catalog of shared files.
 fn list(
     connection: &Connection,
     schema: Option<&str>,
     note: Option<&str>,
+    on_files: bool,
     cancel: &CancelToken,
 ) -> Result<Option<Listing>, DbError> {
     let mut catalog = connection.catalog_cancellable(&crate::db::Shown::everything(), cancel)?;
@@ -1640,9 +2066,17 @@ fn list(
         // Nothing is asked of the server for a schema that is not there.
         return Ok(None);
     };
+    // Shared files are opened without their rows here, so a count is not one.
+    if on_files {
+        for schema in &mut catalog.schemas {
+            for relation in &mut schema.relations {
+                (relation.rows, relation.size) = (None, None);
+            }
+        }
+    }
     // The estimate is optional, and the query behind it can need privileges
     // the catalog does not, so a failure here leaves the rows `null`.
-    if let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
+    if !on_files && let Ok(sizes) = connection.sizes_for_schema_cancellable(schema, cancel) {
         catalog.set_sizes(&sizes);
     }
     // So are the routines: a server that refuses them still has its tables to
@@ -2343,6 +2777,22 @@ mod tests {
     use crate::db::{ColumnDefinition, ForeignKey, Index, NamedDefinition};
 
     #[test]
+    fn a_file_read_error_names_the_mistake_and_never_a_place() {
+        let typo = "Binder Error: Referenced column \"amont\" not found";
+        assert_eq!(file_error_text(typo), typo);
+        for private in [
+            "IO Error: Cannot open file \"/srv/private/a.csv\"",
+            "Invalid Input Error: CSV Error on /dev/fd/9",
+        ] {
+            let told = file_error_text(private);
+            assert!(
+                !told.contains("/srv") && !told.contains("/dev/fd"),
+                "{told}"
+            );
+        }
+    }
+
+    #[test]
     fn an_approved_read_is_not_audited_as_a_plain_read() {
         let sql = || Some("SELECT 1".to_string());
         let plain = facts_of(sql(), None, Instant::now(), Ended::default());
@@ -2381,6 +2831,7 @@ mod tests {
             partition_of: parent.map(str::to_string),
             size: None,
             rows,
+            comment: None,
         }
     }
 
@@ -3220,6 +3671,83 @@ mod tests {
     }
 
     #[test]
+    fn preview_notice_reports_the_kept_prefix_and_samples_only_those_rows() {
+        let read = chat_result::ResultSet::for_test(1, "first");
+        let id = read.id.clone();
+        let result = db::result(&["name"], &[&[Some("first")], &[Some("omitted")]]);
+        let reply = shaped(
+            Engine::Sqlite,
+            result,
+            Some(Ok(Box::new(read))),
+            true,
+            None,
+            None,
+        );
+        assert!(
+            reply.text.contains("Kept the first 1 of 2 fetched rows"),
+            "{}",
+            reply.text
+        );
+        assert!(reply.text.contains("Dashboard has 1 fetched row (capped)"));
+        assert!(reply.text.contains(&id));
+        assert!(!reply.text.contains("omitted"));
+        assert_eq!(reply.capture.unwrap().sample_input().rows.len(), 1);
+    }
+
+    #[test]
+    fn sandbox_sample_is_shortened_by_the_actual_reply_budget() {
+        let long = "🦉".repeat(result::CELL_CAP);
+        let result = db::result(&["amount"], &[&[Some(long.as_str())][..]; 5]);
+        let mut read = chat_result::ResultSet::for_test(1, "unused");
+        read.data = std::sync::Arc::new(result);
+        let data = read.data.clone();
+        let reply = shaped(
+            Engine::Sqlite,
+            (*data).clone(),
+            Some(Ok(Box::new(read))),
+            true,
+            None,
+            None,
+        );
+        let sample = reply.capture.unwrap().sample_input();
+        let sent = reply.text.matches(&long).count();
+        assert!((1..5).contains(&sent));
+        assert_eq!(sample.rows.len(), sent);
+        assert_eq!(sample.data.rows.len(), sent);
+        assert_eq!(data.rows.len(), 5);
+    }
+
+    #[test]
+    fn requested_preview_stays_small_when_snapshot_capture_fails() {
+        let result = db::result(
+            &["amount"],
+            &[
+                &[Some("1")],
+                &[Some("2")],
+                &[Some("3")],
+                &[Some("4")],
+                &[Some("5")],
+                &[Some("private-sixth-row")],
+            ],
+        );
+        let preview = shaped(
+            Engine::Sqlite,
+            result,
+            Some(Err("unavailable".into())),
+            true,
+            None,
+            None,
+        );
+        assert_eq!(preview.rows, Some((5, result::Total::Exact(6))));
+        assert!(!preview.text.contains("private-sixth-row"));
+        assert!(
+            preview
+                .text
+                .ends_with("DBDelve result_id: none (unavailable)\n")
+        );
+    }
+
+    #[test]
     fn a_plan_counts_no_rows_as_sent() {
         let result = QueryResult {
             columns: vec![db::Column {
@@ -3320,6 +3848,8 @@ mod tests {
             "SELECT replace(hex(zeroblob(3000)), '0', 'x') AS wide",
             &CancelToken::default(),
             Engine::Sqlite,
+            None,
+            None,
         );
         let Ran::Done {
             result, connection, ..

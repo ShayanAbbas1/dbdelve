@@ -11,8 +11,11 @@ mod agent_workspace;
 mod agent_write;
 mod cleanup;
 mod commands;
+mod database_tools;
 mod diagrams;
 mod driver_manager;
+pub(crate) use database_tools::{DatabaseTool, database_tools};
+mod duplicate_database;
 #[cfg(test)]
 mod e2e;
 mod editing;
@@ -26,6 +29,15 @@ mod filter_picker;
 mod filters;
 mod folders;
 pub(crate) use folders::DragLabel;
+mod acp;
+mod board_data;
+mod boards;
+mod chart_motion;
+mod preview;
+pub(crate) use boards::Studio;
+mod chat;
+mod chat_result;
+mod dashboard_agent;
 mod forms;
 mod grant_edits;
 mod grants_dialog;
@@ -34,11 +46,15 @@ mod import_rows;
 mod launch;
 mod modes;
 mod objects;
+mod open_files;
 mod profiles;
 mod projects;
 mod queries;
 mod query_move;
+mod result_chart;
 mod result_map;
+mod visual;
+pub(crate) use result_chart::{Chart, render_chart};
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -56,6 +72,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::export::{Delimited, ExportFormat, InsertTarget, LineEnd, Quoting};
+use gpui_component::Selectable as _;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 
 pub(crate) use comparison::{Comparison, render_comparison};
@@ -66,7 +83,10 @@ pub(crate) use launch::{Opener, paths_from_args, paths_from_urls};
 #[cfg(test)]
 pub(crate) use profiles::restored;
 pub(crate) use profiles::unavailable_reason;
-pub(crate) use projects::project_name_refusal;
+pub(crate) use projects::{
+    depth_of, parent_of, placed as project_placed, project_name_refusal,
+    short_name as project_short_name, within as project_within,
+};
 pub(crate) use queries::error_in_buffer;
 pub(crate) use result_map::{ResultMap, render_result_map};
 pub(crate) use users::RolesSide;
@@ -424,6 +444,7 @@ pub(crate) struct Workspace {
     pub(crate) editor_zoom: u32,
     pub(crate) grid_zoom: u32,
     pub(crate) shell_split: Entity<ResizableState>,
+    right_split: Entity<ResizableState>,
     pub(crate) split: Option<crate::session::TabSplit>,
     pub(crate) active_pane: usize,
     pub(crate) next_pane: usize,
@@ -533,7 +554,7 @@ pub(crate) struct Workspace {
     /// Numbers each picker open, so a listing that lands after the dialog
     /// closed, or after another went up, is not applied.
     pub(crate) last_filter_request: u64,
-    /// The New User, New Role, Edit or Reset Password dialog.
+    /// The New User, New Role, Edit or Change Password dialog.
     pub(crate) role_form: Option<RoleForm>,
     /// The CSV Options dialog. The workspace's, not a connection's: the
     /// options are app-wide.
@@ -561,6 +582,9 @@ pub(crate) struct Workspace {
     /// Whether the `Agent activity` dialog is up. Only the popover's item
     /// opens it and only its own close and `escape` end it.
     pub(crate) agent_audit_open: bool,
+    dashboard: Option<result_chart::Dashboard>,
+    chat: Option<chat::Chat>,
+    chat_open: bool,
     /// Whether the titlebar MCP popover is open.
     pub(crate) agent_popover_open: bool,
     /// Whether the confirmation dialog for setting `execute_sql` writes to Auto
@@ -634,6 +658,7 @@ pub(crate) struct Workspace {
     /// Something `profiles.toml` holds changed and is waiting on
     /// [`Self::remember_profiles_soon`]'s timer, so quitting writes it.
     pub(crate) profiles_unsaved: bool,
+    board_leave: Option<boards::Leave>,
     /// Whether Quit is asking first, a transaction being open that quitting
     /// would roll back.
     pub(crate) quit_prompt: bool,
@@ -780,6 +805,7 @@ impl Workspace {
             editor_zoom: 100,
             grid_zoom: 100,
             shell_split: cx.new(|_| ResizableState::default()),
+            right_split: cx.new(|_| ResizableState::default()),
             split: None,
             active_pane: 0,
             next_pane: 1,
@@ -800,6 +826,7 @@ impl Workspace {
                 focus_input: false,
                 typing: None,
                 revealed: Default::default(),
+                revealed_at: Default::default(),
                 maps: None,
             },
             plan_copied: false,
@@ -843,6 +870,9 @@ impl Workspace {
             agent_visibility_prompt: None,
             agent_visibility_blocks_commits: None,
             agent_audit_open: false,
+            dashboard: None,
+            chat: None,
+            chat_open: false,
             agent_popover_open: false,
             agent_writes_auto_prompt: false,
             ai_listed_profiles: HashSet::new(),
@@ -886,6 +916,7 @@ impl Workspace {
             system_color_base: None,
             themes_revision: 0,
             profiles_unsaved: false,
+            board_leave: None,
             quit_prompt: false,
             leaving: Leaving::Quit,
             profiles_save: None,
@@ -1257,8 +1288,8 @@ impl Workspace {
         })
         .detach();
         // Finish the buffers and profiles synchronously: the process is going,
-        // and nothing would wait for background work to finish (the keychain's
-        // queue alone is waited for, by `main`). The profiles only when a
+        // and only keychain and chat history writes register quit handlers
+        // for their background queues. The profiles only when a
         // write is pending: written unasked, they would put this session's
         // copy over one another instance saved since.
         //
@@ -1281,6 +1312,7 @@ impl Workspace {
             if window.is_window_active() {
                 workspace.check_front_file(window, cx);
                 workspace.look_at_recent_files(cx);
+                workspace.look_for_missing_shared_files(cx);
                 workspace.refresh_installed_drivers(cx);
             } else if let Some(capture) = &mut workspace.rebinding {
                 // A release in another window never reaches this one.
@@ -2026,12 +2058,12 @@ impl Workspace {
         let summary = self.settings.agent_policy.summary();
         let status = match mark {
             ui::AgentMark::Listening => "MCP server listening".to_string(),
-            ui::AgentMark::Connected { waiting: 0 } => "Claude Code attached".to_string(),
+            ui::AgentMark::Connected { waiting: 0 } => "Agent attached".to_string(),
             ui::AgentMark::Connected { waiting: 1 } => {
-                "Claude Code attached \u{b7} 1 call waiting".to_string()
+                "Agent attached \u{b7} 1 call waiting".to_string()
             }
             ui::AgentMark::Connected { waiting } => {
-                format!("Claude Code attached \u{b7} {waiting} calls waiting")
+                format!("Agent attached \u{b7} {waiting} calls waiting")
             }
         };
         let shared_label = if shared == 1 {
@@ -2099,6 +2131,69 @@ fn agent_log_label(entry: &agent::LogEntry, now: u64) -> String {
     line
 }
 
+impl Workspace {
+    fn chat_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *theme(cx);
+        self.settings.ai_features.then(|| {
+            let pending = self.hidden_chat_permission();
+            let label = if pending {
+                "Review agent permission request"
+            } else {
+                "Toggle Agent Panel"
+            };
+            icon_button(
+                "agent-chat",
+                icon::AGENT_VISIBLE,
+                if pending { Tone::Primary } else { Tone::Quiet },
+                Control::Compact,
+                t,
+            )
+            .debug_selector(move || {
+                if pending {
+                    "agent-chat-pending"
+                } else {
+                    "agent-chat"
+                }
+                .into()
+            })
+            .accessibility_label(label)
+            .selected(self.chat_open)
+            .toggled(self.chat_open)
+            .tooltip_with_action(label, &ToggleAgentPanel, None)
+            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(&ToggleAgentPanel, window, cx)))
+            .into_any_element()
+        })
+    }
+    fn with_side_panel(
+        &self,
+        main_pane: AnyElement,
+        right: Option<AnyElement>,
+        window: &Window,
+    ) -> AnyElement {
+        if let Some(panel) = right {
+            let max = window.viewport_size().width / 2.;
+            let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
+            h_resizable("workspace-right-split")
+                .with_state(&self.right_split)
+                .child(
+                    resizable_panel()
+                        .size_range(max..gpui::Pixels::MAX)
+                        .child(div().size_full().overflow_hidden().child(main_pane)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(layout::AGENT_PANEL_WIDTH))
+                        .fixed()
+                        .size_range(min..max)
+                        .child(panel),
+                )
+                .into_any_element()
+        } else {
+            main_pane
+        }
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
@@ -2121,10 +2216,14 @@ impl Render for Workspace {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
         }
-        let edited = self
-            .profiles
-            .iter()
-            .any(|profile| profile.session.queries.iter().any(|tab| tab.dirty));
+        let edited = self.profiles.iter().any(|profile| {
+            profile.session.queries.iter().any(|tab| tab.dirty)
+                || profile
+                    .session
+                    .objects
+                    .iter()
+                    .any(|tab| matches!(&tab.body, ObjectBody::Board(s) if s.unsaved(cx)))
+        });
         if edited != self.window_edited {
             self.window_edited = edited;
             window.set_window_edited(edited);
@@ -2163,6 +2262,7 @@ impl Render for Workspace {
         // the filter bars back.
         self.leave_database_left_behind(window, cx);
         self.restore_objects(window, cx);
+        self.reopen_front_board(cx);
         self.resume_released(window, cx);
         self.settle_put_back_bars(window, cx);
         self.drain_agent_ui_actions(window, cx);
@@ -2293,6 +2393,7 @@ impl Render for Workspace {
                     Some(ObjectBody::Users { view, .. }) => {
                         Focus::Users(view.read(cx).focus_handle().clone())
                     }
+                    Some(ObjectBody::Board(board)) => board.focus_target(cx),
                     Some(ObjectBody::Routine(_)) | None => Focus::Window,
                 },
             };
@@ -2345,6 +2446,7 @@ impl Render for Workspace {
             Some(
                 Focus::KeyTree(handle)
                 | Focus::Diagram(handle)
+                | Focus::BoardEditor(handle)
                 | Focus::Users(handle)
                 | Focus::ViewSwitch(handle),
             ) => handle.focus(window, cx),
@@ -2445,6 +2547,7 @@ impl Render for Workspace {
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
@@ -2463,6 +2566,9 @@ impl Render for Workspace {
                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                 .flex()
                 .flex_col()
+                .when(self.settings.ai_features, |root| {
+                    root.on_action(cx.listener(Self::toggle_chat))
+                })
                 .on_action(cx.listener(Self::select_theme))
                 .on_action(cx.listener(Self::show_editor))
                 .on_action(cx.listener(Self::open_connection_form))
@@ -2488,8 +2594,9 @@ impl Render for Workspace {
                 .child(titlebar(
                     t,
                     None,
-                    self.render_agent_mark(cx)
+                    self.chat_button(cx)
                         .into_iter()
+                        .chain(self.render_agent_mark(cx))
                         .chain(self.render_update_pill(cx))
                         .collect(),
                     Vec::new(),
@@ -2497,13 +2604,36 @@ impl Render for Workspace {
                 ))
                 .children(self.render_cleanup_notice(t, cx))
                 .children(self.render_queries_notice(t, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(self.render_welcome(window, cx)),
-                )
+                .child(div().flex_1().min_h_0().overflow_hidden().child({
+                    let right = self.render_chat(window, cx);
+                    if window.viewport_size().width
+                        < px(2. * (layout::WELCOME_WIDTH + 2. * layout::SPACE_LG))
+                        && let Some(chat) = right
+                    {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .children(self.welcome_notice.clone().map(|message| {
+                                div()
+                                    .debug_selector(|| "welcome-chat-notice".into())
+                                    .flex_shrink_0()
+                                    .px(px(layout::SPACE_LG))
+                                    .py(px(layout::SPACE_SM))
+                                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                                    .text_color(t.text_muted)
+                                    .child(message)
+                            }))
+                            .child(div().flex_1().min_h_0().child(chat))
+                            .into_any_element()
+                    } else {
+                        self.with_side_panel(
+                            self.render_welcome(window, cx).into_any_element(),
+                            right,
+                            window,
+                        )
+                    }
+                }))
                 .children(self.dialog_layer(
                     [
                         // Home lists the connections, so an agent's call on a
@@ -2522,6 +2652,7 @@ impl Render for Workspace {
                         ("stable-import", self.render_stable_import(cx)),
                         // Closing the window asks from every surface.
                         ("quit", self.render_quit(cx)),
+                        ("board-leave", self.render_board_leave(cx)),
                     ],
                     window,
                     cx,
@@ -2718,6 +2849,23 @@ impl Render for Workspace {
                         }),
                 )
         });
+        let native_status = profile.session.native_job.as_ref().map(|job| {
+            let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let label = if cancelling {
+                "Cancelling…"
+            } else if job.tool == db::NativeTool::Restore {
+                "Restoring · Cancel"
+            } else {
+                "Backing up · Cancel"
+            };
+            let cancel = job.cancel.clone();
+            button("cancel-native", label, Tone::Primary, Control::Compact, t)
+                .disabled(cancelling)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                }))
+        });
         let query_status = match profile.session.active_query() {
             Some(QueryState::Complete {
                 rows,
@@ -2780,13 +2928,22 @@ impl Render for Workspace {
         // status line in green shouts about being connected, which is the
         // least interesting thing dbdelve can tell you.
         let status_group = div()
+            .id("status-connection")
             .flex()
             .items_center()
             .gap(px(layout::SPACE_SM))
             .min_w_0()
+            // On the dot too, which is all that is left of it in a narrow bar.
+            .tooltip({
+                let full = status.clone();
+                move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                }
+            })
             .child(ui::status_dot(t, &profile.state))
             .child(
                 div()
+                    .debug_selector(|| "status-connection".into())
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
@@ -2803,7 +2960,20 @@ impl Render for Workspace {
                 )
             });
         let (sidebar_status, inline_status) = if self.sidebar_hidden {
-            (None, Some(status_group))
+            // Connected, it only says where the connection points, so it gives
+            // way before the controls do, down to its dot: the ratio is large
+            // because flex shrinks everything at once, by weight. Any other
+            // state is news, and has Reconnect to keep in reach.
+            let connected = matches!(profile.state, ProfileState::Connected(_));
+            (
+                None,
+                Some(
+                    status_group
+                        .min_w(px(layout::SPACE_SM))
+                        .overflow_hidden()
+                        .when(connected, |group| group.flex_shrink(1000.)),
+                ),
+            )
         } else {
             (Some(status_group), None)
         };
@@ -2889,7 +3059,7 @@ impl Render for Workspace {
         // The status bar owns the content's bottom edge when it is there; a
         // notice line below the body does too. Only when nothing sits below
         // the body do its corners meet the frame.
-        let has_strip = export_status.is_some() || notice.is_some();
+        let has_strip = native_status.is_some() || export_status.is_some() || notice.is_some();
         let content_corners = if bar_has_content || has_strip {
             gpui::Corners::default()
         } else {
@@ -2935,9 +3105,20 @@ impl Render for Workspace {
                         .min_w_0()
                         .children(notice.as_deref().map(one_line)),
                 )
+                .children(native_status)
                 .children(export_status)
         });
 
+        // What each side of the paging controls keeps while the connection's
+        // path has width left to give: room for Tx and Sort on the left, and for
+        // Import, the format and Export on the right. The same for both, so the
+        // paging stays centred between them, and nothing while neither side has
+        // more than Tx to show.
+        let side = if has_results || paging.is_some() || structure_copies.is_some() {
+            px(layout::chrome(300.))
+        } else {
+            px(0.)
+        };
         let status_bar = bar_has_content.then(|| {
             div()
                 .debug_selector(|| "status-bar".into())
@@ -2964,6 +3145,7 @@ impl Render for Workspace {
                     div()
                         .debug_selector(|| "status-left".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
@@ -2987,15 +3169,19 @@ impl Render for Workspace {
                 // it sits at the middle of the bar whatever either holds.
                 .children(paging)
                 // One right-hand cluster taking the other half of that
-                // space, so the readout stays against the edge.
+                // space, so the readout stays against the edge. It clips from
+                // its left, so Export is the last to go.
                 //
                 // Each control appears only when it does something. A pair
                 // of buttons that do nothing is a pair to read past --
                 // see `apply_edits` for its `cmd+s` binding.
                 .child(
                     div()
+                        .debug_selector(|| "status-right".into())
                         .flex_1()
+                        .flex_basis(side)
                         .min_w_0()
+                        .overflow_hidden()
                         .justify_end()
                         .flex()
                         .items_center()
@@ -3258,6 +3444,7 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(views::render_main_content(
                 profile,
                 &self.profiles,
+                self.board().is_some() && self.dashboard_access_allowed(),
                 self.split.as_ref(),
                 self.active_pane,
                 self.view_mode(),
@@ -3333,6 +3520,12 @@ impl Render for Workspace {
                 .into_any_element()
         };
 
+        // Snapshot cards and chat share the same edge. Keep the split's state
+        // while hidden so a user's drag survives switching or reopening either.
+        let right = self
+            .render_chat(window, cx)
+            .or_else(|| self.render_dashboard(window, cx));
+        let main_pane = self.with_side_panel(main_pane, right, window);
         let tab_exposed = profile.session.import_rows.is_none() && !self.settings_open;
         div()
             .id("workspace")
@@ -3374,6 +3567,9 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::switch_connection))
                     .on_action(cx.listener(Self::disconnect))
                     .on_action(cx.listener(Self::toggle_sidebar))
+            })
+            .when(tab_exposed && self.settings.ai_features, |root| {
+                root.on_action(cx.listener(Self::toggle_chat))
             })
             .on_action(cx.listener(Self::open_connection_form))
             .on_action(cx.listener(Self::new_project))
@@ -3421,6 +3617,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::set_row_limit))
                     .on_action(cx.listener(Self::query_menu))
                     .on_action(cx.listener(Self::set_query_limit))
+                    .on_action(cx.listener(Self::set_board_limit))
                     .on_action(cx.listener(Self::pick_edit_mode))
                     .on_action(cx.listener(Self::refresh_active_relation))
                     .on_action(cx.listener(Self::next_page))
@@ -3530,6 +3727,16 @@ impl Render for Workspace {
                                 })
                                 .into_any_element()
                         })
+                        .chain(Some(
+                            icon_button("dashboard", icon::CHART, Tone::Quiet, Control::Compact, t)
+                                .tooltip("Dashboard")
+                                .debug_selector(|| "dashboard".into())
+                                .on_click(
+                                    cx.listener(|w, _, window, cx| w.dashboard(None, window, cx)),
+                                )
+                                .into_any_element(),
+                        ))
+                        .chain(self.chat_button(cx))
                         .chain(self.render_agent_mark(cx))
                         .chain(update_pill)
                         .collect(),
@@ -3597,7 +3804,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_h_0().overflow_hidden().child(main_pane))
                     .children(self.dialog_layer(
                         [
-                            // First, so it is drawn behind every other dialog: an
+                            // Below other prompts, so an
                             // agent's unsolicited approval never covers one the user is
                             // already answering, and `escape` reaches it last.
                             ("agent-approval", self.render_agent_approval(cx)),
@@ -3628,6 +3835,7 @@ impl Render for Workspace {
                             ("pending-run", self.render_pending_run(cx)),
                             ("queue-failure", self.render_queue_failure(cx)),
                             ("stale-edit", self.render_stale_edit(cx)),
+                            ("board-leave", self.render_board_leave(cx)),
                         ],
                         window,
                         cx,

@@ -168,6 +168,89 @@ impl Connection {
         connection
             .register_table_function::<super::xlsx::ReadXlsx>("read_xlsx")
             .map_err(|error| plain_error(error.to_string()))?;
+        Self::from_connection(connection, statement_timeout)
+    }
+
+    /// Build plain tables before accepting any agent SQL. A view would
+    /// preserve its source SQL and need external access on every SELECT.
+    ///
+    /// `sql` is the statement about to run: only the files it names are read,
+    /// so forty shared exports cost a query on one of them nothing. One that
+    /// names none may still reach any through a function, and gets them all
+    /// rather than a table that looks empty. `None` reads names and types only.
+    ///
+    /// Also what is wrong with each file that could not be read. Only a
+    /// statement that names such a file fails for it.
+    pub(super) fn open_agent_files(
+        files: &[super::data_file::DataFile],
+        sql: Option<&str>,
+        timeout: u32,
+    ) -> Result<(Self, Vec<String>), DbError> {
+        if files.is_empty() {
+            return Err(plain_error("No files shared.".into()));
+        }
+        let named: Vec<_> = files
+            .iter()
+            .map(|file| sql.is_some_and(|sql| file.named_in(sql)))
+            .collect();
+        let selective = named.contains(&true);
+        let mut problems = Vec::new();
+        let failed = |_| plain_error("Could not isolate the shared files in DuckDB.".into());
+        // Deliberately skip open_with: read_xlsx uses Rust I/O outside
+        // DuckDB's filesystem restrictions. Never register it here.
+        let db = duckdb::Connection::open_in_memory_with_flags(config(false)?).map_err(failed)?;
+        // Settings are queryable even after external access is locked.
+        // Don't inherit proxy credentials or the user's secrets directory.
+        db.execute_batch(
+            "SET autoinstall_known_extensions=false;
+             SET autoload_known_extensions=false;
+             SET enable_external_file_cache=false;
+             SET temp_directory='';
+             SET allow_persistent_secrets=false;
+             SET secret_directory='';
+             SET http_proxy='';
+             SET http_proxy_username='';
+             SET http_proxy_password=''",
+        )
+        .map_err(failed)?;
+        let instance = Self::from_connection(db, timeout)?;
+        {
+            let _deadline = instance.deadline();
+            let db = lock(&instance.connection)?;
+            let mut opened = Vec::new();
+            for (file, named) in files.iter().zip(named) {
+                if selective && !named {
+                    continue;
+                }
+                match file.import(&db, sql.is_some()) {
+                    Ok(()) => opened.push(file),
+                    Err(error) if selective => return Err(error),
+                    Err(error) => problems.push(error.message),
+                }
+            }
+            if opened.is_empty() {
+                return Err(plain_error(problems.join(" ")));
+            }
+            // Fail the entire open if even one setting is unavailable.
+            db.execute_batch(
+                "SET enable_external_access=false;
+                 SET lock_configuration=true",
+            )
+            .map_err(failed)?;
+            for file in opened {
+                file.expose(&db)?;
+            }
+            // READ ONLY protects ordinary tables, unlike TEMP tables.
+            db.execute_batch("BEGIN TRANSACTION READ ONLY")
+                .map_err(failed)?;
+        }
+        Ok((instance, problems))
+    }
+
+    fn from_connection(
+        connection: duckdb::Connection,
+        statement_timeout: u32,
+    ) -> Result<Self, DbError> {
         let origin = connection
             .try_clone()
             .map_err(|error| plain_error(error.to_string()))?;
@@ -505,7 +588,7 @@ impl Connection {
         }
         let mut result =
             run(&connection, sql, fetch).map_err(|error| rolled_back(&connection, sql, error))?;
-        if !result.columns.is_empty() {
+        if !fetch.skip_edit_target && !result.columns.is_empty() {
             (result.edit, result.read_only_reason) = edit_target(&connection, sql, &result.columns);
         }
         Ok(result)
@@ -627,11 +710,11 @@ impl Connection {
         };
         let relations = read(
             "SELECT schema_name, table_name AS relation_name, 'table' AS relation_kind,
-                    estimated_size AS row_estimate
+                    estimated_size AS row_estimate, comment AS relation_comment
              FROM duckdb_tables()
              WHERE NOT internal AND database_name = current_database()
              UNION ALL
-             SELECT schema_name, view_name, 'view', NULL
+             SELECT schema_name, view_name, 'view', NULL, comment
              FROM duckdb_views()
              WHERE NOT internal AND database_name = current_database()
              ORDER BY schema_name, relation_name",
@@ -926,6 +1009,93 @@ fn compose_sequence(schema: &str, name: &str, numbers: [&str; 4], cycle: &str) -
     )
 }
 
+/// Only an explicit Create action may make a missing file. DuckDB rejects
+/// empty files, so initialize a private sibling and publish it without ever
+/// opening or replacing a file another process may have created meanwhile.
+pub(super) fn create_file(mut path: std::path::PathBuf) -> Result<String, String> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("Choose a name for the new database file.".into());
+    }
+    let name = path
+        .to_str()
+        .ok_or("Choose a file name that is valid UTF-8.")?;
+    if name.trim() != name || name.ends_with('.') {
+        return Err("Choose a file name without a trailing space or period.".into());
+    }
+    if path.extension().is_none() {
+        path.set_extension("duckdb");
+    }
+    let destination = path.display().to_string();
+    // Match DuckDB's Path::AddSuffixToPath, including Unix file names
+    // containing '?' and Windows extended paths starting with \\?\.
+    let (base, tail) = match destination.find('?') {
+        Some(at) if !destination.starts_with(r"\\?\") => destination.split_at(at),
+        _ => (destination.as_str(), ""),
+    };
+    const LOG_SUFFIXES: [&str; 3] = [".wal", ".wal.checkpoint", ".wal.recovery"];
+    let lower = base.to_ascii_lowercase();
+    if LOG_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return Err("That name is reserved for DuckDB recovery files. Choose a new name.".into());
+    }
+    let failed = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            "That file already exists. Choose a new name or open the existing file.".to_string()
+        }
+        _ => format!("Could not create the database file: {error}"),
+    };
+    let parent = path.parent().unwrap();
+    // DuckDB resolves symlinks before writing. A '?' in a directory
+    // would redirect the log outside the chosen folder.
+    #[cfg(unix)]
+    if tail.contains('/')
+        || parent
+            .canonicalize()
+            .map_err(failed)?
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b'?')
+    {
+        return Err("Choose a folder without '?' so DuckDB can write its recovery files beside the database.".into());
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dbdelve-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(parent).map_err(failed)?;
+    let staged = dir.path().join("new.duckdb");
+    let db = duckdb::Connection::open(&staged)
+        .map_err(|error| format!("Could not initialize the database: {error}"))?;
+    db.close()
+        .map_err(|(_, error)| format!("Could not close the new database: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .map_err(failed)?;
+    }
+    // DuckDB can replay, move or delete a previous database's recovery
+    // files on open or checkpoint. Only proceed if each one is absent.
+    for suffix in LOG_SUFFIXES {
+        match std::fs::symlink_metadata(format!("{base}{suffix}{tail}")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+            Ok(_) => {
+                return Err(format!(
+                    "A DuckDB recovery file ({suffix}) already exists for that name. Choose a new name."
+                ));
+            }
+        }
+    }
+    tempfile::TempPath::try_from_path(staged)
+        .map_err(failed)?
+        .persist_noclobber(&path)
+        .map_err(|e| failed(e.error))?;
+    Ok(destination)
+}
+
 /// Arrow's export of a DuckDB type it has no type of its own for: tagged
 /// with the type's name rather than squeezed into the nearest Arrow type,
 /// where a `UHUGEINT` wraps into a negative `DECIMAL(38,0)` and a `HUGEINT`
@@ -1023,7 +1193,7 @@ fn run(connection: &duckdb::Connection, sql: &str, fetch: Fetch) -> Result<Query
         let nulls: Vec<_> = arrays.iter().map(|array| array.logical_nulls()).collect();
         for row in 0..batch.len() {
             returned += 1;
-            if fetch.limit.is_some_and(|limit| kept >= limit) {
+            if fetch.full(kept, result.bytes, columns.len()) {
                 // Dropping the statement at the end of this call ends the
                 // read; there is no server to tell.
                 if fetch.reads_only {
@@ -2270,6 +2440,256 @@ mod tests {
     }
 
     #[test]
+    fn agent_files_are_plain_tables_on_a_locked_instance() {
+        use crate::db::data_file::DataFile;
+        let dir = tempfile::tempdir().unwrap();
+        let picked = dir.path().join("sample[1].csv");
+        let other = dir.path().join("sample1.csv");
+        std::fs::write(&picked, "id,score\n1,42\n").unwrap();
+        std::fs::write(&other, "id,score\n2,999\n").unwrap();
+        let file = DataFile::picked(&picked).unwrap();
+        let name = &file.relation;
+        let open = || {
+            Connection::open_agent_files(std::slice::from_ref(&file), Some(""), 30)
+                .unwrap()
+                .0
+        };
+        let user = memory(
+            "CREATE TABLE private AS SELECT 7 AS n; CREATE VIEW personal AS SELECT * FROM private",
+        );
+        let sql = format!("SELECT score FROM {name}");
+        let settings = "SELECT count(*) FROM duckdb_settings()
+                        WHERE name IN ('secret_directory', 'http_proxy', 'http_proxy_username',
+                                       'http_proxy_password', 'temp_directory') AND value <> ''";
+        assert_eq!(
+            cells(&open().query(settings, Fetch::default()).unwrap()),
+            [[Some("0")]]
+        );
+        assert_eq!(
+            cells(&open().query(&sql, Fetch::default()).unwrap()),
+            [[Some("42")]]
+        );
+        assert!(
+            !open()
+                .ddl("main", name)
+                .unwrap()
+                .contains(dir.path().to_str().unwrap())
+        );
+        let other = Engine::DuckDb.quote_literal(other.to_str().unwrap());
+        let xlsx = Engine::DuckDb.quote_literal(&fixture("facturas.xlsx"));
+        for sql in [
+            "SELECT * FROM private".to_owned(),
+            "SELECT * FROM personal".into(),
+            format!("SELECT * FROM read_csv({other})"),
+            format!("SELECT * FROM {other}"),
+            format!("SELECT * FROM read_xlsx({xlsx})"),
+            "SELECT * FROM read_csv('https://example.invalid/unopened.csv')".into(),
+            format!("INSERT INTO {name} VALUES (3, 0)"),
+            format!("COPY {name} TO {other}"),
+            format!("ATTACH {other} AS forbidden"),
+            "LOAD httpfs".into(),
+            "SET enable_external_access=true".into(),
+        ] {
+            // Bypass the SQL gate deliberately to exercise DuckDB itself.
+            assert!(open().query(&sql, Fetch::default()).is_err(), "{sql}");
+        }
+        assert_eq!(
+            cells(
+                &user
+                    .query(
+                        &format!("SELECT score FROM read_csv({other})"),
+                        Fetch::default()
+                    )
+                    .unwrap()
+            ),
+            [[Some("999")]]
+        );
+        std::fs::write(&picked, "id,score\n1,100\n").unwrap();
+        assert_eq!(DataFile::picked(&picked).unwrap().relation, *name);
+        assert_eq!(
+            cells(&open().query(&sql, Fetch::default()).unwrap()),
+            [[Some("100")]]
+        );
+    }
+
+    #[test]
+    fn agent_files_read_what_the_path_holds_now_and_only_the_files_named() {
+        use crate::db::data_file::DataFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for (name, text) in [
+            ("a.csv", "n\n1\n"),
+            ("b.csv", "n\n2\n"),
+            ("broken.parquet", "malformed"),
+        ] {
+            std::fs::write(path(name), text).unwrap();
+        }
+        let files =
+            ["a.csv", "b.csv", "broken.parquet"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let read = |sql: &str| {
+            let (db, problems) = Connection::open_agent_files(&files, Some(sql), 30)?;
+            Ok::<_, DbError>((db.query(sql, Fetch::default())?, problems))
+        };
+        let a = format!("SELECT n FROM {}", files[0].relation);
+        let (rows, problems) = read(&a).unwrap();
+        assert_eq!(cells(&rows), [[Some("1")]]);
+        assert!(problems.is_empty(), "a broken file nobody asked for");
+        // Case folds in an identifier, so it folds in the search for one.
+        assert_eq!(cells(&read(&a.to_uppercase()).unwrap().0), [[Some("1")]]);
+        std::fs::write(path("a.csv"), "n\n100\n200\n").unwrap();
+        assert_eq!(cells(&read(&a).unwrap().0), [[Some("100")], [Some("200")]]);
+        let error = read(&format!("SELECT * FROM {}", files[2].relation)).unwrap_err();
+        assert!(
+            error.message.contains(&files[2].relation),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains(dir.path().to_str().unwrap()));
+        // A name put together by a function finds rows, not an empty table.
+        let (head, tail) = files[1].relation.split_at(9);
+        let built = format!("SELECT n FROM query_table('{head}' || '{tail}')");
+        let (rows, problems) = read(&built).unwrap();
+        assert_eq!(cells(&rows), [[Some("2")]]);
+        assert_eq!(problems.len(), 1);
+        let (db, problems) = Connection::open_agent_files(&files, None, 30).unwrap();
+        assert_eq!(db.catalog().unwrap().schemas[0].relations.len(), 2);
+        assert!(problems[0].contains(&files[2].relation), "{problems:?}");
+        assert!(Connection::open_agent_files(&files[2..], None, 30).is_err());
+    }
+
+    #[test]
+    fn a_kept_copy_of_agent_files_serves_only_what_a_fresh_read_would_answer() {
+        use crate::db::data_file::{DataFile, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["a.csv", "b.csv"] {
+            std::fs::write(path(name), "n\n1\n2\n3\n").unwrap();
+        }
+        duckdb::Connection::open(path("shop.duckdb")).unwrap();
+        let files = ["a.csv", "b.csv", "shop.duckdb"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let [a, b, shop] = files
+            .each_ref()
+            .map(|f| format!("SELECT n FROM {}", f.relation));
+        let both = format!("{a} UNION ALL {b}");
+        let kept = Snapshot::before(&files, &both).unwrap();
+        let (db, _) = Connection::open_agent_files(&files, Some(&both), 30).unwrap();
+        assert!(kept.serves(&files, &a) && kept.serves(&files, &both));
+        // A read stopped at its limit leaves the copy fit for the next one.
+        let capped = Fetch {
+            limit: Some(1),
+            reads_only: true,
+            ..Default::default()
+        };
+        assert_eq!(db.query(&both, capped).unwrap().rows.len(), 1);
+        assert_eq!(db.query(&a, Fetch::default()).unwrap().rows.len(), 3);
+
+        assert!(!kept.serves(&files, &shop), "a file it does not hold");
+        assert!(!kept.serves(&files, "SELECT 1"), "may reach any file");
+        // One no longer shared must not stay readable through a function.
+        assert!(!kept.serves(&files[..1], &a));
+        std::fs::write(path("b.csv"), "n\n4\n").unwrap();
+        assert!(!kept.serves(&files, &a));
+        // Keeping an attached database would lock its owner out.
+        assert!(Snapshot::before(&files, &shop).is_none());
+        assert!(Snapshot::before(&files, "SELECT 1").is_none());
+    }
+
+    #[test]
+    fn agent_files_attach_duckdb_databases_read_only_beside_data_files() {
+        use crate::db::data_file::DataFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let outside = path("outside.csv");
+        std::fs::write(&outside, "n\n7\n").unwrap();
+        for (name, sql) in [
+            (
+                "shop.duckdb",
+                format!(
+                    "CREATE TABLE orders AS SELECT 1 AS id, 42 AS amount;
+                     CREATE SCHEMA crm; CREATE TABLE crm.\"Big Clients\" AS SELECT 1 AS id, 'Robin' AS who;
+                     CREATE VIEW doubled AS SELECT amount * 2 AS amount FROM orders;
+                     CREATE VIEW leak AS SELECT * FROM read_csv('{}')",
+                    outside.display()
+                ),
+            ),
+            ("old.db", "CREATE TABLE orders AS SELECT 9 AS amount".to_owned()),
+        ] {
+            duckdb::Connection::open(path(name)).unwrap().execute_batch(&sql).unwrap();
+        }
+        std::fs::write(path("rates.csv"), "id,rate\n1,2\n").unwrap();
+        let files =
+            ["shop.duckdb", "old.db", "rates.csv"].map(|n| DataFile::picked(&path(n)).unwrap());
+        let [shop, old, rates] = files.each_ref().map(|f| f.relation.as_str());
+        // Open in the user's own window as well, with a commit still in the WAL.
+        let users = duckdb::Connection::open(path("shop.duckdb")).unwrap();
+        users
+            .execute_batch("SET checkpoint_threshold='1GB'; UPDATE orders SET amount = 43")
+            .unwrap();
+        // Windows refuses a second open of a database that is being written.
+        #[cfg(windows)]
+        drop(users);
+        let query = |sql: &str| {
+            let (db, _) = Connection::open_agent_files(&files, Some(sql), 30)?;
+            db.query(sql, Fetch::default())
+        };
+        let joined = format!(
+            "SELECT o.amount * r.rate + p.amount, c.who, d.amount
+             FROM {shop}__orders o JOIN {rates} r USING (id)
+             JOIN \"{shop}__crm__Big Clients\" c USING (id), {old}__orders p, {shop}__doubled d"
+        );
+        assert_eq!(
+            cells(&query(&joined).unwrap()),
+            [[Some("95"), Some("Robin"), Some("86")]]
+        );
+        for sql in [
+            format!("INSERT INTO {shop}.main.orders VALUES (2, 1)"),
+            format!("SELECT * FROM {shop}__leak"),
+            format!("SELECT * FROM {shop}.main.leak"),
+            format!("DROP TABLE {shop}.main.orders"),
+        ] {
+            assert!(query(&sql).is_err(), "{sql}");
+        }
+        let (db, problems) = Connection::open_agent_files(&files, None, 30).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let catalog = db.catalog().unwrap();
+        let names: Vec<_> = catalog.schemas[0]
+            .relations
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&format!("{shop}__orders").as_str()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&format!("{old}__orders").as_str()),
+            "{names:?}"
+        );
+        assert!(names.contains(&rates), "{names:?}");
+    }
+
+    #[test]
+    fn agent_files_import_spreadsheets_without_a_path_taking_function() {
+        let file =
+            crate::db::data_file::DataFile::picked(std::path::Path::new(&fixture("facturas.xlsx")))
+                .unwrap();
+        let (db, _) =
+            Connection::open_agent_files(std::slice::from_ref(&file), Some(""), 30).unwrap();
+        let result = db
+            .query(
+                &format!(
+                    "SELECT importe, fecha FROM {} ORDER BY numero",
+                    file.relation
+                ),
+                Fetch::default(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].get(0), Some("1250.5"));
+        assert_eq!(result.rows[0].get(1), Some("2026-01-03"));
+        assert_eq!(result.rows[2].get(0), None);
+    }
+
+    #[test]
     fn a_spreadsheet_reads_by_its_header_with_numbers_as_numbers() {
         let connection = memory("");
         let result = connection
@@ -2994,13 +3414,21 @@ mod tests {
              CREATE INDEX facturas_cliente ON facturas (cliente);
              CREATE UNIQUE INDEX facturas_par ON facturas (cliente, coalesce(id, 0));
              CREATE VIEW v AS SELECT id FROM clientes;
-             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';",
+             COMMENT ON COLUMN clientes.nombre IS 'Nombre completo';
+             COMMENT ON TABLE clientes IS 'Quien compra';
+             COMMENT ON VIEW v IS 'Sólo los ids';",
         );
         let catalog = connection.catalog().unwrap();
         let main = &catalog.schemas[0];
         assert_eq!(main.name, "main");
         let names: Vec<&str> = main.relations.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["clientes", "facturas", "v"]);
+        let comments: Vec<_> = main
+            .relations
+            .iter()
+            .map(|r| r.comment.as_deref())
+            .collect();
+        assert_eq!(comments, [Some("Quien compra"), None, Some("Sólo los ids")]);
 
         let clientes = connection.structure("main", "clientes").unwrap();
         let columns: Vec<_> = clientes
@@ -3052,6 +3480,85 @@ mod tests {
         let ddl = connection.ddl("main", "facturas").unwrap();
         assert!(ddl.starts_with("CREATE TABLE facturas"), "{ddl}");
         assert!(ddl.contains("CREATE INDEX facturas_cliente"), "{ddl}");
+    }
+
+    #[test]
+    fn creating_a_database_never_overwrites_a_file_or_recovers_another_databases_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("my sales");
+        let file = chosen.with_extension("duckdb");
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            let log = dir.path().join(format!("my sales.duckdb{suffix}"));
+            assert!(
+                super::create_file(log.clone())
+                    .unwrap_err()
+                    .contains("reserved")
+            );
+            std::fs::write(&log, b"recover me").unwrap();
+            assert!(
+                super::create_file(chosen.clone())
+                    .unwrap_err()
+                    .contains(suffix)
+            );
+            assert!(!file.exists());
+            assert_eq!(std::fs::read(&log).unwrap(), b"recover me");
+            std::fs::remove_file(log).unwrap();
+        }
+        std::fs::write(&file, b"already here").unwrap();
+        assert!(
+            super::create_file(chosen)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"already here");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        let other = dir.path().join("memory.db");
+        let path = super::create_file(other.clone()).unwrap();
+        assert_eq!(std::path::Path::new(&path), other);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                other.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let db = Connection::open(&path, 0).unwrap();
+        assert_eq!(db.current_database(), "memory");
+        assert!(!super::super::ConnectionConfig::duckdb(path, 0).is_temporary_catalog("memory"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_question_mark_in_a_duckdb_path_moves_the_log_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("sales.wal?old.db");
+        std::os::unix::fs::symlink("missing", &log).unwrap();
+        let path = dir.path().join("sales?old.db");
+        assert!(
+            super::create_file(path.clone())
+                .unwrap_err()
+                .contains(".wal")
+        );
+        assert!(!path.exists());
+        assert!(log.is_symlink());
+        let parent = dir.path().join("folder?old");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("sales.duckdb");
+        assert!(
+            super::create_file(path.clone())
+                .unwrap_err()
+                .contains("folder")
+        );
+        assert!(!path.exists());
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        assert!(
+            super::create_file(link.join("sales.duckdb"))
+                .unwrap_err()
+                .contains("folder")
+        );
+        assert!(!path.exists());
     }
 
     #[test]
@@ -3204,6 +3711,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_preview_stops_at_the_sample_even_when_all_cells_are_null() {
+        let result = memory("")
+            .query(
+                "SELECT NULL, NULL FROM range(3)",
+                Fetch {
+                    preview: Some(crate::db::PreviewBudget {
+                        columns: 1,
+                        sample_rows: 1,
+                        bytes: 1024,
+                    }),
+                    reads_only: true,
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(result.columns.len(), 2);
+        assert_eq!(result.rows.len(), 1);
+        assert!(matches!(result.stopped, Some(Stopped::AtLimit)));
+    }
+
+    #[test]
     fn a_tables_preview_and_a_typed_select_of_it_are_editable_by_its_primary_key() {
         let connection = seeded();
         let preview = crate::explorer::preview_sql(
@@ -3214,6 +3743,16 @@ mod tests {
             Some(1000),
             2000,
         );
+        let agent = connection
+            .query(
+                &preview,
+                Fetch {
+                    skip_edit_target: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(agent.edit.is_none());
         let every = named(&[
             Some("id"),
             Some("external_id"),

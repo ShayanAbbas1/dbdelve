@@ -3,6 +3,8 @@
 //! a `Target` rather than an `Engine`, because a plugin driver speaking a
 //! dialect DBDelve knows has few of them, whatever that dialect could do.
 
+mod table_copy;
+
 use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
@@ -69,6 +71,12 @@ impl Target {
             engine,
             driver: Driver::BuiltIn,
         }
+    }
+
+    /// Incoming foreign keys can scan the whole server's KEY_COLUMN_USAGE
+    /// on the same session the preview needs, even for a one-row table.
+    pub fn previews_before_structure(self) -> bool {
+        self.driver == Driver::BuiltIn && matches!(self.engine, Engine::MySql | Engine::MariaDb)
     }
 
     /// Whether `self`, a tile, is the one `current` was picked under: a built-in
@@ -239,6 +247,16 @@ impl Target {
                 && self.engine.spec().takes_startup_script)
     }
 
+    /// Offer recovery where a failed statement can report a lost session.
+    pub fn can_auto_reconnect(self) -> bool {
+        self.odbc()
+            || (self.driver == Driver::BuiltIn
+                && matches!(
+                    self.engine,
+                    Engine::Postgres | Engine::MySql | Engine::MariaDb | Engine::Oracle
+                ))
+    }
+
     pub fn keeps_alive(self) -> bool {
         self.odbc() || (self.driver == Driver::BuiltIn && self.engine.spec().keeps_alive)
     }
@@ -289,6 +307,22 @@ impl Target {
             Driver::SshFile => format!("{} over SSH", self.engine.label()),
             Driver::Plugin(plugin) => format!("{} via {}", self.engine.label(), plugin.name),
         }
+    }
+
+    pub fn is_temporary_database(self, path: &str) -> bool {
+        self == Self::built_in(Engine::DuckDb) && duckdb_info::is_in_memory(path)
+    }
+
+    pub fn can_create_database_file(self) -> bool {
+        cfg!(feature = "desktop") && self == Self::built_in(Engine::DuckDb)
+    }
+
+    pub fn create_database_file(self, _path: std::path::PathBuf) -> Result<String, String> {
+        #[cfg(feature = "desktop")]
+        if self.can_create_database_file() {
+            return super::duckdb::create_file(_path);
+        }
+        Err(format!("{} cannot create a database file.", self.label()))
     }
 
     pub fn takes_ssh_file(self) -> bool {

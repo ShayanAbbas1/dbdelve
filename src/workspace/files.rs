@@ -23,7 +23,11 @@ use super::*;
 use super::launch;
 use crate::actions::{OpenSqlFiles, SaveQueryAs};
 use crate::connection_form::starting_mode;
-use crate::db::DUCKDB_IN_MEMORY;
+use crate::db::{
+    DUCKDB_IN_MEMORY,
+    data_file::{PickedFile, reader},
+};
+use crate::session::DataSource;
 use crate::session::{Conflict, FileBinding, PendingOverwrite, Settle};
 use crate::sql_file::{self, SqlText, file_name};
 
@@ -1048,7 +1052,7 @@ impl Workspace {
         let mut refused = Vec::new();
         for path in &paths {
             match reading(path) {
-                Some(sql) => statements.push(sql),
+                Some(sql) => statements.push((path, sql)),
                 None => refused.push(format!(
                     "{} is not a CSV, TSV, Parquet, JSON, GeoJSON or spreadsheet file.",
                     file_name(path)
@@ -1079,7 +1083,7 @@ impl Workspace {
         };
         // Show the tabs even behind a connection form, but never resume an
         // unrelated batch parked on this profile just to read a file.
-        self.bring_profile_forward(index, false, cx);
+        self.activate_connection(index, false, cx);
         if self.active != Some(index) {
             refused.push("Could not switch to the Files connection.".into());
             return refused;
@@ -1088,10 +1092,18 @@ impl Workspace {
             return refused;
         };
 
-        for sql in statements {
+        for (path, sql) in statements {
             let Some(id) = self.new_query_holding(sql.clone(), window, cx) else {
-                return Vec::new();
+                return refused;
             };
+            if let Some(tab) = self.profile_mut().and_then(|p| p.session.query_tab_mut(id)) {
+                let editor = tab.editor.entity_id();
+                if let Some(picked) = PickedFile::resolve(path) {
+                    self.record_data_file(editor, picked, cx);
+                } else {
+                    tab.source = DataSource::Unavailable(path.clone(), None);
+                }
+            }
             self.runs_on_connect.push((profile_id.clone(), id, sql));
         }
         // Otherwise its connect is on its way, and lands in `run_waiting_files`.
@@ -1102,6 +1114,328 @@ impl Workspace {
             self.run_waiting_files(&profile_id, cx);
         }
         refused
+    }
+
+    // Query IDs can repeat across profiles and a prompt can outlive a tab.
+    // The editor entity belongs to just this opening of the tab.
+    fn data_tab(&mut self, editor: gpui::EntityId) -> Option<&mut QueryTab> {
+        self.profiles
+            .iter_mut()
+            .filter(|p| p.config.lives_with_its_connection())
+            .flat_map(|p| &mut p.session.queries)
+            .find(|tab| tab.editor.entity_id() == editor)
+    }
+
+    /// The picker, a drop and a confirmed reconnect all enter here. The
+    /// editor and any restored results are independent of this association.
+    fn record_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        picked: PickedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor) else {
+            return;
+        };
+        if !matches!(tab.source, DataSource::None) && !tab.can_reconnect() {
+            return;
+        }
+        let path = picked.path().to_owned();
+        tab.source = DataSource::Checking(path.clone(), None);
+        tab.file_shared = false;
+        let checked = spawn_blocking(cx.background_executor(), move || picked.prepare());
+        cx.spawn(async move |workspace, cx| {
+            let file = checked.await;
+            _ = workspace.update(cx, |w, cx| {
+                let Some(tab) = w.data_tab(editor) else {
+                    return;
+                };
+                if !matches!(&tab.source, DataSource::Checking(p, None) if *p == path) {
+                    return;
+                }
+                match file {
+                    Some(file) => tab.source = DataSource::Ready(file),
+                    None => {
+                        tab.source = DataSource::Unavailable(path, None);
+                        w.note(
+                            "Could not verify the data file. Reconnect it to try again.".into(),
+                            cx,
+                        );
+                    }
+                }
+                w.remember_profiles_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Verify saved identities on a worker, without replaying editor SQL.
+    /// An editor is an opening of a tab. Its numeric id can be reused.
+    /// Look again for shared files that were missing: a drive plugged in while
+    /// the user was away needs no restart. Says nothing if they still are.
+    pub(super) fn look_for_missing_shared_files(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.profiles.len() {
+            if self.profiles[index].absent_files().next().is_some() {
+                self.find_data_files(index, true, cx);
+            }
+        }
+    }
+
+    pub(super) fn restore_data_files(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.find_data_files(index, false, cx);
+    }
+
+    fn find_data_files(&mut self, index: usize, again: bool, cx: &mut Context<Self>) {
+        let profile = &self.profiles[index];
+        if !profile.config.lives_with_its_connection() {
+            return;
+        }
+        let id = profile.id.clone();
+        let mut candidates = Vec::new();
+        for tab in &profile.session.queries {
+            if let DataSource::Checking(path, Some(stamp)) = &tab.source {
+                candidates.push((
+                    Some(tab.editor.entity_id()),
+                    store::FileGrant {
+                        path: path.clone(),
+                        stamp: stamp.clone(),
+                        tab: Some(tab.id),
+                    },
+                ));
+            }
+        }
+        candidates.extend(
+            profile
+                .file_grants
+                .iter()
+                .filter(|grant| grant.tab.is_none())
+                .filter(|grant| !profile.agent_files().any(|file| file.path() == grant.path))
+                .cloned()
+                .map(|g| (None, g)),
+        );
+        if candidates.is_empty() || self.sole_profile(&id).is_none() {
+            return;
+        }
+        let owner = profile.session.explorer_filter.clone();
+        let restore = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, grant)| {
+                    let file = crate::db::data_file::DataFile::restore(&grant.path, &grant.stamp);
+                    (editor, grant, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |workspace, cx| {
+            let results = restore.await;
+            _ = workspace.update(cx, |w, cx| {
+                let verified=if let Ok(choices)=w.read_saved_choices(){
+                    w.apply_visibility_changes(choices.hidden,cx);
+                    true
+                } else {false};
+                let Some(profile) = w.profiles.iter_mut().find(|p| p.id == id &&
+                    p.session.explorer_filter == owner && p.config.lives_with_its_connection()) else { return };
+                let mut failed = false;
+                let mut changed = false;
+                for (editor, grant, file) in results {
+                    let shared = verified && profile.agent_visible && profile.file_grants.contains(&grant);
+                    if let Some(editor) = editor {
+                        let Some(tab) = profile.session.queries.iter_mut().find(|t| t.editor.entity_id() == editor) else { continue };
+                        if !matches!(&tab.source, DataSource::Checking(path, Some(stamp)) if *path == grant.path && *stamp == grant.stamp) {
+                            continue;
+                        }
+                        tab.file_shared = shared && file.is_some();
+                        changed |= tab.file_shared;
+                        tab.source = match file {
+                            Some(file) => DataSource::Ready(file),
+                            None => {
+                                failed = true;
+                                DataSource::Unavailable(grant.path.clone(), Some(grant.stamp.clone()))
+                            }
+                        };
+                    } else if shared && !profile.attached_files.iter().any(|f| f.path() == grant.path) {
+                        if let Some(file) = file {
+                            profile.attached_files.push(file);
+                            changed = true;
+                        } else {
+                            failed = true;
+                        }
+                    }
+                }
+                if changed {
+                    w.reject_calls_for(&id, cx);
+                }
+                if failed && !again {
+                    w.note("Some shared files are missing. They come back once they are where they were.".into(), cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Review only paths saved on this opening of the Files connection.
+    /// Capture the file metadata before asking, just like a single reconnect.
+    pub(crate) fn reconnect_data_files(
+        &mut self,
+        owner: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.iter().find(|p| {
+            p.session.explorer_filter.entity_id() == owner && p.config.lives_with_its_connection()
+        }) else {
+            return;
+        };
+        let candidates = profile
+            .reconnectable_files()
+            .map(|(tab, path)| (tab.editor.entity_id(), tab.id + 1, path.to_owned()))
+            .collect::<Vec<_>>();
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            candidates
+                .into_iter()
+                .map(|(editor, number, path)| {
+                    // Leave redirected paths for an explicit individual selection.
+                    let file = PickedFile::resolve(&path).filter(|f| f.path() == path);
+                    (editor, number, path, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let files = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let mut ready = Vec::new();
+                let mut paths = Vec::new();
+                let mut skipped = 0;
+                for (editor, number, path, file) in files {
+                    if !w.data_tab(editor).is_some_and(|tab| {
+                        tab.can_reconnect() && tab.data_file_hint() == Some(path.as_path())
+                    }) {
+                        continue;
+                    }
+                    if let Some(file) = file {
+                        paths.push(format!("Query {number} · {}", crate::ui::display_path(&path)));
+                        ready.push((editor, file));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if ready.is_empty() {
+                    if skipped > 0 {
+                        w.ask("No saved files are available. Use Reconnect file… to choose replacements.",
+                            &[PromptButton::new("OK")], window, cx, |_, _, _, _| {});
+                    }
+                    return;
+                }
+                let mut message = format!(
+                    "Reconnect {}?\n\n{}\n\nDBDelve will reconnect them on future launches. SQL and displayed rows stay unchanged. Files stay private until you share them.",
+                    if ready.len() == 1 { "this file".to_string() } else { format!("{} files", ready.len()) },
+                    paths.join("\n")
+                );
+                if skipped > 0 {
+                    message.push_str(&format!("\n\nSkipped {skipped} unavailable. Use Reconnect file… to choose replacements."));
+                }
+                w.ask(&message, &[PromptButton::new("Reconnect"), PromptButton::cancel("Cancel")],
+                    window, cx, move |w, answer, _, cx| {
+                        if answer != 0 {
+                            return;
+                        }
+                        for (editor, file) in ready {
+                            if w.data_tab(editor).is_some_and(|tab| {
+                                tab.can_reconnect() && tab.data_file_hint() == Some(file.path())
+                            }) {
+                                w.record_data_file(editor, file, cx);
+                            }
+                        }
+                    });
+            });
+        }).detach();
+    }
+
+    pub(crate) fn reconnect_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.data_tab(editor).filter(|tab| tab.can_reconnect()) else {
+            return;
+        };
+        if let Some(path) = tab.data_file_hint().map(Path::to_owned) {
+            self.review_data_file(editor, path, window, cx);
+        } else {
+            self.pick_replacement(editor, window, cx);
+        }
+    }
+
+    fn pick_replacement(
+        &mut self,
+        editor: gpui::EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose file".into()),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = picked.await;
+            _ = workspace.update_in(cx, |w, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let [path] = paths.as_slice() {
+                        w.review_data_file(editor, path.clone(), window, cx);
+                    }
+                }
+                Ok(Err(error)) => w.note(error.to_string(), cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn review_data_file(
+        &mut self,
+        editor: gpui::EntityId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = spawn_blocking(cx.background_executor(), move || {
+            let picked = PickedFile::resolve(&path);
+            (path, picked)
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let (path, picked) = resolved.await;
+            _ = workspace.update_in(cx, |w, window, cx| {
+                let Some(tab) = w.data_tab(editor).filter(|tab| tab.can_reconnect()) else { return };
+                let target = picked.as_ref().map_or(path.as_path(), PickedFile::path);
+                let display = crate::ui::visible(&target.display().to_string()).display;
+                let message = if picked.is_some() {
+                    format!("Reconnect this file to Query {}?\n\n{display}\n\nSQL and displayed rows stay unchanged. Sharing still requires your approval in chat or AI Features.", tab.id + 1)
+                } else {
+                    format!("This file is missing, unreadable or unsupported.\n\n{display}\n\nChoose a replacement for Query {}?", tab.id + 1)
+                };
+                let mut buttons = Vec::new();
+                if picked.is_some() {
+                    buttons.push(PromptButton::new("Reconnect"));
+                }
+                buttons.push(PromptButton::new("Choose file…"));
+                buttons.push(PromptButton::cancel("Cancel"));
+                w.ask(&message, &buttons, window, cx, move |w, answer, window, cx| {
+                    if !w.data_tab(editor).is_some_and(|tab| tab.can_reconnect()) {
+                        return;
+                    }
+                    match (answer, picked) {
+                        (0, Some(file)) => w.record_data_file(editor, file, cx),
+                        (0, None) | (1, Some(_)) => w.pick_replacement(editor, window, cx),
+                        _ => {}
+                    }
+                });
+            });
+        }).detach();
     }
 
     /// A new query tab in front holding `text`, by its id, or `None` when none
@@ -1167,25 +1501,8 @@ fn read_sql_file(path: &Path) -> Result<SqlText, String> {
     sql_file::read(path)?.ok_or_else(|| format!("{name} is not there any more."))
 }
 
-/// DuckDB detects compression on delimited text and JSON. A bare archive
-/// suffix says nothing about the data inside it.
-pub(super) fn reader(path: &Path) -> Option<&'static str> {
-    let suffix = path.extension()?;
-    let compressed = suffix.eq_ignore_ascii_case("gz") || suffix.eq_ignore_ascii_case("zst");
-    let name = if compressed {
-        Path::new(path.file_stem()?)
-    } else {
-        path
-    };
-    match name.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "csv" | "tsv" | "txt" => Some("read_csv"),
-        "json" | "jsonl" | "ndjson" | "geojson" | "geojsonl" => Some("read_json"),
-        "parquet" | "parq" | "pq" if !compressed => Some("read_parquet"),
-        "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" if !compressed => Some("read_xlsx"),
-        _ => None,
-    }
-}
-
+/// The statement that reads a file, by its extension, or `None` for a file
+/// this does not know how to read.
 fn reading(path: &Path) -> Option<String> {
     let function = reader(path)?;
     let path = path.to_str()?;
@@ -1243,6 +1560,9 @@ mod tests {
         let mac = include_str!("../../assets/macos/document-types.plist");
         let windows = include_str!("../../assets/windows/dbdelve.iss");
         let linux = include_str!("../../assets/linux/dbdelve.desktop");
+        let mime_types = include_str!("../../assets/linux/dbdelve.xml");
+        assert!(mime_types.contains(r#"<glob pattern="*.tab"/>"#));
+        assert!(mac.contains("<string>tab</string>"));
         let advertised = mac.split_once("UTImportedTypeDeclarations").unwrap().0;
         // The generic text types also match source code and SQL scripts.
         assert!(!advertised.contains("public.plain-text"));
@@ -1254,6 +1574,11 @@ mod tests {
             (
                 "tsv",
                 "public.tab-separated-values-text",
+                "text/tab-separated-values",
+            ),
+            (
+                "tab",
+                "com.shayanabbas.dbdelve.tab-separated-values",
                 "text/tab-separated-values",
             ),
             (

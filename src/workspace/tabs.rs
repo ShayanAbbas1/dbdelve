@@ -9,6 +9,7 @@ use crate::actions::{
     FocusSidebar, HidePane, OpenSidebarItem, SplitDown, SplitLeft, SplitRight, SplitUp,
     ToggleResults, ToggleResultsFocus, ToggleSplit,
 };
+use crate::date_card::{DateCard, holds_keyboard};
 use crate::explorer::Shortcut;
 use crate::map::{self, Crs, Layer};
 use crate::map_view::{MapView, Mount};
@@ -369,6 +370,10 @@ impl Workspace {
                 .editor
                 .focus_handle(cx)
                 .focus(window, cx),
+            ResultView::Chart => {
+                result_views.chart.get_or_insert_default();
+                view_focus.focus(window, cx);
+            }
             ResultView::Map | ResultView::Compare => view_focus.focus(window, cx),
         }
         session.editor_needs_focus = false;
@@ -637,10 +642,10 @@ impl Workspace {
             };
             match (slot.as_mut(), seed) {
                 (_, None) => {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
-                    {
+                    if slot.as_ref().is_some_and(|field| {
+                        field.input.focus_handle(cx).is_focused(window)
+                            || holds_keyboard(&field.date_card, window, cx)
+                    }) {
                         refocus_front_later(window, cx);
                     }
                     *slot = None;
@@ -669,6 +674,9 @@ impl Workspace {
                             choices.open(seed.clone());
                         }
                     }
+                    if let Some(card) = &field.date_card {
+                        card.update(cx, |card, cx| card.forget_time(window, cx));
+                    }
                     field.seed = seed;
                     field.binary = binary;
                 }
@@ -694,14 +702,16 @@ impl Workspace {
                         seed,
                         binary,
                         choices: None,
+                        date_card: None,
                     });
                 }
             }
         }
         self.row_panel.typing = inputs.fields.iter().position(|field| {
-            field
-                .as_ref()
-                .is_some_and(|field| field.input.focus_handle(cx).is_focused(window))
+            field.as_ref().is_some_and(|field| {
+                field.input.focus_handle(cx).is_focused(window)
+                    || holds_keyboard(&field.date_card, window, cx)
+            })
         });
         // The list under the field being typed in opens as the field is
         // entered and follows its text from there. Asked again while there is
@@ -727,8 +737,27 @@ impl Workspace {
                     *choices = results.read(cx).delegate().choices_for(col, seed);
                     if let Some(choices) = choices {
                         choices.narrow(&text);
+                        field.date_card = None;
                     }
                 }
+            }
+            if field.choices.is_none()
+                && field.date_card.is_none()
+                && let Some(kind) = results.read(cx).delegate().temporal(row, col)
+            {
+                let card = cx.new(|cx| DateCard::new(kind, text.clone(), window, cx));
+                cx.observe(&card, |_, _, cx| cx.notify()).detach();
+                cx.subscribe_in(&card, window, Self::on_row_date_card)
+                    .detach();
+                field.date_card = Some(card);
+            }
+            if let Some(card) = &field.date_card {
+                card.update(cx, |card, cx| {
+                    card.follow(&text, window, cx);
+                    if was_typing != Some(col) {
+                        card.open(window, cx);
+                    }
+                });
             }
         }
         if std::mem::take(&mut self.row_panel.focus_input) {
@@ -740,6 +769,24 @@ impl Workspace {
                 .and_then(|(_, col)| inputs.fields.get(col)?.as_ref());
             if let Some(field) = active.or_else(|| inputs.fields.iter().flatten().next()) {
                 field.input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        // A pick the mode refused is still in its field. Leaving the input
+        // stages it by the input's blur; leaving the time field raises none.
+        if self.row_panel.typing != was_typing
+            && let Some(left) = was_typing.and_then(|col| inputs.fields.get(col)?.as_ref())
+            && let Some(card) = &left.date_card
+        {
+            let input = left.input.clone();
+            if self.dialog_in_front.get().is_some() {
+                if self.focus_before_dialog.borrow().as_ref() == Some(&card.read(cx).time_focus(cx))
+                {
+                    self.focus_before_dialog
+                        .replace(Some(input.focus_handle(cx)));
+                    card.update(cx, |card, _| card.interrupt());
+                }
+            } else {
+                self.commit_row_input(&input, cx);
             }
         }
     }
@@ -771,9 +818,17 @@ impl Workspace {
     /// `searched` gives.
     fn drop_row_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (inputs, _) = self.stage_row_inputs(cx);
-        if inputs
-            .iter()
-            .any(|input| input.focus_handle(cx).is_focused(window))
+        let on_a_card = self.row_panel.inputs.as_ref().is_some_and(|inputs| {
+            inputs
+                .fields
+                .iter()
+                .flatten()
+                .any(|field| holds_keyboard(&field.date_card, window, cx))
+        });
+        if on_a_card
+            || inputs
+                .iter()
+                .any(|input| input.focus_handle(cx).is_focused(window))
         {
             refocus_front_later(window, cx);
         }
@@ -823,11 +878,10 @@ impl Workspace {
     /// Whether one of Edit mode's inputs has the keyboard.
     pub(crate) fn row_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.row_panel.inputs.as_ref().is_some_and(|inputs| {
-            inputs
-                .fields
-                .iter()
-                .flatten()
-                .any(|field| field.input.focus_handle(cx).is_focused(window))
+            inputs.fields.iter().flatten().any(|field| {
+                field.input.focus_handle(cx).is_focused(window)
+                    || holds_keyboard(&field.date_card, window, cx)
+            })
         })
     }
 
@@ -1027,6 +1081,7 @@ impl Workspace {
             }
             other => self.split = other,
         }
+        cx.notify();
         selected
     }
 
@@ -2190,6 +2245,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.board_leave.is_some() {
+            self.cancel_board_leave(cx);
+            return;
+        }
         // A menu open from a dropdown or a cell closes on its own `escape`,
         // which this unscoped binding would otherwise beat to it and take
         // the dialog or form under the menu down instead.
@@ -2368,7 +2427,7 @@ impl Workspace {
         }
         // Ahead of the row and the form the list's field is part of, either of
         // which would go with everything typed into it.
-        if self.close_field_choices(cx) {
+        if self.close_field_choices(window, cx) {
             return;
         }
         // A Row view's dirty row is put back before the key is handed on.
@@ -2405,6 +2464,10 @@ impl Workspace {
         if self.explorer_focus.contains_focused(window, cx) {
             self.refocus_front();
             cx.notify();
+            return;
+        }
+        if self.board().is_some_and(Studio::can_go_back) && !self.chat_input_focused(window, cx) {
+            self.close_board(window, cx);
             return;
         }
         // From the rows back to the statement above them. The grid itself, not
@@ -2487,6 +2550,7 @@ impl Workspace {
             Focus::Structure(grid) => grid.focus_handle(cx).focus(window, cx),
             Focus::KeyTree(handle)
             | Focus::Diagram(handle)
+            | Focus::BoardEditor(handle)
             | Focus::Users(handle)
             | Focus::ViewSwitch(handle) => handle.focus(window, cx),
             Focus::Buffer(editor) | Focus::Json(editor) => {
@@ -2558,7 +2622,7 @@ impl Workspace {
             ObjectBody::Diagram { view, .. } => {
                 Some(Focus::Diagram(view.read(cx).focus_handle().clone()))
             }
-            ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
+            ObjectBody::Board(_) | ObjectBody::Routine(_) | ObjectBody::Users { .. } => None,
         }
     }
 
@@ -2765,7 +2829,12 @@ impl Workspace {
         true
     }
 
-    fn close_tabs(&mut self, mut tabs: Vec<Tab>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tabs(
+        &mut self,
+        mut tabs: Vec<Tab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette.is_some() {
             return;
         }
@@ -2799,7 +2868,7 @@ impl Workspace {
             return;
         }
         tabs.retain(|tab| !self.close_shared_view(*tab, window, cx));
-        if tabs.is_empty() {
+        if tabs.is_empty() || self.hold_tab_boards(&tabs, cx) {
             return;
         }
         let (mut dirty, clean): (Vec<Tab>, Vec<Tab>) = tabs
@@ -2918,6 +2987,9 @@ impl Workspace {
             return;
         }
         if self.held_for_shared_close(&[tab], cx) || self.close_shared_view(tab, window, cx) {
+            return;
+        }
+        if self.hold_tab_boards(&[tab], cx) {
             return;
         }
         if !self.held_for_edits(tab, AfterEdits::Close { deleting: None }, cx) {

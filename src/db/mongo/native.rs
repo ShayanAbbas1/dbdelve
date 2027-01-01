@@ -1562,6 +1562,7 @@ fn relation(listed: &Document) -> Option<Relation> {
         partition_of: None,
         size: None,
         rows: None,
+        comment: None,
     })
 }
 

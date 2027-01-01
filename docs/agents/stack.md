@@ -38,10 +38,14 @@ and keeps BSON for saved results and query plans. Credential resolution in
 driver validates its options on connect, so a URL pasted before installation
 can still be refused by the driver when opened.
 
-**The three tree-sitter pins are correctness, not formatting.** The grammar
+**The tree-sitter runtime, Sequel and JavaScript pins affect correctness.** The grammar
 decides where every statement boundary falls, which statements `sql.rs` will
 splice an `ORDER BY` into (and `mql.rs` a `.sort()`), and what the gates
 accept. A bump changes what DBDelve sends to the server. Treat them like the driver pins.
+
+`tree-sitter-luau` shares that runtime for display only. Register it through
+GPUI’s language registry so previews and the dashboard editor share the
+same query and theme. Dashboard validation and execution belong to `mlua`.
 
 **`gpui_platform`'s features are load-bearing.** Without `font-kit` the macOS
 backend swaps in a no-op text system and renders no text at all, silently.
@@ -150,12 +154,12 @@ is part of. The same holds for tiberius's tokio-rustls 0.24, inside the runtime
 `mssql.rs` owns. Nothing tokio-shaped reaches GPUI's executor. Adding a tokio
 future anywhere DBDelve spawns one still panics.
 
-`rmcp` (`=3.7.0`; `server` and `transport-io` only, no `macros`, `cfg(unix)`) is
+`rmcp` (`=3.7.0`; `server` and `transport-io` only, no `macros`) is
 the MCP server of the `dbdelve mcp` shim process and of nothing else. That
 process owns a current-thread tokio runtime of its own and is the one place
-that names `rmcp` or tokio's sockets, in `src/agent/shim.rs`. The window never
+that names `rmcp`, in `src/agent/shim.rs`. The window never
 sees MCP framing: it speaks the newline-delimited frames of
-`src/agent/wire.rs` over std sockets, one connection per call. What would
+`src/agent/wire.rs` over Unix sockets or Windows named pipes, one connection per call. What would
 overturn `rmcp`: losing a long-held `tools/call`, losing the per-request
 cancel, or pulling in `aws-lc-rs`.
 

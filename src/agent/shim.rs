@@ -1,6 +1,6 @@
 //! `dbdelve mcp`: the process Claude Code starts, speaking MCP on its stdio.
 //!
-//! This is the only file that names rmcp or tokio's sockets. It answers
+//! This is the only file that names rmcp. It answers
 //! `initialize` and `server/discover` itself, answers `tools/list` from the
 //! static table in [`super::tools`] without connecting anywhere, and carries
 //! each `tools/call` to the app over one connection of its own. The shim never
@@ -11,14 +11,12 @@
 //! Nothing here is remembered between calls about the app: whether it is
 //! running is decided at each call, by whether its socket takes a connection.
 
-#[cfg(unix)]
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-#[cfg(unix)]
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -31,47 +29,61 @@ use rmcp::{
 };
 // The library's `Tool` is spelled the same as the agent's, which is the one
 // this file means by `Tool`.
-#[cfg(unix)]
 use rmcp::model::Tool as McpTool;
-#[cfg(unix)]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::Mutex,
     time::{Instant, MissedTickBehavior, interval, interval_at},
 };
 
+#[cfg(windows)]
+use super::ipc::{Client as AgentStream, connect_own};
 #[cfg(unix)]
+use tokio::io::AsyncReadExt;
+#[cfg(any(test, unix))]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(unix)]
+type AgentStream = UnixStream;
+
 use super::{CallArgs, Reply, Status, tools::Tool, wire};
 
 /// What the client puts in front of the model once, before any tool: how the
 /// tools fit together and what every answer's first line means. What one tool
 /// does is its description's; this is what no single description can say.
-#[cfg(unix)]
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 
 /// What an agent is told when it cannot reach the app. The shim cannot tell an
 /// app that is closed from one with its agent access off, so it says both, and
 /// what the user does about either.
-#[cfg(unix)]
 const NOT_RUNNING: &str = "DBDelve is not running, or its agent access is off. Ask the user \
      to open DBDelve and turn on its MCP server in Settings, AI Features.";
 
 // ponytail: Claude Code gives up on a call that stays silent for 30 seconds,
 // and a person answering an approval takes longer, so a waiting call says it is
 // still alive every 10: margin for a late tick, no setting.
-#[cfg(unix)]
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 // ponytail: while DBDelve is closed or its agent access is off, an idle shim
 // makes one local connect every 2 seconds, so the window's mark lights within
 // that of access being turned on. The upgrade path is a watch on the socket's
 // directory instead of a poll.
-#[cfg(unix)]
 const PRESENCE_RETRY: Duration = Duration::from_secs(2);
 
+// A replacement listener can be ready before the old presence reader
+// wakes up. The Windows pipe name identifies that particular listener.
+struct Presence {
+    endpoint: PathBuf,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// What the shim serves.
-#[cfg(unix)]
 pub(crate) struct Shim {
     /// Where the app's socket is, or why that could not be worked out. Taken
     /// as it comes: a path that cannot be derived is the answer to every call,
@@ -80,26 +92,37 @@ pub(crate) struct Shim {
     /// Where `profiles.toml` lives, read on `list_tools` to omit schema tools
     /// denied by the owner's AI Features policy.
     profiles: Option<PathBuf>,
+    chat_session: Option<String>,
+    /// One private namespace per standalone shim, stable across its separate
+    /// socket connections. Never sent when carrying an in-app chat call.
+    mcp_session: Option<String>,
     progress_every: Duration,
     presence_retry: Duration,
     /// Whether this shim's one presence connection is open. A lock rather than
     /// a flag because the check, the connect and marking it open are one step:
     /// the idle retry and a call must not each open one.
-    presence: Arc<Mutex<bool>>,
+    presence: Arc<Mutex<Option<Presence>>>,
 }
 
-#[cfg(unix)]
 impl Shim {
     pub(crate) fn new(socket: Result<PathBuf, String>) -> Self {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut key = [0; 16];
+        let mcp_session = SystemRandom::new()
+            .fill(&mut key)
+            .ok()
+            .map(|()| hex::encode(key));
         let profiles = crate::store::dbdelve_directory()
             .ok()
             .map(|dir| dir.join("profiles.toml"));
         Self {
             socket,
             profiles,
+            chat_session: None,
+            mcp_session,
             progress_every: PROGRESS_EVERY,
             presence_retry: PRESENCE_RETRY,
-            presence: Arc::new(Mutex::new(false)),
+            presence: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -125,12 +148,23 @@ impl Shim {
     /// app that an agent is attached, though it may ask nothing. A failed
     /// connect is silent and leaves it down; a call reports what it finds for
     /// itself.
-    async fn ensure_presence(path: &Path, presence: &Arc<Mutex<bool>>) {
+    async fn ensure_presence(path: &Path, presence: &Mutex<Option<Presence>>) {
         let mut open = presence.lock().await;
-        if *open {
+        #[cfg(windows)]
+        let Ok(endpoint) = super::ipc::endpoint(path) else {
+            *open = None;
+            return;
+        };
+        #[cfg(unix)]
+        let endpoint = path.to_owned();
+        if open
+            .as_ref()
+            .is_some_and(|current| current.endpoint == endpoint && !current.reader.is_finished())
+        {
             return;
         }
-        let Ok(mut stream) = connect_own(path).await else {
+        *open = None;
+        let Ok(mut stream) = connect_own(&endpoint).await else {
             return;
         };
         let hello = wire::encode(&wire::Hello::Presence {
@@ -139,19 +173,11 @@ impl Shim {
         if stream.write_all(hello.as_bytes()).await.is_err() {
             return;
         }
-        *open = true;
-        let presence = presence.clone();
-        tokio::spawn(async move {
-            // The app writes nothing on a presence, so any end of the read,
-            // an end of stream or an error, is the app having let it go.
-            let mut unread = [0u8; 64];
-            while let Ok(read) = stream.read(&mut unread).await {
-                if read == 0 {
-                    break;
-                }
-            }
-            *presence.lock().await = false;
+        let reader = tokio::spawn(async move {
+            // A presence has no reply. This read ends when the app closes it.
+            let _ = read_line(&mut stream, 1).await;
         });
+        *open = Some(Presence { endpoint, reader });
     }
 
     /// Keep the presence connection open for as long as this runtime lives:
@@ -181,6 +207,7 @@ impl Shim {
     /// answers it.
     async fn carry(
         &self,
+        tool: Tool,
         hello: String,
         context: &RequestContext<RoleServer>,
     ) -> Result<(Status, String), ErrorData> {
@@ -188,12 +215,29 @@ impl Shim {
             Ok(path) => path,
             Err(text) => return Ok((Status::AppNotRunning, text.clone())),
         };
-        let mut stream = match connect_own(path).await {
-            Ok(stream) => stream,
+        #[cfg(windows)]
+        let path = match super::ipc::endpoint(path) {
+            Ok(endpoint) => endpoint,
             Err(error) => return Ok((Status::AppNotRunning, failed_connect_text(&error))),
         };
-        if stream.write_all(hello.as_bytes()).await.is_err() {
-            return Ok(closed_without_answering());
+        // A busy Windows pipe can take several retries. Honour cancellation
+        // before the first byte of a call can reach an automatic approval.
+        let mut stream = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            connected = connect_own(path.as_path()) => match connected {
+                Ok(stream) => stream,
+                Err(error) => return Ok((Status::AppNotRunning, failed_connect_text(&error))),
+            },
+        };
+        tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+            written = stream.write_all(hello.as_bytes()) => {
+                if written.is_err() {
+                    return Ok(closed_without_answering());
+                }
+            }
         }
         // The token is on the context: the request's own `_meta` has already
         // been moved there by the time the handler runs.
@@ -203,7 +247,7 @@ impl Shim {
         let mut sent = 0.0;
         // Built once: a tick must not rebuild the reader and lose what it
         // has already buffered.
-        let reply = read_reply(&mut stream);
+        let reply = read_reply(&mut stream, tool);
         tokio::pin!(reply);
         loop {
             tokio::select! {
@@ -235,7 +279,6 @@ impl Shim {
     }
 }
 
-#[cfg(unix)]
 impl ServerHandler for Shim {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder().enable_tools().build();
@@ -267,10 +310,12 @@ impl ServerHandler for Shim {
                         .with_annotations(
                             ToolAnnotations::with_title(tool.title())
                                 .read_only(tool.read_only())
-                                // Only execute_sql changes data, and an UPDATE
-                                // can overwrite values; the window's tools add a
-                                // tab and nothing else.
-                                .destructive(tool == Tool::ExecuteSql)
+                                // SQL can overwrite rows. A dashboard update
+                                // replaces the layout in an existing tab.
+                                .destructive(matches!(
+                                    tool,
+                                    Tool::ExecuteSql | Tool::UpdateDashboard
+                                ))
                                 .idempotent(tool.read_only())
                                 .open_world(false),
                         )
@@ -295,23 +340,35 @@ impl ServerHandler for Shim {
             .map(|info| info.client_info.name.clone());
         for (_, args) in &mut calls {
             args.client = client.clone();
+            // A chat shim can outlive its conversation. Every call, including
+            // each table in a batch, must still belong to that conversation.
+            if let Some(session) = &self.chat_session {
+                args.chat_session = Some(session.clone());
+            } else if tool.is_dashboard() || tool == Tool::OpenFiles || args.preview == Some(true) {
+                args.mcp_session = Some(self.mcp_session.clone().ok_or_else(|| {
+                    ErrorData::internal_error("Could not start a dashboard session.", None)
+                })?);
+            } else {
+                // Preserve the ordinary standalone SQL request and reply.
+                args.preview = None;
+            }
         }
         // Encoded before anything is opened, because the app drops a first
         // frame past its limit and the agent would be told the app had closed.
         let mut hellos = Vec::with_capacity(calls.len());
         for (table, args) in calls {
+            let limit = wire::call_limit(tool, &args);
             let hello = wire::encode(&wire::Hello::Call {
                 v: wire::PROTOCOL_VERSION,
                 tool,
                 connection: connection.clone(),
                 args,
             });
-            if hello.len() as u64 > wire::FRAME_LIMIT {
+            if hello.len() as u64 > limit {
                 return Err(ErrorData::invalid_params(
                     format!(
-                        "The call is {} bytes once encoded; DBDelve reads a call of at most {}.",
-                        hello.len(),
-                        wire::FRAME_LIMIT
+                        "The encoded call is {} bytes. DBDelve accepts up to {limit} bytes for this call.",
+                        hello.len()
                     ),
                     None,
                 ));
@@ -319,19 +376,23 @@ impl ServerHandler for Shim {
             hellos.push((table, hello));
         }
         if let Ok(path) = &self.socket {
-            Self::ensure_presence(path, &self.presence).await;
+            tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
+                _ = Self::ensure_presence(path, &self.presence) => {}
+            }
         }
         // One table is one call to the app; several are one each, in order,
         // so each is gated, audited and answered as if asked alone.
         if let [(None, hello)] = hellos.as_mut_slice() {
-            let (status, text) = self.carry(std::mem::take(hello), &context).await?;
+            let (status, text) = self.carry(tool, std::mem::take(hello), &context).await?;
             return Ok(answer(status, &text).into());
         }
         let mut answers = Vec::with_capacity(hellos.len());
         for (table, hello) in hellos {
             answers.push((
                 table.unwrap_or_default(),
-                self.carry(hello, &context).await?,
+                self.carry(tool, hello, &context).await?,
             ));
         }
         Ok(described_together(&answers).into())
@@ -343,7 +404,6 @@ impl ServerHandler for Shim {
 /// with its table. An unknown tool or an argument the tool does not take is a
 /// protocol error answered here, not a tool result, and it never reaches the
 /// app.
-#[cfg(unix)]
 #[allow(clippy::type_complexity, reason = "one tuple, read once by call_tool")]
 fn resolve(
     request: &CallToolRequestParams,
@@ -384,7 +444,6 @@ fn resolve(
 /// own status where it did not run. The result's status is `executed` when
 /// any table was described, and the first table's otherwise, so one name
 /// spelled wrong does not hide the rest.
-#[cfg(unix)]
 fn described_together(answers: &[(String, (Status, String))]) -> CallToolResult {
     let status = if answers
         .iter()
@@ -413,7 +472,6 @@ fn described_together(answers: &[(String, (Status, String))]) -> CallToolResult 
 
 /// A tool's result: its status first, then one sentence or the app's own text.
 /// Only `executed` is not an error.
-#[cfg(unix)]
 fn answer(status: Status, text: &str) -> CallToolResult {
     let content = vec![ContentBlock::text(format!(
         "status: {}\n{text}",
@@ -453,7 +511,6 @@ fn served_by(stream: &UnixStream, expected: u32) -> bool {
 /// The call reached DBDelve and no answer came back: the app quit, or crashed,
 /// with it in hand. A write may have run, so the agent is told to look before
 /// it sends one again rather than that the app is not running.
-#[cfg(unix)]
 fn closed_without_answering() -> (Status, String) {
     (Status::NoAnswer, NO_ANSWER.to_string())
 }
@@ -463,7 +520,6 @@ const NO_ANSWER: &str = "DBDelve closed the connection after the call was sent a
 
 /// What a failed connect is reported as: the app's absence in the two ways a
 /// socket path can say it, and for any other failure only what was observed.
-#[cfg(unix)]
 fn failed_connect_text(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -480,21 +536,49 @@ fn failed_connect_text(error: &std::io::Error) -> String {
 /// is at most the reply limit, which is wider than a request's because an
 /// answer carries rows, and one that does not end in a newline, or does not
 /// decode, is no answer.
-#[cfg(unix)]
-async fn read_reply(stream: &mut UnixStream) -> Option<Reply> {
-    let mut line = Vec::new();
-    let mut reader = BufReader::new(stream.take(wire::REPLY_LIMIT));
-    reader.read_until(b'\n', &mut line).await.ok()?;
+async fn read_reply(stream: &mut AgentStream, tool: Tool) -> Option<Reply> {
+    let mut line = read_line(stream, wire::reply_limit(tool)).await?;
     if line.pop() != Some(b'\n') {
         return None;
     }
-    serde_json::from_slice(&line).ok()
+    let reply: Reply = serde_json::from_slice(&line).ok()?;
+    if tool == Tool::InspectDashboard && reply.text.len() > super::tools::MAX_DASHBOARD_INSPECTION {
+        return None;
+    }
+    Some(reply)
+}
+
+// Only an absent tag denotes a standalone client. A malformed one must
+// never turn a chat process into an independent client.
+fn chat_session(value: Result<String, std::env::VarError>) -> Result<Option<String>, ()> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(key) if wire::session_key(&key) => Ok(Some(key)),
+        _ => Err(()),
+    }
+}
+
+#[cfg(unix)]
+async fn read_line(stream: &mut AgentStream, limit: u64) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    BufReader::new(stream.take(limit))
+        .read_until(b'\n', &mut line)
+        .await
+        .ok()?;
+    Some(line)
+}
+
+#[cfg(windows)]
+async fn read_line(stream: &mut AgentStream, limit: u64) -> Option<Vec<u8>> {
+    stream.read_line(limit).await
 }
 
 /// Serve MCP on stdio until the client closes it. The exit code is the
 /// process's.
-#[cfg(unix)]
 pub(crate) fn run() -> i32 {
+    let Ok(session) = chat_session(std::env::var("DBDELVE_CHAT_SESSION")) else {
+        return 1;
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -506,7 +590,8 @@ pub(crate) fn run() -> i32 {
         }
     };
     runtime.block_on(async {
-        let shim = Shim::new(super::socket_path());
+        let mut shim = Shim::new(super::socket_path());
+        shim.chat_session = session;
         shim.keep_presence();
         let service = match shim.serve(stdio()).await {
             Ok(service) => service,
@@ -525,11 +610,15 @@ pub(crate) fn run() -> i32 {
     })
 }
 
-/// Release Windows builds have no console, so the exit code is the contract.
-#[cfg(not(unix))]
-pub(crate) fn run() -> i32 {
-    eprintln!("{}", crate::agent::UNAVAILABLE);
-    1
+pub(crate) fn appimage_path() -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// The line that registers this DBDelve with Claude Code, for the user to paste
@@ -625,6 +714,9 @@ impl AgentClient {
     }
 
     pub(crate) fn note(self) -> &'static str {
+        if cfg!(windows) && self != Self::AntigravityApp {
+            return "Run this command once in PowerShell.";
+        }
         match self {
             Self::ClaudeCode => {
                 "DBDelve cannot register an agent for you. Run this once in your terminal."
@@ -764,13 +856,28 @@ pub(crate) fn registration_snippet(
 /// `text` as one shell word whose every character is literal: a single quote
 /// cannot be written inside single quotes, so it closes them, is escaped, and
 /// opens them again.
+#[cfg(unix)]
 fn single_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// PowerShell also treats typographic apostrophes as quote delimiters.
+#[cfg(windows)]
+fn single_quoted(text: &str) -> String {
+    let mut word = String::from("'");
+    for ch in text.chars() {
+        if matches!(ch, '\'' | '‘'..='‛') {
+            word.push(ch);
+        }
+        word.push(ch);
+    }
+    word.push('\'');
+    word
+}
+
 /// Drivers that run the real [`Shim`] over a duplex, shared with the tests of
 /// the plans that build on this one, so the library stays named here alone.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod testing {
     use std::{
         sync::Arc,
@@ -804,6 +911,7 @@ pub(crate) mod testing {
         lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
         writer: WriteHalf<DuplexStream>,
         next_id: u64,
+        line_timeout: Duration,
     }
 
     impl Client {
@@ -823,6 +931,7 @@ pub(crate) mod testing {
                 lines: BufReader::new(read).lines(),
                 writer,
                 next_id: 1,
+                line_timeout: PATIENCE,
             }
         }
 
@@ -834,7 +943,7 @@ pub(crate) mod testing {
         }
 
         pub(super) async fn line(&mut self) -> Value {
-            let line = timeout(PATIENCE, self.lines.next_line())
+            let line = timeout(self.line_timeout, self.lines.next_line())
                 .await
                 .expect("the shim writes a line in time")
                 .expect("the line reads")
@@ -911,19 +1020,62 @@ pub(crate) mod testing {
         tool: &str,
         arguments: Value,
     ) -> JoinHandle<Value> {
-        let tool = tool.to_string();
+        call(Shim::new(Ok(socket)), tool, arguments, PATIENCE)
+    }
+
+    /// Keep one standalone MCP client alive while the GUI test drives
+    /// approvals and uses an earlier preview's receipt in a later call.
+    pub(crate) fn standalone_session(socket: PathBuf) -> impl Fn(&str, Value) -> JoinHandle<Value> {
+        type Request = (String, Value, oneshot::Sender<Value>);
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel::<Request>();
         thread::spawn(move || {
             block_on(async move {
                 let mut client = Client::serve(Shim::new(Ok(socket)));
                 client.initialize().await;
-                let answered = client.call(&tool, arguments).await;
-                answered
-                    .get("result")
-                    .or_else(|| answered.get("error"))
-                    .cloned()
-                    .expect("a response carries a result or an error")
+                client.line_timeout = Duration::from_secs(60);
+                while let Some((tool, args, reply)) = requests.recv().await {
+                    let _ = reply.send(result(client.call(&tool, args).await));
+                }
+            })
+        });
+        move |tool, args| {
+            let (reply, response) = oneshot::channel();
+            send.send((tool.to_owned(), args, reply)).unwrap();
+            thread::spawn(move || response.blocking_recv().expect("the shim replies"))
+        }
+    }
+
+    pub(crate) fn call_through_chat_shim(
+        socket: PathBuf,
+        tool: &str,
+        arguments: Value,
+        session: String,
+    ) -> JoinHandle<Value> {
+        let mut shim = Shim::new(Ok(socket));
+        shim.chat_session = Some(session);
+        // The chat test draws, arms and clicks Approve while the shim waits
+        // in real time. Dropping the client mid-draw dismisses the dialog.
+        call(shim, tool, arguments, Duration::from_secs(60))
+    }
+
+    fn call(shim: Shim, tool: &str, arguments: Value, wait: Duration) -> JoinHandle<Value> {
+        let tool = tool.to_string();
+        thread::spawn(move || {
+            block_on(async move {
+                let mut client = Client::serve(shim);
+                client.initialize().await;
+                client.line_timeout = wait;
+                result(client.call(&tool, arguments).await)
             })
         })
+    }
+
+    fn result(answered: Value) -> Value {
+        answered
+            .get("result")
+            .or_else(|| answered.get("error"))
+            .cloned()
+            .expect("a response carries a result or an error")
     }
 
     /// A shim that has done its handshake and been asked nothing, running on a
@@ -984,17 +1136,17 @@ pub(crate) mod testing {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::{
         os::unix::net::UnixListener,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
-            mpsc,
         },
-        thread,
     };
+    use std::{sync::mpsc, thread};
 
     use serde_json::{Value, json};
 
@@ -1003,6 +1155,32 @@ mod tests {
         *,
     };
     use crate::agent::{CallId, ConnId, Inbound, Listener, tests::short_socket_path};
+
+    #[test]
+    fn malformed_chat_origins_cannot_start_a_standalone_shim() {
+        use std::env::VarError;
+        assert_eq!(chat_session(Err(VarError::NotPresent)), Ok(None));
+        let key = "a".repeat(32);
+        assert_eq!(chat_session(Ok(key.clone())), Ok(Some(key)));
+        assert!(chat_session(Err(VarError::NotUnicode("invalid".into()))).is_err());
+        for bad in [String::new(), "b".repeat(31), "z".repeat(32)] {
+            assert!(chat_session(Ok(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn neither_private_session_is_a_tool_argument() {
+        let plain = serde_json::to_value(CallArgs::default()).unwrap();
+        for key in ["chat_session", "mcp_session"] {
+            assert!(plain.get(key).is_none());
+            let mut args = json!({"connection":"db", "sql":"select 1","preview":true});
+            args[key] = json!("a".repeat(32));
+            assert!(Tool::ExecuteSql.check(args.as_object().unwrap()).is_err());
+            for tool in Tool::ALL {
+                assert!(tool.input_schema()["properties"].get(key).is_none());
+            }
+        }
+    }
 
     /// What the app side of a test heard from its connections.
     #[derive(Debug, PartialEq)]
@@ -1077,7 +1255,7 @@ mod tests {
                         Inbound::PresenceClosed { conn } => Seen::PresenceClosed(conn),
                         // The window's own bookkeeping: nothing here is about
                         // what the shim does.
-                        Inbound::Undelivered { .. } => continue,
+                        Inbound::Undelivered { .. } | Inbound::ChatDelivered { .. } => continue,
                     };
                     let _ = heard_by_test.send(seen);
                 }
@@ -1129,6 +1307,7 @@ mod tests {
     /// The app side as raw wire: a plain socket that hands the test each call
     /// frame exactly as the shim wrote it, and answers it. Presence frames are
     /// not calls, so they are read and let go.
+    #[cfg(unix)]
     struct FrameCapture {
         path: PathBuf,
         written: mpsc::Receiver<String>,
@@ -1136,6 +1315,7 @@ mod tests {
         worker: Option<thread::JoinHandle<()>>,
     }
 
+    #[cfg(unix)]
     impl FrameCapture {
         fn bound() -> Self {
             use std::io::{BufRead, BufReader, Write};
@@ -1173,6 +1353,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for FrameCapture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
@@ -1265,11 +1446,156 @@ mod tests {
             for tool in listed["result"]["tools"].as_array().unwrap() {
                 let name = tool["name"].as_str().unwrap();
                 let hints = &tool["annotations"];
-                let read_only = !matches!(name, "execute_sql" | "open_query_tab" | "open_table");
+                let read_only = !matches!(
+                    name,
+                    "execute_sql"
+                        | "open_files"
+                        | "open_query_tab"
+                        | "open_table"
+                        | "render_dashboard"
+                        | "update_dashboard"
+                );
                 assert_eq!(hints["readOnlyHint"], read_only, "{name}");
-                assert_eq!(hints["destructiveHint"], name == "execute_sql", "{name}");
+                assert_eq!(
+                    hints["destructiveHint"],
+                    matches!(name, "execute_sql" | "update_dashboard"),
+                    "{name}"
+                );
                 assert!(tool["title"].is_string(), "{name}");
             }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_sessions_stay_private_and_isolated_across_shim_lifetimes() {
+        let capture = FrameCapture::bound();
+        block_on(async {
+            let mut sessions = vec![];
+            for chat in [false, false, true] {
+                let mut shim = Shim::new(Ok(capture.path.clone()));
+                shim.chat_session = chat.then(|| "a".repeat(32));
+                let mut client = Client::serve(shim);
+                client.initialize().await;
+                let tools = client.request("tools/list", json!({})).await;
+                let names = listed_names(&tools);
+                assert!(Tool::ALL.iter().all(|tool| names.contains(&tool.name())));
+                let sql = tools["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == "execute_sql")
+                    .unwrap();
+                assert_eq!(
+                    sql["inputSchema"]["properties"]["preview"]["type"],
+                    "boolean"
+                );
+                let mut tag = None;
+                for (name, args) in [
+                    (
+                        "execute_sql",
+                        json!({"connection":"db","sql":"select 1","preview":true}),
+                    ),
+                    ("get_theme", json!({})),
+                    (
+                        "render_dashboard",
+                        json!({"connection":"db","result_ids":["id"],"layout":"{}"}),
+                    ),
+                    ("list_dashboards", json!({"connection":"db"})),
+                    (
+                        "inspect_dashboard",
+                        json!({"connection":"db","dashboard_id":"d"}),
+                    ),
+                    (
+                        "update_dashboard",
+                        json!({"connection":"db","dashboard_id":"d","revision":"r","layout":"{}","result_ids":["id"]}),
+                    ),
+                    ("execute_sql", json!({"connection":"db","sql":"select 1"})),
+                    (
+                        "execute_sql",
+                        json!({"connection":"db","sql":"select 1","preview":false}),
+                    ),
+                ] {
+                    let response = client.call(name, args.clone()).await;
+                    assert_eq!(
+                        response["result"]["content"][0]["text"],
+                        "status: executed\nok"
+                    );
+                    let line = capture.written.recv_timeout(PATIENCE).unwrap();
+                    let wire::Hello::Call {
+                        args: sent, tool, ..
+                    } = wire::decode_hello(line.trim_end()).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(tool.name(), name);
+                    if chat {
+                        assert_eq!(sent.chat_session, Some("a".repeat(32)));
+                        assert!(sent.mcp_session.is_none());
+                    } else {
+                        assert!(sent.chat_session.is_none());
+                        if tool == Tool::ExecuteSql && args["preview"] != true {
+                            assert!(sent.mcp_session.is_none() && sent.preview.is_none());
+                        } else {
+                            let token = sent.mcp_session.unwrap();
+                            assert!(wire::session_key(&token));
+                            assert_eq!(tag.get_or_insert_with(|| token.clone()), &token);
+                        }
+                    }
+                }
+                if !chat {
+                    sessions.push(tag.unwrap());
+                }
+                for (name, args, count) in [
+                    ("list_connections", json!({}), 1),
+                    ("list_tabs", json!({"connection":"db"}), 1),
+                    (
+                        "describe_table",
+                        json!({"connection":"db","schema":"public","tables":["sales","orders"]}),
+                        2,
+                    ),
+                ] {
+                    let reply = client.call(name, args).await;
+                    assert_eq!(reply["result"]["isError"], false, "{reply}");
+                    for _ in 0..count {
+                        let line = capture.written.recv_timeout(PATIENCE).unwrap();
+                        let wire::Hello::Call { tool, args, .. } =
+                            wire::decode_hello(line.trim_end()).unwrap()
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(tool.name(), name);
+                        assert_eq!(args.chat_session, chat.then(|| "a".repeat(32)));
+                        assert!(args.mcp_session.is_none());
+                    }
+                }
+            }
+            assert_ne!(sessions[0], sessions[1]);
+        });
+    }
+
+    #[test]
+    fn a_full_escaped_dashboard_reaches_the_window_and_oversized_source_does_not() {
+        let app = App::answering(executed("opened"));
+        block_on(async {
+            let mut shim = Shim::new(Ok(app.path.clone()));
+            shim.chat_session = Some("a".repeat(32));
+            let mut client = Client::serve(shim);
+            client.initialize().await;
+            let ids = (0..8).map(|i| format!("{i:032x}")).collect::<Vec<_>>();
+            let size = crate::agent::tools::MAX_DASHBOARD_SOURCE;
+            let mut args =
+                json!({"connection":"Orders","result_ids":ids,"layout":"\u{1}".repeat(size)});
+            let response = client.call("render_dashboard", args.clone()).await;
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                "status: executed\nopened"
+            );
+            args["layout"] = json!("x".repeat(size + 1));
+            let oversized = client.call("render_dashboard", args).await;
+            assert_eq!(oversized["error"]["code"], -32602);
+            let heard = app.collect(Duration::from_millis(100), |_| false).await;
+            assert_eq!(called(&heard), 1, "{heard:?}");
         });
     }
 
@@ -1307,6 +1633,9 @@ mod tests {
         let stale = short_socket_path();
         std::fs::create_dir_all(stale.parent().expect("the path has a directory"))
             .expect("the directory is made");
+        #[cfg(windows)]
+        std::fs::write(&stale, "0".repeat(32)).expect("the stale name is written");
+        #[cfg(unix)]
         drop(UnixListener::bind(&stale).expect("the socket binds"));
         assert!(stale.exists());
 
@@ -1372,6 +1701,39 @@ mod tests {
                     .iter()
                     .any(|seen| matches!(seen, Seen::Call(_, Tool::ListConnections)))
             );
+        });
+    }
+
+    #[test]
+    fn only_inspection_accepts_an_escaped_source_and_metadata_beyond_the_usual_reply_budget() {
+        use crate::agent::tools::{MAX_DASHBOARD_INSPECTION, MAX_DASHBOARD_SOURCE};
+        let layout = "\u{1}".repeat(MAX_DASHBOARD_SOURCE);
+        let mut inspection = json!({"layout":layout,"metadata":""});
+        inspection["metadata"] =
+            json!("x".repeat(MAX_DASHBOARD_INSPECTION - inspection.to_string().len()));
+        let text = inspection.to_string();
+        assert_eq!(text.len(), MAX_DASHBOARD_INSPECTION);
+        let app = App::answering(executed(&text));
+        block_on(async {
+            let mut client = Client::serve(Shim::new(Ok(app.path.clone())));
+            client.initialize().await;
+            let args = json!({"connection":"Orders","dashboard_id":"dashboard"});
+            let answered = client.call("inspect_dashboard", args).await;
+            assert_eq!(
+                answered["result"]["content"][0]["text"]
+                    .as_str()
+                    .map(str::len),
+                Some(text.len() + "status: executed\n".len())
+            );
+            let payload = answered["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                payload.strip_prefix("status: executed\n"),
+                Some(text.as_str())
+            );
+            let other = client
+                .call("list_dashboards", json!({"connection":"Orders"}))
+                .await;
+            assert!(error_text(&other).contains("no_answer"));
         });
     }
 
@@ -1452,6 +1814,44 @@ mod tests {
                 answered["result"]["content"][0]["text"],
                 "status: executed\ndone"
             );
+        });
+    }
+
+    #[test]
+    fn cancelling_during_presence_setup_never_sends_the_statement() {
+        let app = App::answering(executed("[]"));
+        block_on(async {
+            let shim = Shim::new(Ok(app.path.clone()));
+            let presence = shim.presence.clone();
+            let blocked = presence.lock().await;
+            let mut client = Client::serve(shim);
+            client.initialize().await;
+            let waiting = client
+                .start(
+                    "tools/call",
+                    json!({
+                        "name": "execute_sql",
+                        "arguments": {"connection": "Orders", "sql": "UPDATE t SET a = 1"}
+                    }),
+                )
+                .await;
+            client
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": waiting}
+                }))
+                .await;
+            client.request("ping", json!({})).await;
+            drop(blocked);
+            client.call("list_connections", json!({})).await;
+            let heard = app.collect(PATIENCE, |heard| called(heard) > 0).await;
+            assert!(
+                heard
+                    .iter()
+                    .any(|e| matches!(e, Seen::Call(_, Tool::ListConnections)))
+            );
+            assert_eq!(called(&heard), 1, "{heard:?}");
         });
     }
 
@@ -1645,6 +2045,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_call_reaches_the_app_only_as_its_schema_allows_and_carries_its_arguments_nested() {
         // The app side reads the frame as the wire carries it, so the test
@@ -1736,6 +2137,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shim_writes_only_to_a_listener_of_its_own_user() {
         block_on(async {
@@ -1776,12 +2178,19 @@ mod tests {
         );
 
         // `$` stays literal in single quotes, and a quote closes and reopens them.
+        #[cfg(unix)]
         assert_eq!(
             registration_line(Path::new("/tmp/it's $HOME/dbdelve"), None, None),
             Some(
                 r"claude mcp add --scope user dbdelve -- '/tmp/it'\''s $HOME/dbdelve' mcp"
                     .to_string()
             )
+        );
+
+        #[cfg(windows)]
+        assert_eq!(
+            codex_line(Path::new(r"C:\Sam's O’Brien Apps\DBDelve.exe"), None, None).as_deref(),
+            Some(r"codex mcp add dbdelve -- 'C:\Sam''s O’’Brien Apps\DBDelve.exe' mcp")
         );
 
         let appimage = OsStr::new("/home/a/Apps/DBDelve.AppImage");
@@ -1923,7 +2332,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn list_tools_omits_tools_denied_by_saved_policy() {
         let dir = std::env::temp_dir().join(format!("dbdelve-shim-policy-{}", std::process::id()));
@@ -1950,18 +2358,26 @@ mod tests {
             assert!(!names.contains(&"open_query_tab"), "{names:?}");
             assert!(names.contains(&"read_query_tab"), "{names:?}");
             assert!(names.contains(&"execute_sql"), "{names:?}");
-            assert_eq!(names.len(), Tool::ALL.len() - 2);
+            assert!(!names.contains(&"render_dashboard") && !names.contains(&"update_dashboard"));
+            assert!(!names.contains(&"list_dashboards") && !names.contains(&"inspect_dashboard"));
+            assert_eq!(names.len(), Tool::ALL.len() - 6);
+            // An attached client sees policy changes when it asks again.
+            for key in ["schema", "execute_sql_reads", "open_tabs"] {
+                std::fs::write(
+                    &path,
+                    format!("[settings.agent_policy]\n{key} = \"deny\"\n"),
+                )
+                .unwrap();
+                let next = client.request("tools/list", json!({})).await;
+                let names = listed_names(&next);
+                for name in ["list_dashboards", "inspect_dashboard", "update_dashboard"] {
+                    assert!(!names.contains(&name), "{key} still listed {name}");
+                }
+            }
+            std::fs::write(&path, "[settings.agent_policy]\n").unwrap();
+            let next = client.request("tools/list", json!({})).await;
+            assert_eq!(listed_names(&next).len(), Tool::ALL.len());
         });
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(all(test, not(unix)))]
-mod tests {
-    use super::run;
-
-    #[test]
-    fn the_agent_command_exits_non_zero_on_windows() {
-        assert_eq!(run(), 1);
     }
 }

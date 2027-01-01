@@ -138,20 +138,44 @@ pub(crate) fn text_kept(
     further: usize,
     note: Option<&str>,
 ) -> (String, Vec<usize>) {
-    let (text, written) = written_text(tables, further, note);
+    let (text, written) = written_text(tables, further, note, 0);
     (text, written.iter().map(|w| w.kept).collect())
+}
+
+/// Keep exactly the displayed cells for sandbox tests. In particular this
+/// is after type rendering, preview truncation and the receipt's byte cost.
+pub(crate) fn chat_text(mut table: Table, note: Option<&str>, receipt: &str) -> (String, Table) {
+    let (mut text, written) = written_text(std::slice::from_ref(&table), 0, note, receipt.len());
+    text.push_str(receipt);
+    let shown = &written[0];
+    let (kept, unlisted, clipped) = (shown.kept, shown.unlisted, shown.clipped());
+    table.rows.truncate(kept);
+    if unlisted {
+        table.heads.clear();
+    }
+    if clipped {
+        for cell in table.rows.iter_mut().flatten().flatten() {
+            let (Cell::Text(value) | Cell::Json(value)) = cell;
+            if let Some(shorter) = clip(value) {
+                *cell = Cell::Text(shorter);
+            }
+        }
+    }
+    (text, table)
 }
 
 fn written_text<'a>(
     tables: &'a [Table],
     further: usize,
     note: Option<&str>,
+    reserved: usize,
 ) -> (String, Vec<Written<'a>>) {
     let mut written: Vec<Written> = tables.iter().map(write).collect();
     let note = note
         .map(|note| format!("note: {note}\n"))
         .unwrap_or_default();
-    let mut body: usize = note.len()
+    let mut body: usize = reserved
+        + note.len()
         + written
             .iter()
             .map(|w| w.lead.len() + w.rows.iter().map(|(line, _)| line.len()).sum::<usize>())
@@ -670,6 +694,24 @@ mod tests {
     }
 
     #[test]
+    fn chat_receipts_fit_the_budget_with_only_whole_rows_counted() {
+        let receipt = "DBDelve result_id: 0123456789abcdef0123456789abcdef\n";
+        let table = wide(100, &"x".repeat(1000), Total::Exact(100));
+        let (text, sample) = chat_text(table, Some("Page with LIMIT"), receipt);
+        let shown = sample.rows.len();
+        assert!(text.len() <= RESULT_BUDGET);
+        assert!(text.ends_with(receipt));
+        assert!(text.starts_with(&format!(
+            "truncated: {shown} of 100 rows shown (byte budget)\nnote: Page with LIMIT\n"
+        )));
+        assert!((1..100).contains(&shown));
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with('[')).count(),
+            shown
+        );
+    }
+
+    #[test]
     fn a_result_is_cut_at_a_row_boundary_under_the_budget_with_its_header_first() {
         let out = text(&[wide(100, &"a".repeat(500), Total::Exact(100))], 0, None);
         assert!(out.len() <= RESULT_BUDGET, "{}", out.len());
@@ -776,7 +818,8 @@ mod tests {
         table.heads = (0..5_000)
             .map(|n| head(&format!("column_{n:04}"), None))
             .collect();
-        let out = text(&[table], 0, None);
+        let (out, sample) = chat_text(table, None, "");
+        assert!(sample.heads.is_empty() && sample.rows.is_empty());
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out:?}");
         assert!(lines[0].contains("(byte budget)"), "{}", lines[0]);

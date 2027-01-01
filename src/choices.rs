@@ -10,9 +10,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AvailableSpace, Bounds, InteractiveElement, IntoElement, ListSizingBehavior, MouseButton,
-    ParentElement, Pixels, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window,
-    canvas, div, point, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, App, AvailableSpace, Bounds, InteractiveElement, IntoElement, ListSizingBehavior,
+    MouseButton, ParentElement, Pixels, ScrollStrategy, SharedString, Styled,
+    UniformListScrollHandle, Window, canvas, div, point, prelude::FluentBuilder, px, uniform_list,
 };
 
 use crate::{
@@ -429,19 +429,36 @@ pub fn list(
             .child(rows),
         t,
     );
+    under_input(
+        move |input, widest| {
+            card.min_w(input.max(px(MIN_WIDTH)))
+                .max_w(widest)
+                .into_any_element()
+        },
+        |_, _| {},
+    )
+}
+
+/// A card floating at the bottom edge of the input it serves, or above it, as
+/// [`top`] decides. `card` is built for the input's width and the most the
+/// window has room for. A child of the input's own box, which must be
+/// `relative`. `clipped` is told instead where the input is scrolled out of
+/// sight and no card is drawn.
+pub fn under_input(
+    card: impl FnOnce(Pixels, Pixels) -> AnyElement + 'static,
+    clipped: impl FnOnce(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     canvas(
         move |input, window, cx| {
             // Scrolled out of its panel: the card is clipped by nothing, and
             // would float over whatever is there.
             if !window.content_mask().bounds.intersects(&input) {
+                clipped(window, cx);
                 return;
             }
             let margin = px(layout::SPACE_SM);
             let viewport = window.viewport_size();
-            let mut card = card
-                .min_w(input.size.width.max(px(MIN_WIDTH)))
-                .max_w(viewport.width - margin * 2.)
-                .into_any_element();
+            let mut card = card(input.size.width, viewport.width - margin * 2.);
             let size = card.layout_as_root(AvailableSpace::min_size(), window, cx);
             let y = top(input, size.height, viewport.height - margin, margin);
             let x = input
