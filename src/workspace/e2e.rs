@@ -61777,6 +61777,31 @@ fn a_desktop_file_cannot_restore_a_removed_dashboard_connection(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_failed_file_switch_reports_the_save_error_and_unsupported_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let home = store::home().unwrap();
+        let csv = home.join("good.csv");
+        std::fs::write(&csv, "name\nwren\n").unwrap();
+        // The file becomes unreadable between launch and the switch.
+        let settings = store::dbdelve_directory().unwrap().join("profiles.toml");
+        std::fs::write(&settings, "[broken").unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_data_files(vec![csv, home.join("notes.md")], window, cx);
+            assert!(w.runs_on_connect.is_empty());
+        });
+        let notice = shown_notice(&workspace, cx).unwrap();
+        assert!(notice.contains("notes.md"), "{notice}");
+        assert!(
+            notice.contains("Could not read profiles.toml before saving"),
+            "{notice}"
+        );
+        quit(workspace, cx);
+        assert_eq!(std::fs::read_to_string(settings).unwrap(), "[broken");
+    });
+}
+
+#[gpui::test]
 fn a_file_switch_rechecks_the_dashboard_owner_before_saving_tabs(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = a_in_front_of_b_with(cx, "", "agent_visible = true");

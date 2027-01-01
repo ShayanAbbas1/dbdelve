@@ -1096,7 +1096,11 @@ impl Workspace {
             return refused;
         }
         if !saved {
-            // Keep the owner error from the switch. A new query clears it.
+            // The caller replaces the switch notice with the batch's
+            // refusals. Keep the save error alongside any rejected paths.
+            if let Some(error) = self.profile().and_then(|p| p.session.notice.clone()) {
+                refused.push(error);
+            }
             return refused;
         }
         let Some(profile_id) = self.profile().map(|profile| profile.id.clone()) else {
