@@ -51,9 +51,9 @@ pub(crate) const DATE_FORMATS: [DateFormat; 11] = [
 impl DateFormat {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Iso => "Auto (ISO 8601)",
-            Self::UnixSeconds => "Unix seconds (as UTC)",
-            Self::UnixMillis => "Unix milliseconds (as UTC)",
+            Self::Iso => crate::i18n::t("import_rows.values.auto_iso_8601"),
+            Self::UnixSeconds => crate::i18n::t("import_rows.values.unix_seconds_as_utc"),
+            Self::UnixMillis => crate::i18n::t("import_rows.values.unix_milliseconds_as_utc"),
             Self::Calendar {
                 order,
                 separator,
@@ -74,10 +74,15 @@ impl DateFormat {
 
     fn noun(self) -> String {
         match self {
-            Self::Iso => "an ISO 8601 date".into(),
-            Self::UnixSeconds => "a Unix time in seconds".into(),
-            Self::UnixMillis => "a Unix time in milliseconds".into(),
-            Self::Calendar { .. } => format!("a {} date", self.label()),
+            Self::Iso => crate::i18n::t("import_rows.values.an_iso_8601_date").into(),
+            Self::UnixSeconds => crate::i18n::t("import_rows.values.a_unix_time_in_seconds").into(),
+            Self::UnixMillis => {
+                crate::i18n::t("import_rows.values.a_unix_time_in_milliseconds").into()
+            }
+            Self::Calendar { .. } => crate::i18n::tf(
+                "import_rows.values.a_date",
+                &[("self_label", &(self.label()))],
+            ),
         }
     }
 }

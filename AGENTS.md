@@ -364,6 +364,15 @@ Hard-won and easy to rediscover. The ones only animation work reaches are in
   rule or gotcha only one area's work reaches goes in that area's file. Record
   a decision and its reason, not its history, and not a list a grep would give.
 
+## UI translations
+
+- Put new UI messages in `locales/en.json` under stable, namespaced keys.
+  Look them up with `crate::i18n::t` or `crate::i18n::tf` at display time.
+  Use whole sentences with named placeholders. Keep action IDs, stored values,
+  SQL, user data, server errors and logs independent of display language.
+- Preserve community translations. Missing entries fall back to English.
+  Run `python3 dev/i18n.py` after UI changes. See [TRANSLATING.md](TRANSLATING.md).
+
 ## Reference
 
 Read the file a task touches before changing that area:

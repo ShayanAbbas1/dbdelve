@@ -515,11 +515,13 @@ impl Syntax {
         }
     }
 
-    pub fn placeholder(self) -> &'static str {
+    pub fn placeholder(self) -> String {
         match self {
-            Self::Sql => "Write SQL…",
-            Self::Mongo => "Write a query, like db.collection.find({})…",
-            Self::Redis => "Write a command, like GET key…",
+            Self::Sql => crate::i18n::t("db.write_sql").to_string(),
+            Self::Mongo => {
+                crate::i18n::tf("db.write_mongo", &[("example", &"db.collection.find({})")])
+            }
+            Self::Redis => crate::i18n::t("db.write_a_command_like_get_key").to_string(),
         }
     }
 }
@@ -546,8 +548,8 @@ impl ExplainMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Plan => "Explain",
-            Self::Analyze => "Explain Analyze",
+            Self::Plan => crate::i18n::t("toolbar.explain"),
+            Self::Analyze => crate::i18n::t("db.explain_analyze"),
         }
     }
 
@@ -556,8 +558,8 @@ impl ExplainMode {
     /// server's own vocabulary -- not a sentence about it.
     pub fn caption(self) -> &'static str {
         match self {
-            Self::Plan => "print query plan",
-            Self::Analyze => "run query and print query plan",
+            Self::Plan => crate::i18n::t("db.print_query_plan"),
+            Self::Analyze => crate::i18n::t("db.run_query_and_print_query_plan"),
         }
     }
 }
@@ -565,9 +567,9 @@ impl ExplainMode {
 /// Why a profile cannot be made for an engine with no built-in driver from
 /// anything but a plugin.
 pub(crate) fn no_driver_refusal(engine: Engine) -> String {
-    format!(
-        "{} has no driver of its own; connect through ODBC.",
-        engine.label()
+    crate::i18n::tf(
+        "db.has_no_driver_of_its_own_connect",
+        &[("engine_label", &(engine.label()))],
     )
 }
 
@@ -812,14 +814,14 @@ impl Engine {
             // planner's cost is in arbitrary units that only compare within
             // one plan.
             Self::Postgres => PlanBasis {
-                measured: Some("measured (ms)"),
-                cost: Some("planner cost, arbitrary units"),
+                measured: Some(crate::i18n::t("db.measured_ms")),
+                cost: Some(crate::i18n::t("db.planner_cost_arbitrary_units")),
             },
             // The `FORMAT=TREE` plan prints one cost figure per node and, under
             // `EXPLAIN ANALYZE`, `actual time` in milliseconds.
             Self::MySql => PlanBasis {
-                measured: Some("measured (ms)"),
-                cost: Some("planner cost, single figure"),
+                measured: Some(crate::i18n::t("db.measured_ms")),
+                cost: Some(crate::i18n::t("db.planner_cost_single_figure")),
             },
             // Tabular in both modes: row estimates and `r_rows`, no cost and no
             // time a node could be weighed by.
@@ -838,7 +840,7 @@ impl Engine {
             // milliseconds that are estimates, and `queryPlanner` carries no
             // number a node could be weighed by.
             Self::MongoDb => PlanBasis {
-                measured: Some("integer-millisecond estimates"),
+                measured: Some(crate::i18n::t("db.integer_millisecond_estimates")),
                 cost: None,
             },
             // `EXPLAIN` prints operators as box-drawn text with no cost and no
@@ -1021,17 +1023,14 @@ impl Engine {
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self {
             Self::ClickHouse => clickhouse::review_notes(sql),
-            Self::Databricks if !sql.starts_with("INSERT") => vec![
-                "Each statement runs independently and changes a row only if exactly one row matches all its original values. Earlier changes stay committed if a later statement fails.".into()
-            ],
+            Self::Databricks if !sql.starts_with("INSERT") => {
+                vec![crate::i18n::t("db.each_statement_runs_independently_and_changes_a").into()]
+            }
             // The apply is ordered and not atomic (`Target::ordered_edits`).
             Self::MongoDb => match crate::sql::generated_writes(self, sql) {
-                Some(writes) if writes.len() > 1 => vec![
-                    "MongoDB runs these without a transaction. The statements run one at a \
-                     time and stop at the first one refused or that counts other than one \
-                     document; the ones before it stay applied."
-                        .into(),
-                ],
+                Some(writes) if writes.len() > 1 => {
+                    vec![crate::i18n::t("db.mongodb_runs_these_without_a_transaction_the").into()]
+                }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -1223,17 +1222,15 @@ impl Engine {
     pub fn read_only_hold(self) -> &'static str {
         match self.spec().sql.read_only_session {
             ReadOnlySession::DefaultTransaction => {
-                "While the profile is Read-only, the server holds every transaction it opens to reads."
+                crate::i18n::t("db.while_the_profile_is_read_only_the")
             }
             ReadOnlySession::SessionTransaction => {
-                "While the profile is Read-only, the server holds the session's transactions to reads."
+                crate::i18n::t("db.while_the_profile_is_read_only_the_2")
             }
             ReadOnlySession::PerRequest => {
-                "While the profile is Read-only, every request asks the server to refuse writes."
+                crate::i18n::t("db.while_the_profile_is_read_only_every")
             }
-            ReadOnlySession::None => {
-                "This database has no server-side read-only setting, so DBDelve's own checks are all that stop a write."
-            }
+            ReadOnlySession::None => crate::i18n::t("db.this_database_has_no_server_side_read"),
         }
     }
 
@@ -1254,11 +1251,9 @@ impl Engine {
     /// finishing "dbdelve can't parse this, and …".
     pub fn unreadable_reason(self) -> &'static str {
         match self.spec().sql.unreadable_floor {
-            UnreadableFloor::None => {
-                "this database has no server-side read-only setting to stop it if it writes"
-            }
+            UnreadableFloor::None => crate::i18n::t("db.this_database_has_no_server_side_read_2"),
             UnreadableFloor::FirstKeyword => {
-                "the server's read-only setting does not stop every statement of this kind"
+                crate::i18n::t("db.the_server_s_read_only_setting_does")
             }
         }
     }
@@ -1282,18 +1277,18 @@ impl Engine {
     /// The column dropdown's entry that swaps the bar for the user's own filter.
     pub fn raw_filter_label(self) -> &'static str {
         match self.syntax() {
-            Syntax::Sql => "Raw SQL",
-            Syntax::Mongo => "Raw filter",
-            Syntax::Redis => "MATCH pattern",
+            Syntax::Sql => crate::i18n::t("db.raw_sql"),
+            Syntax::Mongo => crate::i18n::t("db.raw_filter"),
+            Syntax::Redis => crate::i18n::t("db.match_pattern"),
         }
     }
 
     /// What a generated statement is called where one is shown for review.
     pub fn review_label(self) -> &'static str {
         match self.syntax() {
-            Syntax::Sql => "Review SQL",
-            Syntax::Mongo => "Review statement",
-            Syntax::Redis => "Review commands",
+            Syntax::Sql => crate::i18n::t("db.review_sql"),
+            Syntax::Mongo => crate::i18n::t("db.review_statement"),
+            Syntax::Redis => crate::i18n::t("db.review_commands"),
         }
     }
 
@@ -1318,8 +1313,7 @@ impl Engine {
                 )
             })
         });
-        ambiguous
-            .then_some("Copy JSON may change BSON types for fields that look like Extended JSON.")
+        ambiguous.then_some(crate::i18n::t("db.copy_json_may_change_bson_types_for"))
     }
 
     /// Only a reported type can turn cell text into JSON.

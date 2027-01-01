@@ -154,14 +154,14 @@ impl Workspace {
         let target = form.target();
         let brand = theme::engine_brand(target.engine, t, &t.logo_planes());
         let title = match form.name.read(cx).value().trim() {
-            "" if form.editing.is_some() => "Edit connection".to_string(),
-            "" => "New connection".to_string(),
+            "" if form.editing.is_some() => crate::i18n::t("forms.edit_connection").to_string(),
+            "" => crate::i18n::t("welcome.new_connection_label").to_string(),
             name => name.to_string(),
         };
         let mono = fonts(cx).family(FontSlot::Editor).clone();
         let close = match ui::chord_hint("show_editor", &self.settings.custom_keybindings) {
-            hint if hint.is_empty() => "Close".to_string(),
-            hint => format!("Close ({hint})"),
+            hint if hint.is_empty() => crate::i18n::t("palette.close").to_string(),
+            hint => crate::i18n::tf("settings_panel.close", &[("hint", &hint)]),
         };
         div()
             .flex_shrink_0()
@@ -221,8 +221,11 @@ impl Workspace {
                     .px(px(layout::SPACE_SM))
                     .border_1()
                     .border_color(t.border)
-                    .tooltip("Change engine")
-                    .accessibility_label(format!("Change engine ({})", target.label()))
+                    .tooltip(crate::i18n::t("form.change_engine"))
+                    .accessibility_label(crate::i18n::tf(
+                        "forms.change_engine",
+                        &[("target_label", &(target.label()))],
+                    ))
                     .child(
                         div()
                             .flex()
@@ -250,7 +253,7 @@ impl Workspace {
             .child(
                 icon_button("close-form", icon::CLOSE, Tone::Quiet, Control::Standard, t)
                     .debug_selector(|| "close-connection".into())
-                    .accessibility_label("Close connection form")
+                    .accessibility_label(crate::i18n::t("forms.close_connection_form"))
                     .tooltip(close)
                     .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
@@ -290,8 +293,16 @@ impl Workspace {
                     .into_any_element(),
             );
         }
-        connection
-            .push(field_row("name", "Name", &form.name, bare(&form.name), t).into_any_element());
+        connection.push(
+            field_row(
+                "name",
+                crate::i18n::t("form.name"),
+                &form.name,
+                bare(&form.name),
+                t,
+            )
+            .into_any_element(),
+        );
         match fields {
             Fields::File => {
                 let locations = form.file_locations();
@@ -320,7 +331,7 @@ impl Workspace {
                             });
                     connection.push(
                         ui::option_row(
-                            "Location",
+                            crate::i18n::t("forms.location"),
                             form.file_hint(),
                             ui::segmented(t).children(choices),
                             t,
@@ -330,8 +341,16 @@ impl Workspace {
                 }
                 if form.ssh_file() {
                     for (id, label, input) in [
-                        ("file-host", "SSH host", &form.file_host),
-                        ("remote-path", "Remote file", &form.remote_path),
+                        (
+                            "file-host",
+                            crate::i18n::t("forms.ssh_host"),
+                            &form.file_host,
+                        ),
+                        (
+                            "remote-path",
+                            crate::i18n::t("forms.remote_file"),
+                            &form.remote_path,
+                        ),
                     ] {
                         connection.push(
                             field_row(id, label, input, mono_field(input), t).into_any_element(),
@@ -341,7 +360,7 @@ impl Workspace {
                     connection.push(
                         field_row(
                             "path",
-                            "Database file",
+                            crate::i18n::t("form.database_file"),
                             &form.path,
                             mono_field(&form.path).disabled(form.creating_database.is_some()),
                             t,
@@ -355,33 +374,40 @@ impl Workspace {
                     if form.target().can_create_database_file() {
                         let (title, detail) = if form.temporary_database(cx) {
                             (
-                                "Temporary database",
-                                "Tables created here disappear when you disconnect.",
+                                crate::i18n::t("forms.temporary_database"),
+                                crate::i18n::t(
+                                    "forms.tables_created_here_disappear_when_you_disconnect",
+                                ),
                             )
                         } else {
                             (
-                                "Database on disk",
-                                "Committed changes are saved in this file.",
+                                crate::i18n::t("forms.database_on_disk"),
+                                crate::i18n::t("forms.committed_changes_are_saved_in_this_file"),
                             )
                         };
                         let busy = form.creating_database.is_some();
-                        connection.push(ui::option_row(
-                            title,
-                            Some(detail.into()),
-                            button_inked(
-                                "create-database-file",
-                                "Create new database…",
-                                Tone::Quiet,
-                                Control::Standard,
-                                if busy { t.text_faint } else { t.accent },
+                        connection.push(
+                            ui::option_row(
+                                title,
+                                Some(detail.into()),
+                                button_inked(
+                                    "create-database-file",
+                                    crate::i18n::t("forms.create_new_database"),
+                                    Tone::Quiet,
+                                    Control::Standard,
+                                    if busy { t.text_faint } else { t.accent },
+                                )
+                                .debug_selector(|| "create-database-file".into())
+                                .accessibility_label(crate::i18n::t("forms.create_new_database_2"))
+                                .tooltip(crate::i18n::t(
+                                    "forms.create_an_empty_database_file_and_select",
+                                ))
+                                .disabled(busy)
+                                .on_click(cx.listener(Self::create_database_file)),
+                                t,
                             )
-                            .debug_selector(|| "create-database-file".into())
-                            .accessibility_label("Create new database")
-                            .tooltip("Create an empty database file and select it for this connection")
-                            .disabled(busy)
-                            .on_click(cx.listener(Self::create_database_file)),
-                            t,
-                        ).into_any_element());
+                            .into_any_element(),
+                        );
                     }
                 }
             }
@@ -390,15 +416,35 @@ impl Workspace {
             // file is the credential.
             Fields::Account => {
                 for (id, label, input, monospace) in [
-                    ("account", "Account", &form.account, false),
-                    ("user", "User", &form.user, false),
-                    ("private-key", "Private key file", &form.private_key, true),
-                    ("database", "Database", &form.database, false),
-                    ("warehouse", "Warehouse", &form.warehouse, false),
-                    ("role", "Role", &form.role, false),
+                    (
+                        "account",
+                        crate::i18n::t("form.account"),
+                        &form.account,
+                        false,
+                    ),
+                    ("user", crate::i18n::t("form.user"), &form.user, false),
+                    (
+                        "private-key",
+                        crate::i18n::t("form.private_key_file"),
+                        &form.private_key,
+                        true,
+                    ),
+                    (
+                        "database",
+                        crate::i18n::t("form.database"),
+                        &form.database,
+                        false,
+                    ),
+                    (
+                        "warehouse",
+                        crate::i18n::t("form.warehouse"),
+                        &form.warehouse,
+                        false,
+                    ),
+                    ("role", crate::i18n::t("form.role"), &form.role, false),
                     // Last, because it is nearly always blank: the account
                     // names its own host.
-                    ("host", "Host", &form.host, false),
+                    ("host", crate::i18n::t("form.host"), &form.host, false),
                 ] {
                     let control = if monospace {
                         mono_field(input)
@@ -420,17 +466,23 @@ impl Workspace {
             Fields::Warehouse => {
                 connection.extend(
                     [
-                        field_row("host", "Workspace host", &form.host, bare(&form.host), t),
+                        field_row(
+                            "host",
+                            crate::i18n::t("forms.workspace_host"),
+                            &form.host,
+                            bare(&form.host),
+                            t,
+                        ),
                         field_row(
                             "warehouse",
-                            "Warehouse ID",
+                            crate::i18n::t("forms.warehouse_id"),
                             &form.warehouse,
                             bare(&form.warehouse),
                             t,
                         ),
                         field_row(
                             "database",
-                            "Catalog",
+                            crate::i18n::t("forms.catalog"),
                             &form.database,
                             bare(&form.database),
                             t,
@@ -442,7 +494,7 @@ impl Workspace {
                 connection.push(
                     field_row(
                         "password",
-                        "Access token",
+                        crate::i18n::t("forms.access_token"),
                         &form.password,
                         secret_field(form, SecretField::Password, t, cx),
                         t,
@@ -455,21 +507,28 @@ impl Workspace {
                 // own.
                 let srv = form.srv && form.engine.resolves_srv();
                 connection.push(
-                    field_row("host", "Host", &form.host, bare(&form.host), t)
-                        .when(!srv, |row| row.child(port_field(&form.port, t)))
-                        .into_any_element(),
+                    field_row(
+                        "host",
+                        crate::i18n::t("form.host"),
+                        &form.host,
+                        bare(&form.host),
+                        t,
+                    )
+                    .when(!srv, |row| row.child(port_field(&form.port, t)))
+                    .into_any_element(),
                 );
                 if form.engine.resolves_srv() {
                     connection.push(
                         ui::option_row(
-                            "SRV host",
-                            Some("The host is a DNS name whose records list the servers (mongodb+srv).".into()),
+                            crate::i18n::t("form.srv_host"),
+                            Some(crate::i18n::t("forms.the_host_is_a_dns_name_whose").into()),
                             ui::switch("srv-host", form.srv, t).on_click(cx.listener(
                                 |workspace, _, window, cx| {
                                     if let Some(form) = &mut workspace.form {
                                         form.srv = !form.srv;
                                         // The port going takes the focus with it.
-                                        if form.srv && form.port.focus_handle(cx).is_focused(window) {
+                                        if form.srv && form.port.focus_handle(cx).is_focused(window)
+                                        {
                                             form.needs_focus = Some(form.host.clone());
                                         }
                                         form.error = None;
@@ -492,7 +551,7 @@ impl Workspace {
                 connection.push(
                     field_row(
                         "database",
-                        "Database",
+                        crate::i18n::t("form.database"),
                         &form.database,
                         bare(&form.database),
                         t,
@@ -504,17 +563,15 @@ impl Workspace {
                 if form.target().takes_aws_iam() {
                     connection.push(
                         ui::option_row(
-                            "Authentication",
+                            crate::i18n::t("forms.authentication"),
                             Some(
                                 match aws_iam {
-                                    true => {
-                                        "Signed with AWS credentials, which the AWS SDK \
-                                         resolves at each login. DBDelve stores none."
-                                    }
-                                    false => {
-                                        "A user and password, or whatever mechanism Options \
-                                         names."
-                                    }
+                                    true => crate::i18n::t(
+                                        "forms.signed_with_aws_credentials_which_the_aws",
+                                    ),
+                                    false => crate::i18n::t(
+                                        "forms.a_user_and_password_or_whatever_mechanism",
+                                    ),
                                 }
                                 .into(),
                             ),
@@ -535,7 +592,7 @@ impl Workspace {
                     connection.extend([
                         field_row(
                             "aws-profile",
-                            "AWS profile",
+                            crate::i18n::t("form.aws_profile"),
                             &form.aws_profile,
                             bare(&form.aws_profile),
                             t,
@@ -544,7 +601,7 @@ impl Workspace {
                         .into_any_element(),
                         field_row(
                             "aws-region",
-                            "AWS region",
+                            crate::i18n::t("form.aws_region"),
                             &form.aws_region,
                             bare(&form.aws_region),
                             t,
@@ -554,23 +611,41 @@ impl Workspace {
                 } else {
                     connection.extend(
                         [
-                            field_row("user", "User", &form.user, bare(&form.user), t),
-                            field_row("password", "Password", &form.password, password_input, t),
+                            field_row(
+                                "user",
+                                crate::i18n::t("form.user"),
+                                &form.user,
+                                bare(&form.user),
+                                t,
+                            ),
+                            field_row(
+                                "password",
+                                crate::i18n::t("form.password"),
+                                &form.password,
+                                password_input,
+                                t,
+                            ),
                         ]
                         .map(IntoElement::into_any_element),
                     );
                 }
                 if form.engine.takes_service() {
                     connection.push(
-                        field_row("service", "Service", &form.service, bare(&form.service), t)
-                            .into_any_element(),
+                        field_row(
+                            "service",
+                            crate::i18n::t("form.service"),
+                            &form.service,
+                            bare(&form.service),
+                            t,
+                        )
+                        .into_any_element(),
                     );
                 }
                 if form.engine.takes_options() {
                     connection.push(
                         field_row(
                             "options",
-                            "Options",
+                            crate::i18n::t("form.options"),
                             &form.options,
                             mono_field(&form.options),
                             t,
@@ -585,7 +660,7 @@ impl Workspace {
                 connection.push(
                     field_row(
                         "connection",
-                        "Connection",
+                        crate::i18n::t("form.section.connection"),
                         &form.connection,
                         mono_field(&form.connection),
                         t,
@@ -611,10 +686,16 @@ impl Workspace {
                 }
                 connection.extend(
                     [
-                        field_row("user", "User", &form.user, bare(&form.user), t),
+                        field_row(
+                            "user",
+                            crate::i18n::t("form.user"),
+                            &form.user,
+                            bare(&form.user),
+                            t,
+                        ),
                         field_row(
                             "password",
-                            "Password",
+                            crate::i18n::t("form.password"),
                             &form.password,
                             if form.typed_password_command(cx).is_some() {
                                 bare(&form.password).disabled(true)
@@ -628,10 +709,9 @@ impl Workspace {
                 );
                 connection.push(
                     ui::option_row(
-                        "SQL dialect",
+                        crate::i18n::t("form.sql_dialect"),
                         Some(
-                            "How DBDelve writes SQL for this connection: quoting, paging and the \
-                             Read-only hold."
+                            crate::i18n::t("forms.how_dbdelve_writes_sql_for_this_connection")
                                 .into(),
                         ),
                         self.dialect_dropdown(cx),
@@ -649,7 +729,7 @@ impl Workspace {
             connection.push(
                 field_row(
                     "password-command",
-                    "Password command",
+                    crate::i18n::t("form.password_command"),
                     &form.password_command,
                     mono_field(&form.password_command),
                     t,
@@ -658,12 +738,8 @@ impl Workspace {
             );
             connection.push(
                 ui::option_row(
-                    "Expires after",
-                    Some(
-                        "How long the command's password is reused for. 0 runs it \
-                                 at every login."
-                            .into(),
-                    ),
+                    crate::i18n::t("form.expires_after"),
+                    Some(crate::i18n::t("forms.how_long_the_command_s_password_is").into()),
                     seconds_field(&form.password_expires, t),
                     t,
                 )
@@ -675,7 +751,7 @@ impl Workspace {
         if fields == Fields::Server {
             security.push(
                 ui::option_row(
-                    "Encryption",
+                    crate::i18n::t("form.encryption"),
                     // Five words do not say which ones check who answered,
                     // and that is the whole difference between them.
                     Some(form.encryption_explanation(cx).into()),
@@ -695,16 +771,16 @@ impl Workspace {
                     field_row(
                         "root-certificate",
                         if form.uses_oracle_wallet() {
-                            "Wallet directory"
+                            crate::i18n::t("forms.wallet_directory")
                         } else {
-                            "Root certificate"
+                            crate::i18n::t("form.root_certificate")
                         },
                         &form.root_certificate,
                         mono_field(&form.root_certificate),
                         t,
                     )
                     .child(if form.uses_oracle_wallet() {
-                        browse.tooltip("Choose a directory")
+                        browse.tooltip(crate::i18n::t("forms.choose_a_directory"))
                     } else {
                         browse
                     })
@@ -716,13 +792,13 @@ impl Workspace {
                     (
                         "client-certificate",
                         "browse-client-certificate",
-                        "Client certificate",
+                        crate::i18n::t("forms.client_certificate"),
                         &form.client_certificate,
                     ),
                     (
                         "client-key",
                         "browse-client-key",
-                        "Client key",
+                        crate::i18n::t("forms.client_key"),
                         &form.client_key,
                     ),
                 ] {
@@ -742,29 +818,17 @@ impl Workspace {
             let socket = form.target().reaches_socket_over_ssh();
             let hint = match form.active_transport() {
                 Transport::Ssm => {
-                    "Connect through an AWS managed instance. Database host and port are as that \
-                     instance sees them. AWS credentials come from the CLI; sign in first when \
-                     using SSO."
+                    crate::i18n::t("forms.connect_through_an_aws_managed_instance_database")
                 }
-                Transport::Ssh => {
-                    "Connect through an SSH host. Database host and port are as the SSH host sees \
-                     them; localhost refers to the SSH host itself."
-                }
-                Transport::Proxy => {
-                    "Connect through a SOCKS5 or HTTP proxy. Database host and port are as the \
-                     proxy sees them, and the host name is resolved by the proxy, not here."
-                }
+                Transport::Ssh => crate::i18n::t("forms.connect_through_an_ssh_host_database_host"),
+                Transport::Proxy => crate::i18n::t("forms.connect_through_a_socks5_or_http_proxy"),
                 Transport::Kubernetes => {
-                    "Forward a local ephemeral port to a Kubernetes resource through kubectl. \
-                     Host and Port identify the database for login and TLS."
+                    crate::i18n::t("forms.forward_a_local_ephemeral_port_to_a")
                 }
                 Transport::CloudSql => {
-                    "Connect through Google's Cloud SQL Auth Proxy on a local port. The proxy \
-                     signs in with gcloud auth application-default login or a credentials file; \
-                     Explore uses gcloud auth login. Host and Port identify the database for \
-                     login and TLS."
+                    crate::i18n::t("forms.connect_through_google_s_cloud_sql_auth")
                 }
-                Transport::Direct => "Connect directly to the database.",
+                Transport::Direct => crate::i18n::t("forms.connect_directly_to_the_database"),
             };
             let help = |text: &'static str| {
                 div()
@@ -825,7 +889,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(ui::option_row(
-                        "Tunnel",
+                        crate::i18n::t("form.tunnel"),
                         None,
                         ui::segmented(t).children(choices),
                         t,
@@ -843,9 +907,21 @@ impl Workspace {
                 }
                 security.push(self.render_ssm_setup(t, cx).into_any_element());
                 for (index, (id, label, input)) in [
-                    ("ssm-target", "Target instance", &form.ssm_target),
-                    ("ssm-profile", "AWS profile", &form.ssm_profile),
-                    ("ssm-region", "AWS region", &form.ssm_region),
+                    (
+                        "ssm-target",
+                        crate::i18n::t("form.target_instance"),
+                        &form.ssm_target,
+                    ),
+                    (
+                        "ssm-profile",
+                        crate::i18n::t("form.aws_profile"),
+                        &form.ssm_profile,
+                    ),
+                    (
+                        "ssm-region",
+                        crate::i18n::t("form.aws_region"),
+                        &form.ssm_region,
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -862,9 +938,9 @@ impl Workspace {
                             button(
                                 "ssm-advanced",
                                 if form.ssm_advanced {
-                                    "▾ Advanced"
+                                    crate::i18n::t("forms.advanced")
                                 } else {
-                                    "▸ Advanced"
+                                    crate::i18n::t("forms.advanced_2")
                                 },
                                 Tone::Quiet,
                                 Control::Compact,
@@ -888,8 +964,16 @@ impl Workspace {
                 );
                 if form.ssm_advanced {
                     for (index, (id, label, input)) in [
-                        ("ssm-aws-cli", "AWS CLI path", &form.ssm_aws_cli),
-                        ("ssm-plugin", "Plugin path", &form.ssm_plugin),
+                        (
+                            "ssm-aws-cli",
+                            crate::i18n::t("forms.aws_cli_path"),
+                            &form.ssm_aws_cli,
+                        ),
+                        (
+                            "ssm-plugin",
+                            crate::i18n::t("forms.plugin_path"),
+                            &form.ssm_plugin,
+                        ),
                     ]
                     .into_iter()
                     .enumerate()
@@ -916,13 +1000,19 @@ impl Workspace {
                             );
                         use crate::db::ssm::dependencies::Status;
                         let detail = match found {
-                            _ if form.ssm_checking => "Detecting…".to_owned(),
-                            None => "Detecting…".to_owned(),
-                            Some(Status::Found(path)) => format!("Detected: {}", path.display()),
-                            Some(Status::Missing) => "Not detected".to_owned(),
-                            Some(Status::WrongExecutable(_)) => "Wrong executable".to_owned(),
+                            _ if form.ssm_checking => crate::i18n::t("forms.detecting").to_owned(),
+                            None => crate::i18n::t("forms.detecting").to_owned(),
+                            Some(Status::Found(path)) => {
+                                crate::i18n::tf("forms.detected", &[("path", &(path.display()))])
+                            }
+                            Some(Status::Missing) => {
+                                crate::i18n::t("forms.not_detected").to_owned()
+                            }
+                            Some(Status::WrongExecutable(_)) => {
+                                crate::i18n::t("forms.wrong_executable").to_owned()
+                            }
                             // Unavailable, and any status a newer ssm-tunnel adds.
-                            Some(_) => "Couldn’t run executable".to_owned(),
+                            Some(_) => crate::i18n::t("forms.couldn_t_run_executable").to_owned(),
                         };
                         let row = row.child(
                             div()
@@ -942,7 +1032,13 @@ impl Workspace {
                         );
                         security.push(row.into_any_element());
                     }
-                    security.push(help("Paths are optional. Leave blank to use PATH. After installing, choose the executable here if the desktop app cannot find it.").pt(px(layout::SPACE_MD)).into_any_element());
+                    security.push(
+                        help(crate::i18n::t(
+                            "forms.paths_are_optional_leave_blank_to_use",
+                        ))
+                        .pt(px(layout::SPACE_MD))
+                        .into_any_element(),
+                    );
                 }
             }
             if form.active_transport() == Transport::Ssh {
@@ -954,18 +1050,28 @@ impl Workspace {
                     nested_field_row(layout::SPACE_MD, id, label, input, control, t)
                 };
                 let mut rows = vec![
-                    nested("ssh-host", "SSH host", &form.ssh_host, bare(&form.ssh_host))
-                        .child(port_field(&form.ssh_port, t)),
-                    nested("ssh-user", "SSH user", &form.ssh_user, bare(&form.ssh_user)),
+                    nested(
+                        "ssh-host",
+                        crate::i18n::t("forms.ssh_host"),
+                        &form.ssh_host,
+                        bare(&form.ssh_host),
+                    )
+                    .child(port_field(&form.ssh_port, t)),
+                    nested(
+                        "ssh-user",
+                        crate::i18n::t("connection_form.ssh_user"),
+                        &form.ssh_user,
+                        bare(&form.ssh_user),
+                    ),
                     nested(
                         "ssh-password",
-                        "SSH password",
+                        crate::i18n::t("forms.ssh_password"),
                         &form.ssh_password,
                         secret_field(form, SecretField::SshPassword, t, cx),
                     ),
                     nested(
                         "identity-file",
-                        "Identity file",
+                        crate::i18n::t("forms.identity_file"),
                         &form.ssh_identity_file,
                         mono_field(&form.ssh_identity_file),
                     )
@@ -977,7 +1083,7 @@ impl Workspace {
                     )),
                     nested(
                         "ssh-passphrase",
-                        "Key passphrase",
+                        crate::i18n::t("forms.key_passphrase"),
                         &form.ssh_passphrase,
                         secret_field(form, SecretField::SshPassphrase, t, cx),
                     ),
@@ -987,14 +1093,11 @@ impl Workspace {
                         div()
                             .child(nested(
                                 "ssh-run-as",
-                                "Run as",
+                                crate::i18n::t("forms.run_as"),
                                 &form.ssh_run_as,
                                 bare(&form.ssh_run_as),
                             ))
-                            .child(help(
-                                "For a Unix socket host such as /var/run/postgresql, sudo opens \
-                                 the socket as this OS user for peer authentication.",
-                            )),
+                            .child(help(crate::i18n::t("forms.for_a_unix_socket_host_such_as"))),
                     );
                 }
                 security.extend(
@@ -1047,27 +1150,27 @@ impl Workspace {
                             .w(px(layout::FORM_LABEL_WIDTH))
                             .pl(px(layout::SPACE_MD))
                             .text_color(t.text_muted)
-                            .child("Proxy type"),
+                            .child(crate::i18n::t("forms.proxy_type")),
                     )
                     .child(ui::segmented(t).children(kinds));
                 let rows = [
                     kind_row,
                     nested(
                         "proxy-host",
-                        "Proxy host",
+                        crate::i18n::t("forms.proxy_host"),
                         &form.proxy_host,
                         bare(&form.proxy_host),
                     )
                     .child(port_field(&form.proxy_port, t)),
                     nested(
                         "proxy-user",
-                        "Proxy user",
+                        crate::i18n::t("forms.proxy_user"),
                         &form.proxy_user,
                         bare(&form.proxy_user),
                     ),
                     nested(
                         "proxy-password",
-                        "Proxy password",
+                        crate::i18n::t("forms.proxy_password"),
                         &form.proxy_password,
                         secret_field(form, SecretField::ProxyPassword, t, cx),
                     ),
@@ -1101,7 +1204,7 @@ impl Workspace {
 
                 let context_row = nested(
                     "k8s-context",
-                    "Cluster",
+                    crate::i18n::t("forms.cluster"),
                     &form.k8s_context,
                     bare(&form.k8s_context),
                 )
@@ -1114,7 +1217,7 @@ impl Workspace {
                         t,
                     )
                     .ml(px(layout::SPACE_SM))
-                    .tooltip("Choose kube context")
+                    .tooltip(crate::i18n::t("forms.choose_kube_context"))
                     .on_click(cx.listener(|workspace, _, window, cx| {
                         workspace.sync_k8s_discovery(false, Some(K8sPicker::Context), window, cx);
                         workspace.open_palette(PaletteMode::K8s(K8sPicker::Context), window, cx);
@@ -1123,7 +1226,7 @@ impl Workspace {
 
                 let namespace_row = nested(
                     "k8s-namespace",
-                    "Namespace",
+                    crate::i18n::t("forms.namespace"),
                     &form.k8s_namespace,
                     bare(&form.k8s_namespace),
                 )
@@ -1136,7 +1239,7 @@ impl Workspace {
                         t,
                     )
                     .ml(px(layout::SPACE_SM))
-                    .tooltip("Choose namespace")
+                    .tooltip(crate::i18n::t("forms.choose_namespace"))
                     .on_click(cx.listener(|workspace, _, window, cx| {
                         workspace.sync_k8s_discovery(false, Some(K8sPicker::Namespace), window, cx);
                         workspace.open_palette(PaletteMode::K8s(K8sPicker::Namespace), window, cx);
@@ -1185,7 +1288,7 @@ impl Workspace {
                             .w(px(layout::FORM_LABEL_WIDTH))
                             .pl(px(layout::SPACE_MD))
                             .text_color(t.text_muted)
-                            .child("Resource type"),
+                            .child(crate::i18n::t("forms.resource_type")),
                     )
                     .child(ui::segmented(t).children(kinds));
 
@@ -1204,7 +1307,7 @@ impl Workspace {
                         .child(
                             button(
                                 "k8s-explore-resources",
-                                "Explore…",
+                                crate::i18n::t("forms.explore"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -1233,7 +1336,7 @@ impl Workspace {
                 let typed_port = typed_port.trim();
                 let mut port_row = div().flex().flex_col().child(nested(
                     "k8s-port",
-                    "Container port",
+                    crate::i18n::t("connection_form.container_port"),
                     &form.k8s_port,
                     bare(&form.k8s_port),
                 ));
@@ -1323,9 +1426,9 @@ impl Workspace {
                             button(
                                 "k8s-advanced",
                                 if form.k8s_advanced {
-                                    "▾ Advanced"
+                                    crate::i18n::t("forms.advanced")
                                 } else {
-                                    "▸ Advanced"
+                                    crate::i18n::t("forms.advanced_2")
                                 },
                                 Tone::Quiet,
                                 Control::Compact,
@@ -1350,7 +1453,7 @@ impl Workspace {
                     rows.push(
                         nested(
                             "k8s-kubeconfig",
-                            "Kubeconfig",
+                            crate::i18n::t("forms.kubeconfig"),
                             &form.k8s_kubeconfig,
                             mono_field(&form.k8s_kubeconfig),
                         )
@@ -1364,7 +1467,7 @@ impl Workspace {
                     rows.push(
                         nested(
                             "k8s-kubectl",
-                            "kubectl path",
+                            crate::i18n::t("forms.kubectl_path"),
                             &form.k8s_kubectl,
                             mono_field(&form.k8s_kubectl),
                         )
@@ -1376,10 +1479,9 @@ impl Workspace {
                         )),
                     );
                     rows.push(
-                        help(
-                            "Paths are optional. Leave blank to use KUBECONFIG and kubectl on \
-                             PATH.",
-                        )
+                        help(crate::i18n::t(
+                            "forms.paths_are_optional_leave_blank_to_use_2",
+                        ))
                         .pt(px(layout::SPACE_MD)),
                     );
                 }
@@ -1400,13 +1502,8 @@ impl Workspace {
         if form.target().takes_time_zone() {
             session.push(
                 ui::option_row(
-                    "Time zone",
-                    Some(
-                        "Applied as the session default on every session of this \
-                         connection. A name such as Europe/Paris or an offset such as \
-                         +02:00; blank leaves the server's own."
-                            .into(),
-                    ),
+                    crate::i18n::t("forms.time_zone"),
+                    Some(crate::i18n::t("forms.applied_as_the_session_default_on_every").into()),
                     div()
                         .flex()
                         .items_center()
@@ -1431,13 +1528,8 @@ impl Workspace {
         if form.target().takes_startup_script() {
             session.push(
                 ui::stacked_option_row(
-                    "Startup script",
-                    Some(
-                        "Runs on every session DBDelve opens for this connection, checked \
-                         against its access mode first. Stored in profiles.toml as plain \
-                         text."
-                            .into(),
-                    ),
+                    crate::i18n::t("form.startup_script"),
+                    Some(crate::i18n::t("forms.runs_on_every_session_dbdelve_opens_for").into()),
                     div()
                         .w_full()
                         .child(Textarea::new(&form.startup_script).font_family(mono.clone())),
@@ -1456,11 +1548,11 @@ impl Workspace {
                 .join(", ");
             session.push(
                 ui::stacked_option_row(
-                    "Driver properties",
+                    crate::i18n::t("form.driver_properties"),
                     Some(
-                        format!(
-                            "One key = value per line; only {keys} are taken. Applied to \
-                             every session of this connection."
+                        crate::i18n::tf(
+                            "forms.one_key_value_per_line_only_are",
+                            &[("keys", &keys)],
                         )
                         .into(),
                     ),
@@ -1492,8 +1584,13 @@ impl Workspace {
                     }))
             });
             behaviour.push(
-                ui::option_row("Access", None, ui::segmented(t).children(access), t)
-                    .into_any_element(),
+                ui::option_row(
+                    crate::i18n::t("form.access"),
+                    None,
+                    ui::segmented(t).children(access),
+                    t,
+                )
+                .into_any_element(),
             );
         }
         // The colour only ever labels a connection, so nothing here can make
@@ -1513,7 +1610,7 @@ impl Workspace {
             });
         behaviour.push(
             ui::option_row(
-                "Color",
+                crate::i18n::t("forms.color"),
                 None,
                 div()
                     .flex()
@@ -1524,13 +1621,20 @@ impl Workspace {
             )
             .into_any_element(),
         );
-        behaviour
-            .push(ui::option_row("Project", None, self.project_dropdown(cx), t).into_any_element());
+        behaviour.push(
+            ui::option_row(
+                crate::i18n::t("form.project"),
+                None,
+                self.project_dropdown(cx),
+                t,
+            )
+            .into_any_element(),
+        );
         // Every engine can stop a statement, and this is the only place a
         // profile has to say for how long.
         behaviour.push(
             ui::option_row(
-                "Statement timeout",
+                crate::i18n::t("form.statement_timeout"),
                 None,
                 seconds_field(&form.statement_timeout, t),
                 t,
@@ -1542,12 +1646,8 @@ impl Workspace {
         if form.target().keeps_alive() {
             behaviour.push(
                 ui::option_row(
-                    "Keep-alive",
-                    Some(
-                        "Pings the connection's open sessions this often so an idle cut-off \
-                         between here and the server does not close them. Off when blank."
-                            .into(),
-                    ),
+                    crate::i18n::t("form.keep_alive"),
+                    Some(crate::i18n::t("forms.pings_the_connection_s_open_sessions_this").into()),
                     seconds_field(&form.keep_alive, t),
                     t,
                 )
@@ -1557,13 +1657,10 @@ impl Workspace {
         if form.target().can_auto_reconnect() {
             behaviour.push(
                 ui::option_row(
-                    "Auto-reconnect",
-                    Some(
-                        "Try once after a lost connection outside a transaction. The startup script runs again. The failed query is never retried."
-                            .into(),
-                    ),
+                    crate::i18n::t("forms.auto_reconnect"),
+                    Some(crate::i18n::t("forms.try_once_after_a_lost_connection_outside").into()),
                     ui::switch("auto-reconnect", form.auto_reconnect, t)
-                        .accessibility_label("Auto-reconnect")
+                        .accessibility_label(crate::i18n::t("forms.auto_reconnect"))
                         .toggled(form.auto_reconnect)
                         .debug_selector(|| "auto-reconnect".into())
                         .on_click(cx.listener(|workspace, _, _, cx| {
@@ -1582,11 +1679,9 @@ impl Workspace {
         if !form.temporary_database(cx) {
             behaviour.push(
                 ui::option_row(
-                    "Idle timeout",
+                    crate::i18n::t("form.idle_timeout"),
                     Some(
-                        "Closes this connection's sessions after this long without use, never \
-                         while work is unfinished. Off when blank."
-                            .into(),
+                        crate::i18n::t("forms.closes_this_connection_s_sessions_after_this").into(),
                     ),
                     number_field(&form.idle_timeout, "min", t),
                     t,
@@ -1613,12 +1708,8 @@ impl Workspace {
         });
         behaviour.push(
             ui::option_row(
-                "Introspection",
-                Some(
-                    "What a connect reads before the tree is drawn: relations always, then \
-                     routines and sequences, then table sizes while Show sizes is on."
-                        .into(),
-                ),
+                crate::i18n::t("form.introspection"),
+                Some(crate::i18n::t("forms.what_a_connect_reads_before_the_tree").into()),
                 ui::segmented(t).children(depths),
                 t,
             )
@@ -1643,14 +1734,17 @@ impl Workspace {
             .gap(px(layout::FORM_SECTION_GAP))
             .px(px(layout::FORM_PADDING))
             .pb(px(layout::FORM_PADDING))
-            .child(section("Connection", connection))
+            .child(section(
+                crate::i18n::t("form.section.connection"),
+                connection,
+            ))
             .when(!security.is_empty(), |body| {
-                body.child(section("Security", security))
+                body.child(section(crate::i18n::t("form.section.security"), security))
             })
             .when(!session.is_empty(), |body| {
-                body.child(section("Session", session))
+                body.child(section(crate::i18n::t("form.section.session"), session))
             })
-            .child(section("Behaviour", behaviour))
+            .child(section(crate::i18n::t("form.section.behaviour"), behaviour))
     }
 
     /// Test and what it last said, then the way out and the ways to save.
@@ -1689,9 +1783,9 @@ impl Workspace {
                 })
             });
         let commit = if form.editing.is_some() {
-            "Save"
+            crate::i18n::t("form.save")
         } else {
-            "Connect"
+            crate::i18n::t("form.connect")
         };
         let actions = div()
             .flex_shrink_0()
@@ -1699,32 +1793,54 @@ impl Workspace {
             .items_center()
             .gap(px(layout::SPACE_SM))
             .child(
-                button("test-connection", "Test", Tone::Quiet, Control::Standard, t)
-                    .accessibility_label("Test connection")
-                    .tooltip("Test these details without saving the connection")
-                    .border_1()
-                    .border_color(t.border)
-                    .disabled(missing || form.creating_database.is_some())
-                    .on_click(cx.listener(Self::test_connection)),
+                button(
+                    "test-connection",
+                    crate::i18n::t("form.test_connection"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .accessibility_label(crate::i18n::t("chat.custom.test_connection"))
+                .tooltip(crate::i18n::t(
+                    "forms.test_these_details_without_saving_the_connection",
+                ))
+                .border_1()
+                .border_color(t.border)
+                .disabled(missing || form.creating_database.is_some())
+                .on_click(cx.listener(Self::test_connection)),
             )
             .child(div().flex_1())
             .child(
-                button("cancel", "Cancel", Tone::Quiet, Control::Standard, t)
-                    .debug_selector(|| "cancel-connection".into())
-                    .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
+                button(
+                    "cancel",
+                    crate::i18n::t("form.cancel"),
+                    Tone::Quiet,
+                    Control::Standard,
+                    t,
+                )
+                .debug_selector(|| "cancel-connection".into())
+                .on_click(cx.listener(|workspace, _, _, cx| workspace.close_form(cx))),
             )
             .when(form.editing.is_none(), |actions| {
                 actions.child(
-                    button("save", "Save", Tone::Quiet, Control::Standard, t)
-                        .debug_selector(|| "save-connection".into())
-                        .accessibility_label("Save without connecting")
-                        .disabled(form.creating_database.is_some())
-                        .tooltip("Save the connection without connecting")
-                        .border_1()
-                        .border_color(t.border)
-                        .on_click(cx.listener(|workspace, _, window, cx| {
-                            workspace.save_form(false, window, cx)
-                        })),
+                    button(
+                        "save",
+                        crate::i18n::t("form.save"),
+                        Tone::Quiet,
+                        Control::Standard,
+                        t,
+                    )
+                    .debug_selector(|| "save-connection".into())
+                    .accessibility_label(crate::i18n::t("forms.save_without_connecting"))
+                    .disabled(form.creating_database.is_some())
+                    .tooltip(crate::i18n::t(
+                        "forms.save_the_connection_without_connecting",
+                    ))
+                    .border_1()
+                    .border_color(t.border)
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.save_form(false, window, cx)
+                    })),
                 )
             })
             .child(
@@ -1774,11 +1890,12 @@ impl Workspace {
                     )
             }))
             .children(discards_tables.then(|| {
-                let warning = if form.target().can_create_database_file() && !form.temporary_database(cx) {
-                    "Saving discards the temporary database. Its tables won’t be copied to the file."
-                } else {
-                    "Saving disconnects the temporary database. Its tables will be lost."
-                };
+                let warning =
+                    if form.target().can_create_database_file() && !form.temporary_database(cx) {
+                        crate::i18n::t("forms.saving_discards_the_temporary_database_its_tables")
+                    } else {
+                        crate::i18n::t("forms.saving_disconnects_the_temporary_database_its_tables")
+                    };
                 div()
                     .debug_selector(|| "discard-temporary-database".into())
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
@@ -1822,23 +1939,22 @@ impl Workspace {
             // Unquoted, since spaces survive the trim only inside quotes.
             let named = crate::db::lists_only_itself(&form.engine.unquote_identifier(database));
             ui::option_row(
-                "List only this database",
+                crate::i18n::t("forms.list_only_this_database"),
                 // No description: the row is always here while creating, and a
                 // taller one pushes the tunnel choice below a small window.
                 None,
                 ui::switch("only-database", form.only_database && named, t)
                     // The title is beside the button, not in it.
-                    .accessibility_label("List only this database")
+                    .accessibility_label(crate::i18n::t("forms.list_only_this_database"))
                     .toggled(form.only_database && named)
                     .disabled(!named)
                     // The switch paints its own track, which the button's
                     // disabled style does not reach.
                     .when(!named, |switch| switch.opacity(0.5))
                     .when(!named && !database.is_empty(), |switch| {
-                        switch.tooltip(
-                            "Not available for a name that contains * or ?, or that starts or \
-                             ends with a space: the database filter could list other databases too",
-                        )
+                        switch.tooltip(crate::i18n::t(
+                            "forms.not_available_for_a_name_that_contains",
+                        ))
                     })
                     .debug_selector(|| "only-database".into())
                     .on_click(cx.listener(|workspace, _, _, cx| {
@@ -1859,9 +1975,9 @@ impl Workspace {
     fn authentication_dropdown(&self, aws_iam: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = popup_theme(cx);
         let label = |aws_iam: &bool| match aws_iam {
-            true => "AWS IAM (MONGODB-AWS)".into(),
+            true => crate::i18n::t("forms.aws_iam_mongodb_aws").into(),
             // Not "User and password": Options may name X.509 or another.
-            false => "Default".into(),
+            false => crate::i18n::t("chat.composer.default").into(),
         };
         let trigger = ui::picker("authentication", label(&aws_iam), t)
             .border_1()
@@ -1936,13 +2052,13 @@ impl Workspace {
             t,
         )
         .ml(px(layout::SPACE_SM))
-        .tooltip("Choose an AWS profile");
+        .tooltip(crate::i18n::t("forms.choose_an_aws_profile"));
         Self::with_menu(
             trigger,
             typed,
             vec![vec![String::new()], listed],
             |name| match name.as_str() {
-                "" => "Default credential chain".into(),
+                "" => crate::i18n::t("connection_form.default_credential_chain").into(),
                 name => name.to_string().into(),
             },
             |_| None,
@@ -2025,19 +2141,19 @@ impl Workspace {
         };
         let built_in = engine.has_built_in_driver().then(|| {
             let more = match through_plugin.edits_rows() {
-                true => "offers native TLS settings and PostgreSQL service files",
-                false => "offers engine-specific connection settings",
+                true => crate::i18n::t("forms.offers_native_tls_settings_and_postgresql_service"),
+                false => crate::i18n::t("forms.offers_engine_specific_connection_settings"),
             };
-            format!(
-                "DBDelve also has a built-in {} driver, which {more}.",
-                engine.label()
+            crate::i18n::tf(
+                "forms.dbdelve_also_has_a_built_in_driver",
+                &[("engine_label", &(engine.label())), ("more", &more)],
             )
             .into()
         });
         let take = engine.speaks_through_plugins().then(|| {
             button(
                 "use-dialect",
-                format!("Use {}'s SQL", engine.label()),
+                crate::i18n::tf("forms.use_s_sql", &[("engine_label", &(engine.label()))]),
                 Tone::Quiet,
                 Control::Standard,
                 t,
@@ -2056,7 +2172,10 @@ impl Workspace {
         });
         Some(
             ui::option_row(
-                format!("The driver reports {}", reported.dbms),
+                crate::i18n::tf(
+                    "forms.the_driver_reports",
+                    &[("reported_dbms", &reported.dbms)],
+                ),
                 built_in,
                 div().children(take),
                 t,
@@ -2257,13 +2376,13 @@ impl Workspace {
 
         let project_row = nested(
             "cloud-sql-project",
-            "Project",
+            crate::i18n::t("form.project"),
             &form.cloud_sql_project,
             bare(&form.cloud_sql_project),
         );
         let instance_row = nested(
             "cloud-sql-instance",
-            "Instance",
+            crate::i18n::t("forms.instance"),
             &form.cloud_sql_instance,
             mono_field(&form.cloud_sql_instance),
         )
@@ -2276,7 +2395,7 @@ impl Workspace {
                 .child(
                     button(
                         "cloud-sql-explore",
-                        "Explore…",
+                        crate::i18n::t("forms.explore"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -2298,14 +2417,16 @@ impl Workspace {
             .filter(|cache| cache.pending.is_some() || cache.key == list_key);
         match listed.map(|cache| &cache.state) {
             Some(K8sDiscovery::Loading) => {
-                instance_block = instance_block.child(help("Listing instances…".into()));
+                instance_block =
+                    instance_block.child(help(crate::i18n::t("forms.listing_instances").into()));
             }
             Some(K8sDiscovery::Failed(error)) => {
                 instance_block = instance_block.child(help(error.clone()));
             }
             Some(K8sDiscovery::Loaded(instances)) if instances.is_empty() => {
-                instance_block =
-                    instance_block.child(help("No Cloud SQL instances in this project.".into()));
+                instance_block = instance_block.child(help(
+                    crate::i18n::t("forms.no_cloud_sql_instances_in_this_project").into(),
+                ));
             }
             Some(K8sDiscovery::Loaded(instances)) => {
                 let mut sorted = instances.clone();
@@ -2423,9 +2544,9 @@ impl Workspace {
                     button(
                         "cloud-sql-advanced",
                         if form.cloud_sql_advanced {
-                            "▾ Advanced"
+                            crate::i18n::t("forms.advanced")
                         } else {
-                            "▸ Advanced"
+                            crate::i18n::t("forms.advanced_2")
                         },
                         Tone::Quiet,
                         Control::Compact,
@@ -2449,19 +2570,19 @@ impl Workspace {
                 (
                     "cloud-sql-proxy-path",
                     "browse-cloud-sql-proxy",
-                    "Auth Proxy path",
+                    crate::i18n::t("forms.auth_proxy_path"),
                     &form.cloud_sql_proxy,
                 ),
                 (
                     "cloud-sql-gcloud-path",
                     "browse-cloud-sql-gcloud",
-                    "gcloud path",
+                    crate::i18n::t("forms.gcloud_path"),
                     &form.cloud_sql_gcloud,
                 ),
                 (
                     "cloud-sql-credentials",
                     "browse-cloud-sql-credentials",
-                    "Credentials file",
+                    crate::i18n::t("forms.credentials_file"),
                     &form.cloud_sql_credentials,
                 ),
             ] {
@@ -2472,15 +2593,15 @@ impl Workspace {
             }
             rows.push(nested(
                 "cloud-sql-impersonate",
-                "Impersonate",
+                crate::i18n::t("forms.impersonate"),
                 &form.cloud_sql_impersonate,
                 mono_field(&form.cloud_sql_impersonate),
             ));
-            let paths = "Paths are optional. Leave blank to use cloud-sql-proxy and gcloud on \
-                 PATH and Application Default Credentials.";
+            let paths = crate::i18n::t("forms.paths_are_optional_leave_blank_to_use_3");
             rows.push(help(if form.target().takes_cloud_sql_iam_login() {
-                format!(
-                    "{paths} For IAM login, set Password command to gcloud sql generate-login-token."
+                crate::i18n::tf(
+                    "forms.for_iam_login_set_password_command_to",
+                    &[("paths", &paths)],
                 )
             } else {
                 paths.into()
@@ -2512,7 +2633,7 @@ impl Workspace {
             let listed = spawn_blocking(&executor, move || {
                 let project = if project.is_empty() {
                     crate::db::cloudsql::active_project(gcloud_path.as_deref())?.ok_or_else(
-                        || "Type a project, or set one with gcloud config set project.".to_string(),
+                        || crate::i18n::t("forms.type_a_project_or_set_one_with").to_string(),
                     )?
                 } else {
                     project
@@ -2756,18 +2877,18 @@ impl Workspace {
             .gap(px(layout::SPACE_SM))
             .text_size(px(layout::chrome(layout::TEXT_SM)));
         for (index, (label, url)) in [
-            ("AWS CLI", "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"),
-            ("Session Manager plugin", "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"),
+            (crate::i18n::t("forms.aws_cli"), "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"),
+            (crate::i18n::t("forms.session_manager_plugin"), "https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"),
         ].into_iter().enumerate() {
             let status = form.ssm_dependencies.as_ref().map(|results| &results[index]);
             let title = match status {
-                _ if form.ssm_checking => "Checking…",
-                Some(ToolStatus::Found(_)) => "Found",
-                Some(ToolStatus::Missing) => "Missing",
-                Some(ToolStatus::WrongExecutable(_)) => "Wrong executable",
+                _ if form.ssm_checking => crate::i18n::t("chat.setup.checking"),
+                Some(ToolStatus::Found(_)) => crate::i18n::t("forms.found"),
+                Some(ToolStatus::Missing) => crate::i18n::t("forms.missing"),
+                Some(ToolStatus::WrongExecutable(_)) => crate::i18n::t("forms.wrong_executable"),
                 // Unavailable, and any status a newer ssm-tunnel adds.
-                Some(_) => "Couldn’t run",
-                None => "Checking…",
+                Some(_) => crate::i18n::t("forms.couldn_t_run"),
+                None => crate::i18n::t("chat.setup.checking"),
             };
             let mut row = div().flex().flex_col().gap(px(layout::SPACE_XS))
                 .child(div().flex().items_center().justify_between().gap(px(layout::SPACE_MD))
@@ -2779,7 +2900,7 @@ impl Workspace {
             if matches!(status, Some(ToolStatus::Missing | ToolStatus::Unavailable(_) | ToolStatus::WrongExecutable(_))) {
                 row = row.child(div().flex().flex_wrap().items_center().gap(px(layout::SPACE_SM))
                     .child(div().rounded(px(layout::RADIUS_CONTROL)).border_1().border_color(t.border).bg(t.element_active)
-                        .child(button(("ssm-choose", index), "Choose executable…", Tone::Primary, Control::Compact, t)
+                        .child(button(("ssm-choose", index), crate::i18n::t("forms.choose_executable"), Tone::Primary, Control::Compact, t)
                         .debug_selector(move || format!("ssm-choose-{index}"))
                         .on_click(cx.listener(move |workspace, _, window, cx| {
                             if let Some(form) = &mut workspace.form {
@@ -2789,18 +2910,16 @@ impl Workspace {
                                 workspace.browse_into(input, window, cx);
                             }
                         }))))
-                    .child(button(("ssm-install", index), "Installation guide ↗", Tone::Quiet, Control::Compact, t)
+                    .child(button(("ssm-install", index), crate::i18n::t("chat.setup.installation_guide"), Tone::Quiet, Control::Compact, t)
                         .debug_selector(move || format!("ssm-install-{index}"))
                         .on_click(move |_, _, cx| cx.open_url(url))));
             }
             setup = setup.child(row);
         }
         setup
-            .child(
-                div().text_color(t.text_muted).child(
-                    "Checks installed tools only. Use Test to verify AWS and database access.",
-                ),
-            )
+            .child(div().text_color(t.text_muted).child(crate::i18n::t(
+                "forms.checks_installed_tools_only_use_test_to",
+            )))
             .child(
                 div().flex().child(
                     div()
@@ -2811,7 +2930,7 @@ impl Workspace {
                         .child(
                             button(
                                 "ssm-check-again",
-                                "Check again",
+                                crate::i18n::t("chat.setup.check_again"),
                                 Tone::Primary,
                                 Control::Compact,
                                 t,
@@ -2895,7 +3014,7 @@ impl Workspace {
             files: !wallet,
             directories: wallet,
             multiple: false,
-            prompt: Some("Choose".into()),
+            prompt: Some(crate::i18n::t("forms.choose").into()),
         });
         cx.spawn_in(window, async move |workspace, cx| {
             let chosen = chosen.await;
@@ -3406,7 +3525,10 @@ impl Workspace {
     pub(crate) fn import_destinations(&self) -> Option<Vec<Vec<Option<String>>>> {
         let pending = self.pending_import.as_ref()?;
         let known = self.projects.iter().map(|project| project.name.clone());
-        let suggested = format!("Imported from {}", pending.source.label());
+        let suggested = crate::i18n::tf(
+            "forms.imported_from",
+            &[("pending_source_label", &(pending.source.label()))],
+        );
         let mut groups = Vec::new();
         if !self
             .projects
@@ -3452,8 +3574,10 @@ impl Workspace {
             pending.project.clone(),
             groups,
             move |project| match project {
-                None => "No project".into(),
-                Some(name) if new.contains(project) => format!("{name} (new project)").into(),
+                None => crate::i18n::t("sidebar.no_project").into(),
+                Some(name) if new.contains(project) => {
+                    crate::i18n::tf("palette.new_project_2", &[("name", &name)]).into()
+                }
                 Some(name) => name.clone().into(),
             },
             move |project| {
@@ -3468,9 +3592,13 @@ impl Workspace {
             cx,
         );
         let count = pending.fresh;
-        let heading = format!(
-            "Import {count} connection{} from {source}",
-            if count == 1 { "" } else { "s" }
+        let heading = crate::i18n::tf(
+            if count == 1 {
+                "forms.import_connection_from"
+            } else {
+                "forms.import_connections_from"
+            },
+            &[("count", &count), ("source", &source)],
         );
 
         Some(
@@ -3488,12 +3616,12 @@ impl Workspace {
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child("Choose the project they join."),
+                                .child(crate::i18n::t("forms.choose_the_project_they_join")),
                         )
                         .child(self.choice(
                             "import-choice",
                             2,
-                            self.labelled_field("Project", picker, cx),
+                            self.labelled_field(crate::i18n::t("form.project"), picker, cx),
                             t,
                         ))
                         .child(
@@ -3507,7 +3635,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-import",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -3527,7 +3655,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "confirm-import",
-                                            "Import",
+                                            crate::i18n::t("settings.button.import"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -3572,9 +3700,9 @@ impl Workspace {
         let popup = self.reference_popup.as_ref()?;
         let at = popup.at?;
         let rows: Vec<AnyElement> = match &popup.choices {
-            None => vec![note(t, "Checking…")],
+            None => vec![note(t, crate::i18n::t("chat.setup.checking"))],
             Some(choices) if choices.is_empty() => {
-                vec![note(t, "No rows reference this key.")]
+                vec![note(t, crate::i18n::t("forms.no_rows_reference_this_key"))]
             }
             Some(choices) => choices
                 .iter()
@@ -3586,11 +3714,10 @@ impl Workspace {
                             .py(px(layout::SPACE_XS))
                             .text_size(px(layout::chrome(layout::TEXT_SM)))
                             .child(div().text_color(t.text_muted).child(label.clone()))
-                            .child(
-                                div()
-                                    .text_color(t.danger)
-                                    .child(format!("Could not check: {message}")),
-                            )
+                            .child(div().text_color(t.danger).child(crate::i18n::tf(
+                                "palette.could_not_check",
+                                &[("message", &message)],
+                            )))
                             .into_any_element();
                     }
                     div()
@@ -3661,10 +3788,10 @@ impl Workspace {
             .count();
         let (title, sentence) = match pending.row {
             _ if held > 1 => (
-                "Close tabs",
-                format!(
-                    "{held} tabs have cell edits that have not been applied. \
-                     Closing them discards them."
+                crate::i18n::t("forms.close_tabs"),
+                crate::i18n::tf(
+                    "forms.tabs_have_cell_edits_that_have_not",
+                    &[("held", &held)],
                 ),
             ),
             Some(_) => pending.then.discards_refused_row(),
@@ -3705,7 +3832,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-discard-close",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -3726,7 +3853,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "confirm-discard-close",
-                                            "Discard",
+                                            crate::i18n::t("toolbar.discard"),
                                             Tone::Danger,
                                             Control::Standard,
                                             t,
@@ -3755,18 +3882,23 @@ impl Workspace {
         let path = self.profile()?.session.pending_forget.as_ref()?;
         Some(self.question(
             "forget-file",
-            "Open",
-            format!(
-                "{} is not there any more. Remove it from the list?",
-                crate::sql_file::file_name(path)
+            crate::i18n::t("palette.verb.open"),
+            crate::i18n::tf(
+                "forms.is_not_there_any_more_remove_it",
+                &[("value1", &(crate::sql_file::file_name(path)))],
             ),
             [
-                ("keep-file", "Keep", Tone::Quiet, |workspace, _, cx| {
-                    workspace.cancel_forget_file(cx);
-                }),
+                (
+                    "keep-file",
+                    crate::i18n::t("forms.keep"),
+                    Tone::Quiet,
+                    |workspace, _, cx| {
+                        workspace.cancel_forget_file(cx);
+                    },
+                ),
                 (
                     "forget-file",
-                    "Remove",
+                    crate::i18n::t("palette.verb.remove"),
                     Tone::Primary,
                     |workspace, _, cx| workspace.confirm_forget_file(cx),
                 ),
@@ -3780,33 +3912,35 @@ impl Workspace {
         if leave.saving {
             return Some(self.question(
                 "board-leave",
-                "Saving dashboard",
-                "The tab will close when the snapshot is saved.".into(),
+                crate::i18n::t("forms.saving_dashboard"),
+                crate::i18n::t("forms.the_tab_will_close_when_the_snapshot").into(),
                 [],
                 cx,
             ));
         }
-        let cancel: (_, _, _, DialogAnswer) =
-            ("board-leave-cancel", "Cancel", Tone::Quiet, |w, _, cx| {
-                w.cancel_board_leave(cx)
-            });
+        let cancel: (_, _, _, DialogAnswer) = (
+            "board-leave-cancel",
+            crate::i18n::t("menu.cancel"),
+            Tone::Quiet,
+            |w, _, cx| w.cancel_board_leave(cx),
+        );
         let discard: (_, _, _, DialogAnswer) = (
             "board-leave-discard",
-            "Discard",
+            crate::i18n::t("toolbar.discard"),
             Tone::Danger,
             |w, window, cx| w.answer_board_leave(1, window, cx),
         );
         Some(if leave.save {
             self.question(
                 "board-leave",
-                "Save dashboard?",
+                crate::i18n::t("forms.save_dashboard"),
                 leave.message.clone(),
                 [
                     cancel,
                     discard,
                     (
                         "board-leave-save",
-                        "Save snapshot",
+                        crate::i18n::t("forms.save_snapshot"),
                         Tone::Primary,
                         |w, window, cx| w.answer_board_leave(0, window, cx),
                     ),
@@ -3816,7 +3950,7 @@ impl Workspace {
         } else {
             self.question(
                 "board-leave",
-                "Unsaved changes",
+                crate::i18n::t("forms.unsaved_changes"),
                 leave.message.clone(),
                 [cancel, discard],
                 cx,
@@ -3910,7 +4044,7 @@ impl Workspace {
                         move || format!("show-ddl-loading{suffix}")
                     })
                     .text_color(t.text_muted)
-                    .child("Reading the definition…")
+                    .child(crate::i18n::t("views.reading_the_definition"))
                     .into_any_element(),
                 DdlText::Failed(message) => div()
                     .debug_selector({
@@ -3926,7 +4060,10 @@ impl Workspace {
                         move || format!("show-ddl-empty{suffix}")
                     })
                     .text_color(t.text_muted)
-                    .child(format!("The server returned no definition for {name}."))
+                    .child(crate::i18n::tf(
+                        "forms.the_server_returned_no_definition_for",
+                        &[("name", &name)],
+                    ))
                     .into_any_element(),
                 // Nothing moves in it, so it takes no smooth-scroll modifier.
                 DdlText::Ready(text) => div()
@@ -3976,7 +4113,7 @@ impl Workspace {
                                         .child(
                                             button(
                                                 format!("show-ddl-copy-{at}"),
-                                                "Copy",
+                                                crate::i18n::t("result_grid.copy"),
                                                 Tone::Quiet,
                                                 Control::Compact,
                                                 t,
@@ -4030,7 +4167,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "copy-shown-ddl",
-                                            "Copy",
+                                            crate::i18n::t("result_grid.copy"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -4052,7 +4189,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "close-shown-ddl",
-                                            "Close",
+                                            crate::i18n::t("palette.close"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -4085,19 +4222,26 @@ impl Workspace {
         }
         Some(self.question(
             "quit",
-            "Quit",
-            format!(
-                "A transaction is open on {}. Quitting ends it, and the server rolls back \
-                 everything it ran.",
-                open.join(", ")
+            crate::i18n::t("forms.quit"),
+            crate::i18n::tf(
+                "forms.a_transaction_is_open_on_quitting_ends",
+                &[("open_join", &(open.join(", ")))],
             ),
             [
-                ("cancel-quit", "Cancel", Tone::Quiet, |workspace, _, cx| {
-                    workspace.cancel_quit(cx);
-                }),
-                ("confirm-quit", "Quit", Tone::Danger, |workspace, _, cx| {
-                    workspace.confirm_quit(cx)
-                }),
+                (
+                    "cancel-quit",
+                    crate::i18n::t("menu.cancel"),
+                    Tone::Quiet,
+                    |workspace, _, cx| {
+                        workspace.cancel_quit(cx);
+                    },
+                ),
+                (
+                    "confirm-quit",
+                    crate::i18n::t("forms.quit"),
+                    Tone::Danger,
+                    |workspace, _, cx| workspace.confirm_quit(cx),
+                ),
             ],
             cx,
         ))
@@ -4182,22 +4326,18 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "Auto-commit"))
+                        .child(section_label(t, crate::i18n::t("forms.auto_commit")))
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
                                 .child(match failed {
-                                    true => {
-                                        "The transaction open on this connection's own session \
-                                         failed, so it can only be rolled back. Turning \
-                                         auto-commit on ends it."
-                                    }
-                                    false => {
-                                        "A transaction is open on this connection's own \
-                                         session. Turning auto-commit on ends it: commit what \
-                                         it ran, or roll it back."
-                                    }
+                                    true => crate::i18n::t(
+                                        "forms.the_transaction_open_on_this_connection_s",
+                                    ),
+                                    false => crate::i18n::t(
+                                        "forms.a_transaction_is_open_on_this_connection",
+                                    ),
                                 }),
                         )
                         .child(
@@ -4217,9 +4357,9 @@ impl Workspace {
                                         false => icon::CHEVRON_RIGHT,
                                     },
                                 ))
-                                .child(format!(
-                                    "Statements in this transaction ({})",
-                                    statements.len()
+                                .child(crate::i18n::tf(
+                                    "forms.statements_in_this_transaction",
+                                    &[("statements_len", &(statements.len()))],
                                 ))
                                 .on_click(move |_, _, cx| {
                                     _ = toggle.update(cx, |workspace, cx| {
@@ -4239,7 +4379,7 @@ impl Workspace {
                                         at(None),
                                         button(
                                             "cancel-end-transaction",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -4260,7 +4400,7 @@ impl Workspace {
                                         at(Some("ROLLBACK")),
                                         button(
                                             "rollback-end-transaction",
-                                            "Roll back",
+                                            crate::i18n::t("toolbar.roll_back"),
                                             Tone::Danger,
                                             Control::Standard,
                                             t,
@@ -4283,7 +4423,7 @@ impl Workspace {
                                         at(Some("COMMIT")),
                                         button(
                                             "commit-end-transaction",
-                                            "Commit",
+                                            crate::i18n::t("toolbar.commit"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -4316,8 +4456,8 @@ impl Workspace {
         let profile = self.profiles.iter().find(|profile| profile.id == id)?;
         let mut facts = if profile.config.lives_with_its_connection() {
             vec![
-                "Agents can read the files below while their tabs stay open. Rows they read leave this machine.".into(),
-                "DuckDB enforces read-only access. Files opened later, editor SQL and in-memory tables and views stay private.".into(),
+                crate::i18n::t("forms.agents_can_read_the_files_below_while").into(),
+                crate::i18n::t("forms.duckdb_enforces_read_only_access_files_opened").into(),
             ]
         } else {
             visibility_facts(
@@ -4329,10 +4469,10 @@ impl Workspace {
             )
         };
         if profile.config.session_only_visibility() {
-            facts[0] =
-                "Agents get a separate read-only connection through this SSH session.".into();
+            facts[0] = crate::i18n::t("forms.agents_get_a_separate_read_only_connection").into();
             facts[1] =
-                "Disconnecting, reconnecting or losing this session ends agent access.".into();
+                crate::i18n::t("forms.disconnecting_reconnecting_or_losing_this_session_ends")
+                    .into();
         }
         let cancel_workspace = cx.entity().downgrade();
         let confirm_workspace = cancel_workspace.clone();
@@ -4347,14 +4487,17 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "Agent access"))
+                        .child(section_label(t, crate::i18n::t("forms.agent_access")))
                         // Not in the label: it is upper-cased there, and a
                         // connection's name is spelt the way its owner wrote it.
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text)
-                                .child(format!("Make {} visible to agents", profile.name)),
+                                .child(crate::i18n::tf(
+                                    "forms.make_visible_to_agents",
+                                    &[("profile_name", &profile.name)],
+                                )),
                         )
                         .children(facts.into_iter().map(|fact| {
                             div()
@@ -4372,7 +4515,9 @@ impl Workspace {
                                         .overflow_y_scroll()
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                                         .when(files.is_empty(), |list| {
-                                            list.child("No open files to share.")
+                                            list.child(crate::i18n::t(
+                                                "forms.no_open_files_to_share",
+                                            ))
                                         })
                                         .children(files.iter().filter_map(|(id, stamp)| {
                                             let file =
@@ -4387,7 +4532,9 @@ impl Workspace {
                                             "remember-agent-files",
                                         )
                                         .debug_selector(|| "remember-agent-files".into())
-                                        .label("Keep sharing these files after restart")
+                                        .label(crate::i18n::t(
+                                            "forms.keep_sharing_these_files_after_restart",
+                                        ))
                                         .checked(self.agent.remember_files)
                                         .on_click(
                                             cx.listener(|w, on: &bool, _, cx| {
@@ -4409,7 +4556,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-agent-visibility",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -4430,7 +4577,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "confirm-agent-visibility",
-                                            "Make visible",
+                                            crate::i18n::t("forms.make_visible"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -4474,30 +4621,26 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "AI Features"))
+                        .child(section_label(t, crate::i18n::t("settings.tab.ai")))
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text)
-                                .child("Allow automatic writes?"),
+                                .child(crate::i18n::t("forms.allow_automatic_writes")),
                         )
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child(
-                                    "Agents will be able to change data without asking for your \
-                                     approval first.",
-                                ),
+                                .child(crate::i18n::t("forms.agents_will_be_able_to_change_data")),
                         )
                         .child(
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child(
-                                    "Read-only connections still refuse writes, and DROP, \
-                                     TRUNCATE, and any DELETE remain refused.",
-                                ),
+                                .child(crate::i18n::t(
+                                    "forms.read_only_connections_still_refuse_writes_and",
+                                )),
                         )
                         .child(
                             div()
@@ -4510,7 +4653,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-agent-writes-auto",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -4531,7 +4674,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "confirm-agent-writes-auto",
-                                            "Allow automatic writes",
+                                            crate::i18n::t("forms.allow_automatic_writes_2"),
                                             Tone::Danger,
                                             Control::Standard,
                                             t,
@@ -4618,21 +4761,24 @@ impl Workspace {
         let mono = fonts(cx).editor.clone();
         let waiting = self.agent.calls.len();
         let status_label = match mark {
-            ui::AgentMark::Listening => "MCP server listening",
-            ui::AgentMark::Connected { .. } => "MCP server connected",
+            ui::AgentMark::Listening => crate::i18n::t("forms.mcp_server_listening"),
+            ui::AgentMark::Connected { .. } => crate::i18n::t("forms.mcp_server_connected"),
         };
         let reachable: Vec<String> = self
             .agent_reachable_profiles()
             .map(|profile| profile.name.clone())
             .collect();
         let reachable_text = if reachable.is_empty() {
-            "Reachable: none".to_string()
+            crate::i18n::t("forms.reachable_none").to_string()
         } else {
-            format!("Reachable: {}", reachable.join(", "))
+            crate::i18n::tf(
+                "forms.reachable",
+                &[("reachable_join", &(reachable.join(", ")))],
+            )
         };
-        let command = self
-            .agent_registration_command()
-            .unwrap_or_else(|| "claude mcp add dbdelve -- dbdelve mcp".to_string());
+        let command = self.agent_registration_command().unwrap_or_else(|| {
+            crate::i18n::t("settings_panel.claude_mcp_add_dbdelve_dbdelve_mcp").to_string()
+        });
 
         let policy_row_el = |row: PolicyRow, indented: bool, cx: &mut Context<Self>| {
             self.render_policy_row(row, indented, "agent-policy", cx)
@@ -4711,7 +4857,7 @@ impl Workspace {
                                                 .text_size(px(layout::chrome(layout::TEXT_MD)))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(t.text)
-                                                .child("AI Features"),
+                                                .child(crate::i18n::t("settings.tab.ai")),
                                         ),
                                 )
                                 .child(
@@ -4727,11 +4873,9 @@ impl Workspace {
                         )
                         .when(waiting > 0, |card| {
                             let label = if waiting == 1 {
-                                "Claude Code is attached \u{b7} 1 call waiting for you".to_string()
+                                crate::i18n::t("forms.claude_code_is_attached_1_call_waiting").to_string()
                             } else {
-                                format!(
-                                    "Claude Code is attached \u{b7} {waiting} calls waiting for you"
-                                )
+                                crate::i18n::tf("forms.claude_code_is_attached_calls_waiting_for", &[("waiting", &(waiting))])
                             };
                             card.child(
                                 div()
@@ -4756,7 +4900,7 @@ impl Workspace {
                                     .child(
                                         button(
                                             "agent-popover-review",
-                                            "Review",
+                                            crate::i18n::t("forms.review"),
                                             Tone::Primary,
                                             Control::Compact,
                                             t,
@@ -4796,7 +4940,7 @@ impl Workspace {
                                 .child(
                                     button(
                                         "agent-popover-manage",
-                                        "Manage in Settings",
+                                        crate::i18n::t("forms.manage_in_settings"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -4833,14 +4977,14 @@ impl Workspace {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .child(section_label(t, "Tools"))
+                                                .child(section_label(t, crate::i18n::t("forms.tools")))
                                                 .child(
                                                     div()
                                                         .text_size(px(layout::chrome(
                                                             layout::TEXT_XS,
                                                         )))
                                                         .text_color(t.text_faint)
-                                                        .child("Deny \u{b7} Ask first \u{b7} Auto"),
+                                                        .child(crate::i18n::t("forms.deny_ask_first_auto")),
                                                 ),
                                         )
                                         .children(schema_rows)
@@ -4866,8 +5010,7 @@ impl Workspace {
                                                         )))
                                                         .text_color(t.text_faint)
                                                         .child(
-                                                            "Sorted by what each statement does. Writes \
-                                                             ask by default; Auto needs your confirmation.",
+                                                            crate::i18n::t("forms.sorted_by_what_each_statement_does_writes"),
                                                         ),
                                                 ),
                                         )
@@ -4881,7 +5024,7 @@ impl Workspace {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(2.))
-                                                .child(section_label(t, "Workspace"))
+                                                .child(section_label(t, crate::i18n::t("forms.workspace")))
                                                 .child(
                                                     div()
                                                         .text_size(px(layout::chrome(
@@ -4889,8 +5032,7 @@ impl Workspace {
                                                         )))
                                                         .text_color(t.text_faint)
                                                         .child(
-                                                            "See your query tabs and open new tabs. \
-                                                             Never changes an open tab.",
+                                                            crate::i18n::t("forms.see_your_query_tabs_and_open_new"),
                                                         ),
                                                 ),
                                         )
@@ -4904,7 +5046,7 @@ impl Workspace {
                                         .pt(px(layout::SPACE_XS))
                                         .border_t_1()
                                         .border_color(t.border)
-                                        .child(section_label(t, "Connect an agent"))
+                                        .child(section_label(t, crate::i18n::t("settings_panel.connect_an_agent")))
                                         .child(
                                             div()
                                                 .w_full()
@@ -4976,7 +5118,7 @@ impl Workspace {
                                                 .child(
                                                     button(
                                                         "agent-popover-copy",
-                                                        "Copy",
+                                                        crate::i18n::t("result_grid.copy"),
                                                         Tone::Quiet,
                                                         Control::Compact,
                                                         t,
@@ -5009,7 +5151,7 @@ impl Workspace {
                                 .child(
                                     button(
                                         "agent-popover-activity",
-                                        "Activity log",
+                                        crate::i18n::t("forms.activity_log"),
                                         Tone::Quiet,
                                         Control::Compact,
                                         t,
@@ -5029,7 +5171,7 @@ impl Workspace {
                                         .child(
                                             button(
                                                 "agent-popover-settings",
-                                                "AI settings",
+                                                crate::i18n::t("forms.ai_settings"),
                                                 Tone::Quiet,
                                                 Control::Compact,
                                                 t,
@@ -5048,7 +5190,7 @@ impl Workspace {
                                                 .child(
                                                     button(
                                                         "agent-popover-disconnect",
-                                                        "Disconnect agents",
+                                                        crate::i18n::t("forms.disconnect_agents"),
                                                         Tone::Danger,
                                                         Control::Compact,
                                                         t,
@@ -5098,12 +5240,23 @@ impl Workspace {
                 if let (Some(shown), Some(total)) = (entry.shown, entry.total) {
                     let of = match total {
                         Total::Exact(total) => total.to_string(),
-                        Total::AtLeast(total) => format!("at least {total}"),
+                        Total::AtLeast(total) => {
+                            crate::i18n::tf("forms.at_least", &[("total", &total)])
+                        }
                     };
-                    let capped = if entry.capped() { ", capped" } else { "" };
-                    lines.push(div().text_color(t.text_muted).child(format!(
-                        "{shown} rows shown of {of}{capped}, {} ms",
-                        entry.elapsed_ms
+                    let capped = if entry.capped() {
+                        crate::i18n::t("forms.capped")
+                    } else {
+                        ""
+                    };
+                    lines.push(div().text_color(t.text_muted).child(crate::i18n::tf(
+                        "forms.rows_shown_of_ms",
+                        &[
+                            ("shown", &shown),
+                            ("of", &of),
+                            ("capped", &capped),
+                            ("entry_elapsed_ms", &entry.elapsed_ms),
+                        ],
                     )));
                 } else {
                     lines.push(
@@ -5145,7 +5298,7 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "Agent activity"))
+                        .child(section_label(t, crate::i18n::t("forms.agent_activity")))
                         .child(
                             div()
                                 .id("agent-audit-list")
@@ -5160,7 +5313,9 @@ impl Workspace {
                                         div()
                                             .debug_selector(|| "agent-audit-empty".into())
                                             .text_color(t.text_muted)
-                                            .child("No agent calls in this session."),
+                                            .child(crate::i18n::t(
+                                                "forms.no_agent_calls_in_this_session",
+                                            )),
                                     )
                                 })
                                 .children(entries),
@@ -5172,7 +5327,7 @@ impl Workspace {
                                     0,
                                     button(
                                         "close-agent-audit",
-                                        "Close",
+                                        crate::i18n::t("palette.close"),
                                         Tone::Quiet,
                                         Control::Standard,
                                         t,
@@ -5301,7 +5456,7 @@ impl Workspace {
                         .child(
                             div()
                                 .text_color(t.text_muted)
-                                .child("The agent's note, not checked"),
+                                .child(crate::i18n::t("forms.the_agent_s_note_not_checked")),
                         )
                         .child(
                             div()
@@ -5326,7 +5481,7 @@ impl Workspace {
                         div()
                             .debug_selector(|| "agent-approval-client".into())
                             .text_color(t.text_muted)
-                            .child(format!("from {client}"))
+                            .child(crate::i18n::tf("forms.from", &[("client", &client)]))
                     }));
                 let facts_div = fixed()
                     .debug_selector(|| "agent-approval-facts".into())
@@ -5337,18 +5492,27 @@ impl Workspace {
                     .text_color(t.text_muted)
                     .when_some(larger_preview, |facts, rows| {
                         let guidance = if rows > 10_000 {
-                            "Large plots can slow the app. Prefer SQL aggregation."
+                            crate::i18n::t("forms.large_plots_can_slow_the_app_prefer")
                         } else {
-                            "Aggregating in SQL uses less memory."
+                            crate::i18n::t("forms.aggregating_in_sql_uses_less_memory")
                         };
-                        facts.child(div()
-                            .debug_selector(|| "preview-cost".into())
-                            .text_color(t.text)
-                            .whitespace_normal()
-                            .child(format!(
-                                "Load up to {} rows locally this once? Estimated working memory ~{} MiB. {guidance} Only five sample rows can go to the agent. Low memory keeps the 2,000-row limit.",
-                                group_thousands(rows as u64), preview::estimate_mib(rows)
-                            )))
+                        facts.child(
+                            div()
+                                .debug_selector(|| "preview-cost".into())
+                                .text_color(t.text)
+                                .whitespace_normal()
+                                .child(crate::i18n::tf(
+                                    "forms.load_up_to_rows_locally_this_once",
+                                    &[
+                                        ("value1", &(group_thousands(rows as u64))),
+                                        (
+                                            "preview_estimate_mib_rows",
+                                            &(preview::estimate_mib(rows)),
+                                        ),
+                                        ("guidance", &guidance),
+                                    ],
+                                )),
+                        )
                     })
                     .children(reason)
                     .children(facts)
@@ -5373,7 +5537,7 @@ impl Workspace {
                 (
                     header,
                     facts_div,
-                    "Statement from the agent, exactly as sent",
+                    crate::i18n::t("forms.statement_from_the_agent_exactly_as_sent"),
                     block.into_any_element(),
                     Some(size),
                 )
@@ -5394,34 +5558,33 @@ impl Workspace {
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text)
                         .child(if tool == crate::agent::tools::Tool::OpenFiles {
-                            "Share data files with agents"
+                            crate::i18n::t("forms.share_data_files_with_agents")
                         } else {
-                            "Visible connections"
+                            crate::i18n::t("forms.visible_connections")
                         }),
                 };
                 let opens_files = tool == crate::agent::tools::Tool::OpenFiles;
                 let extra_fact = match tool {
-                    crate::agent::tools::Tool::OpenFiles => Some(
-                        "All connected agents can then read them, and rows they read leave this machine. Nothing is changed in them. They stay shared after a restart until you remove them in AI Features.",
-                    ),
-                    crate::agent::tools::Tool::OpenQueryTab => Some(
-                        "Opens a new untitled query tab without modifying existing buffers or \
-                         running the SQL.",
-                    ),
+                    crate::agent::tools::Tool::OpenFiles => Some(crate::i18n::t(
+                        "forms.all_connected_agents_can_then_read_them",
+                    )),
+                    crate::agent::tools::Tool::OpenQueryTab => Some(crate::i18n::t(
+                        "forms.opens_a_new_untitled_query_tab_without",
+                    )),
                     crate::agent::tools::Tool::ReadQueryTab => {
-                        Some("Reads the SQL text of the named open query tab.")
+                        Some(crate::i18n::t("forms.reads_the_sql_text_of_the_named"))
                     }
-                    crate::agent::tools::Tool::RenderDashboard if luau => Some(
-                        "Open dashboard runs this Luau script locally on the agent’s query snapshots. No SQL runs. Live editing stays off.",
-                    ),
-                    crate::agent::tools::Tool::RenderDashboard => Some(
-                        "Opens a dashboard tab using this agent’s local query results. No SQL runs.",
-                    ),
-                    crate::agent::tools::Tool::GetTheme => {
-                        Some("Shares the active theme and light and dark theme names.")
-                    }
+                    crate::agent::tools::Tool::RenderDashboard if luau => Some(crate::i18n::t(
+                        "forms.open_dashboard_runs_this_luau_script_locally",
+                    )),
+                    crate::agent::tools::Tool::RenderDashboard => Some(crate::i18n::t(
+                        "forms.opens_a_dashboard_tab_using_this_agent",
+                    )),
+                    crate::agent::tools::Tool::GetTheme => Some(crate::i18n::t(
+                        "forms.shares_the_active_theme_and_light_and",
+                    )),
                     crate::agent::tools::Tool::OpenTable => {
-                        Some("Opens a new tab and brings it to the front. Nothing is run.")
+                        Some(crate::i18n::t("forms.opens_a_new_tab_and_brings_it"))
                     }
                     _ => None,
                 };
@@ -5431,23 +5594,33 @@ impl Workspace {
                     .flex_col()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child(format!("Tool: {}", tool.name()))
+                    .child(crate::i18n::tf(
+                        "forms.tool",
+                        &[("tool_name", &(tool.name()))],
+                    ))
                     .child(if luau {
-                        "Review the Luau source. Opening runs it in a local sandbox on the listed results."
+                        crate::i18n::t("forms.review_the_luau_source_opening_runs_it")
                     } else if opens_files {
-                        "An agent asks to open the files below, and no others."
-                    } else { "Held because this tool's AI Features policy is set to Ask." })
+                        crate::i18n::t("forms.an_agent_asks_to_open_the_files")
+                    } else {
+                        crate::i18n::t("forms.held_because_this_tool_s_ai_features")
+                    })
                     // The list scrolls, so what is out of view is counted.
                     .when(opens_files, |col| {
                         let files = approval.args.paths.as_ref().map_or(0, Vec::len);
-                        col.child(format!("Files: {files}"))
+                        col.child(crate::i18n::tf("forms.files", &[("files", &files)]))
                     })
                     .when(
                         opens_files
-                            && self.settings.agent_policy.get(crate::agent::policy::PolicyRow::OpenTabs)
+                            && self
+                                .settings
+                                .agent_policy
+                                .get(crate::agent::policy::PolicyRow::OpenTabs)
                                 == crate::agent::policy::PolicyLevel::Ask,
                         |col| {
-                            col.child("This agent can then open dashboards from shared files without asking again. A scripted dashboard still asks.")
+                            col.child(crate::i18n::t(
+                                "forms.this_agent_can_then_open_dashboards_from",
+                            ))
                         },
                     )
                     .when_some(extra_fact, |col, fact| col.child(fact));
@@ -5468,7 +5641,11 @@ impl Workspace {
                     .flex_col()
                     .gap(px(layout::SPACE_XS))
                     .when(arg_rows.is_empty(), |box_el| {
-                        box_el.child(div().text_color(t.text_muted).child("(no arguments)"))
+                        box_el.child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child(crate::i18n::t("forms.no_arguments")),
+                        )
                     })
                     .when_some(self.agent.sample_reports.get(&id.0), |body, report| {
                         body.child(
@@ -5503,9 +5680,9 @@ impl Workspace {
                     header,
                     facts_div,
                     if opens_files {
-                        "Files to share"
+                        crate::i18n::t("forms.files_to_share")
                     } else {
-                        "Tool arguments from the agent"
+                        crate::i18n::t("forms.tool_arguments_from_the_agent")
                     },
                     block.into_any_element(),
                     None,
@@ -5534,7 +5711,7 @@ impl Workspace {
                         .w(px(layout::APPROVAL_DIALOG_WIDTH))
                         .max_w(gpui::relative(0.9))
                         .max_h_full()
-                        .child(fixed().child(section_label(t, "Agent")))
+                        .child(fixed().child(section_label(t, crate::i18n::t("forms.agent"))))
                         .child(header_row)
                         .child(facts_el)
                         .child(
@@ -5585,7 +5762,10 @@ impl Workspace {
                                     .debug_selector(|| "agent-approval-waiting".into())
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .text_color(t.text_muted)
-                                    .child(format!("{waiting} more waiting")),
+                                    .child(crate::i18n::tf(
+                                        "forms.more_waiting",
+                                        &[("waiting", &waiting)],
+                                    )),
                             )
                         })
                         .child(
@@ -5600,7 +5780,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "deny-agent-approval",
-                                            "Deny",
+                                            crate::i18n::t("agent.policy.deny"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -5617,28 +5797,54 @@ impl Workspace {
                                 )
                                 .when(larger_preview.is_some(), |mut row| {
                                     for (selector, label, aggregate) in [
-                                        ("preview-aggregate", "Use aggregation", true),
-                                        ("preview-default", "Keep 2,000", false),
+                                        (
+                                            "preview-aggregate",
+                                            crate::i18n::t("forms.use_aggregation"),
+                                            true,
+                                        ),
+                                        (
+                                            "preview-default",
+                                            crate::i18n::t("forms.keep_2_000"),
+                                            false,
+                                        ),
                                     ] {
                                         let owner = cx.entity().downgrade();
-                                        row = row.child(button(format!("{selector}-{}", id.0), label,
-                                            Tone::Quiet, Control::Standard, t)
+                                        row = row.child(
+                                            button(
+                                                format!("{selector}-{}", id.0),
+                                                label,
+                                                Tone::Quiet,
+                                                Control::Standard,
+                                                t,
+                                            )
                                             .debug_selector(move || selector.into())
                                             .tab_stop(false)
                                             .disabled(!armed)
-                                            .tooltip(if aggregate { "Run nothing. Ask the agent to summarize the data in SQL." }
-                                                else { "Run this query once with the standard local limit." })
-                                            .on_click(move |event, _, cx| {
-                                                if approves(event) {
-                                                    _ = owner.update(cx, |w, cx| {
-                                                        if aggregate {
-                                                            w.ask_for_aggregation(id, cx);
-                                                        } else {
-                                                            w.approve_with_preview(id, false, cx);
-                                                        }
-                                                    });
-                                                }
-                                            }));
+                                            .tooltip(if aggregate {
+                                                crate::i18n::t(
+                                                    "forms.run_nothing_ask_the_agent_to_summarize",
+                                                )
+                                            } else {
+                                                crate::i18n::t(
+                                                    "forms.run_this_query_once_with_the_standard",
+                                                )
+                                            })
+                                            .on_click(
+                                                move |event, _, cx| {
+                                                    if approves(event) {
+                                                        _ = owner.update(cx, |w, cx| {
+                                                            if aggregate {
+                                                                w.ask_for_aggregation(id, cx);
+                                                            } else {
+                                                                w.approve_with_preview(
+                                                                    id, false, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                            ),
+                                        );
                                     }
                                     row
                                 })
@@ -5651,7 +5857,17 @@ impl Workspace {
                                         .child(
                                             button_inked(
                                                 format!("approve-write-{}", id.0),
-                                                if larger_preview.is_some() { "Allow once" } else if luau { "Open dashboard" } else if tool == crate::agent::tools::Tool::OpenFiles { "Share files" } else { "Approve" },
+                                                if larger_preview.is_some() {
+                                                    crate::i18n::t("forms.allow_once")
+                                                } else if luau {
+                                                    crate::i18n::t("chat.open_dashboard")
+                                                } else if tool
+                                                    == crate::agent::tools::Tool::OpenFiles
+                                                {
+                                                    crate::i18n::t("forms.share_files")
+                                                } else {
+                                                    crate::i18n::t("forms.approve")
+                                                },
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 approve_ink(t, armed),
@@ -5695,24 +5911,44 @@ impl Workspace {
             {
                 let name = crate::explorer::query_file_name(query);
                 (
-                    "Delete query",
-                    format!("Delete {name}? Its tab is closed too. This cannot be undone."),
+                    crate::i18n::t("palette.delete_query"),
+                    crate::i18n::tf(
+                        "forms.delete_its_tab_is_closed_too_this",
+                        &[("name", &name)],
+                    ),
                 )
             }
             PendingDelete::Query(query) => (
-                "Delete query",
-                format!(
-                    "Delete {}? This cannot be undone.",
-                    crate::explorer::query_file_name(query)
+                crate::i18n::t("palette.delete_query"),
+                crate::i18n::tf(
+                    "forms.delete_this_cannot_be_undone",
+                    &[("value1", &(crate::explorer::query_file_name(query)))],
                 ),
             ),
             PendingDelete::Folder(name, held) => (
-                "Delete folder",
-                format!(
-                    "Delete {name}? Only the folder goes: the {held} {} in it {} listed \
-                     everywhere else.",
-                    if *held == 1 { "item" } else { "items" },
-                    if *held == 1 { "stays" } else { "stay" },
+                crate::i18n::t("forms.delete_folder"),
+                crate::i18n::tf(
+                    "forms.delete_only_the_folder_goes_the_in",
+                    &[
+                        ("name", &name),
+                        ("held", &held),
+                        (
+                            "if_held_1_item_else_items",
+                            &(if *held == 1 {
+                                crate::i18n::t("forms.item")
+                            } else {
+                                crate::i18n::t("forms.items")
+                            }),
+                        ),
+                        (
+                            "if_held_1_stays_else_stay",
+                            &(if *held == 1 {
+                                crate::i18n::t("forms.stays")
+                            } else {
+                                crate::i18n::t("forms.stay")
+                            }),
+                        ),
+                    ],
                 ),
             ),
         };
@@ -5751,7 +5987,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-delete-query",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -5772,7 +6008,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "confirm-delete-query",
-                                            "Delete",
+                                            crate::i18n::t("palette.verb.delete"),
                                             Tone::Danger,
                                             Control::Standard,
                                             t,
@@ -5827,7 +6063,7 @@ impl Workspace {
 
         let (title, message, confirm, tone) = match stop {
             Stop::Upgrade(needed) => (
-                "Mode",
+                crate::i18n::t("forms.mode"),
                 // `Destructive::Unreadable` only reaches `Upgrade` where the
                 // server's read-only setting cannot be relied on to stop a
                 // write dbdelve cannot parse (`Engine::unreadable_reason`), so
@@ -5838,37 +6074,48 @@ impl Workspace {
                     .destructive
                     .contains(&Destructive::Unreadable)
                 {
-                    format!(
-                        "{name} is in {current_mode} mode. dbdelve can't parse this, and {}, \
-                         so it needs {}.",
-                        profile.config.engine().unreadable_reason(),
-                        needed.label()
+                    crate::i18n::tf(
+                        "forms.is_in_mode_dbdelve_can_t_parse",
+                        &[
+                            ("name", &name),
+                            ("current_mode", &current_mode),
+                            ("value1", &(profile.config.engine().unreadable_reason())),
+                            ("needed_label", &(needed.label())),
+                        ],
                     )
                 } else {
-                    format!(
-                        "{name} is in {current_mode} mode. This needs {}.",
-                        needed.label()
+                    crate::i18n::tf(
+                        "forms.is_in_mode_this_needs",
+                        &[
+                            ("name", &name),
+                            ("current_mode", &current_mode),
+                            ("needed_label", &(needed.label())),
+                        ],
                     )
                 },
                 if sql.is_some() {
-                    format!("Switch to {} and run", needed.label())
+                    crate::i18n::tf(
+                        "forms.switch_to_and_run",
+                        &[("needed_label", &(needed.label()))],
+                    )
                 } else {
-                    format!("Switch to {}", needed.label())
+                    crate::i18n::tf("forms.switch_to", &[("needed_label", &(needed.label()))])
                 },
                 Tone::Primary,
             ),
             Stop::Confirm(kind) => (
-                "Confirm",
-                format!("This is a {}. It cannot be undone.", kind.label()),
-                "Run".to_string(),
+                crate::i18n::t("forms.confirm"),
+                crate::i18n::tf(
+                    "forms.this_is_a_it_cannot_be_undone",
+                    &[("kind_label", &(kind.label()))],
+                ),
+                crate::i18n::t("toolbar.run").to_string(),
                 Tone::Danger,
             ),
             Stop::RunOnce => (
-                "Unreadable statement",
-                "dbdelve can't parse this, so it can't tell what it does or whether \
-                 this connection's mode covers it."
-                    .to_string(),
-                "Run once".to_string(),
+                crate::i18n::t("forms.unreadable_statement"),
+                crate::i18n::t("forms.dbdelve_can_t_parse_this_so_it").to_string(),
+                crate::i18n::t("boards.refresh.run_once").to_string(),
                 Tone::Danger,
             ),
         };
@@ -5918,10 +6165,16 @@ impl Workspace {
                         .children(
                             match stop {
                                 Stop::Confirm(kind) if kind.suppressible() => {
-                                    Some(format!("Don't ask again for {} on {name}", kind.label()))
+                                    Some(crate::i18n::tf(
+                                        "forms.don_t_ask_again_for_on",
+                                        &[("kind_label", &(kind.label())), ("name", &name)],
+                                    ))
                                 }
                                 Stop::RunOnce if own_run => Some(
-                                    "Run statements dbdelve can't parse without asking".to_string(),
+                                    crate::i18n::t(
+                                        "forms.run_statements_dbdelve_can_t_parse_without",
+                                    )
+                                    .to_string(),
                                 ),
                                 _ => None,
                             }
@@ -5954,7 +6207,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-pending-run",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -6012,16 +6265,22 @@ impl Workspace {
         // The buffer may have been typed in since the run started, so this
         // is the line the statement ran from, in the text it ran from.
         let line = queue.sql.get(..failed.start)?.matches('\n').count() + 1;
-        let message = format!(
-            "Statement {} of the selection, at line {line}, {}, failed: {} {} {} not run.",
-            queue.done.len(),
-            crate::session::query_label(&failed.sql),
-            error.message,
-            queue.remaining.len(),
-            match queue.remaining.len() {
-                1 => "statement after it has",
-                _ => "statements after it have",
-            },
+        let message = crate::i18n::tf(
+            "forms.statement_of_the_selection_at_line_failed",
+            &[
+                ("queue_done_len", &(queue.done.len())),
+                ("line", &line),
+                ("value2", &(crate::session::query_label(&failed.sql))),
+                ("error_message", &error.message),
+                ("queue_remaining_len", &(queue.remaining.len())),
+                (
+                    "value5",
+                    &(match queue.remaining.len() {
+                        1 => crate::i18n::t("forms.statement_after_it_has"),
+                        _ => crate::i18n::t("forms.statements_after_it_have"),
+                    }),
+                ),
+            ],
         );
 
         let stop = cx.entity().downgrade();
@@ -6037,7 +6296,7 @@ impl Workspace {
                 .justify_center()
                 .child(
                     dialog(t)
-                        .child(section_label(t, "Run stopped"))
+                        .child(section_label(t, crate::i18n::t("forms.run_stopped")))
                         .child(
                             div()
                                 .id("queue-failure-message")
@@ -6051,11 +6310,7 @@ impl Workspace {
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child(
-                                    "Stop leaves the results so far on screen and sends none of \
-                                     the rest. Continue sends the statement after the one that \
-                                     failed.",
-                                ),
+                                .child(crate::i18n::t("forms.stop_leaves_the_results_so_far_on")),
                         )
                         .child(
                             div()
@@ -6068,7 +6323,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "stop-queue",
-                                            "Stop",
+                                            crate::i18n::t("forms.stop"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -6089,7 +6344,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "continue-queue",
-                                            "Continue",
+                                            crate::i18n::t("forms.continue"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -6123,7 +6378,7 @@ impl Workspace {
             .active_results()
             .and_then(|results| results.read(cx).delegate().captured())
             .map(|captured| relative_age(store::captured_at().saturating_sub(captured)))
-            .unwrap_or_else(|| "moments".into());
+            .unwrap_or_else(|| crate::i18n::t("ui.moments").into());
         // What Refresh sends, shown for the same reason the mode prompt shows
         // its statement. Only a buffer's: a relation's is dbdelve's own
         // preview of the table.
@@ -6159,8 +6414,10 @@ impl Workspace {
                         .child(section_label(
                             t,
                             match editing {
-                                true => "Edit rows restored from your last session?",
-                                false => "Refresh with this query?",
+                                true => crate::i18n::t(
+                                    "forms.edit_rows_restored_from_your_last_session",
+                                ),
+                                false => crate::i18n::t("forms.refresh_with_this_query"),
                             },
                         ))
                         // From the status bar's Refresh, the statement alone:
@@ -6169,12 +6426,9 @@ impl Workspace {
                             div()
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child(format!(
-                                    "These rows were fetched {age} ago, before dbdelve was \
-                                     last closed, and were restored from that session rather \
-                                     than read again. Anything changed in the database since \
-                                     isn't shown here, and an edit overwrites whatever the \
-                                     cell holds now."
+                                .child(crate::i18n::tf(
+                                    "forms.these_rows_were_fetched_ago_before_dbdelve",
+                                    &[("age", &age)],
                                 ))
                         }))
                         .children(refresh_sql.map(|sql| {
@@ -6186,7 +6440,7 @@ impl Workspace {
                                     div()
                                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                                         .text_color(t.text_muted)
-                                        .child("Refresh runs:")
+                                        .child(crate::i18n::t("forms.refresh_runs"))
                                 }))
                                 .child(
                                     div()
@@ -6209,7 +6463,9 @@ impl Workspace {
                                 Checkbox::new("dont-ask-stale")
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .font_weight(FontWeight::BOLD)
-                                    .label("Don't ask again for this connection")
+                                    .label(crate::i18n::t(
+                                        "forms.don_t_ask_again_for_this_connection",
+                                    ))
                                     .checked(dont_ask)
                                     .on_click(move |_, _, cx| {
                                         _ = tick.update(cx, |workspace, cx| {
@@ -6230,7 +6486,7 @@ impl Workspace {
                                         if editing { 2 } else { 1 },
                                         button(
                                             "cancel-stale-edit",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -6251,7 +6507,7 @@ impl Workspace {
                                         usize::from(editing),
                                         button(
                                             "refresh-stale-edit",
-                                            "Refresh",
+                                            crate::i18n::t("sidebar.refresh"),
                                             match editing {
                                                 true => Tone::Quiet,
                                                 false => Tone::Primary,
@@ -6275,7 +6531,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "approve-stale-edit",
-                                            "Edit anyway",
+                                            crate::i18n::t("forms.edit_anyway"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,
@@ -6401,7 +6657,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "cancel-apply",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -6427,9 +6683,9 @@ impl Workspace {
                                         button(
                                             "run-apply",
                                             if running && grants.is_some() {
-                                                "Running…"
+                                                crate::i18n::t("views.running")
                                             } else {
-                                                "Run"
+                                                crate::i18n::t("toolbar.run")
                                             },
                                             if running { Tone::Quiet } else { Tone::Primary },
                                             Control::Standard,
@@ -6459,7 +6715,7 @@ impl Workspace {
         let active_name = self
             .profile()
             .map(|profile| profile.name.clone())
-            .unwrap_or_else(|| "Connections".into());
+            .unwrap_or_else(|| crate::i18n::t("welcome.recent_connections").into());
         let active_color = self.profile().and_then(|profile| profile.color);
         // The logo keeps its brand here, never the connection's colour: the
         // band or pill behind it is already wearing that colour, and the logo
@@ -6555,7 +6811,7 @@ impl Workspace {
         if profile.config.target().switches_database() {
             let database = profile
                 .active_database()
-                .unwrap_or_else(|| "Database".into());
+                .unwrap_or_else(|| crate::i18n::t("form.database").into());
             let button = if profile.config.is_temporary_catalog(&database) {
                 let label = profile.config.target().label();
                 let button = if profile.name == label {
@@ -6572,8 +6828,12 @@ impl Workspace {
                     segment("database-switcher", label, false)
                 };
                 button
-                    .accessibility_label("DuckDB, temporary database. Switch database")
-                    .tooltip("Temporary DuckDB database. Tables disappear when you disconnect. Use memory in SQL.")
+                    .accessibility_label(crate::i18n::t(
+                        "forms.duckdb_temporary_database_switch_database",
+                    ))
+                    .tooltip(crate::i18n::t(
+                        "forms.temporary_duckdb_database_tables_disappear_when_you",
+                    ))
             } else {
                 segment("database-switcher", database, false)
             };
@@ -6586,7 +6846,9 @@ impl Workspace {
             steps.push(
                 segment(
                     "schema-switcher",
-                    schema.unwrap_or("Schema").to_string(),
+                    schema
+                        .unwrap_or(crate::i18n::t("diagram_view.schema"))
+                        .to_string(),
                     schema.is_none(),
                 )
                 .map(|button| Crumb::Schema.picker(button, self, cx))
@@ -6635,7 +6897,7 @@ impl Workspace {
                     Control::Inline,
                     t,
                 )
-                .tooltip("New project in this one")
+                .tooltip(crate::i18n::t("forms.new_project_in_this_one"))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     _ = nest_workspace.update(cx, |workspace, cx| {
@@ -6651,7 +6913,7 @@ impl Workspace {
                     Control::Inline,
                     t,
                 )
-                .tooltip("Rename project")
+                .tooltip(crate::i18n::t("palette.rename_project"))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     _ = rename_workspace.update(cx, |workspace, cx| {
@@ -6670,13 +6932,15 @@ impl Workspace {
                 )
                 .when(pending, |armed| {
                     armed.w_auto().px(px(layout::SPACE_XS)).child(button_label(
-                        "Delete?",
+                        crate::i18n::t("forms.delete"),
                         Tone::Danger,
                         Control::Inline,
                         t,
                     ))
                 })
-                .tooltip("Delete project (its connections are kept)")
+                .tooltip(crate::i18n::t(
+                    "forms.delete_project_its_connections_are_kept",
+                ))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     _ = workspace.update(cx, |workspace, cx| {
@@ -6701,8 +6965,8 @@ impl Workspace {
         }
         let hint = ui::chord_hint("refresh_connection", &self.settings.custom_keybindings);
         let tooltip = match hint.is_empty() {
-            true => "Refresh schema".to_string(),
-            false => format!("Refresh schema  {hint}"),
+            true => crate::i18n::t("palette.refresh_schema").to_string(),
+            false => crate::i18n::tf("forms.refresh_schema", &[("hint", &hint)]),
         };
         icon_button(
             "refresh-schema",
@@ -6755,7 +7019,10 @@ impl Workspace {
         });
         let shared_files = profile.agent_files().count() + profile.absent_files().count();
         let message = match &profile.catalog {
-            CatalogState::Loading => Some(("Loading database objects…".to_string(), t.text_muted)),
+            CatalogState::Loading => Some((
+                crate::i18n::t("palette.loading_database_objects").to_string(),
+                t.text_muted,
+            )),
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
             // Their tables are on the agents' own connection, so without this
             // a connection made to share files looks like it holds nothing.
@@ -6763,14 +7030,29 @@ impl Workspace {
                 if catalog.schemas.is_empty() && profile.chat_files && shared_files > 0 =>
             {
                 Some((
-                    format!(
-                        "{} shared with agents. Manage {} in AI Features.",
-                        if shared_files == 1 {
-                            "1 file".to_owned()
-                        } else {
-                            format!("{shared_files} files")
-                        },
-                        if shared_files == 1 { "it" } else { "them" }
+                    crate::i18n::tf(
+                        "forms.shared_with_agents_manage_in_ai_features",
+                        &[
+                            (
+                                "value1",
+                                &(if shared_files == 1 {
+                                    crate::i18n::t("forms.1_file").to_owned()
+                                } else {
+                                    crate::i18n::tf(
+                                        "forms.files_2",
+                                        &[("shared_files", &(shared_files))],
+                                    )
+                                }),
+                            ),
+                            (
+                                "value2",
+                                &(if shared_files == 1 {
+                                    crate::i18n::t("forms.it")
+                                } else {
+                                    crate::i18n::t("forms.them")
+                                }),
+                            ),
+                        ],
                     ),
                     t.text_muted,
                 ))
@@ -6831,8 +7113,8 @@ impl Workspace {
                         .is_some_and(|name| open_queries.contains(name))
                         || files.open.contains(id);
                     let marker = match (active, open) {
-                        (true, _) => Some((t.accent, "Current schema")),
-                        (_, true) => Some((t.text_muted, "Open in a tab")),
+                        (true, _) => Some((t.accent, crate::i18n::t("forms.current_schema"))),
+                        (_, true) => Some((t.text_muted, crate::i18n::t("forms.open_in_a_tab"))),
                         _ => None,
                     };
                     let rename = renaming.as_ref().filter(|(row, ..)| row.as_str() == id);
@@ -7034,7 +7316,7 @@ impl Workspace {
                         })
                         .when(hidden, |row| {
                             row.tooltip(|window, cx| {
-                                Tooltip::new(super::sidebar::HIDDEN_BY_FILTER).build(window, cx)
+                                Tooltip::new(super::sidebar::hidden_by_filter()).build(window, cx)
                             })
                         });
                     // A drag that starts while the database is not known
@@ -7210,7 +7492,7 @@ impl Workspace {
             .child(
                 ui::sidebar_filter(
                     &profile.session.explorer_filter,
-                    "Filter queries and objects",
+                    crate::i18n::t("forms.filter_queries_and_objects"),
                     t,
                 )
                 .when(lists_schemas, |row| {
@@ -7227,13 +7509,13 @@ impl Workspace {
             true => (
                 "expand-schemas",
                 icon::EXPAND_ALL,
-                "Expand all schemas",
+                crate::i18n::t("palette.expand_all_schemas"),
                 "expand_all_schemas",
             ),
             false => (
                 "collapse-schemas",
                 icon::COLLAPSE_ALL,
-                "Collapse all schemas",
+                crate::i18n::t("palette.collapse_all_schemas"),
                 "collapse_all_schemas",
             ),
         };
@@ -7316,19 +7598,21 @@ pub(super) fn explorer_menu(
             let (workspace, profile_id) = (workspace.clone(), row.profile.clone());
             let (schema, database) = (row.label.to_string(), row.database.clone());
             menu = menu.item(
-                PopupMenuItem::new("Show Diagram").on_click(move |_, window, cx| {
-                    let (schema, database) = (schema.clone(), database.clone());
-                    on_profile(&workspace, &profile_id, cx, |workspace, cx| {
-                        workspace.open_diagram(database, schema, None, window, cx);
-                    });
-                }),
+                PopupMenuItem::new(crate::i18n::t("forms.show_diagram")).on_click(
+                    move |_, window, cx| {
+                        let (schema, database) = (schema.clone(), database.clone());
+                        on_profile(&workspace, &profile_id, cx, |workspace, cx| {
+                            workspace.open_diagram(database, schema, None, window, cx);
+                        });
+                    },
+                ),
             );
         }
         if target.picks_schema() && elsewhere.is_none() {
             let (workspace, profile_id) = (workspace.clone(), row.profile.clone());
             let schema = row.label.to_string();
             menu = menu.item(
-                PopupMenuItem::new("Set as Active Schema")
+                PopupMenuItem::new(crate::i18n::t("forms.set_as_active_schema"))
                     .checked(
                         profile
                             .active_schema()
@@ -7363,16 +7647,16 @@ pub(super) fn explorer_menu(
         }
         let (workspace, profile_id) = (workspace.clone(), row.profile.clone());
         let (schema, database) = (row.label.to_string(), row.listed.clone());
-        return menu
-            .separator()
-            .item(
-                PopupMenuItem::new("Export Schema as SQL…").on_click(move |_, _, cx| {
+        return menu.separator().item(
+            PopupMenuItem::new(crate::i18n::t("palette.export_schema_as_sql")).on_click(
+                move |_, _, cx| {
                     let (schema, database) = (schema.clone(), database.clone());
                     on_profile(&workspace, &profile_id, cx, |workspace, cx| {
                         workspace.open_schema_export(database, schema, cx);
                     });
-                }),
-            );
+                },
+            ),
+        );
     };
     let member = match elsewhere {
         None => state.member_in(&row.profile, leaf.target),
@@ -7389,11 +7673,14 @@ pub(super) fn explorer_menu(
                 // Right-arrow selects item zero, so the hint belongs at the end.
                 node_items(menu, &node, actions, workspace)
                     .separator()
-                    .item(PopupMenuItem::label("Opens SQL for review"))
+                    .item(PopupMenuItem::label(crate::i18n::t(
+                        "forms.opens_sql_for_review",
+                    )))
             });
-            menu = menu
-                .separator()
-                .item(PopupMenuItem::submenu("Table Maintenance", submenu));
+            menu = menu.separator().item(PopupMenuItem::submenu(
+                crate::i18n::t("forms.table_maintenance"),
+                submenu,
+            ));
         }
         match member.clone() {
             Some(member) => shortcut_menu(
@@ -7476,37 +7763,44 @@ pub(super) fn explorer_menu(
             })
     });
     let mut menu = menu
-        .item(open("Open Data", false))
-        .item(open("Open Structure", true));
+        .item(open(crate::i18n::t("forms.open_data"), false))
+        .item(open(crate::i18n::t("forms.open_structure"), true));
     if draws_diagrams && super::drawn_in_diagrams(kind) {
         let (workspace, profile) = (workspace.clone(), row.profile.clone());
         let (schema, relation, database) = (schema.clone(), relation.clone(), row.database.clone());
         menu = menu.item(
-            PopupMenuItem::new("Show in Diagram").on_click(move |_, window, cx| {
-                let (schema, relation, database) =
-                    (schema.clone(), relation.clone(), database.clone());
-                on_profile(&workspace, &profile, cx, |workspace, cx| {
-                    workspace.open_diagram(database, schema, Some(relation), window, cx);
-                });
-            }),
+            PopupMenuItem::new(crate::i18n::t("forms.show_in_diagram")).on_click(
+                move |_, window, cx| {
+                    let (schema, relation, database) =
+                        (schema.clone(), relation.clone(), database.clone());
+                    on_profile(&workspace, &profile, cx, |workspace, cx| {
+                        workspace.open_diagram(database, schema, Some(relation), window, cx);
+                    });
+                },
+            ),
         );
     }
     if target.takes_imports(kind) {
         let (workspace, profile, database) =
             (workspace.clone(), row.profile.clone(), row.database.clone());
         menu = menu.item(
-            PopupMenuItem::new("Import Rows…").on_click(move |_, window, cx| {
-                let (schema, relation) = import_names.clone();
-                let database = database.clone();
-                on_profile(&workspace, &profile, cx, |workspace, cx| {
-                    workspace.import_rows_into(database, schema, relation, window, cx);
-                });
-            }),
+            PopupMenuItem::new(crate::i18n::t("menu.import_rows")).on_click(
+                move |_, window, cx| {
+                    let (schema, relation) = import_names.clone();
+                    let database = database.clone();
+                    on_profile(&workspace, &profile, cx, |workspace, cx| {
+                        workspace.import_rows_into(database, schema, relation, window, cx);
+                    });
+                },
+            ),
         );
     }
     // An export names no database, so only the connection's own are offered.
     if elsewhere.is_none() {
-        menu = menu.item(PopupMenuItem::submenu("Export", exports));
+        menu = menu.item(PopupMenuItem::submenu(
+            crate::i18n::t("diagram_view.export"),
+            exports,
+        ));
     }
     let menu = relation_copies(target, &schema, &relation, kind)
         .into_iter()
@@ -7635,11 +7929,13 @@ pub(super) fn shortcut_row_menu(
     if id.as_ref() == PINNED_GROUP {
         let (workspace, profile) = (workspace.clone(), profile.to_string());
         return menu.item(
-            PopupMenuItem::new("New Folder…").on_click(move |_, window, cx| {
-                on_profile(&workspace, &profile, cx, |workspace, cx| {
-                    workspace.new_folder(None, window, cx);
-                });
-            }),
+            PopupMenuItem::new(crate::i18n::t("forms.new_folder")).on_click(
+                move |_, window, cx| {
+                    on_profile(&workspace, &profile, cx, |workspace, cx| {
+                        workspace.new_folder(None, window, cx);
+                    });
+                },
+            ),
         );
     }
     let query = saved_query(&id)
@@ -7699,11 +7995,11 @@ impl ListedFiles {
 
 /// What revealing a file is called where it is revealed.
 #[cfg(target_os = "macos")]
-const REVEAL: &str = "Reveal in Finder";
+const REVEAL: &str = "forms.reveal_mac";
 #[cfg(target_os = "windows")]
-const REVEAL: &str = "Reveal in File Explorer";
+const REVEAL: &str = "forms.reveal_windows";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const REVEAL: &str = "Open Containing Folder";
+const REVEAL: &str = "forms.reveal_other";
 
 /// What a listed file's row offers, in either tree. Remove from List leaves
 /// the file where it is: deleting one is the file manager's job.
@@ -7724,14 +8020,18 @@ pub(super) fn file_row_menu(
                 });
             })
         };
-    menu.item(item("Open", |workspace, path, window, cx| {
-        workspace.open_listed_file(path, window, cx)
+    menu.item(item(
+        crate::i18n::t("palette.verb.open"),
+        |workspace, path, window, cx| workspace.open_listed_file(path, window, cx),
+    ))
+    .item(item(crate::i18n::t(REVEAL), |_, path, _, cx| {
+        cx.reveal_path(&path)
     }))
-    .item(item(REVEAL, |_, path, _, cx| cx.reveal_path(&path)))
     .separator()
-    .item(item("Remove from List", |workspace, path, _, cx| {
-        workspace.forget_recent_file(&path, cx)
-    }))
+    .item(item(
+        crate::i18n::t("forms.remove_from_list"),
+        |workspace, path, _, cx| workspace.forget_recent_file(&path, cx),
+    ))
 }
 
 /// What the Files group's own row offers, in either tree: the order of its
@@ -7774,14 +8074,15 @@ fn saved_query_menu(
                 });
             })
         };
-    let menu = menu.item(action("Open", |workspace, name, window, cx| {
-        workspace.open_saved_query(name, window, cx)
-    }));
+    let menu = menu.item(action(
+        crate::i18n::t("palette.verb.open"),
+        |workspace, name, window, cx| workspace.open_saved_query(name, window, cx),
+    ));
     let menu = match renames {
         true => menu.item({
             let workspace = workspace.clone();
             let name = name.to_string();
-            PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            PopupMenuItem::new(crate::i18n::t("palette.rename_2")).on_click(move |_, window, cx| {
                 _ = workspace.update(cx, |workspace, cx| {
                     workspace.start_query_rename(name.clone(), row.clone(), window, cx)
                 });
@@ -7789,10 +8090,10 @@ fn saved_query_menu(
         }),
         false => menu,
     };
-    menu.separator()
-        .item(action("Delete…", |workspace, name, _, cx| {
-            workspace.ask_delete_saved_query(name, cx)
-        }))
+    menu.separator().item(action(
+        crate::i18n::t("forms.delete_2"),
+        |workspace, name, _, cx| workspace.ask_delete_saved_query(name, cx),
+    ))
 }
 
 /// What a folder's row offers.
@@ -7809,11 +8110,13 @@ fn folder_menu(
         true => {
             let (workspace, name) = (workspace.clone(), name.to_string());
             menu.item(
-                PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-                    _ = workspace.update(cx, |workspace, cx| {
-                        workspace.start_rename(name.clone(), true, row.clone(), window, cx)
-                    });
-                }),
+                PopupMenuItem::new(crate::i18n::t("palette.rename_2")).on_click(
+                    move |_, window, cx| {
+                        _ = workspace.update(cx, |workspace, cx| {
+                            workspace.start_rename(name.clone(), true, row.clone(), window, cx)
+                        });
+                    },
+                ),
             )
         }
         false => menu,
@@ -7826,12 +8129,14 @@ fn folder_menu(
         workspace,
     ))
     .separator()
-    .item(PopupMenuItem::new("Delete…").on_click(move |_, _, cx| {
-        let (workspace, profile) = &delete;
-        on_profile(workspace, profile, cx, |workspace, cx| {
-            workspace.ask_delete_folder(folder.clone(), cx)
-        });
-    }))
+    .item(
+        PopupMenuItem::new(crate::i18n::t("forms.delete_2")).on_click(move |_, _, cx| {
+            let (workspace, profile) = &delete;
+            on_profile(workspace, profile, cx, |workspace, cx| {
+                workspace.ask_delete_folder(folder.clone(), cx)
+            });
+        }),
+    )
 }
 
 /// What every object's and saved query's row offers for folders and pins,
@@ -7884,19 +8189,24 @@ fn shortcut_menu(
             false => submenu.separator(),
         };
         submenu.item(
-            PopupMenuItem::new("New Folder…").on_click(move |_, window, cx| {
-                _ = submenu_workspace.update(cx, |workspace, cx| {
-                    if workspace.make_front(&submenu_profile, cx) {
-                        workspace.new_folder(Some(submenu_member.clone()), window, cx)
-                    }
-                });
-            }),
+            PopupMenuItem::new(crate::i18n::t("forms.new_folder")).on_click(
+                move |_, window, cx| {
+                    _ = submenu_workspace.update(cx, |workspace, cx| {
+                        if workspace.make_front(&submenu_profile, cx) {
+                            workspace.new_folder(Some(submenu_member.clone()), window, cx)
+                        }
+                    });
+                },
+            ),
         )
     });
     let pin = Pin::Member(member.clone());
     let menu = menu
         .separator()
-        .item(PopupMenuItem::submenu("Add to Folder", submenu))
+        .item(PopupMenuItem::submenu(
+            crate::i18n::t("forms.add_to_folder"),
+            submenu,
+        ))
         .item(pin_item(shortcuts.pinned(&pin), pin, profile, workspace));
     match held_in {
         Some(folder) => menu.item(remove_item(folder, member, profile, workspace)),
@@ -7908,9 +8218,9 @@ fn shortcut_menu(
 /// a shortcut made without it would open the same name in any database.
 fn unknown_database_items(menu: PopupMenu) -> PopupMenu {
     menu.separator()
-        .item(PopupMenuItem::new("Add to Folder").disabled(true))
-        .item(PopupMenuItem::new("Pin").disabled(true))
-        .label("The database is not known yet.")
+        .item(PopupMenuItem::new(crate::i18n::t("forms.add_to_folder")).disabled(true))
+        .item(PopupMenuItem::new(crate::i18n::t("sidebar.pin")).disabled(true))
+        .label(crate::i18n::t("forms.the_database_is_not_known_yet"))
 }
 
 /// All a missing member's row offers: taking it out of where it is listed.
@@ -8002,7 +8312,12 @@ fn pin_item(
     workspace: &gpui::WeakEntity<Workspace>,
 ) -> PopupMenuItem {
     let (workspace, profile) = (workspace.clone(), profile.to_string());
-    PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_click(move |_, _, cx| {
+    PopupMenuItem::new(if pinned {
+        crate::i18n::t("comparison.unpin")
+    } else {
+        crate::i18n::t("sidebar.pin")
+    })
+    .on_click(move |_, _, cx| {
         on_profile(&workspace, &profile, cx, |workspace, cx| {
             workspace.toggle_pin(pin.clone(), cx)
         });
@@ -8016,7 +8331,7 @@ fn remove_item(
     workspace: &gpui::WeakEntity<Workspace>,
 ) -> PopupMenuItem {
     let (workspace, profile) = (workspace.clone(), profile.to_string());
-    PopupMenuItem::new("Remove from Folder").on_click(move |_, _, cx| {
+    PopupMenuItem::new(crate::i18n::t("forms.remove_from_folder")).on_click(move |_, _, cx| {
         on_profile(&workspace, &profile, cx, |workspace, cx| {
             workspace.toggle_in_folder(folder.clone(), member.clone(), cx)
         });
@@ -8380,9 +8695,9 @@ fn secret_field(
         SecretField::ProxyPassword => "remove-proxy-password",
     };
     let (icon, tooltip) = if form.is_removing(field) {
-        (icon::RESET, "Keep the saved one")
+        (icon::RESET, crate::i18n::t("forms.keep_the_saved_one"))
     } else {
-        (icon::DELETE, "Remove the saved one")
+        (icon::DELETE, crate::i18n::t("forms.remove_the_saved_one"))
     };
     input.suffix(
         icon_button(id, icon, Tone::Quiet, Control::Compact, t)
@@ -8405,7 +8720,7 @@ fn browse_button(
     let input = input.clone();
     icon_button(id, icon::BROWSE, Tone::Quiet, Control::Compact, t)
         .ml(px(layout::SPACE_SM))
-        .tooltip("Choose a file")
+        .tooltip(crate::i18n::t("forms.choose_a_file"))
         .on_click(cx.listener(move |workspace, _, window, cx| {
             workspace.browse_into(input.clone(), window, cx);
         }))
@@ -8468,14 +8783,16 @@ fn footer_status(
     }
     match (error, test) {
         (Some(error), _) => Some((Status::Failed, error.clone())),
-        (None, Some(ConnectionTest::Running(_, _))) => {
-            Some((Status::Connecting, "Testing connection…".to_string()))
-        }
+        (None, Some(ConnectionTest::Running(_, _))) => Some((
+            Status::Connecting,
+            crate::i18n::t("forms.testing_connection").to_string(),
+        )),
         (None, Some(ConnectionTest::Passed(reported))) => Some((
             Status::Connected,
-            reported
-                .as_ref()
-                .map_or_else(|| "Connection succeeded.".to_string(), Reported::sentence),
+            reported.as_ref().map_or_else(
+                || crate::i18n::t("forms.connection_succeeded").to_string(),
+                Reported::sentence,
+            ),
         )),
         (None, Some(ConnectionTest::Failed(message))) => Some((Status::Failed, message.clone())),
         (None, None) => None,

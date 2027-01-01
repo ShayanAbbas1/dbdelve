@@ -70,48 +70,67 @@ impl Outcome {
     pub(crate) fn summary(&self, plan: &Plan) -> String {
         let target = format!("`{}.{}`", plan.schema, plan.table);
         let kept = |committed: usize| match committed {
-            0 => "Nothing was imported.".to_string(),
-            1 => "1 row was committed.".into(),
-            n => format!("{} were committed.", rows(n)),
+            0 => crate::i18n::t("import_rows.run.nothing_was_imported").to_string(),
+            1 => crate::i18n::t("import_rows.run.1_row_was_committed").into(),
+            n => crate::i18n::tf("import_rows.run.were_committed", &[("rows_n", &(rows(n)))]),
         };
         match self {
             Self::Imported {
                 rows: sent,
                 affected: Some(affected),
             } if *affected != *sent as u64 => match plan.skip && *affected < *sent as u64 {
-                true => format!(
-                    "Imported {} into {target} ({} skipped as duplicates).",
-                    rows(*affected as usize),
-                    group_thousands(*sent as u64 - affected)
+                true => crate::i18n::tf(
+                    "import_rows.run.imported_into_skipped_as_duplicates",
+                    &[
+                        ("rows_affected_as_usize", &(rows(*affected as usize))),
+                        ("target", &target),
+                        ("value2", &(group_thousands(*sent as u64 - affected))),
+                    ],
                 ),
                 // A trigger can take rows in, or drop them, without counting
                 // them, so a shortfall is no sign of duplicates.
-                false => format!(
-                    "Sent {} to {target}; the server reported {} written.",
-                    rows(*sent),
-                    rows(*affected as usize)
+                false => crate::i18n::tf(
+                    "import_rows.run.sent_to_the_server_reported_written",
+                    &[
+                        ("rows_sent", &(rows(*sent))),
+                        ("target", &target),
+                        ("rows_affected_as_usize", &(rows(*affected as usize))),
+                    ],
                 ),
             },
-            Self::Imported { rows: sent, .. } => format!("Imported {} into {target}.", rows(*sent)),
-            Self::Cancelled { committed: 0 } => "Cancelled: nothing was imported.".into(),
-            Self::Cancelled { committed: 1 } => "Cancelled after 1 row was committed.".into(),
-            Self::Cancelled { committed } => {
-                format!("Cancelled after {} were committed.", rows(*committed))
+            Self::Imported { rows: sent, .. } => crate::i18n::tf(
+                "import_rows.run.imported_into",
+                &[("rows_sent", &(rows(*sent))), ("target", &target)],
+            ),
+            Self::Cancelled { committed: 0 } => {
+                crate::i18n::t("import_rows.run.cancelled_nothing_was_imported").into()
             }
-            Self::CommitUnconfirmed(message) => {
-                format!("{message}\n\nCommit was not confirmed. Check {target} before retrying.")
+            Self::Cancelled { committed: 1 } => {
+                crate::i18n::t("import_rows.run.cancelled_after_1_row_was_committed").into()
             }
+            Self::Cancelled { committed } => crate::i18n::tf(
+                "import_rows.run.cancelled_after_were_committed",
+                &[("rows_committed", &(rows(*committed)))],
+            ),
+            Self::CommitUnconfirmed(message) => crate::i18n::tf(
+                "import_rows.run.commit_was_not_confirmed_check_before_retrying",
+                &[("message", &message), ("target", &target)],
+            ),
             Self::Unconfirmed {
                 message,
                 chunk,
                 committed,
             } => {
                 let covered = plan.lines(*chunk);
-                format!(
-                    "{message}\n\nEarlier chunks committed {}. The statement covering lines {}–{} may also have committed. Check {target} before retrying.",
-                    rows(*committed),
-                    covered.start(),
-                    covered.end()
+                crate::i18n::tf(
+                    "import_rows.run.earlier_chunks_committed_the_statement_covering_lines",
+                    &[
+                        ("message", &message),
+                        ("rows_committed", &(rows(*committed))),
+                        ("covered_start", &(covered.start())),
+                        ("covered_end", &(covered.end())),
+                        ("target", &target),
+                    ],
                 )
             }
             Self::Failed {
@@ -120,22 +139,25 @@ impl Outcome {
                 committed,
             } => {
                 if self.commit_unconfirmed(plan) {
-                    return format!(
-                        "{message}\n\nCOMMIT was not confirmed. Check {target} before retrying."
+                    return crate::i18n::tf(
+                        "import_rows.run.commit_was_not_confirmed_check_before_retrying_2",
+                        &[("message", &message), ("target", &target)],
                     );
                 }
                 let covered = chunk.map(|chunk| {
                     let lines = plan.lines(chunk);
                     let (first, last) = (*lines.start() as u64, *lines.end() as u64);
                     match first == last {
-                        true => format!(
-                            "The failing statement covered line {}. ",
-                            group_thousands(first)
+                        true => crate::i18n::tf(
+                            "import_rows.run.the_failing_statement_covered_line",
+                            &[("group_thousands_first", &(group_thousands(first)))],
                         ),
-                        false => format!(
-                            "The failing statement covered lines {}–{}. ",
-                            group_thousands(first),
-                            group_thousands(last)
+                        false => crate::i18n::tf(
+                            "import_rows.run.the_failing_statement_covered_lines",
+                            &[
+                                ("group_thousands_first", &(group_thousands(first))),
+                                ("group_thousands_last", &(group_thousands(last))),
+                            ],
                         ),
                     }
                 });
@@ -318,13 +340,15 @@ pub(crate) fn admitted(
     confirmed: &[Destructive],
 ) -> Result<(), String> {
     if !sql::is_generated_write_on(engine, sql) {
-        return Err("DBDelve refused to run a statement it wrote itself.".into());
+        return Err(crate::i18n::t("import_rows.run.dbdelve_refused_to_run_a_statement_it").into());
     }
     match sql::gate(&sql::classify(engine, sql), mode, confirmed) {
         None => Ok(()),
-        Some(Stop::Upgrade(_)) => Err("Read-only does not allow the import's writes.".into()),
+        Some(Stop::Upgrade(_)) => {
+            Err(crate::i18n::t("import_rows.run.read_only_does_not_allow_the_import").into())
+        }
         Some(Stop::Confirm(_) | Stop::RunOnce) => {
-            Err("DBDelve refused to run a statement it wrote itself.".into())
+            Err(crate::i18n::t("import_rows.run.dbdelve_refused_to_run_a_statement_it").into())
         }
     }
 }

@@ -145,7 +145,9 @@ impl Canvas {
                     .eq(b.columns.iter().map(|c| &c.name))
             })
         {
-            return Err("Columns changed. Start a new board from the latest result.".into());
+            return Err(
+                crate::i18n::t("boards.datasets.columns_changed_start_a_new_board_from").into(),
+            );
         }
         let mut board = self.board.clone();
         board.page_offset = None;

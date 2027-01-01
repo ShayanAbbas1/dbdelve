@@ -10,8 +10,8 @@ use crate::date_card::{self, DateCard, DateCardEvent, holds_keyboard};
 use crate::db::{StepKind, VerifiedStep};
 use crate::result_grid::{DraftRow, RowDeletes};
 use crate::session::{
-    APPLY_IN_TRANSACTION, AfterEdits, ExportTo, ParkedRefresh, PendingExport, Refresh, ReviewSlot,
-    StaleEdit, StaleResume, Verification, insert_placeholder, refreshing,
+    AfterEdits, ExportTo, ParkedRefresh, PendingExport, Refresh, ReviewSlot, StaleEdit,
+    StaleResume, Verification, apply_in_transaction, insert_placeholder, refreshing,
 };
 
 impl Workspace {
@@ -25,7 +25,7 @@ impl Workspace {
                 .profile()
                 .is_some_and(|profile| profile.transaction_open_for(profile.session.active));
         if refused {
-            self.note(APPLY_IN_TRANSACTION.into(), cx);
+            self.note(apply_in_transaction().into(), cx);
         }
         refused
     }
@@ -43,7 +43,10 @@ impl Workspace {
             .profile()
             .is_some_and(|profile| !profile.session.shows_table(cx))
         {
-            self.note("Switch to Table to add a row.".into(), cx);
+            self.note(
+                crate::i18n::t("editing.switch_to_table_to_add_a_row").into(),
+                cx,
+            );
             return;
         }
         // Does not route through `editable`: an insert has no existing row to
@@ -54,7 +57,10 @@ impl Workspace {
             .and_then(|profile| profile.session.active_object())
             .is_some_and(|tab| matches!(tab.body, ObjectBody::Structure { .. }))
         {
-            self.note("Switch to Data to add a row.".into(), cx);
+            self.note(
+                crate::i18n::t("editing.switch_to_data_to_add_a_row").into(),
+                cx,
+            );
             return;
         }
         if !self.require(Mode::ReadWrite, cx) {
@@ -100,14 +106,17 @@ impl Workspace {
                     | ObjectBody::Users { .. } => return,
                 };
                 if !tab.takes_inserts(self.target()) {
-                    self.note("This view takes no inserts.".into(), cx);
+                    self.note(
+                        crate::i18n::t("editing.this_view_takes_no_inserts").into(),
+                        cx,
+                    );
                     return;
                 }
                 // The columns are the form: without them there is nothing to
                 // draw, and guessing at them would be inventing a table.
                 let StructureState::Loaded(structure) = structure else {
                     self.note(
-                        "DBDelve has not read this relation's columns yet.".into(),
+                        crate::i18n::t("editing.dbdelve_has_not_read_this_relation_s").into(),
                         cx,
                     );
                     return;
@@ -157,7 +166,10 @@ impl Workspace {
                 let Some((schema, table, columns)) =
                     profile.session.query_insert_target(self.target(), cx)
                 else {
-                    self.note("These rows take no new row.".into(), cx);
+                    self.note(
+                        crate::i18n::t("editing.these_rows_take_no_new_row").into(),
+                        cx,
+                    );
                     return;
                 };
                 // Nothing has said which columns take `NULL`, so it is offered,
@@ -260,7 +272,7 @@ impl Workspace {
         }
         if profile.session.running(tab) {
             self.note(
-                "The rows are still being read, so no row was added.".into(),
+                crate::i18n::t("editing.the_rows_are_still_being_read_so").into(),
                 cx,
             );
             return;
@@ -646,7 +658,7 @@ impl Workspace {
         // a bug in dbdelve rather than a user error -- so it is said and not run.
         if !sql::is_generated_write_on(engine, &statement) {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not an INSERT.".into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it").into(),
                 cx,
             );
             return;
@@ -676,7 +688,7 @@ impl Workspace {
             profile.session.insert_form = None;
             profile.session.apply_review = Some(ApplyReview {
                 tab,
-                title: "Insert",
+                title: crate::i18n::t("toolbar.insert"),
                 notes,
                 sql: statement,
                 error: None,
@@ -806,7 +818,10 @@ impl Workspace {
             return;
         }
         let Some(page) = typed_page(&typed) else {
-            self.note(format!("{typed} is not a page number."), cx);
+            self.note(
+                crate::i18n::tf("editing.is_not_a_page_number", &[("typed", &typed)]),
+                cx,
+            );
             return;
         };
         self.requery_relation(
@@ -889,8 +904,7 @@ impl Workspace {
         let tab = profile.session.active;
         if profile.session.running(tab) {
             self.note(
-                "A statement is still running on this tab. Sort once it finishes, or cancel it."
-                    .into(),
+                crate::i18n::t("editing.a_statement_is_still_running_on_this").into(),
                 cx,
             );
             return;
@@ -990,8 +1004,8 @@ impl Workspace {
                 .is_some_and(|sorting| sorting.client_keys().is_none())
         {
             let said = match profile.session.edit_mode(tab) {
-                EditMode::Row => "The previous row is still being saved.",
-                _ => "Wait for the statement running in this tab to finish.",
+                EditMode::Row => crate::i18n::t("editing.the_previous_row_is_still_being_saved"),
+                _ => crate::i18n::t("editing.wait_for_the_statement_running_in_this"),
             };
             self.note(said.into(), cx);
             return;
@@ -1153,24 +1167,21 @@ impl Workspace {
         };
         if running {
             self.note(
-                "A statement is still running on this tab. Sort once it finishes, or cancel it."
-                    .into(),
+                crate::i18n::t("editing.a_statement_is_still_running_on_this").into(),
                 cx,
             );
             return false;
         }
         if queued.is_some() && unfinished {
             self.note(
-                "Sort this result once the rest of the run has finished.".into(),
+                crate::i18n::t("editing.sort_this_result_once_the_rest_of").into(),
                 cx,
             );
             return false;
         }
         if queued.is_some() && unreachable {
             self.note(
-                "These rows are one of several sets a batch returned, and cannot be sorted on \
-                 their own."
-                    .into(),
+                crate::i18n::t("editing.these_rows_are_one_of_several_sets").into(),
                 cx,
             );
             return false;
@@ -1179,8 +1190,7 @@ impl Workspace {
         // would write again.
         if !sql::rerunnable(engine, &last_query) {
             self.note(
-                "These rows came from a statement that writes, and sorting would run it again."
-                    .into(),
+                crate::i18n::t("editing.these_rows_came_from_a_statement_that").into(),
                 cx,
             );
             return false;
@@ -1196,7 +1206,7 @@ impl Workspace {
             Buffer::for_engine(engine, &text).find(engine, &text, cursor, &last_query)
         else {
             self.note(
-                "The statement behind these rows is no longer in the editor.".into(),
+                crate::i18n::t("editing.the_statement_behind_these_rows_is_no").into(),
                 cx,
             );
             return false;
@@ -1205,9 +1215,9 @@ impl Workspace {
 
         let Some(mut keys) = sql::order_by(engine, statement) else {
             self.note(
-                format!(
-                    "dbdelve cannot add {} to this statement without rewriting it.",
-                    engine.sort_clause()
+                crate::i18n::tf(
+                    "editing.dbdelve_cannot_add_to_this_statement_without",
+                    &[("engine_sort_clause", &(engine.sort_clause()))],
                 ),
                 cx,
             );
@@ -1216,7 +1226,10 @@ impl Workspace {
         change(&mut keys);
         let Some(sorted) = sql::with_order_by(engine, statement, &keys) else {
             self.note(
-                format!("This statement cannot carry {}.", engine.sort_clause()),
+                crate::i18n::tf(
+                    "editing.this_statement_cannot_carry",
+                    &[("engine_sort_clause", &(engine.sort_clause()))],
+                ),
                 cx,
             );
             return false;
@@ -1225,21 +1238,15 @@ impl Workspace {
         // reads did when they ran at once.
         if queued.is_some() {
             let refusal = match in_turn {
-                Some(_) => Some(
-                    "Only the last result can be sorted by the server while this connection \
-                     has a transaction open or changed session settings. Use Client sorting \
-                     for this one.",
-                ),
+                Some(_) => Some(crate::i18n::t("editing.only_the_last_result_can_be_sorted")),
                 // A lane runs on the profile's own connection, which is not
                 // the database the tab is bound to.
-                None if bound => Some(
-                    "Only the last result can be sorted by the server in a tab bound to a \
-                     database. Use Client sorting for this one.",
-                ),
-                None if !session::runs_at_once(engine, mode, &[&sorted]) => Some(
-                    "Only the last result can be sorted by the server unless its statement \
-                     is a plain read. Use Client sorting for this one.",
-                ),
+                None if bound => Some(crate::i18n::t(
+                    "editing.only_the_last_result_can_be_sorted_2",
+                )),
+                None if !session::runs_at_once(engine, mode, &[&sorted]) => Some(crate::i18n::t(
+                    "editing.only_the_last_result_can_be_sorted_3",
+                )),
                 None => None,
             };
             if let Some(refusal) = refusal {
@@ -1336,22 +1343,21 @@ impl Workspace {
             });
         self.note(
             match (traced, reason, wrote, snapshot) {
-                _ if marked => "This row is marked for deletion.".into(),
-                (true, _, _, _) => "This column cannot be edited.".into(),
+                _ if marked => crate::i18n::t("editing.this_row_is_marked_for_deletion").into(),
+                (true, _, _, _) => crate::i18n::t("editing.this_column_cannot_be_edited").into(),
                 // The engine's own word on why, where it gave one.
                 (false, Some(reason), _, _) => reason,
                 (false, None, true, _) => {
-                    "These rows came from a statement that writes. Fetch them with a query that only reads to edit them.".into()
+                    crate::i18n::t("editing.these_rows_came_from_a_statement_that_2").into()
                 }
                 (false, None, false, true) => match tab {
                     Tab::Query(_) => {
-                        "These rows are from an earlier session. Run the query again to edit them."
-                            .into()
+                        crate::i18n::t("editing.these_rows_are_from_an_earlier_session").into()
                     }
-                    _ => "These rows are from an earlier session. Refresh them to edit.".into(),
+                    _ => crate::i18n::t("editing.these_rows_are_from_an_earlier_session_2").into(),
                 },
                 (false, None, false, false) => {
-                    "dbdelve cannot tell which table these rows come from.".into()
+                    crate::i18n::t("editing.dbdelve_cannot_tell_which_table_these_rows").into()
                 }
             },
             cx,
@@ -1524,7 +1530,12 @@ impl Workspace {
         // Read-only connection to raise its mode for it.
         if self.require(Mode::ReadWrite, cx) {
             let reason = results.read(cx).delegate().bytes_refusal(row, col);
-            self.note(reason.unwrap_or("This column cannot be edited.").into(), cx);
+            self.note(
+                reason
+                    .unwrap_or(crate::i18n::t("editing.this_column_cannot_be_edited"))
+                    .into(),
+                cx,
+            );
         }
         false
     }
@@ -1612,7 +1623,7 @@ impl Workspace {
             });
         if !staged {
             self.note(
-                "A value typed in the row panel was not staged before switching tabs.".into(),
+                crate::i18n::t("editing.a_value_typed_in_the_row_panel").into(),
                 cx,
             );
         }
@@ -1789,7 +1800,7 @@ impl Workspace {
             return false;
         };
         if refreshing(profile.session.active, profile.session.active_query()) {
-            self.note(Self::REFRESHING.into(), cx);
+            self.note(Self::refreshing().into(), cx);
             return false;
         }
         if !results.read(cx).delegate().unconfirmed() {
@@ -1842,7 +1853,10 @@ impl Workspace {
             return;
         }
         let Some((index, sql)) = query.snapshot_refresh(profile.config.engine(), cx) else {
-            self.note("There is no read to run again for this result.".into(), cx);
+            self.note(
+                crate::i18n::t("editing.there_is_no_read_to_run_again").into(),
+                cx,
+            );
             return;
         };
         let tab = Tab::Query(query.id);
@@ -1880,10 +1894,11 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|queue| queue.awaiting || !queue.remaining.is_empty())
         {
-            return Some("The statement was not run: this tab is already running.");
+            return Some(crate::i18n::t("editing.the_statement_was_not_run_this_tab"));
         }
-        self.would_lose_on_close(tab, cx)
-            .then_some("The statement was not run: this tab has unapplied edits.")
+        self.would_lose_on_close(tab, cx).then_some(crate::i18n::t(
+            "editing.the_statement_was_not_run_this_tab_2",
+        ))
     }
 
     pub(super) fn resume_snapshot_refresh(
@@ -1895,7 +1910,7 @@ impl Workspace {
         let Some(profile) = self.profile().filter(|profile| profile.id == id) else {
             if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
                 profile.session.notice.get_or_insert_with(|| {
-                    "Refresh cancelled because the profile is no longer active.".into()
+                    crate::i18n::t("editing.refresh_cancelled_because_the_profile_is_no").into()
                 });
             }
             return;
@@ -1914,7 +1929,7 @@ impl Workspace {
                 != Some((waiting.sql.as_str(), waiting.revision))
         {
             self.note(
-                "Refresh cancelled because the result or connection changed.".into(),
+                crate::i18n::t("editing.refresh_cancelled_because_the_result_or_connection").into(),
                 cx,
             );
             return;
@@ -2058,7 +2073,10 @@ impl Workspace {
             .as_ref()
             .is_some_and(|form| form.tab == profile.session.active)
         {
-            self.note("Close the new row form before deleting a row.".into(), cx);
+            self.note(
+                crate::i18n::t("editing.close_the_new_row_form_before_deleting").into(),
+                cx,
+            );
             return;
         }
         let deletes = queries::row_deletes(target, tab, profile.session.edit_mode(tab));
@@ -2079,7 +2097,7 @@ impl Workspace {
         // relation's is and the buffer is left be.
         if deletes == RowDeletes::Not {
             self.note(
-                "Deleting a row is offered on a table's rows, not on a query's results.".into(),
+                crate::i18n::t("editing.deleting_a_row_is_offered_on_a").into(),
                 cx,
             );
             return;
@@ -2094,13 +2112,16 @@ impl Workspace {
         let unnameable = grid
             .delegate()
             .read_only_reason()
-            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+            .map_or_else(|| unnameable().to_string(), str::to_string);
         // The rows the selection says, as the row menu reads them: the active
         // cell's row only where no row has been picked.
         let rows = grid.delegate().selected_row_indices();
         let row = match (rows.as_slice(), deletes) {
             ([], _) => {
-                self.note("Select the row to delete.".into(), cx);
+                self.note(
+                    crate::i18n::t("editing.select_the_row_to_delete").into(),
+                    cx,
+                );
                 return;
             }
             ([row], _) => *row,
@@ -2110,8 +2131,7 @@ impl Workspace {
             }
             (_, RowDeletes::One) => {
                 self.note(
-                    "Select one row to delete it: this connection deletes one row at a time."
-                        .into(),
+                    crate::i18n::t("editing.select_one_row_to_delete_it_this").into(),
                     cx,
                 );
                 return;
@@ -2159,9 +2179,7 @@ impl Workspace {
             || !sql::delete_matches_key_on(engine, &statement, &columns)
         {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not a DELETE of one row \
-                 by its primary key."
-                    .into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_2").into(),
                 cx,
             );
             return;
@@ -2192,7 +2210,7 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.apply_review = Some(ApplyReview {
                 tab,
-                title: "Delete row",
+                title: crate::i18n::t("editing.delete_row"),
                 notes: target.review_notes(&statement),
                 sql: statement,
                 error: None,
@@ -2254,9 +2272,7 @@ impl Workspace {
             || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(rows.len())
         {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not one DELETE of \
-                 each selected row by its primary key."
-                    .into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_3").into(),
                 cx,
             );
             return;
@@ -2286,7 +2302,7 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.apply_review = Some(ApplyReview {
                 tab,
-                title: "Delete rows",
+                title: crate::i18n::t("editing.delete_rows"),
                 notes: target.review_notes(&batch),
                 sql: batch,
                 error: None,
@@ -2324,7 +2340,7 @@ impl Workspace {
             .read(cx)
             .delegate()
             .read_only_reason()
-            .map_or_else(|| UNNAMEABLE.to_string(), str::to_string);
+            .map_or_else(|| unnameable().to_string(), str::to_string);
         let marked = results.update(cx, |table, cx| {
             let grid = table.delegate_mut();
             let rows = grid.selected_draft_rows();
@@ -2422,11 +2438,20 @@ impl Workspace {
             self.note(short.refusal("copying"), cx);
             return;
         }
-        let copied = format!(
-            "Copied {} selected {} as {}.",
-            group_thousands(rows.rows.len() as u64),
-            if rows.rows.len() == 1 { "row" } else { "rows" },
-            format.label()
+        let copied = crate::i18n::tf(
+            "editing.copied_selected_as",
+            &[
+                ("value1", &(group_thousands(rows.rows.len() as u64))),
+                (
+                    "value2",
+                    &(if rows.rows.len() == 1 {
+                        crate::i18n::t("palette.row")
+                    } else {
+                        crate::i18n::t("palette.rows_2")
+                    }),
+                ),
+                ("format_label", &(format.label())),
+            ],
         );
         self.copy_picked(format, result_grid::Picked::Rows(rows), Some(copied), cx);
     }
@@ -2505,7 +2530,7 @@ impl Workspace {
         };
         let clipboard = cx.read_from_clipboard();
         // The lookup can take a connection's time, so say what the copy waits on.
-        self.confirm(WAITING_ON_TABLE.to_string(), cx);
+        self.confirm(waiting_on_table_text().to_string(), cx);
         cx.spawn(async move |workspace, cx| {
             let structure = spawn_blocking(cx.background_executor(), move || {
                 let (connection, _) = routed.resolve().ok()?;
@@ -2552,15 +2577,15 @@ impl Workspace {
     /// leave the clipboard as it was with nothing to show why.
     fn copy_dropped(&mut self, cx: &mut Context<Self>) {
         self.note(
-            "The copy was dropped: the rows changed while the table was read.".to_string(),
+            crate::i18n::t("editing.the_copy_was_dropped_the_rows_changed").to_string(),
             cx,
         );
     }
 
-    /// Clear [`WAITING_ON_TABLE`], where it still shows.
+    /// Clear [`waiting_on_table_text`], where it still shows.
     fn take_down_waiting_note(&mut self, cx: &mut Context<Self>) {
         if let Some(profile) = self.profile_mut()
-            && profile.session.notice.as_deref() == Some(WAITING_ON_TABLE)
+            && profile.session.notice.as_deref() == Some(waiting_on_table_text())
         {
             profile.session.notice = None;
             cx.notify();
@@ -2710,11 +2735,20 @@ impl Workspace {
         // A copy changes nothing on screen, and a whole result set is too much
         // to take on trust. Unlike a refusal, the confirmation goes by itself.
         self.confirm(
-            format!(
-                "Copied {} {} as {}.",
-                group_thousands(rows as u64),
-                if rows == 1 { "row" } else { "rows" },
-                format.label()
+            crate::i18n::tf(
+                "editing.copied_as",
+                &[
+                    ("value1", &(group_thousands(rows as u64))),
+                    (
+                        "if_rows_1_row_else_rows",
+                        &(if rows == 1 {
+                            crate::i18n::t("palette.row")
+                        } else {
+                            crate::i18n::t("palette.rows_2")
+                        }),
+                    ),
+                    ("format_label", &(format.label())),
+                ],
             ),
             cx,
         );
@@ -2895,29 +2929,26 @@ impl Workspace {
         if (mode == EditMode::Row && staged > 0) || (mode == EditMode::Classic && holds_rows) {
             // Cells alone are edits; a row added makes the draft's size a
             // count of changes.
-            let noun = if holds_rows { "change" } else { "edit" };
-            let size = match staged {
-                1 => format!("1 {noun}"),
-                count => format!("{count} {noun}s"),
+            let key = match (holds_rows, staged) {
+                (true, 1) => "editing.draft_change",
+                (true, _) => "editing.draft_changes",
+                (false, 1) => "editing.draft_edit",
+                (false, _) => "editing.draft_edits",
             };
-            self.note(
-                format!(
-                    "The draft has {size}{}{} mode.",
-                    Self::DRAFT_REFUSAL,
-                    mode.label()
-                ),
-                cx,
-            );
+            let message = crate::i18n::tf(key, &[("count", &staged), ("mode", &mode.label())]);
+            if let Some(profile) = self.profile_mut() {
+                profile.session.draft_refusal = Some(message.clone());
+            }
+            self.note(message, cx);
             return;
         }
         // A Row view sends nothing while the user's transaction is open, so
         // it would only hold every row it was asked to leave.
         if mode == EditMode::Row && in_transaction {
             self.note(
-                format!(
-                    "A transaction is open on this connection{}{} mode.",
-                    Self::DRAFT_REFUSAL,
-                    mode.label()
+                crate::i18n::tf(
+                    "editing.a_transaction_is_open_on_this_connection",
+                    &[("mode_label", &(mode.label()))],
                 ),
                 cx,
             );
@@ -2940,10 +2971,6 @@ impl Workspace {
         }
     }
 
-    /// What the notice says between how many edits the draft holds and the
-    /// mode a refused switch was headed for.
-    const DRAFT_REFUSAL: &str = ", so the view was not switched to ";
-
     /// Takes the draft's refusal down once what it reported is over: the draft
     /// is gone or the view is in the mode it asked for. Only that notice goes;
     /// whatever else the bar says, such as the row a Row send just wrote, is
@@ -2952,11 +2979,9 @@ impl Workspace {
         let Some(profile) = self.profile_mut() else {
             return;
         };
-        if profile.session.notice.as_deref().is_some_and(|notice| {
-            notice.starts_with("The draft has ")
-                && notice.contains(Self::DRAFT_REFUSAL)
-                && notice.ends_with(" mode.")
-        }) {
+        if let Some(message) = profile.session.draft_refusal.take()
+            && profile.session.notice.as_ref() == Some(&message)
+        {
             profile.session.notice = None;
         }
     }
@@ -3005,7 +3030,7 @@ impl Workspace {
         // drop it unread.
         if profile.session.apply_review_covers(tab) {
             self.note(
-                "The row was not sent: a statement is waiting in review.".into(),
+                crate::i18n::t("editing.the_row_was_not_sent_a_statement").into(),
                 cx,
             );
             return false;
@@ -3031,7 +3056,7 @@ impl Workspace {
             results.update(cx, |table, cx| {
                 table
                     .delegate_mut()
-                    .set_send_failure(row, OUTCOME_UNKNOWN_REFUSAL.into());
+                    .set_send_failure(row, outcome_unknown_refusal().into());
                 cx.notify();
             });
             self.snap_back_to(tab, row, to, cx);
@@ -3044,7 +3069,7 @@ impl Workspace {
             results.update(cx, |table, cx| {
                 table.delegate_mut().set_send_failure(
                     row,
-                    "A transaction is open on this connection; the row was not sent.".into(),
+                    crate::i18n::t("editing.a_transaction_is_open_on_this_connection_2").into(),
                 );
                 cx.notify();
             });
@@ -3074,7 +3099,7 @@ impl Workspace {
         };
         if !sql::is_generated_write_on(self.engine(), &update) || !names_its_row {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not an UPDATE.".into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_4").into(),
                 cx,
             );
             return false;
@@ -3086,9 +3111,7 @@ impl Workspace {
                 results.update(cx, |table, cx| {
                     table.delegate_mut().set_send_failure(
                         row,
-                        "The row was not sent: a value set to DEFAULT \
-                         cannot be read back on a row named by every value."
-                            .into(),
+                        crate::i18n::t("editing.the_row_was_not_sent_a_value").into(),
                     );
                     cx.notify();
                 });
@@ -3096,9 +3119,7 @@ impl Workspace {
                 return false;
             }
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not the read of one \
-                 row."
-                    .into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_5").into(),
                 cx,
             );
             return false;
@@ -3348,7 +3369,10 @@ impl Workspace {
             .profile()
             .is_some_and(|profile| profile.session.running(Tab::Object(tab)))
         {
-            self.note("The previous row is still being saved.".into(), cx);
+            self.note(
+                crate::i18n::t("editing.the_previous_row_is_still_being_saved").into(),
+                cx,
+            );
             return;
         }
         self.save_row(tab, row, to, None, cx);
@@ -3450,7 +3474,7 @@ impl Workspace {
         // A draft is applied again only once the rows are read: the last
         // `COMMIT` may have landed, and a second would write it twice.
         if results.read(cx).delegate().outcome_unknown() {
-            self.note(OUTCOME_UNKNOWN_REFUSAL.into(), cx);
+            self.note(outcome_unknown_refusal().into(), cx);
             return;
         }
         let own_review = profile.session.apply_review_covers(tab);
@@ -3494,7 +3518,7 @@ impl Workspace {
         // error.
         if !sql::is_generated_write_on(self.engine(), &batch) {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not an UPDATE.".into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_4").into(),
                 cx,
             );
             return;
@@ -3539,7 +3563,7 @@ impl Workspace {
                 if let Some(profile) = self.profile_mut() {
                     profile.session.apply_review = Some(ApplyReview {
                         tab,
-                        title: "Apply edits",
+                        title: crate::i18n::t("views.apply_edits"),
                         notes,
                         sql: batch,
                         error: None,
@@ -3586,9 +3610,9 @@ impl Workspace {
             Ok(inserts) => inserts,
             Err(row) => {
                 self.note(
-                    format!(
-                        "The added row {} holds no value, so the draft was not applied.",
-                        row + 1
+                    crate::i18n::tf(
+                        "editing.the_added_row_holds_no_value_so",
+                        &[("row_1", &(row + 1))],
                     ),
                     cx,
                 );
@@ -3612,9 +3636,7 @@ impl Workspace {
             || sql::draft_deletes_match(engine, &batch, &keys, &schema, &table) != Some(marks)
         {
             self.note(
-                "dbdelve refused to run a statement it wrote itself: it is not a draft of \
-                 one-row deletes, updates and inserts."
-                    .into(),
+                crate::i18n::t("editing.dbdelve_refused_to_run_a_statement_it_6").into(),
                 cx,
             );
             return;
@@ -3637,7 +3659,7 @@ impl Workspace {
         if let Some(profile) = self.profile_mut() {
             profile.session.apply_review = Some(ApplyReview {
                 tab,
-                title: "Apply draft",
+                title: crate::i18n::t("editing.apply_draft"),
                 notes,
                 sql: batch,
                 error: None,
@@ -3675,7 +3697,7 @@ impl Workspace {
         let (id, editor) = (tab.id, tab.editor.clone());
         let Some(refresh) = tab.apply_refresh() else {
             self.note(
-                "dbdelve does not know which statement produced these rows.".into(),
+                crate::i18n::t("editing.dbdelve_does_not_know_which_statement_produced").into(),
                 cx,
             );
             return;
@@ -3726,7 +3748,8 @@ impl Workspace {
                 Some(refresh) => refresh.verified(verify),
                 None => {
                     self.note(
-                        "dbdelve does not know which statement produced these rows.".into(),
+                        crate::i18n::t("editing.dbdelve_does_not_know_which_statement_produced")
+                            .into(),
                         cx,
                     );
                     return;
@@ -3831,7 +3854,7 @@ impl Workspace {
             ReviewSlot::JumpTo(holder) => {
                 self.activate_tab(holder, window, cx);
                 self.note(
-                    "Run or close this statement before starting another.".into(),
+                    crate::i18n::t("editing.run_or_close_this_statement_before_starting").into(),
                     cx,
                 );
                 false
@@ -3933,21 +3956,21 @@ impl Short {
     pub(crate) fn situation(&self) -> String {
         use crate::ui::rows_label;
         match *self {
-            Short::Streaming => "Rows are still arriving.".to_string(),
+            Short::Streaming => crate::i18n::t("editing.rows_are_still_arriving").to_string(),
             Short::Stopped(db::Stopped::AtLimit, 1)
             | Short::Page {
                 showing: 1,
                 offset: 0,
-            } => "The row limit restricts this tab to the first row.".into(),
+            } => crate::i18n::t("editing.the_row_limit_restricts_this_tab_to").into(),
             Short::Stopped(db::Stopped::AtLimit, showing) | Short::Page { showing, offset: 0 } => {
-                format!(
-                    "This tab is showing the first {}, the row limit.",
-                    rows_label(showing)
+                crate::i18n::tf(
+                    "editing.this_tab_is_showing_the_first_the",
+                    &[("rows_label_showing", &(rows_label(showing)))],
                 )
             }
-            Short::Stopped(db::Stopped::Cancelled, showing) => format!(
-                "This tab is showing the {} that arrived before the statement was cancelled.",
-                rows_label(showing)
+            Short::Stopped(db::Stopped::Cancelled, showing) => crate::i18n::tf(
+                "editing.this_tab_is_showing_the_that_arrived",
+                &[("rows_label_showing", &(rows_label(showing)))],
             ),
             Short::Capped {
                 showing,
@@ -3955,46 +3978,63 @@ impl Short {
                 snapshot,
             } => {
                 let detail = if snapshot {
-                    " from a snapshot"
+                    crate::i18n::t("editing.from_a_snapshot")
                 } else {
-                    ", the row limit"
+                    crate::i18n::t("editing.the_row_limit")
                 };
-                format!(
-                    "This tab is showing {}{detail}.",
-                    row_readout(showing, total)
+                crate::i18n::tf(
+                    "editing.this_tab_is_showing",
+                    &[
+                        ("row_readout_showing_total", &(row_readout(showing, total))),
+                        ("detail", &detail),
+                    ],
                 )
             }
-            Short::Page { showing, offset } => format!(
-                "This tab is showing a page of {}, from row {}.",
-                rows_label(showing),
-                group_thousands(offset.saturating_add(1) as u64)
+            Short::Page { showing, offset } => crate::i18n::tf(
+                "editing.this_tab_is_showing_a_page_of",
+                &[
+                    ("rows_label_showing", &(rows_label(showing))),
+                    (
+                        "value2",
+                        &(group_thousands(offset.saturating_add(1) as u64)),
+                    ),
+                ],
             ),
         }
     }
 
     /// [`Short::situation`], and what to do about it before `doing`.
     pub(crate) fn refusal(&self, doing: &str) -> String {
-        format!("{} {} before {doing}.", self.situation(), self.remedy())
+        crate::i18n::tf(
+            "editing.before",
+            &[
+                ("self_situation", &(self.situation())),
+                ("self_remedy", &(self.remedy())),
+                ("doing", &doing),
+            ],
+        )
     }
 
     /// What brings the rest of the rows.
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
-            Short::Streaming => "Wait for the statement to finish",
-            Short::Stopped(db::Stopped::Cancelled, _) => "Run it again",
-            Short::Capped { snapshot: true, .. } => "Refresh it",
+            Short::Streaming => crate::i18n::t("editing.wait_for_the_statement_to_finish"),
+            Short::Stopped(db::Stopped::Cancelled, _) => crate::i18n::t("editing.run_it_again"),
+            Short::Capped { snapshot: true, .. } => crate::i18n::t("editing.refresh_it"),
             Short::Stopped(db::Stopped::AtLimit, _)
             | Short::Capped {
                 snapshot: false, ..
             }
-            | Short::Page { .. } => "Raise it and run the statement again",
+            | Short::Page { .. } => crate::i18n::t("editing.raise_it_and_run_the_statement_again"),
         }
     }
 }
 
 /// What Apply edits, Save and the review's Run say while a grid's last apply
 /// may have landed: the draft is sent again only once the rows are read.
-pub(super) const OUTCOME_UNKNOWN_REFUSAL: &str = "Not applied: whether the last apply reached the server is not known until the rows are read again.";
+pub(super) fn outcome_unknown_refusal() -> &'static str {
+    crate::i18n::t("editing.outcome_unknown_refusal")
+}
 
 /// Whether `grid` names the rows it writes back by every column they were read
 /// with, as a table with no primary key does. Asked positively, so a grid with
@@ -4008,13 +4048,18 @@ fn names_rows_by_every_column(grid: &ResultGrid) -> bool {
 
 /// Why Delete row refuses a row its grid gives no other reason for.
 /// What shows while a copy as INSERTs reads what the server fills of its table.
-const WAITING_ON_TABLE: &str = "Reading the table for the copy\u{2026}";
+fn waiting_on_table_text() -> &'static str {
+    crate::i18n::t("editing.reading_the_table_for_the_copy")
+}
 
-const UNNAMEABLE: &str =
-    "dbdelve cannot name this row by its primary key, so it will not delete it.";
+fn unnameable() -> &'static str {
+    crate::i18n::t("editing.unnameable")
+}
 
 /// The sentence for a draft whose statements cannot be paired with its rows.
-const UNPAIRED: &str = "dbdelve refused to run a statement it wrote itself: the draft and its statements do not match.";
+fn unpaired() -> &'static str {
+    crate::i18n::t("editing.unpaired")
+}
 
 /// What a reviewed draft's run is verified against: `batch`'s statements, cut
 /// from the text the gate admitted, each paired with the row it was written for
@@ -4045,10 +4090,10 @@ fn verification_of(
     order: Vec<DraftRow>,
     leaves_draft: bool,
 ) -> Result<Verification, String> {
-    let statements = sql::generated_writes(engine, batch).ok_or(UNPAIRED)?;
+    let statements = sql::generated_writes(engine, batch).ok_or(unpaired())?;
     let identities = grid.identities_of(order.clone());
     if statements.len() != order.len() || identities.len() != order.len() {
-        return Err(UNPAIRED.into());
+        return Err(unpaired().into());
     }
     let (mut steps, mut rows) = (Vec::new(), Vec::new());
     for (statement, row) in statements.into_iter().zip(order) {
@@ -4058,13 +4103,17 @@ fn verification_of(
             DraftRow::Added(_) => (StepKind::Insert, None),
         };
         let (reread, before, label) = match (row, fetched) {
-            (DraftRow::Added(index), _) => (None, Vec::new(), format!("added row {}", index + 1)),
-            (_, Some(fetched)) => (
-                Some(sql::row_reread(engine, &statement).ok_or(UNPAIRED)?),
-                grid.fetched_cells(fetched),
-                grid.row_label(fetched).ok_or(UNPAIRED)?,
+            (DraftRow::Added(index), _) => (
+                None,
+                Vec::new(),
+                crate::i18n::tf("editing.added_row", &[("index_1", &(index + 1))]),
             ),
-            (_, None) => return Err(UNPAIRED.into()),
+            (_, Some(fetched)) => (
+                Some(sql::row_reread(engine, &statement).ok_or(unpaired())?),
+                grid.fetched_cells(fetched),
+                grid.row_label(fetched).ok_or(unpaired())?,
+            ),
+            (_, None) => return Err(unpaired().into()),
         };
         // Each updated row read back inside the apply, where `read_back`: a
         // query tab whose apply keeps its rows holds what the server stored.
@@ -4092,8 +4141,9 @@ fn verification_of(
 
 /// The sentence for a statement whose write cannot be checked against the
 /// server: it is not one statement of the kind it was written as.
-const UNCHECKABLE: &str =
-    "dbdelve refused to run a statement it wrote itself: it cannot be checked against the server.";
+fn uncheckable() -> &'static str {
+    crate::i18n::t("editing.uncheckable")
+}
 
 /// [`verification`] for the one statement of a Row send, a New row form's
 /// `INSERT` or a lone Delete row's `DELETE`: one step, cut from the text the
@@ -4116,17 +4166,21 @@ fn lone_verification(
 ) -> Result<Verification, String> {
     let written = sql::generated_writes(engine, statement);
     let Some([one]) = written.as_deref() else {
-        return Err(UNCHECKABLE.into());
+        return Err(uncheckable().into());
     };
     let (reread, before, label) = match (kind, row) {
-        (StepKind::Insert, None) => (None, Vec::new(), "new row".to_string()),
+        (StepKind::Insert, None) => (
+            None,
+            Vec::new(),
+            crate::i18n::t("editing.new_row").to_string(),
+        ),
         (StepKind::Update | StepKind::Delete, Some((before, label))) => (
-            Some(sql::row_reread(engine, one).ok_or(NOT_ONE_ROW)?),
+            Some(sql::row_reread(engine, one).ok_or(not_one_row())?),
             before,
-            label.ok_or(NOT_ONE_ROW)?,
+            label.ok_or(not_one_row())?,
         ),
         (StepKind::Insert | StepKind::Update | StepKind::Delete, _) => {
-            return Err(UNCHECKABLE.into());
+            return Err(uncheckable().into());
         }
     };
     Ok(Verification {
@@ -4147,8 +4201,9 @@ fn lone_verification(
 }
 
 /// The sentence for a row write whose row cannot be read by its key.
-const NOT_ONE_ROW: &str =
-    "dbdelve refused to run a statement it wrote itself: it is not the read of one row.";
+fn not_one_row() -> &'static str {
+    crate::i18n::t("editing.not_one_row")
+}
 
 #[cfg(test)]
 mod tests {

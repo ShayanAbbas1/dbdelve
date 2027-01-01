@@ -1,18 +1,29 @@
 //! Paging stays local to one dataset, even when reads differ in size.
 use super::*;
 
-pub(super) fn caption(unit: &str, page: std::ops::Range<usize>, total: usize) -> String {
+pub(super) enum Axis {
+    Row,
+    Column,
+}
+
+pub(super) fn caption(axis: Axis, page: std::ops::Range<usize>, total: usize) -> String {
     let total = group_thousands(total as u64);
-    if page.is_empty() {
-        return format!("0 {}s", unit.to_ascii_lowercase());
-    }
     let first = group_thousands((page.start + 1) as u64);
-    if page.len() == 1 {
-        return format!("{unit} {first} of {total}");
-    }
-    format!(
-        "{unit}s {first}–{} of {total}",
-        group_thousands(page.end as u64)
+    let key = match (axis, page.len()) {
+        (Axis::Row, 0) => return crate::i18n::t("boards.table.empty_rows").into(),
+        (Axis::Column, 0) => return crate::i18n::t("boards.table.empty_columns").into(),
+        (Axis::Row, 1) => "boards.table.one_row",
+        (Axis::Column, 1) => "boards.table.one_column",
+        (Axis::Row, _) => "boards.table.rows_range",
+        (Axis::Column, _) => "boards.table.columns_range",
+    };
+    crate::i18n::tf(
+        key,
+        &[
+            ("first", &first),
+            ("last", &group_thousands(page.end as u64)),
+            ("total", &total),
+        ],
     )
 }
 
@@ -75,21 +86,21 @@ impl Projection {
         let mut footer = strip().flex_wrap();
         if data.columns.len() > TABLE_COLUMNS {
             footer = footer.child(
-                line(caption("Column", columns.clone(), data.columns.len()))
+                line(caption(Axis::Column, columns.clone(), data.columns.len()))
                     .text_color(t.text_muted),
             );
             for (name, path, tip, disabled, page) in [
                 (
                     "prev-columns",
                     icon::CHEVRON_LEFT,
-                    "Previous columns",
+                    crate::i18n::t("boards.table.previous_columns"),
                     columns.start == 0,
                     self.column_page.saturating_sub(1),
                 ),
                 (
                     "next-columns",
                     icon::CHEVRON_RIGHT,
-                    "Next columns",
+                    crate::i18n::t("boards.table.next_columns"),
                     columns.end == data.columns.len(),
                     self.column_page + 1,
                 ),
@@ -115,7 +126,9 @@ impl Projection {
         div().flex().flex_col().gap(px(8.)).child(body).child(
             footer
                 .child(div().flex_1())
-                .child(line(caption("Row", start..end, self.rows.len())).text_color(t.text_muted))
+                .child(
+                    line(caption(Axis::Row, start..end, self.rows.len())).text_color(t.text_muted),
+                )
                 .child(
                     icon_button(
                         ("prev", id),
@@ -124,7 +137,7 @@ impl Projection {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Previous rows")
+                    .tooltip(crate::i18n::t("boards.table.previous_rows"))
                     .disabled(start == 0 || input.is_none())
                     .on_click(cx.listener({
                         let generation = input.cloned();
@@ -147,7 +160,7 @@ impl Projection {
                         Control::Compact,
                         t,
                     )
-                    .tooltip("Next rows")
+                    .tooltip(crate::i18n::t("boards.table.next_rows"))
                     .disabled(end >= self.rows.len() || input.is_none())
                     .on_click(cx.listener({
                         let generation = input.cloned();
@@ -168,13 +181,13 @@ impl Projection {
 
 #[cfg(test)]
 mod tests {
-    use super::caption;
+    use super::{Axis, caption};
 
     #[test]
     fn dashboard_pager_names_single_items_and_empty_results() {
-        assert_eq!(caption("Row", 0..0, 0), "0 rows");
-        assert_eq!(caption("Row", 0..1, 1), "Row 1 of 1");
-        assert_eq!(caption("Column", 12..13, 13), "Column 13 of 13");
-        assert_eq!(caption("Row", 6..12, 123_457), "Rows 7–12 of 123,457");
+        assert_eq!(caption(Axis::Row, 0..0, 0), "0 rows");
+        assert_eq!(caption(Axis::Row, 0..1, 1), "Row 1 of 1");
+        assert_eq!(caption(Axis::Column, 12..13, 13), "Column 13 of 13");
+        assert_eq!(caption(Axis::Row, 6..12, 123_457), "Rows 7–12 of 123,457");
     }
 }

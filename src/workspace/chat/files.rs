@@ -172,16 +172,16 @@ fn resolve_files(paths: Vec<PathBuf>) -> Result<Vec<(usize, PickedFile)>, String
     let mut selected = Vec::new();
     for (at, path) in paths.iter().enumerate() {
         if !path.is_absolute() {
-            return Err("Use an absolute path or ~/.".into());
+            return Err(crate::i18n::t("chat.files.use_an_absolute_path_or").into());
         }
         let files =
             data_file::expand(path).map_err(|why| format!("{}: {why}", ui::display_path(path)))?;
         selected.extend(files.into_iter().map(|file| (at, file)));
     }
     if selected.len() > data_file::MOST_FILES {
-        return Err(format!(
-            "Attach at most {} files at a time.",
-            data_file::MOST_FILES
+        return Err(crate::i18n::tf(
+            "chat.files.attach_at_most_files_at_a_time",
+            &[("data_file_most_files", &(data_file::MOST_FILES))],
         ));
     }
     Ok(selected)
@@ -224,7 +224,10 @@ impl Workspace {
             return true;
         }
         if chat.input.read(cx).text().len() > MAX_REPLY {
-            self.note("Shorten your message to 128 KiB or less.".into(), cx);
+            self.note(
+                crate::i18n::t("chat.files.shorten_your_message_to_128_kib_or").into(),
+                cx,
+            );
             return true;
         }
         let found = mentions(&chat.input.read(cx).value());
@@ -233,8 +236,7 @@ impl Workspace {
         }
         if self.settings.agent_policy.get(PolicyRow::Schema) == PolicyLevel::Deny {
             self.note(
-                "Schema access is disabled. Allow it in AI Features to use file names in chat."
-                    .into(),
+                crate::i18n::t("chat.files.schema_access_is_disabled_allow_it_in").into(),
                 cx,
             );
             return true;
@@ -281,7 +283,7 @@ impl Workspace {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("Attach data files".into()),
+                prompt: Some(crate::i18n::t("chat.composer.attach_data_files").into()),
             })
         });
         self.chat.as_mut().unwrap().pending_files = true;
@@ -291,7 +293,9 @@ impl Workspace {
             let result = match picker {
                 Some(p) => match p.await {
                     Ok(Ok(Some(files))) => Ok(files),
-                    Ok(Err(_)) => Err("Could not open the file picker.".to_owned()),
+                    Ok(Err(_)) => {
+                        Err(crate::i18n::t("chat.files.could_not_open_the_file_picker").to_owned())
+                    }
                     _ => Ok(Vec::new()),
                 },
                 None => Ok(paths
@@ -341,7 +345,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut message = String::from("Share these files with agents?\n\n");
+        let mut message = String::from(crate::i18n::t("chat.files.share_these_files_with_agents"));
         for (_, file) in &files {
             message.push_str(&ui::display_path(file.path()));
             message.push('\n');
@@ -351,23 +355,30 @@ impl Workspace {
                 .agent_files()
                 .filter(|f| !files.iter().any(|(_, other)| other.path() == f.path()))
             {
-                message.push_str(&format!(
-                    "Already shared · {}\n",
-                    ui::display_path(file.path())
+                message.push_str(&crate::i18n::tf(
+                    "chat.files.already_shared",
+                    &[(
+                        "ui_display_path_file_path",
+                        &(ui::display_path(file.path())),
+                    )],
                 ));
             }
         }
-        message.push_str("\nAll connected agents can query these files read-only. File names and rows may leave this device. This chat will switch to Chat files.\n\nRemembered files stay shared after a restart, whatever they hold by then. Remove access in AI Features.");
+        message.push_str(crate::i18n::t(
+            "chat.files.all_connected_agents_can_query_these_files",
+        ));
         if !request.tools {
-            message.push_str("\n\nThis also starts the MCP server for all connections already shared with agents.");
+            message.push_str(crate::i18n::t(
+                "chat.files.this_also_starts_the_mcp_server_for",
+            ));
         }
         self.chat.as_mut().unwrap().pending_files = true;
         self.ask(
             &message,
             &[
-                PromptButton::cancel("Cancel"),
-                PromptButton::new("Share this session"),
-                PromptButton::new("Share & remember"),
+                PromptButton::cancel(crate::i18n::t("menu.cancel")),
+                PromptButton::new(crate::i18n::t("chat.files.share_this_session")),
+                PromptButton::new(crate::i18n::t("chat.files.share_remember")),
             ],
             window,
             cx,
@@ -403,7 +414,10 @@ impl Workspace {
                             let [index] = named[..] else {
                                 // The prompt lists the tables, so a folder
                                 // needs no list of its own.
-                                return format!("{} attached files", named.len());
+                                return crate::i18n::tf(
+                                    "chat.files.attached_files",
+                                    &[("named_len", &(named.len()))],
+                                );
                             };
                             let f = &prepared[index];
                             let name = crate::sql_file::file_name(f.path());
@@ -424,7 +438,11 @@ impl Workspace {
                             return;
                         }
                         let Some((files, ranges, names)) = result else {
-                            w.note("Could not verify the files. Select them again.".into(), cx);
+                            w.note(
+                                crate::i18n::t("chat.files.could_not_verify_the_files_select_them")
+                                    .into(),
+                                cx,
+                            );
                             return;
                         };
                         let mut draft = request.draft;
@@ -482,7 +500,9 @@ impl Workspace {
             owner.check_saved()?;
         }
         if self.store_unreadable || files.iter().any(|f| !f.current()) {
-            return Err("File or settings changed. Check them and try again.".into());
+            return Err(
+                crate::i18n::t("chat.files.file_or_settings_changed_check_them_and").into(),
+            );
         }
         // Stage everything until the locked save. An intermediate
         // write could restore a connection just removed by another window.
@@ -490,7 +510,10 @@ impl Workspace {
         let previous_access = self.agent.access_choice;
         if start {
             if self.agent.bridge.is_some() {
-                return Err("Finish disconnecting agents before sharing files.".into());
+                return Err(crate::i18n::t(
+                    "chat.files.finish_disconnecting_agents_before_sharing_files",
+                )
+                .into());
             }
             self.listen_for_agents(cx)?;
             self.agent.access_choice = Some(true);
@@ -499,10 +522,10 @@ impl Workspace {
         let index = match existing {
             Some(i) => i,
             None => {
-                let mut name = "Chat files".to_string();
+                let mut name = crate::i18n::t("chat.files.chat_files").to_string();
                 let mut n = 2;
                 while self.profiles.iter().any(|p| p.name == name) {
-                    name = format!("Chat files {n}");
+                    name = crate::i18n::tf("chat.files.chat_files_2", &[("n", &n)]);
                     n += 1;
                 }
                 self.append_profile(
@@ -542,7 +565,10 @@ impl Workspace {
                     || !w.settings.ai_features
                     || w.sole_profile(&id).is_none()
                 {
-                    return Err("File access changed. Choose the files again.".into());
+                    return Err(crate::i18n::t(
+                        "chat.files.file_access_changed_choose_the_files_again",
+                    )
+                    .into());
                 }
                 let p = &mut w.profiles[index];
                 // A tab can still hold the earlier version. Keep the
@@ -682,7 +708,10 @@ impl Workspace {
                 && p.agent_accessible()
                 && p.checked_agent_refusal().is_none()
         }) else {
-            self.note("Attach the files again to verify access.".into(), cx);
+            self.note(
+                crate::i18n::t("chat.files.attach_the_files_again_to_verify_access").into(),
+                cx,
+            );
             return;
         };
         let id = profile.id.clone();

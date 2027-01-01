@@ -86,7 +86,13 @@ impl Workspace {
                             .font_family(mono.clone())
                             .text_size(px(layout::chrome(11.5)))
                             .text_color(t.text_muted)
-                            .child(view.subtitle.clone()),
+                            .child(match &view.data {
+                                Loaded::Ready(GrantsOf::Object(grants)) => crate::i18n::tf(
+                                    "users.owner",
+                                    &[("base", &view.subtitle), ("grants_owner", &grants.owner)],
+                                ),
+                                _ => view.subtitle.clone(),
+                            }),
                     ),
             )
             .child(
@@ -118,17 +124,23 @@ impl Workspace {
                     segmented(t)
                         .debug_selector(|| "show-grants-members".into())
                         .child(
-                            segmented_choice("grants-roles", "Roles", !view.with_members, true, t)
-                                .on_click(move |_, _, cx| {
-                                    _ = roles_workspace.update(cx, |workspace, cx| {
-                                        workspace.set_grants_members(false, cx)
-                                    });
-                                }),
+                            segmented_choice(
+                                "grants-roles",
+                                crate::i18n::t("sidebar.roles"),
+                                !view.with_members,
+                                true,
+                                t,
+                            )
+                            .on_click(move |_, _, cx| {
+                                _ = roles_workspace.update(cx, |workspace, cx| {
+                                    workspace.set_grants_members(false, cx)
+                                });
+                            }),
                         )
                         .child(
                             segmented_choice(
                                 "grants-with-members",
-                                "With members",
+                                crate::i18n::t("grants_dialog.with_members"),
                                 view.with_members,
                                 true,
                                 t,
@@ -152,8 +164,10 @@ impl Workspace {
                 icon_button("grants-sticky", pin, Tone::Quiet, Control::Compact, t)
                     .debug_selector(|| "show-grants-sticky".into())
                     .tooltip(match view.sticky {
-                        true => "Stop pinning the database, schema or role in view",
-                        false => "Pin the database, schema or role in view while scrolling",
+                        true => {
+                            crate::i18n::t("grants_dialog.stop_pinning_the_database_schema_or_role")
+                        }
+                        false => crate::i18n::t("grants_dialog.pin_the_database_schema_or_role_in"),
                     })
                     .on_click(move |_, _, cx| {
                         _ = sticky.update(cx, |workspace, cx| workspace.toggle_grants_sticky(cx));
@@ -169,7 +183,7 @@ impl Workspace {
                     .bg(t.element_hover)
                     .text_color(t.text_muted)
                     .text_size(px(layout::chrome(11.5)))
-                    .child("Read-only")
+                    .child(crate::i18n::t("mode.read_only"))
                     .into_any_element(),
             })
             .child(
@@ -180,7 +194,7 @@ impl Workspace {
                     Control::Compact,
                     t,
                 )
-                .tooltip("Close")
+                .tooltip(crate::i18n::t("palette.close"))
                 .on_click(move |_, _, cx| {
                     _ = header_close.update(cx, |workspace, cx| {
                         workspace.close_grants_view(cx);
@@ -188,7 +202,11 @@ impl Workspace {
                 }),
             );
 
-        let first_column = if view.of_object { "Role" } else { "Database" };
+        let first_column = if view.of_object {
+            crate::i18n::t("form.role")
+        } else {
+            crate::i18n::t("form.database")
+        };
         let head = |label: String| {
             div()
                 .text_size(px(layout::chrome(layout::TEXT_XS)))
@@ -220,7 +238,7 @@ impl Workspace {
                 .p(px(18.))
                 .debug_selector(|| "show-grants-loading".into())
                 .text_color(t.text_muted)
-                .child("Reading the grants…")
+                .child(crate::i18n::t("users_view.reading_the_grants"))
                 .into_any_element(),
             Loaded::Failed(message) => div()
                 .p(px(18.))
@@ -233,9 +251,15 @@ impl Workspace {
                 .debug_selector(|| "show-grants-empty".into())
                 .text_color(t.text_muted)
                 .child(match (filter.trim().is_empty(), grants) {
-                    (false, _) => "Nothing matches the filter.".to_string(),
-                    (true, GrantsOf::Role(_)) => "The server lists no database.".to_string(),
-                    (true, GrantsOf::Object(_)) => "Nobody holds anything on it.".to_string(),
+                    (false, _) => {
+                        crate::i18n::t("grants_dialog.nothing_matches_the_filter").to_string()
+                    }
+                    (true, GrantsOf::Role(_)) => {
+                        crate::i18n::t("grants_dialog.the_server_lists_no_database").to_string()
+                    }
+                    (true, GrantsOf::Object(_)) => {
+                        crate::i18n::t("grants_dialog.nobody_holds_anything_on_it").to_string()
+                    }
                 })
                 .into_any_element(),
             Loaded::Ready(_) => {
@@ -334,13 +358,13 @@ impl Workspace {
             ))
             .child(legend(
                 mark_chip(Mark::Grantable, 18., t, mono.clone()),
-                "can grant to others",
+                crate::i18n::t("grants_dialog.can_grant_to_others"),
             ))
             .when(view.of_object, |footer| {
                 footer
                     .child(legend(
                         who_icon(Who::NoLogin, "legend", 14., t).into_any_element(),
-                        "cannot log in",
+                        crate::i18n::t("grants_dialog.cannot_log_in"),
                     ))
                     .child(legend(
                         who_icon(Who::Superuser, "legend", 14., t).into_any_element(),
@@ -349,34 +373,46 @@ impl Workspace {
             })
             .child(legend(
                 mark_chip(Mark::Through, 18., t, mono.clone()),
-                "through a role it belongs to",
+                crate::i18n::t("grants.through_a_role_it_belongs_to"),
             ))
             // Only what the table can show: an engine with no PUBLIC or no
             // schemas never marks a cell so.
             .when(!view.of_object && view.matrix.marks_public(), |footer| {
                 footer.child(legend(
                     mark_chip(Mark::Public, 18., t, mono.clone()),
-                    "granted to PUBLIC",
+                    crate::i18n::t("grants.granted_to_public"),
                 ))
             })
             .when(!view.of_object && view.matrix.marks_blocked(), |footer| {
                 footer.child(legend(
                     mark_chip(Mark::Blocked, 18., t, mono.clone()),
-                    "granted, but the schema is closed",
+                    crate::i18n::t("grants_dialog.granted_but_the_schema_is_closed"),
                 ))
             })
-            .child(div().flex_1().min_w(px(160.)).line_height(px(layout::chrome(15.))).child(match (editing, view.of_object) {
-                (true, _) => "A click stages a change. Nothing runs before Run, in the review of every statement.",
-                (false, true) => "Members listed where the engine has role membership. Nothing here runs.",
-                (false, false) => "Effective access, as the server answers for it. Nothing here runs.",
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .line_height(px(layout::chrome(15.)))
+                    .child(match (editing, view.of_object) {
+                        (true, _) => {
+                            crate::i18n::t("grants_dialog.a_click_stages_a_change_nothing_runs")
+                        }
+                        (false, true) => {
+                            crate::i18n::t("grants_dialog.members_listed_where_the_engine_has_role")
+                        }
+                        (false, false) => crate::i18n::t(
+                            "grants_dialog.effective_access_as_the_server_answers_for",
+                        ),
+                    }),
+            )
             .child(
                 self.choice(
                     "show-grants",
                     0,
                     button(
                         "close-shown-grants",
-                        "Close",
+                        crate::i18n::t("palette.close"),
                         Tone::Primary,
                         Control::Standard,
                         t,
@@ -508,27 +544,47 @@ impl Workspace {
         segmented(t)
             .debug_selector(|| "show-grants-mode".into())
             .child(
-                segmented_choice("grants-view", "View", !editing, true, t)
-                    .debug_selector(|| "show-grants-view".into())
-                    .when(staged > 0, |choice| {
-                        choice.tooltip(match staged {
-                            1 => "Back to viewing: drops the change staged".to_string(),
-                            n => format!("Back to viewing: drops the {n} changes staged"),
-                        })
+                segmented_choice(
+                    "grants-view",
+                    crate::i18n::t("menu.view"),
+                    !editing,
+                    true,
+                    t,
+                )
+                .debug_selector(|| "show-grants-view".into())
+                .when(staged > 0, |choice| {
+                    choice.tooltip(match staged {
+                        1 => {
+                            crate::i18n::t("grants_dialog.back_to_viewing_drops_the_change_staged")
+                                .to_string()
+                        }
+                        n => crate::i18n::tf(
+                            "grants_dialog.back_to_viewing_drops_the_changes_staged",
+                            &[("n", &n)],
+                        ),
                     })
-                    .on_click(move |_, _, cx| {
-                        _ = view_workspace
-                            .update(cx, |workspace, cx| workspace.set_grants_editing(false, cx));
-                    }),
+                })
+                .on_click(move |_, _, cx| {
+                    _ = view_workspace
+                        .update(cx, |workspace, cx| workspace.set_grants_editing(false, cx));
+                }),
             )
             .child(
-                segmented_choice("grants-edit", "Edit", editing, true, t)
-                    .debug_selector(|| "show-grants-edit".into())
-                    .tooltip("Stage grants and revokes, to review before any runs")
-                    .on_click(move |_, _, cx| {
-                        _ = edit_workspace
-                            .update(cx, |workspace, cx| workspace.set_grants_editing(true, cx));
-                    }),
+                segmented_choice(
+                    "grants-edit",
+                    crate::i18n::t("settings.keyboard.edit"),
+                    editing,
+                    true,
+                    t,
+                )
+                .debug_selector(|| "show-grants-edit".into())
+                .tooltip(crate::i18n::t(
+                    "grants_dialog.stage_grants_and_revokes_to_review_before",
+                ))
+                .on_click(move |_, _, cx| {
+                    _ = edit_workspace
+                        .update(cx, |workspace, cx| workspace.set_grants_editing(true, cx));
+                }),
             )
             .into_any_element()
     }
@@ -564,11 +620,11 @@ impl Workspace {
             .text_color(t.text_muted)
             .child(key(
                 staged_chip(GrantAction::Grant, 18., t),
-                "to be granted",
+                crate::i18n::t("grants_dialog.to_be_granted"),
             ))
             .child(key(
                 staged_chip(GrantAction::Revoke, 18., t),
-                "to be revoked",
+                crate::i18n::t("grants_dialog.to_be_revoked"),
             ))
             .when(view.of_object, |bar| bar.child(self.grant_to_button(t, cx)))
             .child(
@@ -590,14 +646,14 @@ impl Workspace {
                     .debug_selector(|| "show-grants-staged-count".into())
                     .font_family(mono)
                     .child(match staged {
-                        1 => "1 change".to_string(),
-                        n => format!("{n} changes"),
+                        1 => crate::i18n::t("grants_dialog.1_change").to_string(),
+                        n => crate::i18n::tf("grants_dialog.changes", &[("n", &n)]),
                     }),
             )
             .child(
                 button(
                     "grants-discard",
-                    "Discard",
+                    crate::i18n::t("toolbar.discard"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -612,7 +668,7 @@ impl Workspace {
             .child(
                 button(
                     "grants-review",
-                    "Review changes…",
+                    crate::i18n::t("grants_dialog.review_changes"),
                     if staged == 0 {
                         Tone::Quiet
                     } else {
@@ -653,7 +709,7 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         button(
             "grants-grant-to",
-            "Grant to…",
+            crate::i18n::t("grants_dialog.grant_to"),
             Tone::Quiet,
             Control::Compact,
             t,
@@ -661,8 +717,8 @@ impl Workspace {
         .debug_selector(|| "show-grants-grant-to".into())
         .disabled(candidates.is_empty())
         .tooltip(match candidates.is_empty() {
-            true => "Every role is listed already",
-            false => "List a role that holds nothing here, to grant it something",
+            true => crate::i18n::t("grants_dialog.every_role_is_listed_already"),
+            false => crate::i18n::t("grants_dialog.list_a_role_that_holds_nothing_here"),
         })
         .child(
             Icon::default()
@@ -852,7 +908,7 @@ impl Workspace {
                                         1,
                                         button(
                                             "role-form-cancel",
-                                            "Cancel",
+                                            crate::i18n::t("menu.cancel"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             t,
@@ -873,7 +929,7 @@ impl Workspace {
                                         0,
                                         button(
                                             "role-form-review",
-                                            "Review…",
+                                            crate::i18n::t("grants_dialog.review"),
                                             Tone::Primary,
                                             Control::Standard,
                                             t,

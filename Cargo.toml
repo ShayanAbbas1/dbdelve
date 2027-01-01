@@ -21,6 +21,7 @@ publish = false
 # republish of zed main. gpui-component depends on it under the name `gpui`, so
 # taking it here is what keeps one copy of the framework in the graph.
 [dependencies]
+sys-locale = "0.3.2"
 # Empty working directory for each local ACP session, and private staging
 # files beside a backup, published without replacing a file.
 tempfile = "=3.27.0"

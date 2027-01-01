@@ -511,8 +511,8 @@ fn render_split(
 
 fn scratch_label(position: usize) -> String {
     match position {
-        0 => "New Query".to_string(),
-        _ => format!("New Query {}", position + 1),
+        0 => crate::i18n::t("menu.new_query").to_string(),
+        _ => crate::i18n::tf("views.new_query", &[("position_1", &(position + 1))]),
     }
 }
 
@@ -684,18 +684,24 @@ fn render_editor_surface(
                 // name and is reached by Ctrl-click on one, and Show Code
                 // Actions, which nothing provides.
                 .context_menu(|menu, _, cx| {
-                    menu.menu("Cut", Box::new(input::Cut))
-                        .menu("Copy", Box::new(input::Copy))
+                    menu.menu(crate::i18n::t("views.cut"), Box::new(input::Cut))
+                        .menu(crate::i18n::t("result_grid.copy"), Box::new(input::Copy))
                         .menu_with_disabled(
-                            "Paste",
+                            crate::i18n::t("views.paste"),
                             cx.read_from_clipboard().is_none(),
                             Box::new(input::Paste),
                         )
                         .separator()
-                        .menu("Select All", Box::new(input::SelectAll))
+                        .menu(
+                            crate::i18n::t("views.select_all"),
+                            Box::new(input::SelectAll),
+                        )
                         .separator()
-                        .menu("Format Query", Box::new(FormatQuery))
-                        .menu("Toggle Line Comment", Box::new(ToggleComment))
+                        .menu(crate::i18n::t("views.format_query"), Box::new(FormatQuery))
+                        .menu(
+                            crate::i18n::t("views.toggle_line_comment"),
+                            Box::new(ToggleComment),
+                        )
                 }),
         );
     // Leave the full resize band clear of the toolbar and header buttons.
@@ -811,7 +817,7 @@ fn render_query_surface(
             .justify_center()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.text_faint)
-            .child("Open a table from the sidebar, or start a new query.")
+            .child(crate::i18n::t("views.open_a_table_from_the_sidebar_or"))
             .into_any_element();
     };
     // Scopes this tab's scroll state (plan, grid, row panel) to its own id, so
@@ -927,17 +933,21 @@ fn render_query_surface(
             )
         } else {
             let label = match shown_state {
-                _ if tab.results_hidden => "Results hidden".to_string(),
-                _ if tab.messages_shown() => "Messages".to_string(),
+                _ if tab.results_hidden => crate::i18n::t("views.results_hidden").to_string(),
+                _ if tab.messages_shown() => crate::i18n::t("views.messages").to_string(),
                 QueryState::Complete { rows, .. } => format!(
                     "{} {}",
                     group_thousands(*rows as u64),
-                    if *rows == 1 { "row" } else { "rows" }
+                    if *rows == 1 {
+                        crate::i18n::t("palette.row")
+                    } else {
+                        crate::i18n::t("palette.rows_2")
+                    }
                 ),
-                QueryState::Running { .. } => "Running…".to_string(),
-                QueryState::Failed(_) => "Query failed".to_string(),
-                QueryState::Explained { .. } => "Plan".to_string(),
-                QueryState::Idle => "Results".to_string(),
+                QueryState::Running { .. } => crate::i18n::t("views.running").to_string(),
+                QueryState::Failed(_) => crate::i18n::t("views.query_failed").to_string(),
+                QueryState::Explained { .. } => crate::i18n::t("views.plan").to_string(),
+                QueryState::Idle => crate::i18n::t("settings.group.results").to_string(),
             };
             let t = *theme(cx);
             control_row()
@@ -969,14 +979,17 @@ fn data_file_banner(
 ) -> Option<AnyElement> {
     use crate::session::DataSource;
     let label = match &tab.source {
-        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path, _) => format!(
-            "Disconnected · {}",
-            crate::ui::visible(&crate::sql_file::file_name(path)).display
+        DataSource::Reconnect(Some(path)) | DataSource::Unavailable(path, _) => crate::i18n::tf(
+            "views.disconnected",
+            &[(
+                "value1",
+                &(crate::ui::visible(&crate::sql_file::file_name(path)).display),
+            )],
         ),
         // Older scratch tabs have no file identity. Keep the manual
         // picker in AI Features without labelling ordinary SQL disconnected.
         DataSource::Reconnect(None) => return None,
-        DataSource::Checking(..) => "Checking data file…".into(),
+        DataSource::Checking(..) => crate::i18n::t("views.checking_data_file").into(),
         _ => return None,
     };
     let t = *theme(cx);
@@ -998,7 +1011,7 @@ fn data_file_banner(
                     row.child(
                         button(
                             "reconnect-all",
-                            "Reconnect all…",
+                            crate::i18n::t("settings_panel.reconnect_all"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
@@ -1015,7 +1028,7 @@ fn data_file_banner(
                     div().debug_selector(|| "reconnect-file".into()).child(
                         button(
                             "reconnect-file",
-                            "Reconnect file…",
+                            crate::i18n::t("settings_panel.reconnect_file"),
                             Tone::Quiet,
                             Control::Compact,
                             t,
@@ -1043,8 +1056,8 @@ fn render_file_banner(
     // Asking first: a file deleted and then written again is still `None`
     // in `saved`, but it is there to reload.
     let label = match () {
-        _ if asking => "Changed on disk",
-        _ if file.saved.is_none() => "Deleted on disk",
+        _ if asking => crate::i18n::t("views.changed_on_disk"),
+        _ if file.saved.is_none() => crate::i18n::t("views.deleted_on_disk"),
         _ => return None,
     };
     let reload = cx.entity().downgrade();
@@ -1061,22 +1074,32 @@ fn render_file_banner(
             .child(div().flex_1())
             .when(asking, |row| {
                 row.child(
-                    button("reload-file", "Reload", Tone::Quiet, Control::Compact, t).on_click(
-                        move |_, window, cx| {
-                            _ = reload.update(cx, |workspace, cx| {
-                                workspace.answer_file_bar(id, true, window, cx);
-                            });
-                        },
-                    ),
+                    button(
+                        "reload-file",
+                        crate::i18n::t("views.reload"),
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .on_click(move |_, window, cx| {
+                        _ = reload.update(cx, |workspace, cx| {
+                            workspace.answer_file_bar(id, true, window, cx);
+                        });
+                    }),
                 )
                 .child(
-                    button("keep-mine", "Keep Mine", Tone::Quiet, Control::Compact, t).on_click(
-                        move |_, window, cx| {
-                            _ = keep.update(cx, |workspace, cx| {
-                                workspace.answer_file_bar(id, false, window, cx);
-                            });
-                        },
-                    ),
+                    button(
+                        "keep-mine",
+                        crate::i18n::t("views.keep_mine"),
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .on_click(move |_, window, cx| {
+                        _ = keep.update(cx, |workspace, cx| {
+                            workspace.answer_file_bar(id, false, window, cx);
+                        });
+                    }),
                 )
             })
             .into_any_element(),
@@ -1220,12 +1243,23 @@ fn render_plan(
                             // is the thing a plan is usually read to find.
                             .children(node.actual.map(|actual| {
                                 metric(
-                                    "actual",
-                                    format!(
-                                        "{:.3} ms · {} rows · {} loops",
-                                        actual.total_ms,
-                                        round_count(actual.rows),
-                                        round_count(actual.loops)
+                                    crate::i18n::t("views.actual"),
+                                    crate::i18n::tf(
+                                        "views.ms_rows_loops",
+                                        &[
+                                            (
+                                                "actual_total_ms",
+                                                &(format_args!("{:.3}", actual.total_ms)),
+                                            ),
+                                            (
+                                                "round_count_actual_rows",
+                                                &(round_count(actual.rows)),
+                                            ),
+                                            (
+                                                "round_count_actual_loops",
+                                                &(round_count(actual.loops)),
+                                            ),
+                                        ],
                                     ),
                                     t.success.into(),
                                 )
@@ -1234,7 +1268,10 @@ fn render_plan(
                                 |parallel| {
                                     plan_chip(
                                         plan_id("plan-parallel", scope, index),
-                                        format!("parallel ×{} workers", parallel.workers),
+                                        crate::i18n::tf(
+                                            "views.parallel_workers",
+                                            &[("parallel_workers", &parallel.workers)],
+                                        ),
                                         t.text_muted.into(),
                                         parallel_tooltip(parallel.workers),
                                     )
@@ -1254,22 +1291,37 @@ fn render_plan(
                             }))
                             .children(node.estimated.map(|estimated| {
                                 metric(
-                                    "est",
-                                    format!(
-                                        "cost {:.2} · {} rows",
-                                        estimated.total_cost,
-                                        round_count(estimated.rows)
+                                    crate::i18n::t("views.est"),
+                                    crate::i18n::tf(
+                                        "views.cost_rows",
+                                        &[
+                                            (
+                                                "estimated_total_cost",
+                                                &(format_args!("{:.2}", estimated.total_cost)),
+                                            ),
+                                            (
+                                                "round_count_estimated_rows",
+                                                &(round_count(estimated.rows)),
+                                            ),
+                                        ],
                                     ),
                                     t.syntax_number.into(),
                                 )
                             }))
                             .children(drawn.value.map(|value| match analysis.basis {
-                                Basis::Measured => {
-                                    metric("self", format!("{value:.3} ms"), t.text_muted.into())
-                                }
-                                _ => {
-                                    metric("self", format!("cost {value:.2}"), t.text_muted.into())
-                                }
+                                Basis::Measured => metric(
+                                    crate::i18n::t("views.self"),
+                                    format!("{value:.3} ms"),
+                                    t.text_muted.into(),
+                                ),
+                                _ => metric(
+                                    "self",
+                                    crate::i18n::tf(
+                                        "views.cost",
+                                        &[("value", &(format_args!("{:.2}", value)))],
+                                    ),
+                                    t.text_muted.into(),
+                                ),
                             })),
                     ),
             )
@@ -1327,43 +1379,54 @@ fn render_plan(
                 // summing to less than the statement's own time are explained
                 // rather than looking like a mistake. Both figures are set
                 // together, and zipping them needs no unwrap.
+                .children(analysis.outside_nodes_ms.zip(analysis.execution_ms).map(
+                    |(outside, execution)| {
+                        plan_chip(
+                            plan_id("plan-outside", scope, 0),
+                            crate::i18n::tf(
+                                "views.not_in_any_node_ms",
+                                &[("outside", &(format_args!("{:.1}", outside)))],
+                            ),
+                            t.text_muted.into(),
+                            crate::i18n::tf(
+                                "views.execution_time_was_ms_the_nodes_times",
+                                &[
+                                    ("execution", &(format_args!("{:.3}", execution))),
+                                    (
+                                        "execution_outside",
+                                        &(format_args!("{:.3}", execution - outside)),
+                                    ),
+                                ],
+                            ),
+                        )
+                        .flex_shrink_0()
+                    },
+                ))
                 .children(
-                    analysis
-                        .outside_nodes_ms
-                        .zip(analysis.execution_ms)
-                        .map(|(outside, execution)| {
-                            plan_chip(
-                                plan_id("plan-outside", scope, 0),
-                                format!("not in any node {outside:.1} ms"),
-                                t.text_muted.into(),
-                                format!(
-                                    "Execution Time was {execution:.3} ms; the nodes' times add up to {:.3} ms",
-                                    execution - outside
-                                ),
-                            )
-                            .flex_shrink_0()
+                    plan.summary
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (label, value))| {
+                            // A `JIT` or `Planning` line can run to a paragraph, and the
+                            // header is one line. The whole value is a hover away.
+                            let clipped = clip_summary(value);
+                            let shown = clipped.clone().unwrap_or_else(|| value.clone());
+                            div()
+                                .id(plan_id("plan-summary", scope, index))
+                                .flex_shrink_0()
+                                .flex()
+                                .gap(px(layout::SPACE_XS))
+                                .text_size(px(layout::chrome(layout::TEXT_XS)))
+                                .child(div().text_color(t.text_faint).child(label.clone()))
+                                .child(div().text_color(t.text).child(shown))
+                                .when(clipped.is_some(), |entry| {
+                                    let whole = format!("{label} {value}");
+                                    entry.tooltip(move |window, cx| {
+                                        Tooltip::new(whole.clone()).build(window, cx)
+                                    })
+                                })
                         }),
                 )
-                .children(plan.summary.iter().enumerate().map(|(index, (label, value))| {
-                    // A `JIT` or `Planning` line can run to a paragraph, and the
-                    // header is one line. The whole value is a hover away.
-                    let clipped = clip_summary(value);
-                    let shown = clipped.clone().unwrap_or_else(|| value.clone());
-                    div()
-                        .id(plan_id("plan-summary", scope, index))
-                        .flex_shrink_0()
-                        .flex()
-                        .gap(px(layout::SPACE_XS))
-                        .text_size(px(layout::chrome(layout::TEXT_XS)))
-                        .child(div().text_color(t.text_faint).child(label.clone()))
-                        .child(div().text_color(t.text).child(shown))
-                        .when(clipped.is_some(), |entry| {
-                            let whole = format!("{label} {value}");
-                            entry.tooltip(move |window, cx| {
-                                Tooltip::new(whole.clone()).build(window, cx)
-                            })
-                        })
-                }))
                 .child(match plan_copied {
                     true => div()
                         .flex_shrink_0()
@@ -1383,7 +1446,7 @@ fn render_plan(
                         )
                         .into_any_element(),
                     false => icon_button("copy-plan", icon::COPY, Tone::Quiet, Control::Compact, t)
-                        .tooltip("Copy plan")
+                        .tooltip(crate::i18n::t("palette.copy_plan"))
                         .on_click(cx.listener(|workspace, _, _, cx| workspace.copy_plan(cx)))
                         .into_any_element(),
                 }),
@@ -1431,9 +1494,12 @@ fn tier_colour(tier: Tier, t: &Theme) -> Hsla {
 /// server's plan text, so it can be as large as a `u32`, and the leader is
 /// added without overflowing it.
 fn parallel_tooltip(workers: u32) -> String {
-    format!(
-        "Times below are per-worker averages over {} participants: {workers} workers and the leader",
-        u64::from(workers) + 1,
+    crate::i18n::tf(
+        "views.times_below_are_per_worker_averages_over",
+        &[
+            ("u64_from_workers_1", &(u64::from(workers) + 1)),
+            ("workers", &workers),
+        ],
     )
 }
 
@@ -1493,16 +1559,19 @@ fn misestimate_text(miss: &Misestimate) -> String {
 /// a sentence.
 fn misestimate_tooltip(miss: &Misestimate, estimated: Option<f64>, actual: Option<f64>) -> String {
     let which = match miss.direction {
-        Direction::Under => "fewer",
-        Direction::Over => "more",
+        Direction::Under => crate::i18n::t("views.fewer"),
+        Direction::Over => crate::i18n::t("views.more"),
     };
     match estimated.zip(actual) {
-        Some((estimated, actual)) => format!(
-            "planner expected {which} rows: estimated {}, got {} per loop",
-            round_count(estimated),
-            round_count(actual)
+        Some((estimated, actual)) => crate::i18n::tf(
+            "views.planner_expected_rows_estimated_got_per_loop",
+            &[
+                ("which", &which),
+                ("round_count_estimated", &(round_count(estimated))),
+                ("round_count_actual", &(round_count(actual))),
+            ],
         ),
-        None => format!("planner expected {which} rows"),
+        None => crate::i18n::tf("views.planner_expected_rows", &[("which", &which)]),
     }
 }
 
@@ -1808,7 +1877,7 @@ fn render_filter_bar(
                     icon_label_button(
                         "add-filter",
                         icon::PLUS,
-                        "Add filter",
+                        crate::i18n::t("palette.add_filter"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -1874,7 +1943,7 @@ fn filter_conditions(
                             false => filter
                                 .column
                                 .clone()
-                                .unwrap_or_else(|| "Column…".to_string()),
+                                .unwrap_or_else(|| crate::i18n::t("views.column").to_string()),
                         },
                         Tone::Quiet,
                         Control::Compact,
@@ -1981,7 +2050,7 @@ fn filter_conditions(
                         t,
                     )
                     .debug_selector(move || format!("remove-filter-{row}"))
-                    .tooltip("Remove filter")
+                    .tooltip(crate::i18n::t("views.remove_filter"))
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(Box::new(RemoveFilter { row }), cx);
                     }),
@@ -1995,8 +2064,8 @@ fn join_button(id: impl Into<gpui::ElementId>, conjunction: Conjunction, t: Them
     button(id, conjunction.as_str(), Tone::Quiet, Control::Compact, t)
         .min_w(px(layout::chrome(FILTER_JOIN_WIDTH)))
         .tooltip(match conjunction {
-            Conjunction::And => "Switch to OR",
-            Conjunction::Or => "Switch to AND",
+            Conjunction::And => crate::i18n::t("views.switch_to_or"),
+            Conjunction::Or => crate::i18n::t("views.switch_to_and"),
         })
 }
 
@@ -2065,15 +2134,18 @@ impl RenderOnce for FilterValue {
                     })
                     // The query editor's menu, less what a filter has no use for.
                     .context_menu(|menu, _, cx| {
-                        menu.menu("Cut", Box::new(input::Cut))
-                            .menu("Copy", Box::new(input::Copy))
+                        menu.menu(crate::i18n::t("views.cut"), Box::new(input::Cut))
+                            .menu(crate::i18n::t("result_grid.copy"), Box::new(input::Copy))
                             .menu_with_disabled(
-                                "Paste",
+                                crate::i18n::t("views.paste"),
                                 cx.read_from_clipboard().is_none(),
                                 Box::new(input::Paste),
                             )
                             .separator()
-                            .menu("Select All", Box::new(input::SelectAll))
+                            .menu(
+                                crate::i18n::t("views.select_all"),
+                                Box::new(input::SelectAll),
+                            )
                     }),
             )
     }
@@ -2240,9 +2312,9 @@ fn render_new_row_panel(
     // Only where it holds for every field: MongoDB leaves an emptied field
     // out, and Redis one that is not text.
     let hint = if form.fields.iter().all(|field| field.sends_empty) {
-        "DEFAULT leaves a column out, so it keeps its default. Anything typed is sent, even when emptied again."
+        crate::i18n::t("views.default_leaves_a_column_out_so_it")
     } else {
-        "DEFAULT leaves a column out, so it keeps its default."
+        crate::i18n::t("views.default_leaves_a_column_out_so_it_2")
     };
 
     div()
@@ -2251,7 +2323,7 @@ fn render_new_row_panel(
         .flex_col()
         .gap(px(layout::SPACE_MD))
         .p(px(layout::SPACE_MD))
-        .child(section_label(t, "Insert"))
+        .child(section_label(t, crate::i18n::t("toolbar.insert")))
         // The one line that says what an empty field means, because the
         // three-way rule is invisible otherwise.
         .child(
@@ -2280,7 +2352,7 @@ fn render_new_row_panel(
                 .child(
                     button(
                         "cancel-new-row",
-                        "Cancel",
+                        crate::i18n::t("menu.cancel"),
                         Tone::Quiet,
                         Control::Standard,
                         t,
@@ -2325,8 +2397,8 @@ fn render_routine(
         return div().into_any_element();
     };
     let kind = match routine.kind {
-        RoutineKind::Function => "Function",
-        RoutineKind::Procedure => "Procedure",
+        RoutineKind::Function => crate::i18n::t("views.function"),
+        RoutineKind::Procedure => crate::i18n::t("views.procedure"),
     };
 
     let workspace = cx.entity().downgrade();
@@ -2338,7 +2410,7 @@ fn render_routine(
     let shown = match definition {
         DdlText::Loading => div()
             .text_color(t.text_muted)
-            .child("Reading the definition…"),
+            .child(crate::i18n::t("views.reading_the_definition")),
         DdlText::Failed(message) => div()
             .debug_selector(|| "routine-failed".into())
             .text_color(t.danger)
@@ -2377,24 +2449,31 @@ fn render_routine(
                         .text_size(px(layout::chrome(layout::TEXT_SM)))
                         .text_color(t.text_muted)
                         .child(kind)
-                        .child(format!("Language: {}", routine.language))
-                        .children(
-                            (!routine.result_type.is_empty())
-                                .then(|| div().child(format!("Returns: {}", routine.result_type))),
-                        )
+                        .child(crate::i18n::tf(
+                            "views.language",
+                            &[("routine_language", &routine.language)],
+                        ))
+                        .children((!routine.result_type.is_empty()).then(|| {
+                            div().child(crate::i18n::tf(
+                                "views.returns",
+                                &[("routine_result_type", &routine.result_type)],
+                            ))
+                        }))
                         .child(
-                            button("copy-routine", "Copy", Tone::Quiet, Control::Compact, t)
-                                .debug_selector(|| "copy-routine".into())
-                                .disabled(copied.is_empty())
-                                .on_click(move |_, _, cx| {
-                                    _ = workspace.update(cx, |workspace, cx| {
-                                        workspace.copy_routine_definition(
-                                            &name,
-                                            copied.clone(),
-                                            cx,
-                                        );
-                                    });
-                                }),
+                            button(
+                                "copy-routine",
+                                crate::i18n::t("result_grid.copy"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "copy-routine".into())
+                            .disabled(copied.is_empty())
+                            .on_click(move |_, _, cx| {
+                                _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.copy_routine_definition(&name, copied.clone(), cx);
+                                });
+                            }),
                         ),
                 ),
         )
@@ -2531,7 +2610,7 @@ fn render_results(
                             div()
                                 .text_color(t.text_faint)
                                 .debug_selector(|| "json-row-limit".into())
-                                .child("Row limit reached"),
+                                .child(crate::i18n::t("views.row_limit_reached")),
                         )
                     },
                 );
@@ -2609,7 +2688,10 @@ fn result_view_tabs(session: &Session, cx: &mut Context<Workspace>) -> Option<An
             let blocked = session.view_blocked(view, cx);
             let selector = format!("{}-results", view.label().to_lowercase());
             choice_button(selector.clone(), view.label(), shown == view, t, cx)
-                .accessibility_label(format!("Show results {}", view.phrase()))
+                .accessibility_label(crate::i18n::tf(
+                    "views.show_results",
+                    &[("view_phrase", &(view.phrase()))],
+                ))
                 .debug_selector(move || selector)
                 .disabled(blocked.is_some())
                 .when_some(blocked, |button, why| button.tooltip(why))
@@ -2728,8 +2810,9 @@ pub(crate) fn put_on_clipboard(copied: result_grid::Copied, cx: &mut App) -> Res
             tracing::debug!(%error, "the clipboard refused HTML");
             cx.default_global::<HtmlClipboard>().copied = None;
             copy_to_clipboard(copied.item, cx);
-            Err(format!(
-                "Copied the HTML as text: the clipboard would not take it as HTML here ({error})."
+            Err(crate::i18n::tf(
+                "views.copied_the_html_as_text_the_clipboard",
+                &[("error", &error)],
             ))
         }
     }
@@ -2902,24 +2985,29 @@ fn render_json_results(
         *json.writing.borrow_mut() = Some(writing);
     }
     let status = match json.shown.get() {
-        None => Some(("json-formatting", "Formatting JSON…".to_string())),
+        None => Some((
+            "json-formatting",
+            crate::i18n::t("views.formatting_json").to_string(),
+        )),
         Some((0, 1)) => Some((
             "json-row-too-large",
-            "The row is too large to show here. Copy JSON copies it.".to_string(),
+            crate::i18n::t("views.the_row_is_too_large_to_show").to_string(),
         )),
         Some((0, total)) if total > 0 => Some((
             "json-row-too-large",
-            format!(
-                "The first row is too large to show here. Copy JSON copies all {} rows.",
-                group_thousands(total as u64)
+            crate::i18n::tf(
+                "views.the_first_row_is_too_large_to",
+                &[("value1", &(group_thousands(total as u64)))],
             ),
         )),
         Some((shown, total)) if shown < total => Some((
             "json-preview-cut",
-            format!(
-                "Showing {} of {} rows. Copy JSON copies all of them.",
-                group_thousands(shown as u64),
-                group_thousands(total as u64)
+            crate::i18n::tf(
+                "views.showing_of_rows_copy_json_copies_all",
+                &[
+                    ("value1", &(group_thousands(shown as u64))),
+                    ("value2", &(group_thousands(total as u64))),
+                ],
             ),
         )),
         Some(_) => None,
@@ -2939,12 +3027,12 @@ fn render_json_results(
             controls.child(
                 button(
                     "copy-json-results",
-                    "Copy JSON",
+                    crate::i18n::t("views.copy_json"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
                 )
-                .accessibility_label("Copy JSON")
+                .accessibility_label(crate::i18n::t("views.copy_json"))
                 .debug_selector(|| "copy-json-results".into())
                 .on_click(move |_, window, cx| {
                     // The editor holds a preview, so the array is written
@@ -3023,7 +3111,7 @@ fn render_json_results(
                         .appearance(false)
                         .bordered(false)
                         .readonly(true)
-                        .aria_label("JSON results")
+                        .aria_label(crate::i18n::t("views.json_results"))
                         .font_family(fonts(cx).editor.clone())
                         .text_size(px(layout::grid(layout::BODY_FONT_SIZE))),
                 ),
@@ -3050,13 +3138,15 @@ fn idle_results(bindings: &HashMap<String, String>, cx: &mut Context<Workspace>)
                 .when_some(chord_for("run_query", bindings), |row, chord| {
                     row.child(keycaps(&chord, t))
                 })
-                .child("Run the selection or current statement"),
+                .child(crate::i18n::t(
+                    "views.run_the_selection_or_current_statement",
+                )),
         )
         .child(
             icon_label_button(
                 "idle-history",
                 icon::HISTORY,
-                "Query history",
+                crate::i18n::t("views.query_history"),
                 Tone::Quiet,
                 Control::Compact,
                 t,
@@ -3077,9 +3167,9 @@ fn idle_results(bindings: &HashMap<String, String>, cx: &mut Context<Workspace>)
 /// its columns before the first row ends a cancelled read here, not as an error.
 fn empty_outcome(cancelled: bool, rows_affected: Option<u64>) -> String {
     match rows_affected {
-        _ if cancelled => "Cancelled before any rows arrived.".into(),
-        Some(rows) => format!("Query completed. Server row count: {rows}."),
-        None => "Query completed.".into(),
+        _ if cancelled => crate::i18n::t("views.cancelled_before_any_rows_arrived").into(),
+        Some(rows) => crate::i18n::tf("views.query_completed_server_row_count", &[("rows", &rows)]),
+        None => crate::i18n::t("views.query_completed").into(),
     }
 }
 
@@ -3133,9 +3223,9 @@ fn render_result_body(
     // handle names -- the window is left with a focused handle no element
     // tracks, and no dispatch path for anything, `secondary-w` included.
     let loading = match query {
-        QueryState::Idle if query_tab.is_none() && !has_rows => {
-            Some(centered(quiet_line("Waiting for preview…".into())))
-        }
+        QueryState::Idle if query_tab.is_none() && !has_rows => Some(centered(quiet_line(
+            crate::i18n::t("views.waiting_for_preview").into(),
+        ))),
         QueryState::Running { .. } if !has_rows => render_running(query, None, cx).map(centered),
         _ => None,
     };
@@ -3154,11 +3244,20 @@ fn render_result_body(
                 .and_then(|tab| error_in_buffer(tab, cx))
                 .map(|(at, _)| at);
             let position = match (at, error.position) {
-                (None, Some(position)) => format!(" (at byte {position})"),
+                (None, Some(position)) => {
+                    crate::i18n::tf("views.at_byte", &[("position", &position)])
+                }
                 _ => String::new(),
             };
-            let jump =
-                at.map(|at| format!("Go to line {}, column {}", at.line + 1, at.character + 1));
+            let jump = at.map(|at| {
+                crate::i18n::tf(
+                    "views.go_to_line_column",
+                    &[
+                        ("at_line_1", &(at.line + 1)),
+                        ("at_character_1", &(at.character + 1)),
+                    ],
+                )
+            });
             Some(render_query_error(
                 &error.message,
                 &position,
@@ -3466,7 +3565,7 @@ fn result_switcher(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyEle
                 .first()
                 .map(|said| query_label(said.sql))
                 .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| "Result".into());
+                .unwrap_or_else(|| crate::i18n::t("views.result").into());
             vec![result_chip(
                 tab.id,
                 0,
@@ -3483,7 +3582,7 @@ fn result_switcher(tab: &QueryTab, cx: &mut Context<Workspace>) -> Option<AnyEle
         let id = tab.id;
         chips.push(
             switcher_chip("messages-chip", messages_shown, false, t)
-                .child("Messages")
+                .child(crate::i18n::t("views.messages"))
                 .child(div().text_color(t.text_faint).child(compact_count(count)))
                 .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
                     workspace.show_messages(Tab::Query(id), cx);
@@ -3559,10 +3658,19 @@ fn result_chip(
     let t = *theme(cx);
     let queued = matches!(state, QueryState::Idle);
     let (readout, tint) = match state {
-        QueryState::Idle => (Some("queued".to_string()), t.text_faint),
-        QueryState::Running { .. } => (Some("running".to_string()), t.text_muted),
+        QueryState::Idle => (
+            Some(crate::i18n::t("views.queued").to_string()),
+            t.text_faint,
+        ),
+        QueryState::Running { .. } => (
+            Some(crate::i18n::t("views.running_2").to_string()),
+            t.text_muted,
+        ),
         QueryState::Complete { rows, .. } => (Some(compact_count(*rows)), t.text_faint),
-        QueryState::Failed(_) => (Some("failed".to_string()), t.danger),
+        QueryState::Failed(_) => (
+            Some(crate::i18n::t("status.tx_failed").to_string()),
+            t.danger,
+        ),
         _ => (None, t.text_faint),
     };
     switcher_chip(("queued-result", index), selected, queued, t)
@@ -3657,16 +3765,16 @@ fn render_query_error(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.danger)
                         .child(if disconnected {
-                            "Connection failed"
+                            crate::i18n::t("views.connection_failed")
                         } else {
-                            "Query failed"
+                            crate::i18n::t("views.query_failed")
                         }),
                 )
                 .child(
                     icon_label_button(
                         "copy-error",
                         icon::COPY,
-                        "Copy error",
+                        crate::i18n::t("views.copy_error"),
                         Tone::Quiet,
                         Control::Compact,
                         t,
@@ -3778,8 +3886,8 @@ fn render_messages(
 /// "Paste rows with ⌘V or import a file…", each half a way in.
 fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> AnyElement {
     let paste = match chord.is_empty() {
-        true => "Paste rows".to_string(),
-        false => format!("Paste rows with {chord}"),
+        true => crate::i18n::t("views.paste_rows").to_string(),
+        false => crate::i18n::tf("views.paste_rows_with", &[("chord", &chord)]),
     };
     div()
         .flex()
@@ -3794,11 +3902,11 @@ fn import_invite_line(chord: &str, t: Theme, cx: &mut Context<Workspace>) -> Any
                     workspace.import_rows_from_clipboard(&ImportRowsFromClipboard, window, cx)
                 })),
         )
-        .child("or")
+        .child(crate::i18n::t("views.or"))
         .child(
             button(
                 "import-file",
-                "import a file…",
+                crate::i18n::t("views.import_a_file"),
                 Tone::Quiet,
                 Control::Inline,
                 t,
@@ -3847,7 +3955,7 @@ fn render_row_inspector(
                         (delegate.offers_null(col), "NULL", NewValue::Null),
                         (
                             delegate.offers_empty(col),
-                            "Empty",
+                            crate::i18n::t("views.empty"),
                             NewValue::Value(SharedString::default()),
                         ),
                         (delegate.offers_default(col), "DEFAULT", NewValue::Default),
@@ -3903,7 +4011,11 @@ fn render_row_inspector(
                         .h(px(layout::chrome(layout::TAB_HEIGHT)))
                         .flex()
                         .items_center()
-                        .child(fold("show-row-inspector", "Show the row panel", cx)),
+                        .child(fold(
+                            "show-row-inspector",
+                            crate::i18n::t("views.show_the_row_panel"),
+                            cx,
+                        )),
                 )
                 .into_any_element(),
         );
@@ -3967,8 +4079,8 @@ fn render_row_inspector(
             t,
         )
         .tooltip(match editing {
-            true => "Done editing",
-            false => "Edit this row",
+            true => crate::i18n::t("views.done_editing"),
+            false => crate::i18n::t("views.edit_this_row"),
         })
         .debug_selector(|| "edit-row-inspector".into())
         .on_click(cx.listener(|workspace, _, _, cx| {
@@ -3997,12 +4109,14 @@ fn render_row_inspector(
                             // A row added in the grid is past the rows the
                             // result has, and "3 of 2" would read as a bug.
                             .child(match row_ix < rows {
-                                true => format!(
-                                    "Row {} of {}",
-                                    group_thousands(row_ix as u64 + 1),
-                                    group_thousands(rows as u64)
+                                true => crate::i18n::tf(
+                                    "views.row_of",
+                                    &[
+                                        ("value1", &(group_thousands(row_ix as u64 + 1))),
+                                        ("value2", &(group_thousands(rows as u64))),
+                                    ],
                                 ),
-                                false => "New row".to_string(),
+                                false => crate::i18n::t("views.new_row").to_string(),
                             }),
                     )
                     .child(
@@ -4011,7 +4125,11 @@ fn render_row_inspector(
                             .flex()
                             .items_center()
                             .children(edit_toggle)
-                            .child(fold("hide-row-inspector", "Hide the row panel", cx))
+                            .child(fold(
+                                "hide-row-inspector",
+                                crate::i18n::t("views.hide_the_row_panel"),
+                                cx,
+                            ))
                             .child(
                                 icon_button(
                                     "close-row-inspector",
@@ -4020,7 +4138,7 @@ fn render_row_inspector(
                                     Control::Compact,
                                     t,
                                 )
-                                .tooltip("Close the row panel")
+                                .tooltip(crate::i18n::t("views.close_the_row_panel"))
                                 .on_click(move |_, _, cx| {
                                     table.update(cx, |table, cx| table.clear_selection(cx));
                                 }),
@@ -4066,7 +4184,7 @@ fn render_row_inspector(
                                 .p(px(layout::SPACE_SM))
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
-                                .child("No matching columns"),
+                                .child(crate::i18n::t("views.no_matching_columns")),
                         )
                     })
                     .children(fields.into_iter().enumerate().map(|(ix, (col_ix, field))| {
@@ -4101,7 +4219,7 @@ fn render_row_inspector(
                                         Control::Compact,
                                         t,
                                     )
-                                    .tooltip("Copy value")
+                                    .tooltip(crate::i18n::t("views.copy_value"))
                                     .on_click(cx.listener(
                                         move |workspace, _, _, cx| {
                                             workspace.copy_row_field(row_ix, col_ix, cx);
@@ -4517,7 +4635,10 @@ pub(crate) fn row_limit_menu(
             )
             .into_any_element();
     }
-    let label = limit.map_or_else(|| "No limit".to_string(), rows_label);
+    let label = limit.map_or_else(
+        || crate::i18n::t("row_limit.no_limit").to_string(),
+        rows_label,
+    );
     let pick = move |rows: Option<usize>| -> Box<dyn gpui::Action> {
         match target {
             LimitTarget::Query(editor) => Box::new(QueryMenu {
@@ -4545,7 +4666,11 @@ pub(crate) fn row_limit_menu(
         )
         .dropdown_menu(move |menu, _, _| {
             let menu = menu
-                .menu_with_check("No limit", limit.is_none(), pick(None))
+                .menu_with_check(
+                    crate::i18n::t("row_limit.no_limit"),
+                    limit.is_none(),
+                    pick(None),
+                )
                 .separator();
             let custom = limit.filter(|rows| !ROW_LIMITS.contains(rows));
             ROW_LIMITS
@@ -4556,8 +4681,11 @@ pub(crate) fn row_limit_menu(
                 .separator()
                 .menu_with_check(
                     match custom {
-                        Some(rows) => format!("Custom ({})…", group_thousands(rows as u64)),
-                        None => "Custom…".to_string(),
+                        Some(rows) => {
+                            let count = group_thousands(rows as u64);
+                            crate::i18n::tf("row_limit.custom_value", &[("count", &count)])
+                        }
+                        None => crate::i18n::t("row_limit.custom").to_string(),
                     },
                     custom.is_some(),
                     Box::new(CustomRowLimit { target }),
@@ -4589,7 +4717,7 @@ fn render_structure(
                 div()
                     .p(px(layout::SPACE_LG))
                     .text_color(t.text_muted)
-                    .child("Loading structure…")
+                    .child(crate::i18n::t("views.loading_structure"))
                     .into_any_element(),
             );
         }
@@ -4744,24 +4872,31 @@ pub(crate) fn render_running(
     let what = match (streaming, rows) {
         // The rows are all in, and the statement is being stopped or drained
         // behind them: still running, but no longer fetching anything shown.
-        (true, rows) if filled.is_some() => format!(
-            "{} \u{b7} {} \u{b7} finishing\u{2026}",
-            crate::ui::row_readout(rows, rows),
-            clock(elapsed)
+        (true, rows) if filled.is_some() => crate::i18n::tf(
+            "views.finishing",
+            &[
+                ("value1", &(crate::ui::row_readout(rows, rows))),
+                ("clock_elapsed", &(clock(elapsed))),
+            ],
         ),
-        (true, rows) => format!("{} fetched", crate::ui::row_readout(rows, rows)),
+        (true, rows) => crate::i18n::tf(
+            "views.fetched",
+            &[("value1", &(crate::ui::row_readout(rows, rows)))],
+        ),
         // A refresh keeps the rows it is replacing on screen until it lands.
-        (false, 1..) => "Refreshing".to_string(),
-        (false, 0) => "Running".to_string(),
+        (false, 1..) => crate::i18n::t("views.refreshing").to_string(),
+        (false, 0) => crate::i18n::t("views.running_3").to_string(),
     };
     // A word rather than an icon: a square or a cross beside a status line
     // reads as "close this". Once the request is out the label is the only
     // acknowledgement the click gets, and the statement is still running, so
     // the button goes inert rather than away.
     let label = match cancelling {
-        Some(sent) if sent.elapsed() >= CANCEL_PATIENCE => "Still waiting on server…",
-        Some(_) => "Cancelling…",
-        None => "Cancel",
+        Some(sent) if sent.elapsed() >= CANCEL_PATIENCE => {
+            crate::i18n::t("views.still_waiting_on_server")
+        }
+        Some(_) => crate::i18n::t("views.cancelling"),
+        None => crate::i18n::t("menu.cancel"),
     };
     Some(
         div()
@@ -4837,7 +4972,7 @@ pub(crate) fn render_paging(
                             Control::Compact,
                             t,
                         )
-                        .tooltip("Previous page")
+                        .tooltip(crate::i18n::t("palette.previous_page"))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(Box::new(PreviousPage), cx);
                         })
@@ -4878,7 +5013,7 @@ pub(crate) fn render_paging(
                             t,
                         )
                         .debug_selector(|| "next-page".into())
-                        .tooltip("Next page")
+                        .tooltip(crate::i18n::t("palette.next_page"))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(Box::new(NextPage), cx);
                         })
@@ -4915,9 +5050,19 @@ pub(crate) fn render_hidden_columns(
         let t = *theme(cx);
         button(
             "show-hidden-columns",
-            format!(
-                "{hidden} hidden {} · Show",
-                if hidden == 1 { "column" } else { "columns" }
+            crate::i18n::tf(
+                "views.hidden_show",
+                &[
+                    ("hidden", &hidden),
+                    (
+                        "value1",
+                        &(if hidden == 1 {
+                            crate::i18n::t("views.column_2")
+                        } else {
+                            crate::i18n::t("views.columns")
+                        }),
+                    ),
+                ],
             ),
             Tone::Quiet,
             Control::Compact,
@@ -4965,10 +5110,14 @@ pub(crate) fn render_view_sorting(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_faint)
-                    .child("Sort"),
+                    .child(crate::i18n::t("palette.sort")),
             )
             .children(
-                [(false, "Server"), (true, "Client")].map(|(choice, label)| {
+                [
+                    (false, crate::i18n::t("settings.sorting.server")),
+                    (true, crate::i18n::t("settings.sorting.client")),
+                ]
+                .map(|(choice, label)| {
                     choice_chip(
                         ("view-sorting", choice as usize),
                         label,
@@ -5041,7 +5190,7 @@ pub(crate) fn render_edit_mode(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_faint)
-                    .child("Edit"),
+                    .child(crate::i18n::t("settings.keyboard.edit")),
             )
             // One menu rather than a chip per mode: three chips cost the bar
             // the room its other controls need on a narrow window.
@@ -5072,8 +5221,8 @@ pub(crate) fn render_edit_mode(
 /// a Classic or Draft view applies the edits through the review.
 pub(crate) fn apply_label(mode: Option<EditMode>) -> &'static str {
     match mode {
-        Some(EditMode::Row) => "Save row",
-        _ => "Apply edits",
+        Some(EditMode::Row) => crate::i18n::t("views.save_row"),
+        _ => crate::i18n::t("views.apply_edits"),
     }
 }
 
@@ -5105,24 +5254,30 @@ pub(crate) fn render_transaction(
                 .text_color(t.text_faint)
                 .child("Tx"),
         )
-        .children([(true, "Auto"), (false, "Manual")].map(|(choice, label)| {
-            choice_chip(
-                ("auto-commit", choice as usize),
-                label,
-                choice == auto_commit,
-                cx,
-                move |workspace, window, cx| {
-                    // One action that flips, two chips that name a side:
-                    // clicking the one already lit would flip it away from
-                    // what it says. Read now rather than at render, since a
-                    // run since then may have changed it.
-                    let current = workspace.profile().map(|profile| profile.auto_commit);
-                    if current.is_some_and(|current| current != choice) {
-                        workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
-                    }
-                },
-            )
-        }));
+        .children(
+            [
+                (true, crate::i18n::t("agent.policy.auto")),
+                (false, crate::i18n::t("views.manual")),
+            ]
+            .map(|(choice, label)| {
+                choice_chip(
+                    ("auto-commit", choice as usize),
+                    label,
+                    choice == auto_commit,
+                    cx,
+                    move |workspace, window, cx| {
+                        // One action that flips, two chips that name a side:
+                        // clicking the one already lit would flip it away from
+                        // what it says. Read now rather than at render, since a
+                        // run since then may have changed it.
+                        let current = workspace.profile().map(|profile| profile.auto_commit);
+                        if current.is_some_and(|current| current != choice) {
+                            workspace.toggle_auto_commit(&ToggleAutoCommit, window, cx);
+                        }
+                    },
+                )
+            }),
+        );
     if open {
         control = control
             .child(
@@ -5131,14 +5286,14 @@ pub(crate) fn render_transaction(
                     .whitespace_nowrap()
                     .text_color(t.text_muted)
                     .child(match failed {
-                        true => "failed",
-                        false => "open",
+                        true => crate::i18n::t("status.tx_failed"),
+                        false => crate::i18n::t("status.tx_open"),
                     }),
             )
             .children((!failed).then(|| {
                 button(
                     "commit-transaction",
-                    "Commit",
+                    crate::i18n::t("toolbar.commit"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -5150,7 +5305,7 @@ pub(crate) fn render_transaction(
             .child(
                 button(
                     "rollback-transaction",
-                    "Roll back",
+                    crate::i18n::t("toolbar.roll_back"),
                     Tone::Quiet,
                     Control::Compact,
                     t,
@@ -5509,7 +5664,7 @@ fn render_tab_strip(
                                 Control::Inline,
                                 t,
                             )
-                            .tooltip("Close tab")
+                            .tooltip(crate::i18n::t("palette.close_tab"))
                             .on_click(move |_, window, cx| {
                                 // Or the chip underneath activates the tab
                                 // this just closed, in the same click.
@@ -5573,7 +5728,7 @@ fn render_tab_strip(
                                         Control::Inline,
                                         t,
                                     )
-                                    .tooltip("Close tab")
+                                    .tooltip(crate::i18n::t("palette.close_tab"))
                                     .on_click(
                                         move |_, window, cx| {
                                             // Or the chip underneath activates
@@ -5672,7 +5827,7 @@ fn render_tab_strip(
                             Control::Inline,
                             t,
                         )
-                        .tooltip("Close tab")
+                        .tooltip(crate::i18n::t("palette.close_tab"))
                         .on_click(move |_, window, cx| {
                             // Or the chip underneath activates the tab
                             // this just closed, in the same click.
@@ -5726,9 +5881,17 @@ fn render_tab_strip(
     // 100% is not information; a pane's readout appears only once its zoom
     // has somewhere to return to.
     let zoom: Vec<String> = [
-        ("Chrome", chrome_zoom, true),
-        ("Editor", editor_zoom, runnable),
-        ("Grid", grid_zoom, session.active_results().is_some()),
+        (crate::i18n::t("settings.font.chrome"), chrome_zoom, true),
+        (
+            crate::i18n::t("settings.keyboard.group.editor"),
+            editor_zoom,
+            runnable,
+        ),
+        (
+            crate::i18n::t("settings.font.grid"),
+            grid_zoom,
+            session.active_results().is_some(),
+        ),
     ]
     .into_iter()
     .filter(|&(_, percent, shown)| shown && percent != 100)
@@ -5821,7 +5984,7 @@ fn render_tab_strip(
                     Control::Compact,
                     t,
                 )
-                .tooltip_with_action("New query", &NewQuery, None)
+                .tooltip_with_action(crate::i18n::t("toolbar.new_query"), &NewQuery, None)
                 .on_click(move |_, window, cx| {
                     _ = new_workspace.update(cx, |workspace, cx| {
                         workspace.new_query(&NewQuery, window, cx);
@@ -5839,10 +6002,22 @@ fn render_tab_strip(
                 }
             };
             let items = [
-                ("Split Right", "split_right", "split-right"),
-                ("Split Left", "split_left", "split-left"),
-                ("Split Up", "split_up", "split-up"),
-                ("Split Down", "split_down", "split-down"),
+                (
+                    crate::i18n::t("menu.split_right"),
+                    "split_right",
+                    "split-right",
+                ),
+                (
+                    crate::i18n::t("menu.split_left"),
+                    "split_left",
+                    "split-left",
+                ),
+                (crate::i18n::t("menu.split_up"), "split_up", "split-up"),
+                (
+                    crate::i18n::t("menu.split_down"),
+                    "split_down",
+                    "split-down",
+                ),
             ]
             .map(|(label, key, id)| (label, chord_hint(key, keybindings), id));
 
@@ -5858,7 +6033,7 @@ fn render_tab_strip(
                                 format!("split-menu-{pane_id}")
                             }
                         })
-                        .tooltip("Split pane")
+                        .tooltip(crate::i18n::t("views.split_pane"))
                         .dropdown_menu(move |menu, _, _| {
                             let mut menu = menu.min_w(px(layout::chrome(210.))).scrollable(false);
                             let actions: [Box<dyn gpui::Action>; 4] = [
@@ -5888,7 +6063,8 @@ fn render_tab_strip(
                                 );
                             }
                             if split {
-                                menu.separator().menu("Hide Pane", Box::new(HidePane))
+                                menu.separator()
+                                    .menu(crate::i18n::t("menu.hide_pane"), Box::new(HidePane))
                             } else {
                                 menu
                             }
@@ -5909,7 +6085,10 @@ fn render_tab_strip(
                             format!("toggle-split-{pane_id}")
                         }
                     })
-                    .tooltip(hint("Exit split screen", "toggle_split"))
+                    .tooltip(hint(
+                        crate::i18n::t("views.exit_split_screen"),
+                        "toggle_split",
+                    ))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSplit), cx))
                 }))
         }))
@@ -5917,10 +6096,12 @@ fn render_tab_strip(
             div()
                 .flex_shrink_0()
                 .text_color(t.text_faint)
-                .child(format!(
-                    "{} · {} resets",
-                    zoom.join(" · "),
-                    keycap_text("secondary-0")
+                .child(crate::i18n::tf(
+                    "views.resets",
+                    &[
+                        ("zoom_join", &(zoom.join(" · "))),
+                        ("keycap_text_secondary_0", &(keycap_text("secondary-0"))),
+                    ],
                 ))
         }))
         .into_any_element()
@@ -5948,14 +6129,14 @@ fn render_query_toolbar(
                 .flex()
                 .gap(px(layout::SPACE_XS))
                 .child(preview_tab(
-                    "Data",
+                    crate::i18n::t("toolbar.data"),
                     icon::TABLE,
                     tab.plan_shown().is_none() && !tab.messages_shown(),
                     Command::ShowPlan(false),
                     cx,
                 ))
                 .child(preview_tab(
-                    "Plan",
+                    crate::i18n::t("views.plan"),
                     icon::PLAN,
                     tab.plan_shown().is_some(),
                     Command::ShowPlan(true),
@@ -5968,15 +6149,21 @@ fn render_query_toolbar(
     // since a queue's results can each be a different table.
     let new_row = session
         .query_insert_target(target, cx)
-        .map(|(_, table, _)| insert_button("new-row", format!("Insert in {table}"), t));
+        .map(|(_, table, _)| {
+            insert_button(
+                "new-row",
+                crate::i18n::tf("views.insert_in", &[("table", &table)]),
+                t,
+            )
+        });
 
     // First on the bar that is the editor/results boundary, and on every query
     // tab: an empty pane is exactly the room someone writing DDL wants back.
     let results_toggle = session.active_query_tab().map(|tab| {
         let label = if tab.results_hidden {
-            "Show results"
+            crate::i18n::t("views.show_results_2")
         } else {
-            "Hide results"
+            crate::i18n::t("views.hide_results")
         };
         icon_button(
             "toggle-results",
@@ -6032,7 +6219,15 @@ fn query_actions(
     let owns_buffer = move |workspace: &Workspace| workspace.owns_query_editor(editor);
     let run = if t.is_glass {
         let enabled = !split || !matches!(tab.query, QueryState::Running { .. });
-        crate::ui::accent_button("run-query", "Run", enabled, Control::Compact, t, cx).child(
+        crate::ui::accent_button(
+            "run-query",
+            crate::i18n::t("toolbar.run"),
+            enabled,
+            Control::Compact,
+            t,
+            cx,
+        )
+        .child(
             icon(icon::RUN)
                 .size(px(layout::chrome(layout::TEXT_SM)))
                 .text_color(t.on_accent),
@@ -6041,7 +6236,7 @@ fn query_actions(
         icon_label_button(
             "run-query",
             icon::RUN,
-            "Run",
+            crate::i18n::t("toolbar.run"),
             Tone::Primary,
             Control::Compact,
             t,
@@ -6060,7 +6255,7 @@ fn query_actions(
         .gap(px(layout::SPACE_SM))
         .child(
             icon_button("save-query", icon::SAVE, Tone::Quiet, Control::Compact, t)
-                .tooltip_with_action("Save", &SaveQuery, None)
+                .tooltip_with_action(crate::i18n::t("toolbar.save"), &SaveQuery, None)
                 .on_click(cx.listener(move |workspace, _, window, cx| {
                     if owns_buffer(workspace) {
                         workspace.save_query(&SaveQuery, window, cx);
@@ -6086,7 +6281,7 @@ fn query_actions(
                         t,
                     )
                     .tooltip_with_action(
-                        "Explain",
+                        crate::i18n::t("toolbar.explain"),
                         &ExplainQuery {
                             mode: ExplainMode::Plan,
                         },
@@ -6122,7 +6317,7 @@ fn query_actions(
                 .debug_selector(move || format!("run-editor-{editor:?}"))
                 .child(
                     run.debug_selector(move || format!("run-query-{id}"))
-                        .tooltip_with_action("Run", &RunQuery, None)
+                        .tooltip_with_action(crate::i18n::t("toolbar.run"), &RunQuery, None)
                         .on_click(cx.listener(move |workspace, _, window, cx| {
                             if owns_buffer(workspace) {
                                 workspace.run_query(&RunQuery, window, cx);
@@ -6154,14 +6349,14 @@ fn relation_controls(
                     .items_center()
                     .gap(px(layout::SPACE_XS))
                     .child(preview_tab(
-                        "Flat",
+                        crate::i18n::t("views.flat"),
                         icon::TABLE,
                         !tree_enabled,
                         Command::ToggleKeyTree(false),
                         cx,
                     ))
                     .child(preview_tab(
-                        "Tree",
+                        crate::i18n::t("views.tree"),
                         icon::FOLDER,
                         tree_enabled,
                         Command::ToggleKeyTree(true),
@@ -6179,21 +6374,24 @@ fn relation_controls(
                 .flex()
                 .gap(px(layout::SPACE_XS))
                 .child(preview_tab(
-                    "Data",
+                    crate::i18n::t("toolbar.data"),
                     icon::TABLE,
                     !structure,
                     Command::ShowStructure(false),
                     cx,
                 ))
                 .child(preview_tab(
-                    "Structure",
+                    crate::i18n::t("toolbar.structure"),
                     icon::STRUCTURE,
                     structure,
                     Command::ShowStructure(true),
                     cx,
                 )),
         )
-        .children(takes_inserts.then(|| insert_button("new-row", "Insert".into(), t)))
+        .children(
+            takes_inserts
+                .then(|| insert_button("new-row", crate::i18n::t("toolbar.insert").into(), t)),
+        )
 }
 
 fn render_key_tree(
@@ -6220,8 +6418,8 @@ fn render_key_tree(
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(match query {
-                        QueryState::Running { .. } => "Loading keys…",
-                        _ => "No keys to display.",
+                        QueryState::Running { .. } => crate::i18n::t("views.loading_keys"),
+                        _ => crate::i18n::t("views.no_keys_to_display"),
                     }),
             )
             .into_any_element();
@@ -6239,7 +6437,7 @@ fn render_key_tree(
                 div()
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
-                    .child("No keys to display."),
+                    .child(crate::i18n::t("views.no_keys_to_display")),
             )
             .into_any_element();
     }
@@ -6511,13 +6709,15 @@ fn diagram_button(
         icon_label_button(
             "show-diagram",
             icon::DIAGRAM,
-            "Diagram",
+            crate::i18n::t("diagram_view.diagram"),
             Tone::Quiet,
             Control::Compact,
             t,
         )
         .debug_selector(|| "show-diagram".into())
-        .tooltip("Show this table among its parents and children")
+        .tooltip(crate::i18n::t(
+            "views.show_this_table_among_its_parents_and",
+        ))
         .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
             workspace.run_command(command.clone(), window, cx);
         })),

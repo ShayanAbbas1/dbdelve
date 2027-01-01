@@ -84,12 +84,12 @@ impl Status {
         match self {
             Status::Executed => "ran",
             Status::Rejected => "denied",
-            Status::RefusedByGate => "blocked by DBDelve's safety rules",
-            Status::RefusedByPolicy => "blocked by your AI settings",
-            Status::Cancelled => "cancelled by the agent",
-            Status::Expired => "nobody answered",
-            Status::AppNotRunning => "not running",
-            Status::NoAnswer => "outcome not known",
+            Status::RefusedByGate => crate::i18n::t("agent.blocked_by_dbdelve_s_safety_rules"),
+            Status::RefusedByPolicy => crate::i18n::t("agent.blocked_by_your_ai_settings"),
+            Status::Cancelled => crate::i18n::t("agent.cancelled_by_the_agent"),
+            Status::Expired => crate::i18n::t("agent.nobody_answered"),
+            Status::AppNotRunning => crate::i18n::t("agent.not_running"),
+            Status::NoAnswer => crate::i18n::t("agent.outcome_not_known"),
             Status::Failed => "failed",
         }
     }

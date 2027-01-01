@@ -290,7 +290,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Project name");
+            let mut input = InputState::new(window, cx)
+                .placeholder(crate::i18n::t("connection_form.project_name"));
             input.set_value(prefill, window, cx);
             input
         });
@@ -521,7 +522,7 @@ pub(crate) fn project_name_refusal<'a>(
     taken: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
     if name.is_empty() || name.ends_with('/') {
-        return Some("A project needs a name.".to_string());
+        return Some(crate::i18n::t("projects.a_project_needs_a_name").to_string());
     }
     let (mut moving, mut staying) = (Vec::new(), Vec::new());
     for other in taken {
@@ -534,15 +535,19 @@ pub(crate) fn project_name_refusal<'a>(
         .chain(moving.iter().map(|(_, to)| to.as_str()))
         .find(|name| staying.contains(name))
     {
-        return Some(format!("A project named {name} already exists."));
+        return Some(crate::i18n::tf(
+            "projects.a_project_named_already_exists",
+            &[("name", &name)],
+        ));
     }
     staying
         .iter()
         .filter(|other| within(other, name))
         .find_map(|other| {
             let (from, _) = moving.iter().find(|(_, to)| within(to, other))?;
-            Some(format!(
-                "A project named {other} already exists and would take in {from}."
+            Some(crate::i18n::tf(
+                "projects.a_project_named_already_exists_and_would",
+                &[("other", &other), ("from", &from)],
             ))
         })
 }
@@ -584,7 +589,7 @@ pub(crate) fn chosen_project(
 ) -> Result<Option<String>, String> {
     match typed.map(str::trim) {
         Some(name) if name.is_empty() || name.ends_with('/') => {
-            Err("A project needs a name.".to_string())
+            Err(crate::i18n::t("projects.a_project_needs_a_name").to_string())
         }
         Some(name) => Ok(Some(name.to_string())),
         None => Ok(picked

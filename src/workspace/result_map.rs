@@ -62,14 +62,17 @@ impl Count {
     /// "812 of 1,000 rows", or "1,000 rows" when every row drew.
     pub(crate) fn label(self) -> String {
         let rows = match self.rows {
-            1 => "1 row".to_string(),
+            1 => crate::i18n::t("palette.1_row").to_string(),
             rows => format!("{} rows", crate::ui::group_thousands(rows as u64)),
         };
         match self.drawn == self.rows {
             true => rows,
-            false => format!(
-                "{} of {rows}",
-                crate::ui::group_thousands(self.drawn as u64)
+            false => crate::i18n::tf(
+                "result_map.of",
+                &[
+                    ("value1", &(crate::ui::group_thousands(self.drawn as u64))),
+                    ("rows", &rows),
+                ],
             ),
         }
     }
@@ -318,7 +321,10 @@ fn render_chrome(
             .children(spatial.into_iter().map(|(col, name)| {
                 let selector = format!("map-column-{col}");
                 choice_button(("map-column", col), name.clone(), drawn == Some(col), t, cx)
-                    .accessibility_label(format!("Draw {name} on the map"))
+                    .accessibility_label(crate::i18n::tf(
+                        "result_map.draw_on_the_map",
+                        &[("name", &name)],
+                    ))
                     .debug_selector(move || selector.clone())
                     .on_click(cx.listener(move |workspace, _, _, cx| {
                         workspace.choose_map_column(col, name.clone(), cx);
@@ -354,11 +360,15 @@ fn render_pane(
             .justify_center()
             .text_size(px(layout::chrome(layout::TEXT_SM)))
             .text_color(t.text_muted)
-            .child(format!(
-                "No value of {} has a shape to draw.",
-                grid.columns()
-                    .get(source.column)
-                    .map_or("", |column| column.name.as_str())
+            .child(crate::i18n::tf(
+                "result_map.no_value_of_has_a_shape_to",
+                &[(
+                    "value1",
+                    &(grid
+                        .columns()
+                        .get(source.column)
+                        .map_or("", |column| column.name.as_str())),
+                )],
             )),
         (_, Some((view, _))) => pane
             .debug_selector(|| "map-pane".into())

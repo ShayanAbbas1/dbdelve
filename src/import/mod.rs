@@ -250,11 +250,21 @@ impl Report {
         let label = source.label();
         let mut parts = Vec::new();
         match self.imported.len() {
-            0 if self.skipped.is_empty() => parts.push(format!("No {label} connections found.")),
-            0 => parts.push(format!("Imported nothing from {label}.")),
-            1 => parts.push(format!("Imported 1 connection from {label}, read-only.")),
-            count => parts.push(format!(
-                "Imported {count} connections from {label}, all read-only."
+            0 if self.skipped.is_empty() => parts.push(crate::i18n::tf(
+                "import.no_connections_found",
+                &[("label", &label)],
+            )),
+            0 => parts.push(crate::i18n::tf(
+                "import.imported_nothing_from",
+                &[("label", &label)],
+            )),
+            1 => parts.push(crate::i18n::tf(
+                "import.imported_1_connection_from_read_only",
+                &[("label", &label)],
+            )),
+            count => parts.push(crate::i18n::tf(
+                "import.imported_connections_from_all_read_only",
+                &[("count", &count), ("label", &label)],
             )),
         }
         let dropped = self
@@ -264,21 +274,29 @@ impl Report {
             .map(|imported| format!("{} ({})", imported.name, imported.notes.join("; ")))
             .collect::<Vec<_>>();
         if !dropped.is_empty() {
-            parts.push(format!(
-                "{} had settings dropped: {}.",
-                dropped.len(),
-                dropped.join(", ")
+            parts.push(crate::i18n::tf(
+                "import.had_settings_dropped",
+                &[
+                    ("dropped_len", &(dropped.len())),
+                    ("dropped_join", &(dropped.join(", "))),
+                ],
             ));
         }
         if !self.skipped.is_empty() {
-            parts.push(format!(
-                "Skipped {}: {}.",
-                self.skipped.len(),
-                self.skipped
-                    .iter()
-                    .map(|skipped| format!("{} ({})", skipped.name, skipped.reason))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            parts.push(crate::i18n::tf(
+                "import.skipped",
+                &[
+                    ("self_skipped_len", &(self.skipped.len())),
+                    (
+                        "value2",
+                        &(self
+                            .skipped
+                            .iter()
+                            .map(|skipped| format!("{} ({})", skipped.name, skipped.reason))
+                            .collect::<Vec<_>>()
+                            .join(", ")),
+                    ),
+                ],
             ));
         }
         parts.extend(self.notes.iter().cloned());

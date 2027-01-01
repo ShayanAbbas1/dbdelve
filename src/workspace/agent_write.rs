@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::agent::{
-    AUDIT_WARNING, AuditVerdict, CallFacts, Decision, INVALID_INDEX, audited_error, elapsed_ms,
+    AUDIT_WARNING, AuditVerdict, CallFacts, Decision, audited_error, elapsed_ms, invalid_index,
 };
 use super::agent_read::{AGENT_ROWS, audited_open_error, open_failed_text, scrubbed, table_of};
 use super::*;
@@ -265,7 +265,7 @@ fn failed_text(
     } else if unknown == Unknown::StoppedWaiting && engine.times_out_on_the_client() {
         Some(UNKNOWN_OUTCOME)
     } else if creates_index_concurrently(engine, sql) {
-        Some(INVALID_INDEX)
+        Some(invalid_index())
     } else {
         None
     };
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_failed_concurrent_index_build_says_an_invalid_index_may_remain() {
-        let remains = format!("boom {}", INVALID_INDEX);
+        let remains = format!("boom {}", invalid_index());
         assert_eq!(
             failed_text(
                 Engine::Postgres,
@@ -524,7 +524,7 @@ mod tests {
                 Engine::Postgres,
                 "CREATE INDEX CONCURRENTLY i ON t (a)",
                 false,
-                INVALID_INDEX,
+                invalid_index(),
             ),
         ] {
             let text = failed_text(engine, sql, &huge, stopped);
@@ -589,7 +589,7 @@ mod tests {
                 "boom",
                 true
             ),
-            format!("boom {INVALID_INDEX}")
+            format!("boom {}", invalid_index())
         );
     }
 
@@ -804,7 +804,7 @@ mod tests {
             &scrubbed(&error.message, &hidden),
             false,
         );
-        assert!(text.ends_with(INVALID_INDEX), "{text}");
+        assert!(text.ends_with(invalid_index()), "{text}");
         assert!(
             text.starts_with(&scrubbed(&error.message, &hidden)),
             "{text}"

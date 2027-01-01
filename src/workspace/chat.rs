@@ -271,10 +271,13 @@ impl Turn {
                 self.results = results;
                 return;
             }
-            self.text
-                .push_str("\nCannot open this layout. Check each card’s dataset and columns.");
+            self.text.push_str(crate::i18n::t(
+                "chat.cannot_open_this_layout_check_each_card",
+            ));
         } else {
-            self.text.push_str("\nCannot match this dashboard to recent reads on the active shared connection. Check the result IDs and use the last 12 eligible reads in this chat.");
+            self.text.push_str(crate::i18n::t(
+                "chat.cannot_match_this_dashboard_to_recent_reads",
+            ));
         }
     }
 }
@@ -317,7 +320,7 @@ impl Workspace {
                     TextareaState::new(window, cx)
                         .auto_grow(2, 6)
                         .submit_on_enter(true)
-                        .placeholder("Ask about your data or type @ to attach an object…")
+                        .placeholder(crate::i18n::t("chat.ask_about_your_data_or_type_to"))
                 });
                 // Programmatic edits (suggestions and send) skip Change events.
                 let mut previous = (true, false, None);
@@ -353,7 +356,8 @@ impl Workspace {
                     model: setup::Model::Default,
                     auto_dbdelve: true,
                     login: None,
-                    provider_status: ["Check installation"; Adapter::ALL.len()],
+                    provider_status: [crate::i18n::t("chat.check_installation");
+                        Adapter::ALL.len()],
                     setup: false,
                     availability: Availability::Unknown,
                     probe: None,
@@ -498,7 +502,10 @@ impl Workspace {
         };
         let input = chat.input.read(cx);
         if input.text().len() > MAX_REPLY {
-            self.note("Shorten your message to 128 KiB or less.".into(), cx);
+            self.note(
+                crate::i18n::t("chat.files.shorten_your_message_to_128_kib_or").into(),
+                cx,
+            );
             return;
         }
         let question = input.value().trim().to_owned();
@@ -564,13 +571,16 @@ impl Workspace {
                 .filter(|grid| grid.fetched_revision() == revision)
             else {
                 self.note(
-                    "The attached result changed. Return to it or detach its columns.".into(),
+                    crate::i18n::t("chat.the_attached_result_changed_return_to_it").into(),
                     cx,
                 );
                 return;
             };
             let Some(names) = attached_columns(grid.columns()) else {
-                self.note("Column names and types exceed 64 KiB.".into(), cx);
+                self.note(
+                    crate::i18n::t("chat.column_names_and_types_exceed_64_kib").into(),
+                    cx,
+                );
                 return;
             };
 
@@ -631,7 +641,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         {
             chat.session = None;
             chat.mcp_session = None;
-            chat.error = Some("Session ended. Start a new chat.");
+            chat.error = Some(crate::i18n::t("chat.session_ended_start_a_new_chat"));
         } else {
             chat.setup = false;
             chat.input
@@ -875,7 +885,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
             return;
         }
         self.note(
-            "This result is no longer available on the active connection.".into(),
+            crate::i18n::t("chat.this_result_is_no_longer_available_on").into(),
             cx,
         );
     }
@@ -935,7 +945,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         let pending = chat.permission.is_some();
         if batch.is_empty() {
             // The worker exited without sending a terminal event.
-            batch.push(Event::Failed("Agent disconnected. Start a new chat."));
+            batch.push(Event::Failed(crate::i18n::t(
+                "chat.agent_disconnected_start_a_new_chat",
+            )));
         }
         for event in batch.drain(..) {
             match event {
@@ -946,8 +958,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                 Event::Tool(title) if turn.tools.len() < 128 => turn.tools.push(title),
                 Event::Tool(_) | Event::Text(_) => {
                     chat.busy = false;
-                    chat.error =
-                        Some("Reply too large. Start a new chat with a narrower question.");
+                    chat.error = Some(crate::i18n::t("chat.reply_too_large_start_a_new_chat"));
                 }
                 Event::DbDelve(request) if !native_tools || chat.auto_dbdelve => {
                     _ = request.answer.send(native_tools);
@@ -972,7 +983,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                         });
                     }
                     if !complete {
-                        turn.text.push_str("\nTurn interrupted.");
+                        turn.text.push_str(crate::i18n::t("chat.turn_interrupted"));
                     } else if let Some((source, results)) = chat.pending_script.take() {
                         turn.dashboard = Some(source);
                         turn.results = results;
@@ -990,9 +1001,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                         {
                             turn.dashboard = Some(source.to_owned());
                         } else {
-                            turn.text.push_str(
-                                "\nCannot open this dashboard. Check the proposal and active result.",
-                            );
+                            turn.text.push_str(crate::i18n::t(
+                                "chat.cannot_open_this_dashboard_check_the_proposal",
+                            ));
                         }
                     } else if turn.source.is_some()
                         && proposal_markers(&turn.text, CHART).next().is_some()
@@ -1003,9 +1014,9 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                         {
                             turn.chart = Some((spec, Snapshot::project(grid.result(), spec)));
                         } else {
-                            turn.text.push_str(
-                                "\nCannot plot this chart. Check the columns and active result.",
-                            );
+                            turn.text.push_str(crate::i18n::t(
+                                "chat.cannot_plot_this_chart_check_the_columns",
+                            ));
                         }
                     }
                 }
@@ -1110,7 +1121,7 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                     div()
                         .pt(px(layout::SPACE_LG))
                         .text_color(t.text_muted)
-                        .child("Checking installed agents…"),
+                        .child(crate::i18n::t("chat.checking_installed_agents")),
                 );
             }
         }
@@ -1158,19 +1169,21 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                         .child(arrow(
                             "chat-earlier",
                             icon::CHEVRON_LEFT,
-                            "Show earlier messages",
+                            crate::i18n::t("chat.show_earlier_messages"),
                             (range.start > 0).then_some(page + 1),
                         ))
-                        .child(format!(
-                            "{}–{} of {} turns",
-                            range.start + 1,
-                            range.end,
-                            chat.turns.len()
+                        .child(crate::i18n::tf(
+                            "chat.of_turns",
+                            &[
+                                ("range_start_1", &(range.start + 1)),
+                                ("range_end", &range.end),
+                                ("chat_turns_len", &(chat.turns.len())),
+                            ],
                         ))
                         .child(arrow(
                             "chat-newer",
                             icon::CHEVRON_RIGHT,
-                            "Show newer messages",
+                            crate::i18n::t("chat.show_newer_messages"),
                             page.checked_sub(1),
                         )),
                 )
@@ -1203,7 +1216,11 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
                             .flex()
                             .min_w_0()
                             .child(div().min_w_0().truncate().child(chat.provider_label()))
-                            .child(div().flex_shrink_0().child(" is working…")),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(crate::i18n::t("chat.is_working")),
+                            ),
                     ),
             );
         }
@@ -1294,8 +1311,8 @@ impl Chat {
         let current = self.adapter;
         let status = self.provider_status;
         let custom_status = self.custom.as_ref().map_or_else(
-            || "Configure a local agent".to_string(),
-            |a| format!("Edit {}", a.name),
+            || crate::i18n::t("chat.configure_a_local_agent").to_string(),
+            |a| crate::i18n::tf("chat.edit", &[("a_name", &a.name)]),
         );
         let label = self.provider_label();
         let row = div()
@@ -1322,8 +1339,11 @@ impl Chat {
         let workspace = cx.weak_entity();
         ui::control("chat-adapter", Tone::Quiet, Control::Standard)
             .debug_selector(|| "chat-adapter".into())
-            .accessibility_label(format!("Choose agent, currently {label}"))
-            .tooltip("Choose agent")
+            .accessibility_label(crate::i18n::tf(
+                "chat.choose_agent_currently",
+                &[("label", &label)],
+            ))
+            .tooltip(crate::i18n::t("chat.choose_agent"))
             .min_w_0()
             .px(px(layout::SPACE_SM))
             .child(row.child(ui::row_icon(t, icon::CHEVRON_DOWN)))
@@ -1422,7 +1442,7 @@ impl Chat {
     }
 
     fn header(&self, t: Theme, cx: &Context<Workspace>) -> gpui::Div {
-        let setup = "Agent setup and privacy";
+        let setup = crate::i18n::t("chat.agent_setup_and_privacy");
         div()
             .flex()
             .flex_col()
@@ -1441,14 +1461,20 @@ impl Chat {
                     .child(self.adapter_picker(t, cx))
                     .child(div().flex_1())
                     .child(
-                        icon_button("chat-history", icon::HISTORY, Tone::Quiet, Control::Compact, t)
-                            .debug_selector(|| "chat-history".into())
-                            .tooltip("Chat history")
-                            .accessibility_label("Chat history")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|w, _, window, cx| {
-                                w.history_action(history::Action::Show, window, cx)
-                            }))
+                        icon_button(
+                            "chat-history",
+                            icon::HISTORY,
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "chat-history".into())
+                        .tooltip(crate::i18n::t("chat.history.chat_history"))
+                        .accessibility_label(crate::i18n::t("chat.history.chat_history"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.history_action(history::Action::Show, window, cx)
+                        })),
                     )
                     .child(
                         icon_button("chat-setup", icon::INFO, Tone::Quiet, Control::Compact, t)
@@ -1466,12 +1492,15 @@ impl Chat {
                     )
                     .child(
                         icon_button("reset-chat", icon::PLUS, Tone::Quiet, Control::Compact, t)
-                            .tooltip("New chat")
-                            .accessibility_label("New chat")
+                            .tooltip(crate::i18n::t("chat.new_chat"))
+                            .accessibility_label(crate::i18n::t("chat.new_chat"))
                             .debug_selector(|| "reset-chat".into())
                             .disabled(self.busy)
                             .on_click(cx.listener(|w, _, window, cx| {
-                                if w.chat_enabled(cx) && let Some(chat) = &mut w.chat && !chat.busy {
+                                if w.chat_enabled(cx)
+                                    && let Some(chat) = &mut w.chat
+                                    && !chat.busy
+                                {
                                     chat.clear_session();
                                     chat.probe_agent(Probe::Selected, cx);
                                     chat.input.focus_handle(cx).focus(window, cx);
@@ -1481,10 +1510,12 @@ impl Chat {
                     )
                     .child(
                         icon_button("hide-chat", icon::CLOSE, Tone::Quiet, Control::Compact, t)
-                            .accessibility_label("Hide conversation")
+                            .accessibility_label(crate::i18n::t("chat.hide_conversation"))
                             .debug_selector(|| "hide-chat".into())
-                            .tooltip("Hide conversation")
-                            .on_click(cx.listener(|w, _, window, cx| w.toggle_chat(&ToggleAgentPanel, window, cx))),
+                            .tooltip(crate::i18n::t("chat.hide_conversation"))
+                            .on_click(cx.listener(|w, _, window, cx| {
+                                w.toggle_chat(&ToggleAgentPanel, window, cx)
+                            })),
                     ),
             )
             .children(self.account_row(t, cx))
@@ -1501,17 +1532,31 @@ impl Chat {
                         .whitespace_normal()
                         .when(self.installed(), |details| {
                             if self.adapter == Adapter::CUSTOM {
-                                details.child("Custom ACP over stdio. Choose Custom ACP in the agent menu to edit it before sending. Manage sign-in and billing in the agent.")
+                                details.child(crate::i18n::t(
+                                    "chat.custom_acp_over_stdio_choose_custom_acp",
+                                ))
                             } else if self.login.is_some() {
-                                details.child(format!("Uses your installed {} CLI. Manage sign-in and billing in that tool.", self.adapter.label()))
+                                details.child(crate::i18n::tf(
+                                    "chat.uses_your_installed_cli_manage_sign_in",
+                                    &[("self_adapter_label", &(self.adapter.label()))],
+                                ))
                             } else {
-                                details.child(format!("Run “{}” in a terminal to sign in. DBDelve starts {} on your first message.",
-                                    self.adapter.sign_in_command, self.adapter.label())).child(self.command(t))
+                                details
+                                    .child(crate::i18n::tf(
+                                        "chat.run_in_a_terminal_to_sign_in",
+                                        &[
+                                            ("value1", &self.adapter.sign_in_command),
+                                            ("self_adapter_label", &(self.adapter.label())),
+                                        ],
+                                    ))
+                                    .child(self.command(t))
                             }
                         })
-                        .child(div().text_color(t.text_muted).child(
-                            "The agent’s own tools can send prompts and results to its provider. DBDelve permissions apply only to DBDelve tools.",
-                        )),
+                        .child(
+                            div()
+                                .text_color(t.text_muted)
+                                .child(crate::i18n::t("chat.the_agent_s_own_tools_can_send")),
+                        ),
                 )
             })
     }
@@ -1539,8 +1584,8 @@ impl Chat {
                 )
                 .flex_shrink_0()
                 .debug_selector(|| "copy-agent-command".into())
-                .accessibility_label("Copy launch command")
-                .tooltip("Copy launch command")
+                .accessibility_label(crate::i18n::t("chat.copy_launch_command"))
+                .tooltip(crate::i18n::t("chat.copy_launch_command"))
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(adapter.command_label()))
                 }),
@@ -1582,9 +1627,9 @@ impl Chat {
                                 .text_size(px(layout::chrome(layout::TEXT_SM)))
                                 .text_color(t.text_muted)
                                 .child(if empty {
-                                    "Restore the draft without attachments."
+                                    crate::i18n::t("chat.restore_the_draft_without_attachments")
                                 } else {
-                                    "Clear the draft to restore."
+                                    crate::i18n::t("chat.clear_the_draft_to_restore")
                                 }),
                         )
                         .child(
@@ -1598,8 +1643,10 @@ impl Chat {
                             .flex_shrink_0()
                             .debug_selector(|| "restore-chat".into())
                             .disabled(!empty)
-                            .accessibility_label("Restore question")
-                            .tooltip("Restore question in a new chat without sending")
+                            .accessibility_label(crate::i18n::t("chat.restore_question"))
+                            .tooltip(crate::i18n::t(
+                                "chat.restore_question_in_a_new_chat_without",
+                            ))
                             .on_click(cx.listener(
                                 |w, _, window, cx| {
                                     if w.chat_enabled(cx)
@@ -1638,41 +1685,41 @@ impl Chat {
             .is_some_and(|p| self.connections.contains(&p.id));
         let attached = self.attachment.is_some();
         let heading = if attached {
-            "Explore this result"
+            crate::i18n::t("chat.explore_this_result")
         } else if tools {
-            "Explore your data"
+            crate::i18n::t("chat.explore_your_data")
         } else {
-            "Get help with SQL"
+            crate::i18n::t("chat.get_help_with_sql")
         };
         let (first, prompt) = if attached {
             (
-                "Build a dashboard",
+                crate::i18n::t("chat.build_a_dashboard"),
                 "Build a dashboard with totals and a breakdown using these columns.",
             )
         } else if tools && active && workspace.chat_dashboard_available() {
             (
-                "Build a dashboard",
+                crate::i18n::t("chat.build_a_dashboard"),
                 "Build a dashboard from a shared table on the selected connection. Show the totals and a breakdown.",
             )
         } else {
             (
-                "Plan a dashboard",
+                crate::i18n::t("chat.plan_a_dashboard"),
                 "Help me plan a dashboard. What should I decide before writing the queries?",
             )
         };
         let explore = if attached {
             (
-                "Explore these columns",
+                crate::i18n::t("chat.explore_these_columns"),
                 "Which questions can I answer using these columns?",
             )
         } else if tools {
             (
-                "Find relevant tables",
+                crate::i18n::t("chat.find_relevant_tables"),
                 "List the tables I can explore and explain how they relate to each other.",
             )
         } else {
             (
-                "Find duplicate rows",
+                crate::i18n::t("chat.find_duplicate_rows"),
                 "How do I find duplicate rows without changing my data?",
             )
         };
@@ -1682,9 +1729,9 @@ impl Chat {
                 .debug_selector(move || id.into())
                 .accessibility_label(title)
                 .tooltip(if empty {
-                    "Insert a draft to edit before sending"
+                    crate::i18n::t("chat.insert_a_draft_to_edit_before_sending")
                 } else {
-                    "Clear your draft to use this suggestion"
+                    crate::i18n::t("chat.clear_your_draft_to_use_this_suggestion")
                 })
                 .disabled(!empty)
                 .w_full()
@@ -1746,11 +1793,11 @@ impl Chat {
                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                     .text_color(t.text_muted)
                     .child(if tools {
-                        "Your provider may receive messages and query results."
+                        crate::i18n::t("chat.your_provider_may_receive_messages_and_query")
                     } else if attached {
-                        "This message includes column names and types."
+                        crate::i18n::t("chat.this_message_includes_column_names_and_types")
                     } else {
-                        "Choose a database below to give this chat access."
+                        crate::i18n::t("chat.choose_a_database_below_to_give_this")
                     }),
             )
             .child(
@@ -1763,7 +1810,7 @@ impl Chat {
                     .child(starter(
                         "chat-sql",
                         icon::QUERIES_SQL,
-                        "Write a SQL query",
+                        crate::i18n::t("chat.write_a_sql_query"),
                         if attached {
                             "Write a SQL query that summarizes these columns. Ask me for the table name if you need it."
                         } else if tools {
@@ -1850,7 +1897,7 @@ impl Turn {
                                     .mt(px(layout::SPACE_XS))
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .text_color(t.text_muted)
-                                    .child("Column names and types attached"),
+                                    .child(crate::i18n::t("chat.column_names_and_types_attached")),
                             )
                         }),
                 ),
@@ -1882,8 +1929,8 @@ impl Turn {
                                         t,
                                     )
                                     .debug_selector(move || format!("copy-response-{index}"))
-                                    .tooltip("Copy response")
-                                    .accessibility_label("Copy response")
+                                    .tooltip(crate::i18n::t("chat.copy_response"))
+                                    .accessibility_label(crate::i18n::t("chat.copy_response"))
                                     .on_click(cx.listener(
                                         move |w, _, _, cx| {
                                             if let Some(turn) =
@@ -1930,21 +1977,23 @@ impl Turn {
             let profile = workspace.result_profile(&self.results);
             let unavailable = if self.source.is_some() {
                 (current != self.source)
-                    .then_some("Return to the attached result to open this dashboard.")
+                    .then_some(crate::i18n::t("chat.return_to_the_attached_result_to_open"))
             } else if self.results.is_empty() {
-                Some("This result expired. Ask the agent to run the read again.")
+                Some(crate::i18n::t("chat.this_result_expired_ask_the_agent_to"))
             } else if profile.is_none() {
-                Some("This connection is no longer shared for reads.")
+                Some(crate::i18n::t(
+                    "chat.this_connection_is_no_longer_shared_for",
+                ))
             } else if profile.map(|p| &p.id) != workspace.profile().map(|p| &p.id) {
-                Some("Switch to this connection to open the dashboard.")
+                Some(crate::i18n::t("chat.switch_to_this_connection_to_open_the"))
             } else {
                 None
             };
             let grammar = ui::dashboard_grammar(source.chars());
             let hint = unavailable.unwrap_or(if grammar == "json" {
-                "Review the layout before opening the dashboard."
+                crate::i18n::t("chat.review_the_layout_before_opening_the_dashboard")
             } else {
-                "Review the Luau code. Opening runs it on the full snapshot in a local sandbox."
+                crate::i18n::t("chat.review_the_luau_code_opening_runs_it")
             });
             let code = |text: &str, language| {
                 forms::agent_code(text, language, cx)
@@ -1970,7 +2019,7 @@ impl Turn {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Dashboard proposal"),
+                                .child(crate::i18n::t("chat.dashboard_proposal")),
                         ),
                 );
             if let Some(profile) = profile {
@@ -1985,24 +2034,32 @@ impl Turn {
                 for (dataset, result) in self.results.iter().enumerate() {
                     let data = &result.data;
                     let partial = if data.capped_from.is_some() || data.stopped.is_some() {
-                        " · Partial result"
+                        crate::i18n::t("boards.partial_result")
                     } else {
                         ""
                     };
                     let label = if self.results.len() > 1 {
-                        format!("Dataset {dataset} · ")
+                        crate::i18n::tf("chat.dataset", &[("dataset", &dataset)])
                     } else {
                         String::new()
                     };
                     let rows = data.rows.len();
                     let columns = data.columns.len();
-                    let row_unit = if rows == 1 { "row" } else { "rows" };
-                    let column_unit = if columns == 1 { "column" } else { "columns" };
+                    let row_unit = if rows == 1 {
+                        crate::i18n::t("palette.row")
+                    } else {
+                        crate::i18n::t("palette.rows_2")
+                    };
+                    let column_unit = if columns == 1 {
+                        crate::i18n::t("views.column_2")
+                    } else {
+                        crate::i18n::t("views.columns")
+                    };
                     review = review
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(format!("{label}Executed SQL")),
+                                .child(crate::i18n::tf("chat.executed_sql", &[("label", &label)])),
                         )
                         .child(
                             div()
@@ -2033,9 +2090,9 @@ impl Turn {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .child(if grammar == "json" {
-                                "JSON layout"
+                                crate::i18n::t("chat.json_layout")
                             } else {
-                                "Luau layout"
+                                crate::i18n::t("chat.luau_layout")
                             }),
                     )
                     .child(
@@ -2059,13 +2116,15 @@ impl Turn {
                         ui::icon_label_button(
                             ("open-dashboard", index),
                             icon::CHART,
-                            "Open dashboard",
+                            crate::i18n::t("chat.open_dashboard"),
                             Tone::Primary,
                             Control::Compact,
                             t,
                         )
                         .debug_selector(|| "open-chat-dashboard".into())
-                        .tooltip("Open the reviewed layout on local rows without running SQL")
+                        .tooltip(crate::i18n::t(
+                            "chat.open_the_reviewed_layout_on_local_rows",
+                        ))
                         .disabled(unavailable.is_some())
                         .on_click(cx.listener(move |w, _, window, cx| {
                             w.open_chat_dashboard(index, window, cx);
@@ -2096,7 +2155,7 @@ impl Turn {
                     .child(
                         button(
                             ("edit-chart", index),
-                            "Edit in Chart",
+                            crate::i18n::t("chat.edit_in_chart"),
                             Tone::Primary,
                             Control::Compact,
                             t,
@@ -2135,7 +2194,10 @@ fn permission_review(
     cx: &Context<Workspace>,
 ) -> gpui::Div {
     let mut answers = div().flex().items_center().gap(px(layout::SPACE_SM));
-    for (allow, label) in [(false, "Deny"), (true, "Allow")] {
+    for (allow, label) in [
+        (false, crate::i18n::t("agent.policy.deny")),
+        (true, crate::i18n::t("map_view.allow")),
+    ] {
         let displayed = Rc::downgrade(request);
         answers = answers.child(
             button(
@@ -2189,7 +2251,7 @@ fn permission_review(
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Agent permission request"),
+                        .child(crate::i18n::t("chat.agent_permission_request")),
                 ),
         )
         .child(

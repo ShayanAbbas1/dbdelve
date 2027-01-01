@@ -25,8 +25,8 @@ use crate::{
     palette::{Command, Mode as PaletteMode, Scope},
     session::{CatalogState, ObjectBody, ProfileState, QueryState, QueryTab, Tab},
     sidebar::{
-        LOADING, ListingScope, NO_PROJECT_ROW, ViewMode, connection_row, database_row, project_row,
-        scoped_row,
+        ListingScope, NO_PROJECT_ROW, ViewMode, connection_row, database_row, loading_label,
+        project_row, scoped_row,
     },
     store,
     theme::{self, Fonts},
@@ -78,8 +78,11 @@ fn launch_with<'a>(
         let theme = theme::starting_theme(theme::Appearance::of_system(cx.window_appearance()));
         theme.apply_to_components(cx);
         cx.set_global(theme);
-        let overrides = store::peek_profiles(&plugins)
-            .and_then(|list| list.settings)
+        let settings = store::peek_profiles(&plugins).and_then(|list| list.settings);
+        crate::i18n::set_language(crate::i18n::Language::from_slug(
+            settings.as_ref().and_then(|s| s.language.as_deref()),
+        ));
+        let overrides = settings
             .and_then(|settings| settings.custom_keybindings)
             .unwrap_or_default();
         cx.bind_keys(keybindings::build_bindings(&overrides));
@@ -3868,7 +3871,11 @@ fn the_connections_tree_lists_every_connection_under_its_project_and_connects_on
             connections_item(&workspace, cx, &b),
             Some((
                 false,
-                vec![(scoped_row("b", None, "loading"), LOADING.to_string(), true)]
+                vec![(
+                    scoped_row("b", None, "loading"),
+                    loading_label().to_string(),
+                    true
+                )]
             )),
             "an idle connection is folded over one row that is not a spinner"
         );
@@ -4921,7 +4928,7 @@ fn an_attached_duckdb_database_expands_over_a_session_of_its_own(cx: &mut TestAp
                 false,
                 vec![(
                     scoped_row("e2e", Some("other"), "loading"),
-                    LOADING.to_string(),
+                    loading_label().to_string(),
                     true
                 )]
             )),
@@ -10869,6 +10876,30 @@ fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn display_language_switches_and_persists(cx: &mut TestAppContext) {
+    use crate::i18n::{Language, t};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_settings(cx, r#"language = "zh-CN""#, "");
+        assert_eq!(t("menu.file"), "文件");
+        for (language, saved, file) in [
+            (Language::En, Some("en"), "File"),
+            (Language::ZhCn, Some("zh-CN"), "文件"),
+            (Language::Auto, None, "File"),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.run_command(crate::palette::Command::SetLanguage(language), window, cx);
+            });
+            settle(cx);
+            assert_eq!(t("menu.file"), file);
+            let settings = store::peek_profiles(&[]).unwrap().settings.unwrap();
+            assert_eq!(settings.language.as_deref(), saved);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn settings_custom_row_limit_accepts_typing_immediately(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -14573,7 +14604,7 @@ fn users_tab_on(
         id,
         database: None,
         schema: String::new(),
-        name: crate::sidebar::USERS_AND_ROLES.into(),
+        name: crate::sidebar::users_and_roles().into(),
         kind: None,
         export_format: Default::default(),
         body: ObjectBody::Users {
@@ -15020,7 +15051,7 @@ fn a_users_and_roles_tab_is_never_saved_with_the_session(cx: &mut TestAppContext
             let stored = workspace.profile().unwrap().stored(cx);
             assert!(
                 !(stored.open_objects.iter())
-                    .any(|object| object.name == crate::sidebar::USERS_AND_ROLES),
+                    .any(|object| object.name == crate::sidebar::users_and_roles()),
                 "it is read again from the server, never restored"
             );
         });
@@ -15122,7 +15153,7 @@ fn a_second_role_change_is_refused_while_one_runs_and_the_first_keeps_its_slot(
                 window,
                 cx,
             );
-            assert_eq!(refused, Err(super::users::ROLE_CHANGE_RUNNING.into()));
+            assert_eq!(refused, Err(super::users::role_change_running().into()));
             let profile = workspace.profile_mut().unwrap();
             assert!(profile.session.apply_review.is_none());
             let (state, _) = profile.session.slot(Tab::Object(tab)).unwrap();
@@ -34771,7 +34802,11 @@ fn disconnecting_redraws_the_connection_in_front_as_not_open(cx: &mut TestAppCon
             connections_item(&workspace, cx, &a),
             Some((
                 false,
-                vec![(scoped_row("a", None, "loading"), LOADING.to_string(), true)]
+                vec![(
+                    scoped_row("a", None, "loading"),
+                    loading_label().to_string(),
+                    true
+                )]
             ))
         );
         quit(workspace, cx);
@@ -48883,7 +48918,7 @@ fn delete_row_over_staged_edits_in_a_classic_view_keeps_them_and_says_so(cx: &mu
             let session = &workspace.profile().unwrap().session;
             assert_eq!(
                 session.tab_notice,
-                Some((Tab::Object(id), Workspace::EDITS_KEPT.into()))
+                Some((Tab::Object(id), Workspace::edits_kept().into()))
             );
         });
 
@@ -49531,7 +49566,7 @@ fn a_grid_naming_its_rows_by_every_column_is_refused_inside_the_users_open_trans
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert_eq!(pending_of(&grid, cx), 1, "the draft is kept");
 
@@ -49546,7 +49581,7 @@ fn a_grid_naming_its_rows_by_every_column_is_refused_inside_the_users_open_trans
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert_eq!(pending_of(&grid, cx), 1, "the mark is kept");
         assert!(in_transaction(&workspace, cx));
@@ -49579,7 +49614,7 @@ fn new_row_and_delete_row_are_refused_before_their_form_and_review_inside_the_us
         });
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
 
         cx.dispatch_action(crate::actions::DeleteRow);
@@ -49587,7 +49622,7 @@ fn new_row_and_delete_row_are_refused_before_their_form_and_review_inside_the_us
         assert_eq!(front_review(&workspace, cx), None, "no review opens");
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert!(in_transaction(&workspace, cx));
         assert_eq!(on_disk("select count(*) from birds").as_deref(), Some("2"));
@@ -52391,7 +52426,7 @@ fn escape_backs_out_of_a_question_over_about_before_about(cx: &mut TestAppContex
 /// the answer replaces it; the answer goes by itself.
 #[gpui::test]
 fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
+    use super::commands::checking_text;
     use crate::ui::Status;
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_a_writable_t(cx);
@@ -52433,7 +52468,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
         };
 
         let posted = check(&workspace, cx);
-        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(CHECKING));
+        assert_eq!(status_bar(&workspace, cx).as_deref(), Some(checking_text()));
         answer(&workspace, cx, posted);
         assert_eq!(status_bar(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
@@ -52441,7 +52476,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
 
         run_command(&workspace, cx, Command::NewConnection);
         let posted = check(&workspace, cx);
-        assert_eq!(footer(&workspace, cx).as_deref(), Some(CHECKING));
+        assert_eq!(footer(&workspace, cx).as_deref(), Some(checking_text()));
         answer(&workspace, cx, posted);
         assert_eq!(footer(&workspace, cx).as_deref(), Some("Up to date."));
         wait(cx);
@@ -52455,7 +52490,7 @@ fn the_checking_line_stays_up_until_the_check_answers(cx: &mut TestAppContext) {
 /// replaced it alone.
 #[gpui::test]
 fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppContext) {
-    use super::commands::CHECKING;
+    use super::commands::checking_text;
     use crate::ui::Status;
     store::tests::with_home(|| {
         let (workspace, cx) = zoo_and_a(cx, "");
@@ -52477,7 +52512,10 @@ fn the_checking_line_comes_down_on_the_connection_that_asked(cx: &mut TestAppCon
         };
 
         let posted = workspace.update(cx, |workspace, cx| workspace.post_checking(cx));
-        assert_eq!(notice_of(&workspace, cx, "b").as_deref(), Some(CHECKING));
+        assert_eq!(
+            notice_of(&workspace, cx, "b").as_deref(),
+            Some(checking_text())
+        );
         activate_by_id(&workspace, cx, "a");
         answer(&workspace, cx, posted);
         assert_eq!(notice_of(&workspace, cx, "b"), None);
@@ -53374,7 +53412,9 @@ fn live_a_failed_postgres_transaction_only_rolls_back(cx: &mut TestAppContext) {
             workspace.profile().unwrap().session.tab_notice.clone()
         });
         assert!(
-            said.is_some_and(|(_, notice)| notice.contains(super::queries::COMMIT_ROLLED_BACK)),
+            said.is_some_and(
+                |(_, notice)| notice.contains(super::queries::commit_rolled_back_notice())
+            ),
             "the COMMIT says it rolled back"
         );
         let (auto_commit, open, _) = transaction_state(&workspace, cx);
@@ -53628,7 +53668,7 @@ fn a_multi_row_edit_inside_the_users_open_transaction_is_refused_and_leaves_it_r
         settle(cx);
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
-            Some(crate::session::APPLY_IN_TRANSACTION)
+            Some(crate::session::apply_in_transaction())
         );
         assert!(
             grid.read_with(cx, |grid, _| grid.delegate().has_pending()),
@@ -56120,7 +56160,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         };
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "an unread schema holds one inert row saying it is loading"
         );
         assert!(relation_reads(&workspace, cx).is_empty());
@@ -56138,7 +56178,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         assert_eq!(relation_reads(&workspace, cx), ["main"]);
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "the row says it is loading while the read is out"
         );
 
@@ -56170,7 +56210,7 @@ fn opening_an_unread_database_row_in_the_connections_tree_reads_it_once_and_agai
         assert_eq!(relation_reads(&workspace, cx), ["main", "main"]);
         assert_eq!(
             children(&workspace, cx),
-            [(unread.clone(), LOADING.to_string(), true)],
+            [(unread.clone(), loading_label().to_string(), true)],
             "the failure gives way to loading while it reads again"
         );
         settle(cx);
@@ -56242,7 +56282,7 @@ fn opening_an_unread_schema_row_in_the_simple_tree_reads_it_once_and_again_after
                 });
             });
         };
-        let loading = vec![(unread_row("main"), LOADING.to_string(), true)];
+        let loading = vec![(unread_row("main"), loading_label().to_string(), true)];
 
         list_unread(&workspace, cx, &id, "main", None);
         assert_eq!(children(&workspace, cx), Some(loading.clone()));
@@ -62514,7 +62554,10 @@ fn dashboard_manual_refresh_cancel_and_script_failure_keep_existing_rows(cx: &mu
         settle(cx);
         let target = workspace.read_with(cx, |w, _| {
             let studio = w.board().unwrap();
-            assert_eq!(studio.refresh_error(), Some(super::board_data::CANCELLED));
+            assert_eq!(
+                studio.refresh_error(),
+                Some(super::board_data::cancelled_message())
+            );
             assert_eq!(studio.row_count(), 2000);
             studio.row_limit_target().unwrap().0
         });

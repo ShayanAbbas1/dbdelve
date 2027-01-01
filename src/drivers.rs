@@ -27,7 +27,9 @@ const MAX_RECORD: u64 = 16 * 1024;
 // The running app ignores records for other releases until the restart.
 const PENDING: &str = "pending.json";
 const ACTIVE: &str = "active.json";
-const INVALID: &str = "Could not verify the database driver. Try installing it again.";
+fn invalid_message() -> &'static str {
+    crate::i18n::t("drivers.could_not_verify_the_database_driver_try")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,15 +58,16 @@ fn digest_name(name: &str) -> bool {
 }
 
 fn parse(record: &str, id: &str, key: &PublicKey) -> Result<Manifest, String> {
-    let record: Record = serde_json::from_str(record).map_err(|_| INVALID)?;
+    let record: Record = serde_json::from_str(record).map_err(|_| invalid_message())?;
     download::verify_contents(
         record.manifest.as_bytes(),
         &record.signature,
         key,
         &format!("{id}-{OS}-{ARCH}.json"),
     )
-    .map_err(|_| INVALID)?;
-    let manifest: Manifest = serde_json::from_str(&record.manifest).map_err(|_| INVALID)?;
+    .map_err(|_| invalid_message())?;
+    let manifest: Manifest =
+        serde_json::from_str(&record.manifest).map_err(|_| invalid_message())?;
     if manifest.protocol != 1
         || manifest.driver != id
         || manifest.os != OS
@@ -74,7 +77,7 @@ fn parse(record: &str, id: &str, key: &PublicKey) -> Result<Manifest, String> {
         || !(1..=MAX_BINARY).contains(&manifest.size)
         || !digest_name(&manifest.sha256)
     {
-        return Err(INVALID.into());
+        return Err(invalid_message().into());
     }
     Ok(manifest)
 }
@@ -84,24 +87,30 @@ fn directory(id: &str) -> Result<PathBuf, String> {
         .into_iter()
         .any(|engine| engine.native_driver_id() == Some(id))
     {
-        return Err("Unknown database driver.".into());
+        return Err(crate::i18n::t("drivers.unknown_database_driver").into());
     }
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .ok_or("The local application directory is unavailable.")?
+        .ok_or(crate::i18n::t(
+            "drivers.the_local_application_directory_is_unavailable",
+        ))?
         .join(store::variant_name()?);
     #[cfg(unix)]
     let root = store::dbdelve_directory()?;
     if !root.is_absolute() {
-        return Err("Database drivers need an absolute installation path.".into());
+        return Err(
+            crate::i18n::t("drivers.database_drivers_need_an_absolute_installation_path").into(),
+        );
     }
     let mut dir = root;
     for part in ["drivers", &format!("v1-{OS}-{ARCH}"), id] {
         dir.push(part);
         match dir.symlink_metadata() {
             Ok(metadata) if !metadata.is_dir() || !trusted(&metadata) => {
-                return Err("The database driver directory is not private.".into());
+                return Err(
+                    crate::i18n::t("drivers.the_database_driver_directory_is_not_private").into(),
+                );
             }
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(io_error(error)),
             _ => {}
@@ -139,7 +148,7 @@ fn lock(dir: &Path) -> Result<File, String> {
         .open(dir.join(".lock"))
         .map_err(io_error)?;
     lock.try_lock()
-        .map_err(|_| "This database driver is being updated. Try again shortly.")?;
+        .map_err(|_| crate::i18n::t("drivers.this_database_driver_is_being_updated_try"))?;
     // A crash can leave an entire download here. Recover the space before
     // another copy is downloaded, even when there's no activation record.
     clean_partials(dir);
@@ -147,11 +156,14 @@ fn lock(dir: &Path) -> Result<File, String> {
 }
 
 fn io_error(error: io::Error) -> String {
-    format!("Could not access the database driver. {error}")
+    crate::i18n::tf(
+        "drivers.could_not_access_the_database_driver",
+        &[("error", &(error))],
+    )
 }
 
 fn release_key() -> Result<PublicKey, String> {
-    download::release_key().ok_or_else(|| INVALID.into())
+    download::release_key().ok_or_else(|| invalid_message().into())
 }
 
 fn active(dir: &Path, id: &str, key: &PublicKey) -> Result<Manifest, String> {
@@ -172,16 +184,19 @@ fn read_record(path: &Path, id: &str, key: &PublicKey) -> Result<(Manifest, Stri
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_RECORD)
     {
-        return Err(format!("Install the {id} driver to connect."));
+        return Err(crate::i18n::tf(
+            "drivers.install_the_driver_to_connect",
+            &[("id", &(id))],
+        ));
     }
     let mut record = String::new();
     File::open(path)
-        .map_err(|_| format!("Install the {id} driver to connect."))?
+        .map_err(|_| crate::i18n::tf("drivers.install_the_driver_to_connect", &[("id", &(id))]))?
         .take(MAX_RECORD + 1)
         .read_to_string(&mut record)
         .map_err(io_error)?;
     if record.len() as u64 > MAX_RECORD {
-        return Err(INVALID.into());
+        return Err(invalid_message().into());
     }
     Ok((parse(&record, id, key)?, record))
 }
@@ -248,7 +263,7 @@ impl Manifest {
     fn check_file(&self, path: &Path) -> Result<(), String> {
         let metadata = path.symlink_metadata().map_err(io_error)?;
         if !metadata.is_file() || !trusted(&metadata) || metadata.len() != self.size {
-            return Err(INVALID.into());
+            return Err(invalid_message().into());
         }
         Ok(())
     }
@@ -278,15 +293,16 @@ impl Manifest {
         #[cfg(unix)]
         let file = {
             let file = File::open(&path).map_err(io_error)?;
-            file.try_lock_shared()
-                .map_err(|_| "The database driver is being replaced. Retry shortly.")?;
+            file.try_lock_shared().map_err(|_| {
+                crate::i18n::t("drivers.the_database_driver_is_being_replaced_retry")
+            })?;
             // An unlinked file can still be read and locked through an open
             // descriptor. Command::new will resolve the name again.
             use std::os::unix::fs::MetadataExt;
             let held = file.metadata().map_err(io_error)?;
             let named = path.symlink_metadata().map_err(io_error)?;
             if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-                return Err(INVALID.into());
+                return Err(invalid_message().into());
             }
             file
         };
@@ -310,14 +326,14 @@ impl Manifest {
             }
             received += n as u64;
             if received > self.size {
-                return Err(INVALID.into());
+                return Err(invalid_message().into());
             }
             digest.update(&buffer[..n]);
             out.write_all(&buffer[..n]).map_err(io_error)?;
             progress(received, self.size);
         }
         if received != self.size || hex::encode(digest.finish()) != self.sha256 {
-            return Err(INVALID.into());
+            return Err(invalid_message().into());
         }
         Ok(())
     }
@@ -347,7 +363,7 @@ fn probe(path: &Path, id: &str) -> Result<(), String> {
                 if status.success() && output.stdout.trim_ascii() == id.as_bytes() {
                     return Ok(());
                 }
-                return Err("The database driver did not pass its startup check.".into());
+                return Err(crate::i18n::t("drivers.the_database_driver_did_not_pass_its").into());
             }
             Ok(None) if start.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -355,7 +371,7 @@ fn probe(path: &Path, id: &str) -> Result<(), String> {
             _ => {
                 _ = child.kill();
                 _ = child.wait();
-                return Err("The database driver did not start in time.".into());
+                return Err(crate::i18n::t("drivers.the_database_driver_did_not_start_in").into());
             }
         }
     }
@@ -458,15 +474,15 @@ fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation<'_>) -> Res
         })
         .map_err(|error| match error {
             ureq::Error::StatusCode(404) if release.contains("-nightly.") => {
-                "Driver unavailable for this nightly. Update DBDelve Nightly and try again."
+                crate::i18n::t("drivers.driver_unavailable_for_this_nightly_update_dbdelve")
             }
-            _ => "Could not download the driver information. Check your connection and retry.",
+            _ => crate::i18n::t("drivers.could_not_download_the_driver_information_check"),
         })?;
     let manifest = parse(&record, id, &key)?;
     // Signatures bind a record to its app version. A valid record copied
     // from a different tag must not satisfy this release's preflight.
     if manifest.release != release {
-        return Err(INVALID.into());
+        return Err(invalid_message().into());
     }
     // Includes repairs after a crash between installing the binary and
     // activating it, or a return to a version still in use on Windows.
@@ -480,7 +496,7 @@ fn fetch(id: &str, progress: impl Fn(u64, u64), operation: Operation<'_>) -> Res
     let mut response = agent
         .get(format!("{base}-{}{EXE_SUFFIX}.gz", manifest.version))
         .call()
-        .map_err(|_| "Could not download the database driver. Check your connection and retry.")?;
+        .map_err(|_| crate::i18n::t("drivers.could_not_download_the_database_driver_check"))?;
     let body = response.body_mut().with_config().limit(MAX_BINARY).reader();
     activate(&dir, &manifest, &record, body, progress)
 }

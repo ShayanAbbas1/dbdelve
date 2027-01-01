@@ -13,7 +13,9 @@ use crate::keybindings;
 use crate::palette::{K8sChoice, K8sPicker};
 use crate::ui::Status;
 
-pub(super) const CHECKING: &str = "Checking for updates\u{2026}";
+pub(super) fn checking_text() -> &'static str {
+    crate::i18n::t("about.checking_for_updates")
+}
 
 /// Where a check's "Checking" line went up: a connection's status bar, by
 /// its id, the connection form opened at that instant, or the welcome
@@ -45,7 +47,7 @@ impl Workspace {
         let Some(directory) = crate::logging::directory() else {
             self.help_notice(
                 Status::Failed,
-                "There is no logs folder: the home directory is not set.".into(),
+                crate::i18n::t("commands.there_is_no_logs_folder_the_home").into(),
                 cx,
             );
             return;
@@ -56,7 +58,10 @@ impl Workspace {
             Ok(()) => cx.open_with_system(&directory),
             Err(error) => self.help_notice(
                 Status::Failed,
-                format!("Could not open {}: {error}", directory.display()),
+                crate::i18n::tf(
+                    "commands.could_not_open",
+                    &[("directory", &(directory.display())), ("error", &error)],
+                ),
                 cx,
             ),
         }
@@ -76,7 +81,8 @@ impl Workspace {
         );
         self.help_notice(
             Status::Idle,
-            "Diagnostics copied. Remove anything sensitive before posting.".into(),
+            crate::i18n::t("commands.diagnostics_copied_remove_anything_sensitive_before_posting")
+                .into(),
             cx,
         );
     }
@@ -113,11 +119,14 @@ impl Workspace {
                     }
                     update::Check::UpToDate => Some((
                         Status::Connected,
-                        format!("{name} {} is up to date.", channel::VERSION),
+                        crate::i18n::tf(
+                            "commands.is_up_to_date",
+                            &[("name", &name), ("channel_version", &(channel::VERSION))],
+                        ),
                     )),
                     update::Check::Failed => Some((
                         Status::Failed,
-                        "Could not check for updates. Check your connection and try again."
+                        crate::i18n::t("commands.could_not_check_for_updates_check_your")
                             .to_string(),
                     )),
                 };
@@ -131,11 +140,11 @@ impl Workspace {
     /// the line stays until the answer takes it down.
     pub(super) fn post_checking(&mut self, cx: &mut Context<Self>) -> Posted {
         if let Some(form) = &mut self.form {
-            form.notice = Some((Status::Idle, CHECKING.into()));
+            form.notice = Some((Status::Idle, checking_text().into()));
             cx.notify();
             return Posted::Form(form.opened);
         }
-        self.note(CHECKING.into(), cx);
+        self.note(checking_text().into(), cx);
         match self.profile() {
             Some(profile) => Posted::Profile(profile.id.clone()),
             None => Posted::Welcome,
@@ -169,7 +178,7 @@ impl Workspace {
     /// now: no timer takes it down, and an answer that goes to the About
     /// dialog or another connection would leave it there.
     fn take_down_checking(&mut self, posted: Posted) {
-        let checking = |notice: Option<&str>| notice == Some(CHECKING);
+        let checking = |notice: Option<&str>| notice == Some(checking_text());
         match posted {
             // By id alone: a reconnect moves the generation but keeps the
             // status bar's notice.
@@ -365,7 +374,13 @@ impl Workspace {
             .and_then(|profile| profile.session.active_results())
             .and_then(|results| results.read(cx).delegate().column_named(name))
         else {
-            self.note(format!("The rows on screen have no column {name}."), cx);
+            self.note(
+                crate::i18n::tf(
+                    "commands.the_rows_on_screen_have_no_column",
+                    &[("name", &name)],
+                ),
+                cx,
+            );
             return;
         };
         self.reveal_column(col, window, cx);
@@ -540,7 +555,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let finding = format!("Finding {} themes…", source.name());
+        let finding = crate::i18n::tf(
+            "commands.finding_themes",
+            &[("source_name", &(source.name()))],
+        );
         self.note(finding.clone(), cx);
         let found = spawn_blocking(cx.background_executor(), move || source.found());
         cx.spawn_in(window, async move |workspace, cx| {
@@ -617,7 +635,10 @@ impl Workspace {
         // The palette leaves out these rows while an import asks, but this
         // one may have opened before the import began asking.
         if self.pending_import.is_some() && palette::waits_for_import(scope, &command) {
-            self.note("Choose where the imported connections go first.".into(), cx);
+            self.note(
+                crate::i18n::t("palette.choose_where_the_imported_connections_go_first").into(),
+                cx,
+            );
             return;
         }
         // A workspace command must reveal its target. Theme and font pickers
@@ -740,6 +761,7 @@ impl Workspace {
                 | PaletteMode::ImportTheme(..)
                 | PaletteMode::NameTheme(_)
                 | PaletteMode::LinkPalette
+                | PaletteMode::Language
                 | PaletteMode::Font(_)
         );
         self.end_theme_preview(window, cx);
@@ -928,11 +950,17 @@ impl Workspace {
             keybindings::conflict(prefix, context, id, bindings).map(|owner| (prefix, owner))
         });
         let message = if let Some((prefix, owner)) = shorter {
-            format!("Bound to {chord}. {owner} uses {prefix} and may block this shortcut.")
+            crate::i18n::tf(
+                "commands.bound_to_uses_and_may_block_this",
+                &[("chord", &chord), ("owner", &owner), ("prefix", &prefix)],
+            )
         } else if keybindings::is_prefix(&chord, bindings) {
-            format!("Bound to {chord}. This may block longer shortcuts starting with {chord}.")
+            crate::i18n::tf(
+                "commands.bound_to_this_may_block_longer_shortcuts",
+                &[("chord", &chord)],
+            )
         } else {
-            format!("Bound to {chord}.")
+            crate::i18n::tf("commands.bound_to", &[("chord", &chord)])
         };
         self.note(message, cx);
     }
@@ -942,7 +970,7 @@ impl Workspace {
         if self.settings.custom_keybindings.contains_key(id)
             && self.save_keybinding(id, None, None, cx)
         {
-            self.note("Reset to default.".into(), cx);
+            self.note(crate::i18n::t("commands.reset_to_default").into(), cx);
         }
     }
 
@@ -953,13 +981,16 @@ impl Workspace {
         context: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
-        const SAVE_FAILED: &str = "Shortcut not saved. Try again.";
+        fn save_failed() -> &'static str {
+            crate::i18n::t("commands.save_failed")
+        }
         // A protected profile store skips writes. Never advertise a shortcut
         // that will silently revert on the next launch.
         if self.store_unreadable {
-            self.shortcut_error = Some("Cannot save shortcuts in this session.".into());
+            self.shortcut_error =
+                Some(crate::i18n::t("commands.cannot_save_shortcuts_in_this_session").into());
             self.note(
-                "Could not save the shortcut because profiles.toml could not be read.".into(),
+                crate::i18n::t("commands.could_not_save_the_shortcut_because_profiles").into(),
                 cx,
             );
             return false;
@@ -973,7 +1004,10 @@ impl Workspace {
                 if let Some(chord) = chord {
                     if let Some(owner) = keybindings::conflict(chord, context, id, bindings) {
                         conflict = Some(owner);
-                        return Err(format!("\"{chord}\" is already bound to {owner}."));
+                        return Err(crate::i18n::tf(
+                            "commands.is_already_bound_to",
+                            &[("chord", &chord), ("owner", &owner)],
+                        ));
                     }
                     bindings.insert(id.to_owned(), chord.to_owned());
                 } else {
@@ -988,8 +1022,10 @@ impl Workspace {
             Err(message) => {
                 // The workspace notice can sit behind Settings.
                 self.shortcut_error = Some(match conflict {
-                    Some(owner) => format!("Already used by {owner}."),
-                    None => SAVE_FAILED.into(),
+                    Some(owner) => {
+                        crate::i18n::tf("commands.already_used_by", &[("owner", &owner)])
+                    }
+                    None => save_failed().into(),
                 });
                 self.note(message, cx);
                 return false;
@@ -1114,17 +1150,22 @@ impl Workspace {
                 ) {
                     Some(line) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(line));
-                        self.note("Copied the Claude Code registration line.".into(), cx);
+                        self.note(
+                            crate::i18n::t("commands.copied_the_claude_code_registration_line")
+                                .into(),
+                            cx,
+                        );
                     }
                     None => self.note(
-                        "The path of this DBDelve is not UTF-8, so no registration line can \
-                         name it; register it from a UTF-8 path."
-                            .into(),
+                        crate::i18n::t("commands.the_path_of_this_dbdelve_is_not").into(),
                         cx,
                     ),
                 },
                 Err(error) => self.note(
-                    format!("The path of this DBDelve could not be read: {error}"),
+                    crate::i18n::tf(
+                        "commands.the_path_of_this_dbdelve_could_not",
+                        &[("error", &error)],
+                    ),
                     cx,
                 ),
             },
@@ -1167,6 +1208,8 @@ impl Workspace {
                 }
             }
             Command::SelectTheme => self.select_theme(&SelectTheme, window, cx),
+            Command::SelectLanguage => self.open_palette(PaletteMode::Language, window, cx),
+            Command::SetLanguage(language) => self.set_language(language, window, cx),
             Command::SelectDatabase => self.select_database(&SelectDatabase, window, cx),
             Command::FilterDatabases => {
                 if let Some(profile) = self.profile().map(|profile| profile.id.clone()) {
@@ -1209,10 +1252,12 @@ impl Workspace {
                     // Its file changed side since the list opened: filed
                     // under this one it would be worn on the wrong side.
                     Some(side) => self.note(
-                        format!(
-                            "{} is no longer a {}.",
-                            theme.name,
-                            side.theme_label().to_lowercase()
+                        crate::i18n::tf(
+                            "commands.is_no_longer_a",
+                            &[
+                                ("theme_name", &theme.name),
+                                ("value2", &(side.theme_label().to_lowercase())),
+                            ],
                         ),
                         cx,
                     ),

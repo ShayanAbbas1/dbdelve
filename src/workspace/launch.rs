@@ -101,7 +101,10 @@ pub(crate) fn opening<'a>(
             || path.display().to_string(),
             |name| name.display().to_string(),
         );
-        Opening::Refuse(format!("{name} is not a database file DBDelve can open."))
+        Opening::Refuse(crate::i18n::tf(
+            "launch.is_not_a_database_file_dbdelve_can",
+            &[("name", &name)],
+        ))
     };
     let (Some(spelled), Some(wanted)) = (path.to_str(), &handed.file) else {
         return refused();

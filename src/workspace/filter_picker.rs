@@ -44,21 +44,21 @@ pub(crate) enum Which {
 impl Which {
     fn label(self) -> &'static str {
         match self {
-            Self::Databases => "Databases",
-            Self::Schemas => "Schemas",
-            Self::Tables => "Tables",
+            Self::Databases => crate::i18n::t("palette.databases"),
+            Self::Schemas => crate::i18n::t("palette.schemas"),
+            Self::Tables => crate::i18n::t("sidebar.tables"),
         }
     }
 
     /// Singular only when the list holds one name.
     fn noun(self, total: usize) -> &'static str {
         match (self, total == 1) {
-            (Self::Databases, true) => "database",
-            (Self::Databases, false) => "databases",
-            (Self::Schemas, true) => "schema",
-            (Self::Schemas, false) => "schemas",
-            (Self::Tables, true) => "table",
-            (Self::Tables, false) => "tables",
+            (Self::Databases, true) => crate::i18n::t("noun.database"),
+            (Self::Databases, false) => crate::i18n::t("noun.databases"),
+            (Self::Schemas, true) => crate::i18n::t("noun.schema"),
+            (Self::Schemas, false) => crate::i18n::t("noun.schemas"),
+            (Self::Tables, true) => crate::i18n::t("noun.table"),
+            (Self::Tables, false) => crate::i18n::t("noun.tables"),
         }
     }
 
@@ -86,24 +86,16 @@ fn lists_schemas(levels: Levels) -> bool {
 /// sentence says they offer only what is listed.
 pub(crate) fn boundary(levels: Levels) -> &'static str {
     match lists_schemas(levels) {
-        true => {
-            "This filter changes what is listed, not what can be reached: a statement can \
-             still read a hidden database or schema, though completion and Go to Object \
-             offer only what is listed."
-        }
-        false => {
-            "This filter changes what is listed, not what can be reached: a statement can \
-             still read a hidden database, though completion and Go to Object offer only \
-             what is listed."
-        }
+        true => crate::i18n::t("filter_picker.this_filter_changes_what_is_listed_not"),
+        false => crate::i18n::t("filter_picker.this_filter_changes_what_is_listed_not_2"),
     }
 }
 
 /// What the filter says it is not, for the table list: as [`boundary`], for the
 /// relations of one schema.
-const TABLE_BOUNDARY: &str = "This filter changes what is listed, not what can be reached: a \
-     statement can still read a hidden table, though completion and Go to Object offer only \
-     what is listed.";
+fn table_boundary() -> &'static str {
+    crate::i18n::t("filter_picker.table_boundary")
+}
 
 /// The schema whose table list the picker edits, and where its catalog is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,8 +119,8 @@ fn kind_hint(kind: RelationKind) -> Option<&'static str> {
     match kind {
         RelationKind::Table | RelationKind::PartitionedTable => None,
         RelationKind::View => Some("view"),
-        RelationKind::MaterializedView => Some("materialized view"),
-        RelationKind::ForeignTable => Some("foreign table"),
+        RelationKind::MaterializedView => Some(crate::i18n::t("palette.materialized_view")),
+        RelationKind::ForeignTable => Some(crate::i18n::t("palette.foreign_table")),
         RelationKind::Dictionary => Some("dictionary"),
     }
 }
@@ -190,8 +182,8 @@ impl PickerSection {
     ) -> Self {
         let seed = saved.join(", ");
         let pattern_field = cx.new(|cx| {
-            let mut field =
-                InputState::new(window, cx).placeholder("Patterns, e.g. prod_*, ?_test");
+            let mut field = InputState::new(window, cx)
+                .placeholder(crate::i18n::t("filter_picker.patterns_e_g_prod_test"));
             field.set_value(seed, window, cx);
             field
         });
@@ -204,8 +196,12 @@ impl PickerSection {
             },
         )
         .detach();
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder(format!("Search {}", which.key())));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tf(
+                "filter_picker.search",
+                &[("which_key", &(which.key()))],
+            ))
+        });
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -343,9 +339,9 @@ fn admits(pattern: &str, name: &str) -> bool {
 fn too_many_tables(entries: usize) -> Option<String> {
     let cap = Include::ENTRIES_CAP;
     (entries > cap).then(|| {
-        format!(
-            "Cannot save {entries} entries: a table list holds at most {cap}. \
-             Tick fewer, or cover them with a pattern such as orders_*."
+        crate::i18n::tf(
+            "filter_picker.cannot_save_entries_a_table_list_holds",
+            &[("entries", &entries), ("cap", &cap)],
         )
     })
 }
@@ -377,8 +373,14 @@ fn unmatched_line(noun: &str, patterns: &[String], names: &[String]) -> Option<S
     }
     let named = unmatched[..unmatched.len().min(3)].join(", ");
     Some(match unmatched.len() - unmatched.len().min(3) {
-        0 => format!("No {noun} matches: {named}"),
-        more => format!("No {noun} matches: {named} and {more} more"),
+        0 => crate::i18n::tf(
+            "filter_picker.no_matches",
+            &[("noun", &noun), ("named", &named)],
+        ),
+        more => crate::i18n::tf(
+            "filter_picker.no_matches_and_more",
+            &[("noun", &noun), ("named", &named), ("more", &more)],
+        ),
     })
 }
 
@@ -389,7 +391,7 @@ impl FilterPicker {
         self.own_database
             .as_deref()
             .is_some_and(|own| same_name(own, name))
-            .then_some("current database")
+            .then_some(crate::i18n::t("filter_picker.current_database"))
     }
 
     /// The same for the active schema, which only the own database's list
@@ -398,7 +400,7 @@ impl FilterPicker {
         self.active_schema
             .as_deref()
             .is_some_and(|active| same_name(active, name))
-            .then_some("active schema")
+            .then_some(crate::i18n::t("filter_picker.active_schema"))
     }
 
     fn hint(&self, which: Which, name: &str) -> Option<&'static str> {
@@ -428,7 +430,7 @@ impl FilterPicker {
             let section = self.section(which)?;
             let ticked = section.ticked.iter().any(|ticked| same_name(ticked, name));
             let matched = section.patterns.iter().any(|pattern| admits(pattern, name));
-            (matched && !ticked).then_some("by pattern")
+            (matched && !ticked).then_some(crate::i18n::t("filter_picker.by_pattern"))
         })
     }
 
@@ -440,10 +442,15 @@ impl FilterPicker {
             return None;
         };
         let noun = match (which, self.own_database.as_deref()) {
-            (Which::Databases, _) => "database".to_string(),
-            (Which::Schemas, Some(database)) => format!("schema in {database}"),
-            (Which::Schemas, None) => "schema".to_string(),
-            (Which::Tables, _) => format!("table in {}", self.tables.as_ref()?.scope.schema),
+            (Which::Databases, _) => which.noun(1).to_string(),
+            (Which::Schemas, Some(database)) => {
+                crate::i18n::tf("filter_picker.schema_in", &[("database", &database)])
+            }
+            (Which::Schemas, None) => which.noun(1).to_string(),
+            (Which::Tables, _) => crate::i18n::tf(
+                "filter_picker.table_in",
+                &[("value1", &(self.tables.as_ref()?.scope.schema))],
+            ),
         };
         unmatched_line(&noun, &section.patterns, names)
     }
@@ -469,17 +476,27 @@ impl FilterPicker {
     pub(crate) fn status_line(&self, which: Which) -> Option<String> {
         let key = which.key();
         Some(match &self.section(which)?.listing {
-            Listing::Loading => format!("Listing {key}…"),
-            Listing::Failed(message) => format!("The list of {key} could not be read: {message}"),
+            Listing::Loading => crate::i18n::tf("filter_picker.listing", &[("key", &key)]),
+            Listing::Failed(message) => crate::i18n::tf(
+                "filter_picker.the_list_of_could_not_be_read",
+                &[("key", &key), ("message", &message)],
+            ),
             Listing::Loaded(names) if names.is_empty() => match which {
-                Which::Databases => "The server lists no databases.".into(),
+                Which::Databases => {
+                    crate::i18n::t("filter_picker.the_server_lists_no_databases").into()
+                }
                 Which::Schemas => match self.own_database.as_deref() {
-                    Some(database) => format!("No schemas in {database}."),
-                    None => "No schemas.".into(),
+                    Some(database) => {
+                        crate::i18n::tf("filter_picker.no_schemas_in", &[("database", &database)])
+                    }
+                    None => crate::i18n::t("filter_picker.no_schemas").into(),
                 },
                 Which::Tables => match &self.tables {
-                    Some(tables) => format!("No tables in {}.", tables.scope.schema),
-                    None => "No tables.".into(),
+                    Some(tables) => crate::i18n::tf(
+                        "filter_picker.no_tables_in",
+                        &[("tables_scope_schema", &tables.scope.schema)],
+                    ),
+                    None => crate::i18n::t("filter_picker.no_tables").into(),
                 },
             },
             Listing::Loaded(_) => return None,
@@ -488,7 +505,10 @@ impl FilterPicker {
 
     /// What a section says when its search leaves no name drawn.
     pub(crate) fn no_match_line(&self, which: Which) -> String {
-        format!("No {} matches the search.", which.noun(1))
+        crate::i18n::tf(
+            "filter_picker.no_matches_the_search",
+            &[("which_noun_1", &(which.noun(1)))],
+        )
     }
 
     /// Whether either list holds anything Remove Filter would empty.
@@ -501,7 +521,7 @@ impl FilterPicker {
 
     pub(crate) fn boundary(&self) -> &'static str {
         match self.tables {
-            Some(_) => TABLE_BOUNDARY,
+            Some(_) => table_boundary(),
             None => boundary(self.levels),
         }
     }
@@ -509,9 +529,9 @@ impl FilterPicker {
     /// Says which schema the table list is of, and what it holds.
     pub(crate) fn tables_caption(&self) -> Option<String> {
         let scope = &self.tables.as_ref()?.scope;
-        Some(format!(
-            "Tables of {}, with its views and other relations.",
-            scope.schema
+        Some(crate::i18n::tf(
+            "filter_picker.tables_of_with_its_views_and_other",
+            &[("scope_schema", &scope.schema)],
         ))
     }
 
@@ -529,11 +549,11 @@ impl FilterPicker {
 
     pub(crate) fn heading(&self) -> &'static str {
         if self.tables.is_some() {
-            return "Filter tables";
+            return crate::i18n::t("filter_picker.filter_tables");
         }
         match self.schemas {
-            Some(_) => "Filter databases and schemas",
-            None => "Filter databases",
+            Some(_) => crate::i18n::t("filter_picker.filter_databases_and_schemas"),
+            None => crate::i18n::t("filter_picker.filter_databases"),
         }
     }
 
@@ -542,8 +562,9 @@ impl FilterPicker {
     pub(crate) fn schemas_caption(&self) -> Option<String> {
         self.schemas.as_ref()?;
         let database = self.own_database.as_deref()?;
-        Some(format!(
-            "Schemas of {database}. The schema filter applies inside every database."
+        Some(crate::i18n::tf(
+            "filter_picker.schemas_of_the_schema_filter_applies_inside",
+            &[("database", &database)],
         ))
     }
 
@@ -606,7 +627,10 @@ impl FilterPicker {
         let names = match &section.listing {
             Listing::Loading => return None,
             Listing::Failed(_) => {
-                return Some("Matches cannot be previewed: the names were not read.".into());
+                return Some(
+                    crate::i18n::t("filter_picker.matches_cannot_be_previewed_the_names_were")
+                        .into(),
+                );
             }
             Listing::Loaded(names) => names,
         };
@@ -617,17 +641,25 @@ impl FilterPicker {
             Which::Tables => self
                 .tables
                 .as_ref()
-                .map(|tables| format!(" in {}", tables.scope.schema))
+                .map(|tables| {
+                    crate::i18n::tf(
+                        "filter_picker.in",
+                        &[("tables_scope_schema", &tables.scope.schema)],
+                    )
+                })
                 .unwrap_or_default(),
             Which::Schemas => self
                 .own_database
                 .as_deref()
-                .map(|database| format!(" in {database}"))
+                .map(|database| crate::i18n::tf("filter_picker.in_2", &[("database", &database)]))
                 .unwrap_or_default(),
         };
         let entries = section.entries();
         if entries.is_empty() {
-            return Some(format!("Showing all {total} {noun}{place}"));
+            return Some(crate::i18n::tf(
+                "filter_picker.showing_all",
+                &[("total", &total), ("noun", &noun), ("place", &place)],
+            ));
         }
         // The stored rule's own matcher, as `admits` asks it, so the count
         // cannot drift from what Save will show.
@@ -636,7 +668,15 @@ impl FilterPicker {
                 return Some(refused);
             }
             let count = tables_shown(&entries, names);
-            return Some(format!("Showing {count} of {total} {noun}{place}"));
+            return Some(crate::i18n::tf(
+                "filter_picker.showing_of",
+                &[
+                    ("count", &count),
+                    ("total", &total),
+                    ("noun", &noun),
+                    ("place", &place),
+                ],
+            ));
         }
         let include = match which {
             Which::Databases | Which::Tables => Include::from_stored(entries, Vec::new()),
@@ -654,7 +694,15 @@ impl FilterPicker {
                 Which::Schemas => shown.shows_schema(name),
             })
             .count();
-        Some(format!("Showing {count} of {total} {noun}{place}"))
+        Some(crate::i18n::tf(
+            "filter_picker.showing_of",
+            &[
+                ("count", &count),
+                ("total", &total),
+                ("noun", &noun),
+                ("place", &place),
+            ],
+        ))
     }
 }
 
@@ -808,7 +856,10 @@ impl Workspace {
             return;
         }
         if found.connection().is_none() {
-            self.note("The connection is not open.".into(), cx);
+            self.note(
+                crate::i18n::t("session.the_connection_is_not_open").into(),
+                cx,
+            );
             return;
         }
         let wants_schemas = lists_schemas(levels);
@@ -1282,7 +1333,7 @@ impl Workspace {
                         .child(
                             button(
                                 SharedString::from(format!("filter-picker-retry-button-{key}")),
-                                "Retry Listing",
+                                crate::i18n::t("filter_picker.retry_listing"),
                                 Tone::Quiet,
                                 Control::Compact,
                                 t,
@@ -1403,13 +1454,13 @@ impl Workspace {
                     .gap(px(layout::SPACE_XS))
                     .child(action(
                         format!("filter-picker-select-all-{key}"),
-                        "Select Names",
+                        crate::i18n::t("filter_picker.select_names"),
                         true,
                         cx,
                     ))
                     .child(action(
                         format!("filter-picker-clear-{key}"),
-                        "Clear Names",
+                        crate::i18n::t("filter_picker.clear_names"),
                         false,
                         cx,
                     )),
@@ -1431,7 +1482,9 @@ impl Workspace {
                 div()
                     .text_size(text_size)
                     .text_color(t.text_muted)
-                    .child("* matches any run of characters and ? matches one. Case is ignored."),
+                    .child(crate::i18n::t(
+                        "filter_picker.matches_any_run_of_characters_and_matches",
+                    )),
             )
             .into_any_element();
         let caption = match which {
@@ -1553,7 +1606,7 @@ impl Workspace {
                                     .child(
                                         button_inked(
                                             "filter-picker-remove-button",
-                                            "Remove Filter",
+                                            crate::i18n::t("filter_picker.remove_filter"),
                                             Tone::Quiet,
                                             Control::Standard,
                                             quiet_ink(t, removable),
@@ -1578,7 +1631,7 @@ impl Workspace {
                                             1,
                                             button(
                                                 "filter-picker-discard",
-                                                "Discard Changes",
+                                                crate::i18n::t("filter_picker.discard_changes"),
                                                 Tone::Quiet,
                                                 Control::Standard,
                                                 t,
@@ -1599,7 +1652,7 @@ impl Workspace {
                                             0,
                                             button(
                                                 "filter-picker-save",
-                                                "Save Filter",
+                                                crate::i18n::t("filter_picker.save_filter"),
                                                 Tone::Primary,
                                                 Control::Standard,
                                                 t,

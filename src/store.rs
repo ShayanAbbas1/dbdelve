@@ -1036,6 +1036,10 @@ pub struct StoredSettings {
     /// value forward, so one window's save never undoes another's choice.
     #[serde(default)]
     pub agent_access: Option<bool>,
+    /// Display language preference: `auto` (absent), `en` or `zh-CN`.
+    /// Unknown slugs fall back to `auto`. A scalar, above the tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// Keybinding overrides, keyed by the action id in
     /// `keybindings::REGISTRY`. Only the ones a user actually changed --
     /// everything else stays on whatever the running build defaults to.
@@ -1343,18 +1347,26 @@ pub fn load_profiles(plugins: &[&'static Plugin]) -> Result<ProfileList, LoadFai
     let kept = path.with_file_name(format!("{PROFILES_FILE}.broken"));
     Err(match fs::rename(&path, &kept) {
         Ok(()) => LoadFailure {
-            message: format!(
-                "Could not read {}{what}, and it has been kept as {}: {error}",
-                path.display(),
-                kept.display()
+            message: crate::i18n::tf(
+                "store.could_not_read_and_it_has_been",
+                &[
+                    ("path", &(path.display())),
+                    ("what", &(what)),
+                    ("kept", &(kept.display())),
+                    ("error", &(error)),
+                ],
             ),
             moved_aside: true,
         },
         Err(rename_error) => LoadFailure {
-            message: format!(
-                "Could not read {}{what}, and it could not be moved aside ({rename_error}), \
-                 so nothing will be saved until dbdelve is restarted: {error}",
-                path.display()
+            message: crate::i18n::tf(
+                "store.could_not_read_and_it_could_not",
+                &[
+                    ("path", &(path.display())),
+                    ("what", &(what)),
+                    ("rename_error", &(rename_error)),
+                    ("error", &(error)),
+                ],
             ),
             moved_aside: false,
         },
@@ -1381,7 +1393,8 @@ fn read_profiles(
     plugins: &[&'static Plugin],
 ) -> Result<ProfileList, (&'static str, String)> {
     match fs::read_to_string(path) {
-        Ok(text) => decode_profiles(&text, plugins).map_err(|error| (" as TOML", error)),
+        Ok(text) => decode_profiles(&text, plugins)
+            .map_err(|error| (crate::i18n::t("store.as_toml"), error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ProfileList {
             profiles: Vec::new(),
             active: None,
@@ -1434,9 +1447,12 @@ pub(crate) fn encode_profiles(list: &ProfileList) -> Result<String, String> {
     // gate before the disk, for any path that reaches here without the form.
     for profile in &list.profiles {
         if let Some(Err(refusal)) = profile.connection.as_deref().map(odbc_string::storable) {
-            return Err(format!(
-                "Could not save the profile list: {}'s connection string cannot be stored. {}",
-                profile.name, refusal.0
+            return Err(crate::i18n::tf(
+                "store.could_not_save_the_profile_list_s",
+                &[
+                    ("profile_name", &(profile.name)),
+                    ("refusal_0", &(refusal.0)),
+                ],
             ));
         }
     }
@@ -1457,7 +1473,12 @@ pub(crate) fn encode_profiles(list: &ProfileList) -> Result<String, String> {
             profiles: interleaved(&list.profiles, &list.unavailable),
         })
     }
-    .map_err(|error| format!("Could not encode the profile list: {error}"))
+    .map_err(|error| {
+        crate::i18n::tf(
+            "store.could_not_encode_the_profile_list",
+            &[("error", &(error))],
+        )
+    })
 }
 
 /// Whether any key in the document, as toml reads it once unescaped, is one
@@ -1547,17 +1568,21 @@ pub(crate) fn through_plugin(
     let plugin = plugins
         .iter()
         .find(|plugin| plugin.id == id)
-        .ok_or_else(|| format!("Needs the {id} plugin"))?;
-    let speaks = speaks.ok_or("Names no SQL dialect")?;
-    let engine = Engine::parse(speaks)
-        .map_err(|_| format!("Made by a newer DBDelve (dialect `{speaks}`)"))?;
+        .ok_or_else(|| crate::i18n::tf("store.needs_the_plugin", &[("id", &(id))]))?;
+    let speaks = speaks.ok_or(crate::i18n::t("store.names_no_sql_dialect"))?;
+    let engine = Engine::parse(speaks).map_err(|_| {
+        crate::i18n::tf(
+            "store.made_by_a_newer_dbdelve_dialect",
+            &[("speaks", &(speaks))],
+        )
+    })?;
     if !engine.speaks_through_plugins() {
-        return Err(format!(
-            "{}'s SQL cannot be spoken through a plugin driver",
-            engine.label()
+        return Err(crate::i18n::tf(
+            "store.s_sql_cannot_be_spoken_through_a",
+            &[("engine_label", &(engine.label()))],
         ));
     }
-    let connection = connection.ok_or("Names no connection string")?;
+    let connection = connection.ok_or(crate::i18n::t("store.names_no_connection_string"))?;
     odbc_string::storable(connection).map_err(|refusal| refusal.0)?;
     Ok((plugin, engine))
 }
@@ -6921,6 +6946,7 @@ open_objects = []
                 files_order: Some("added".into()),
                 ai_features: Some(true),
                 agent_access: Some(true),
+                language: Some("zh-CN".into()),
                 custom_keybindings: Some(HashMap::from([(
                     "apply_edits".to_string(),
                     "cmd-shift-s".to_string(),

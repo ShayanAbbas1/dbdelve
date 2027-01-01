@@ -38,9 +38,13 @@ struct Diff {
 impl Diff {
     fn summary(&self) -> String {
         let changed = self.rows.len() - self.added - self.removed;
-        format!(
-            "{} added   {} removed   {} changed",
-            self.added, self.removed, changed
+        crate::i18n::tf(
+            "comparison.added_removed_changed",
+            &[
+                ("self_added", &self.added),
+                ("self_removed", &self.removed),
+                ("changed", &changed),
+            ],
         )
     }
 }
@@ -53,13 +57,15 @@ fn index<'a>(
     let mut keys = HashMap::with_capacity(result.rows.len());
     for (i, row) in result.rows.iter().enumerate() {
         let Some(value) = row.get(key) else {
-            return Err(format!(
-                "The {side} key contains NULL. Choose another column."
+            return Err(crate::i18n::tf(
+                "comparison.the_key_contains_null_choose_another_column",
+                &[("side", &side)],
             ));
         };
         if keys.insert(value, i).is_some() {
-            return Err(format!(
-                "The {side} key has duplicates. Choose a unique column."
+            return Err(crate::i18n::tf(
+                "comparison.the_key_has_duplicates_choose_a_unique",
+                &[("side", &side)],
             ));
         }
     }
@@ -75,9 +81,7 @@ fn compare(before: &QueryResult, after: &QueryResult, key: usize) -> Result<Diff
         .map(|c| &c.name)
         .ne(after.columns.iter().map(|c| &c.name))
     {
-        return Err(
-            "Run a query with the same columns in the same order as the pinned result.".into(),
-        );
+        return Err(crate::i18n::t("comparison.run_a_query_with_the_same_columns").into());
     }
     let pinned = index(before, key, "pinned")?;
     let current = index(after, key, "current")?;
@@ -231,9 +235,12 @@ impl Workspace {
 fn count(result: &QueryResult) -> String {
     let n = group_thousands(result.rows.len() as u64);
     match (result.capped_from, result.stopped) {
-        (_, Some(Stopped::Cancelled)) => format!("{n} (cancelled)"),
-        (Some(total), _) => format!("{n} of {} (capped)", group_thousands(total as u64)),
-        (_, Some(Stopped::AtLimit)) => format!("{n} (capped)"),
+        (_, Some(Stopped::Cancelled)) => crate::i18n::tf("comparison.cancelled", &[("n", &n)]),
+        (Some(total), _) => crate::i18n::tf(
+            "comparison.of_capped",
+            &[("n", &n), ("value1", &(group_thousands(total as u64)))],
+        ),
+        (_, Some(Stopped::AtLimit)) => crate::i18n::tf("comparison.capped", &[("n", &n)]),
         _ => n,
     }
 }
@@ -254,7 +261,11 @@ pub(crate) fn render_comparison(
         .child(
             button(
                 "pin-result",
-                if pinned { "Unpin" } else { "Pin result" },
+                if pinned {
+                    crate::i18n::t("comparison.unpin")
+                } else {
+                    crate::i18n::t("comparison.pin_result")
+                },
                 if pinned { Tone::Quiet } else { Tone::Primary },
                 Control::Compact,
                 t,
@@ -266,8 +277,7 @@ pub(crate) fn render_comparison(
             ),
         );
     let mut message =
-        "Pin these fetched rows, then run another query in this tab and choose Compare."
-            .to_string();
+        crate::i18n::t("comparison.pin_these_fetched_rows_then_run_another").to_string();
     let mut table = None;
     if let Some(pin) = pin {
         let source = pin.pinned.clone();
@@ -281,13 +291,18 @@ pub(crate) fn render_comparison(
         };
         let picker = button(
             "compare-key",
-            format!("Key: {}. {label} ▾", key + 1),
+            crate::i18n::tf(
+                "comparison.key",
+                &[("key_1", &(key + 1)), ("label", &label)],
+            ),
             Tone::Quiet,
             Control::Compact,
             t,
         )
         .debug_selector(|| "compare-key".into())
-        .tooltip("Match fetched text by a unique, non-NULL column")
+        .tooltip(crate::i18n::t(
+            "comparison.match_fetched_text_by_a_unique_non",
+        ))
         .dropdown_menu(move |menu, _, _| {
             let mut menu = menu.scrollable(true).max_h(px(layout::MENU_MAX_HEIGHT));
             for (i, column) in source.columns.iter().enumerate() {
@@ -304,20 +319,23 @@ pub(crate) fn render_comparison(
             }
             menu
         });
-        bar = bar.child(picker).child(format!(
-            "Pinned {}   Current {}",
-            count(&pin.pinned),
-            count(&current)
+        bar = bar.child(picker).child(crate::i18n::tf(
+            "comparison.pinned_current",
+            &[
+                ("count_pin_pinned", &(count(&pin.pinned))),
+                ("count_current", &(count(&current))),
+            ],
         ));
-        message = "Pinned. Run another query in this tab, then choose Compare.".into();
+        message = crate::i18n::t("comparison.pinned_run_another_query_in_this_tab").into();
         if let Some(entity) = &pin.grid {
             match &entity.read(cx).delegate().diff {
-                None => message = "Comparing fetched rows…".into(),
+                None => message = crate::i18n::t("comparison.comparing_fetched_rows").into(),
                 Some(Err(why)) => message = why.clone(),
                 Some(Ok(diff)) => {
                     bar = bar.child(div().flex_1()).child(diff.summary());
                     if diff.rows.is_empty() {
-                        message = "No differences in the fetched rows.".into();
+                        message =
+                            crate::i18n::t("comparison.no_differences_in_the_fetched_rows").into();
                     } else {
                         table = Some(entity);
                     }
@@ -365,7 +383,9 @@ pub(crate) fn render_comparison(
                     .text_color(t.text)
                     .px(px(layout::SPACE_SM))
                     .py(px(layout::SPACE_XS))
-                    .child("Partial results. A row missing from either set may still exist in the database."),
+                    .child(crate::i18n::t(
+                        "comparison.partial_results_a_row_missing_from_either",
+                    )),
             )
         })
         .child(body)
@@ -394,7 +414,7 @@ fn compared_value(before: Option<&str>, after: Option<&str>) -> String {
     let (left, right) = (value(before), value(after));
     if left == right {
         // The cue must fit even when the preview itself is ellipsized.
-        format!("Values differ · {right}")
+        crate::i18n::tf("comparison.values_differ", &[("right", &right)])
     } else {
         format!("{left} → {right}")
     }
@@ -412,7 +432,7 @@ impl TableDelegate for Changes {
     }
     fn column(&self, col: usize, _: &App) -> Column {
         if col == 0 {
-            Column::new("change", "Change")
+            Column::new("change", crate::i18n::t("comparison.change"))
                 .fixed_left()
                 .width(px(110.))
                 .movable(false)
@@ -442,13 +462,13 @@ impl TableDelegate for Changes {
         let field = col.checked_sub(1);
         let (status, ink, text, highlight) = match diff.rows[row] {
             Change::Added(i) => (
-                "Added",
+                crate::i18n::t("comparison.added"),
                 t.success,
                 field.map(|c| value(self.after.rows[i].get(c))),
                 true,
             ),
             Change::Removed(j) => (
-                "Removed",
+                crate::i18n::t("comparison.removed"),
                 t.danger,
                 field.map(|c| value(self.before.rows[j].get(c))),
                 true,
@@ -457,7 +477,12 @@ impl TableDelegate for Changes {
                 let before = field.and_then(|c| self.before.rows[j].get(c));
                 let after = field.and_then(|c| self.after.rows[i].get(c));
                 let text = field.map(|_| compared_value(before, after));
-                ("Changed", t.accent, text, before != after)
+                (
+                    crate::i18n::t("comparison.changed"),
+                    t.accent,
+                    text,
+                    before != after,
+                )
             }
         };
         div()

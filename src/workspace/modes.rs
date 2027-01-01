@@ -25,7 +25,7 @@ impl Workspace {
                 .is_some_and(|job| job.tool == db::NativeTool::Restore)
         {
             self.note(
-                "Wait for the restore to finish before changing access.".into(),
+                crate::i18n::t("modes.wait_for_the_restore_to_finish_before").into(),
                 cx,
             );
             return;
@@ -68,22 +68,26 @@ impl Workspace {
             if !profile.in_transaction
                 && let Some(database) = profile.bound_transaction()
             {
-                let message = format!(
-                    "The mode was not changed. A transaction is open on database “{database}”. Run COMMIT or ROLLBACK in a query tab for that database. Use New Query Here to open one."
+                let message = crate::i18n::tf(
+                    "modes.the_mode_was_not_changed_a_transaction",
+                    &[("database", &database)],
                 );
                 self.note(message, cx);
                 return;
             }
             let next = if !profile.in_transaction {
-                "Wait for the running query to finish, then try again."
+                crate::i18n::t("modes.wait_for_the_running_query_to_finish")
             } else if !profile.auto_commit {
-                "Choose Auto to finish the transaction, then try again."
+                crate::i18n::t("modes.choose_auto_to_finish_the_transaction_then")
             } else if profile.transaction_failed() {
-                "Roll back the failed transaction first."
+                crate::i18n::t("modes.roll_back_the_failed_transaction_first")
             } else {
-                "Commit or roll back the open transaction first."
+                crate::i18n::t("modes.commit_or_roll_back_the_open_transaction")
             };
-            self.note(format!("The mode was not changed. {next}"), cx);
+            self.note(
+                crate::i18n::tf("modes.the_mode_was_not_changed", &[("next", &next)]),
+                cx,
+            );
             return;
         }
         let id = profile.id.clone();
@@ -91,8 +95,7 @@ impl Workspace {
             // The reconnect would drop the sessions, and the server would
             // roll back work the user chose neither to commit nor to discard.
             self.note(
-                "The mode was not changed: a transaction is open and the startup script needs the higher mode. Commit or roll it back first."
-                    .into(),
+                crate::i18n::t("modes.the_mode_was_not_changed_a_transaction_2").into(),
                 cx,
             );
             return;
@@ -100,8 +103,7 @@ impl Workspace {
         if regate && profile.config.lives_with_its_connection() {
             // The reconnect would open a new, empty database in its place.
             self.note(
-                "The mode was not changed: the startup script needs the higher mode, and reconnecting would discard this in-memory database."
-                    .into(),
+                crate::i18n::t("modes.the_mode_was_not_changed_the_startup").into(),
                 cx,
             );
             return;
@@ -110,8 +112,9 @@ impl Workspace {
             // `reconnect` declines to interrupt an import, and a mode lowered
             // without it would show less than the open sessions ran under.
             self.note(
-                format!(
-                    "The mode was not changed: an import into {running} is running and the startup script needs the higher mode."
+                crate::i18n::tf(
+                    "modes.the_mode_was_not_changed_an_import",
+                    &[("running", &running)],
                 ),
                 cx,
             );
@@ -281,7 +284,10 @@ impl Workspace {
             return true;
         }
         if profile.awaiting_write {
-            self.note("The connection mode is unconfirmed. Wait for it to finish or choose the mode again.".into(), cx);
+            self.note(
+                crate::i18n::t("modes.the_connection_mode_is_unconfirmed_wait_for").into(),
+                cx,
+            );
             return false;
         }
         profile.session.pending_run = Some(PendingRun {

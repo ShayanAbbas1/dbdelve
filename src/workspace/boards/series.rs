@@ -178,18 +178,26 @@ pub(super) fn grouped(data: &db::QueryResult, card: &Card, rows: &[usize]) -> Vi
     let mut caption = if card.kind == Kind::Scatter {
         scatter_caption(data, x, card.y.expect("validated scatter y"))
     } else {
-        format!(
-            "{} by {}",
-            caption(data, card),
-            short(&data.columns[x].name)
+        crate::i18n::tf(
+            "boards.series.by",
+            &[
+                ("caption_data_card", &(caption(data, card))),
+                ("short_data_columns_x_name", &(short(&data.columns[x].name))),
+            ],
         )
     };
     caption.push_str(&format!(" · {}", short(&data.columns[group].name)));
     if groups.len() > SERIES {
-        caption.push_str(&format!(" · First {SERIES} of {} series", groups.len()));
+        caption.push_str(&crate::i18n::tf(
+            "boards.series.first_of_series",
+            &[("SERIES", &SERIES), ("groups_len", &(groups.len()))],
+        ));
     }
     if omitted > 0 {
-        caption.push_str(&format!(" · {omitted} points omitted"));
+        caption.push_str(&crate::i18n::tf(
+            "boards.series.points_omitted",
+            &[("omitted", &omitted)],
+        ));
     }
     let bars = (card.kind == Kind::Bar).then(|| {
         // Match legend order to the stable order of bars and stack segments.
@@ -234,7 +242,7 @@ impl Series {
                     Control::Compact,
                 )
                 .debug_selector(move || format!("board-series-{id}-{slot}"))
-                .tooltip("Filter to this series")
+                .tooltip(crate::i18n::t("boards.series.filter_to_this_series"))
                 .disabled(input.is_none())
                 .child(
                     strip()

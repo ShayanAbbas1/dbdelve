@@ -8,11 +8,11 @@ use std::time::Duration;
 pub(super) struct Interval(u64, &'static str);
 
 const INTERVALS: [Interval; 5] = [
-    Interval(10, "10 seconds"),
-    Interval(30, "30 seconds"),
-    Interval(60, "1 minute"),
-    Interval(300, "5 minutes"),
-    Interval(900, "15 minutes"),
+    Interval(10, "intervals.10_seconds"),
+    Interval(30, "intervals.30_seconds"),
+    Interval(60, "intervals.1_minute"),
+    Interval(300, "intervals.5_minutes"),
+    Interval(900, "intervals.15_minutes"),
 ];
 
 pub(super) struct Schedule {
@@ -82,7 +82,7 @@ impl Studio {
             return;
         };
         if let Some(Err(error)) = &mut self.feedback {
-            *error = format!("Auto-refresh stopped · {error}");
+            *error = crate::i18n::tf("boards.refresh.auto_refresh_stopped", &[("error", &error)]);
             self.schedule = None;
         } else {
             schedule.arm(cx);
@@ -96,7 +96,10 @@ impl Studio {
         cx: &Context<Workspace>,
     ) -> AnyElement {
         let label = |i: Option<Interval>| {
-            i.map_or_else(|| "Run once".to_string(), |i| format!("Every {}", i.1))
+            i.map_or_else(
+                || crate::i18n::t("boards.refresh.run_once").to_string(),
+                |i| crate::i18n::tf("boards.refresh.every", &[("i_1", &crate::i18n::t(i.1))]),
+            )
         };
         let workspace = cx.weak_entity();
         let page = self.page_id.clone();
@@ -140,7 +143,10 @@ impl Studio {
         Some(
             self.action(
                 "board-stop-refresh",
-                format!("Stop · Every {}", schedule.interval.1),
+                crate::i18n::tf(
+                    "boards.refresh.stop_every",
+                    &[("schedule_interval_1", &crate::i18n::t(schedule.interval.1))],
+                ),
                 Tone::Quiet,
                 |w, _, cx| {
                     if let Some(studio) = w.board_mut() {
@@ -151,7 +157,9 @@ impl Studio {
                 t,
                 cx,
             )
-            .tooltip("Stop auto-refresh. All queries in the current refresh can finish.")
+            .tooltip(crate::i18n::t(
+                "boards.refresh.stop_auto_refresh_all_queries_in_the",
+            ))
             .into_any_element(),
         )
     }
@@ -188,8 +196,9 @@ impl Workspace {
         studio.schedule = None;
         studio.canvas.as_mut().unwrap().board.row_limit = rows;
         studio.invalidate_review();
-        studio.feedback = (studio.page == Page::View)
-            .then(|| Ok("Row limit changed. Refresh to apply it. Auto-refresh is off.".into()));
+        studio.feedback = (studio.page == Page::View).then(|| {
+            Ok(crate::i18n::t("boards.refresh.row_limit_changed_refresh_to_apply_it").into())
+        });
         cx.notify();
     }
 
@@ -207,9 +216,10 @@ impl Workspace {
         let row_limit = studio.canvas.as_ref().unwrap().board.row_limit;
         if let Some(interval) = interval {
             let Some(scope) = scope else {
-                studio.feedback = Some(Err(
-                    "Wait for the connection to confirm the database and schema.".into(),
-                ));
+                studio.feedback = Some(Err(crate::i18n::t(
+                    "boards.refresh.wait_for_the_connection_to_confirm_the",
+                )
+                .into()));
                 cx.notify();
                 return;
             };
@@ -308,9 +318,10 @@ impl Workspace {
             || !canvas.program.ready()
         {
             studio.schedule = None;
-            studio.feedback = Some(Err(
-                "Auto-refresh stopped. Review the connection and queries again.".into(),
-            ));
+            studio.feedback = Some(Err(crate::i18n::t(
+                "boards.refresh.auto_refresh_stopped_review_the_connection_and",
+            )
+            .into()));
             cx.notify();
             return;
         }

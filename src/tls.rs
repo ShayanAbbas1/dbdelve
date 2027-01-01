@@ -70,11 +70,11 @@ impl SslMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disable => "Disable",
-            Self::Prefer => "Prefer",
-            Self::Require => "Require",
-            Self::VerifyCa => "Verify CA",
-            Self::VerifyFull => "Verify Full",
+            Self::Disable => crate::i18n::t("tls.disable"),
+            Self::Prefer => crate::i18n::t("tls.prefer"),
+            Self::Require => crate::i18n::t("tls.require"),
+            Self::VerifyCa => crate::i18n::t("tls.verify_ca"),
+            Self::VerifyFull => crate::i18n::t("tls.verify_full"),
         }
     }
 
@@ -83,15 +83,11 @@ impl SslMode {
     /// encrypt without checking who answered.
     pub fn explanation(self) -> &'static str {
         match self {
-            Self::Disable => "Never encrypted.",
-            Self::Prefer => "Encrypted when the server offers it. The certificate is not checked.",
-            Self::Require => "Always encrypted. The certificate is not checked.",
-            Self::VerifyCa => {
-                "The certificate must be signed by a trusted authority. Its host name is not checked."
-            }
-            Self::VerifyFull => {
-                "The certificate must be signed by a trusted authority and issued for this host."
-            }
+            Self::Disable => crate::i18n::t("tls.never_encrypted"),
+            Self::Prefer => crate::i18n::t("tls.encrypted_when_the_server_offers_it_the"),
+            Self::Require => crate::i18n::t("tls.always_encrypted_the_certificate_is_not_checked"),
+            Self::VerifyCa => crate::i18n::t("tls.the_certificate_must_be_signed_by_a"),
+            Self::VerifyFull => crate::i18n::t("tls.the_certificate_must_be_signed_by_a_2"),
         }
     }
 

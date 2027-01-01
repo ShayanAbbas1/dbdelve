@@ -54,13 +54,13 @@ impl Job {
     fn label(&self) -> String {
         match self {
             Self::Install(percent) => match percent.load(Ordering::Relaxed) {
-                0 => "Installing…".into(),
-                100 => "Verifying…".into(),
+                0 => crate::i18n::t("driver_manager.installing").into(),
+                100 => crate::i18n::t("driver_manager.verifying").into(),
                 n => format!("{n}%"),
             },
-            Self::Migrate(_) => "Installing…".into(),
-            Self::Reconcile => "Updating…".into(),
-            Self::Remove => "Removing…".into(),
+            Self::Migrate(_) => crate::i18n::t("driver_manager.installing").into(),
+            Self::Reconcile => crate::i18n::t("driver_manager.updating").into(),
+            Self::Remove => crate::i18n::t("driver_manager.removing").into(),
         }
     }
 }
@@ -118,18 +118,21 @@ impl DriverManager {
         let error = self.errors.get(id);
         match self.installed.get(id) {
             Some(Some((_, size))) => {
-                let installed = format!("Installed · {}", human_bytes(*size));
+                let installed = crate::i18n::tf(
+                    "driver_manager.installed",
+                    &[("human_bytes_size", &(human_bytes(*size)))],
+                );
                 match error {
                     Some(message) => format!("{installed} · {message}"),
                     None => installed,
                 }
             }
-            Some(None) => error
-                .cloned()
-                .unwrap_or_else(|| "Installation needs repair".into()),
+            Some(None) => error.cloned().unwrap_or_else(|| {
+                crate::i18n::t("driver_manager.installation_needs_repair").into()
+            }),
             None => error
                 .cloned()
-                .unwrap_or_else(|| "Available to install".into()),
+                .unwrap_or_else(|| crate::i18n::t("driver_manager.available_to_install").into()),
         }
     }
 }
@@ -432,7 +435,10 @@ impl Workspace {
             return self.install_button(id, None, t, cx);
         }
         let busy = self.driver_manager.busy.get(id);
-        let label = busy.map_or_else(|| "Manage".into(), Job::label);
+        let label = busy.map_or_else(
+            || crate::i18n::t("driver_manager.manage").into(),
+            Job::label,
+        );
         let weak = cx.entity().downgrade();
         let in_use = self.driver_in_use(id);
         button(
@@ -447,18 +453,20 @@ impl Workspace {
             let repair = weak.clone();
             let remove = weak.clone();
             menu.item(
-                PopupMenuItem::new("Repair driver").on_click(move |_, _, cx| {
-                    _ = repair.update(cx, |workspace, cx| {
-                        workspace.change_driver(id, Job::Install(Arc::default()), None, cx)
-                    });
-                }),
+                PopupMenuItem::new(crate::i18n::t("driver_manager.repair_driver")).on_click(
+                    move |_, _, cx| {
+                        _ = repair.update(cx, |workspace, cx| {
+                            workspace.change_driver(id, Job::Install(Arc::default()), None, cx)
+                        });
+                    },
+                ),
             )
             .separator()
             .item(
                 PopupMenuItem::new(if in_use {
-                    "Disconnect to remove"
+                    crate::i18n::t("driver_manager.disconnect_to_remove")
                 } else {
-                    "Remove driver"
+                    crate::i18n::t("driver_manager.remove_driver")
                 })
                 .disabled(in_use)
                 .on_click(move |_, _, cx| {
@@ -485,16 +493,21 @@ impl Workspace {
             ui::icon_label_button(
                 key,
                 icon::EXPORT,
-                if error.is_some() { "Retry" } else { "Install" },
+                if error.is_some() {
+                    crate::i18n::t("cleanup.retry")
+                } else {
+                    crate::i18n::t("driver_manager.install")
+                },
                 Tone::Quiet,
                 Control::Compact,
                 t,
             )
-            .tooltip(
-                error
-                    .cloned()
-                    .unwrap_or_else(|| format!("Install the {} driver", target.label())),
-            )
+            .tooltip(error.cloned().unwrap_or_else(|| {
+                crate::i18n::tf(
+                    "driver_manager.install_the_driver",
+                    &[("target_label", &(target.label()))],
+                )
+            }))
         };
         Some(control.debug_selector(move || format!("picker-install-{id}")))
     }
@@ -514,7 +527,12 @@ impl Workspace {
         let id = self.missing_driver(target)?;
         let busy = self.driver_manager.busy.get(id);
         let label = busy.map_or_else(
-            || format!("Install the {} driver", target.label()),
+            || {
+                crate::i18n::tf(
+                    "driver_manager.install_the_driver",
+                    &[("target_label", &(target.label()))],
+                )
+            },
             Job::label,
         );
         Some(
@@ -557,18 +575,21 @@ impl Workspace {
             .into_any_element();
         }
         let action = if resume.is_some() && self.driver_manager.errors.contains_key(id) {
-            "Retry and connect".into()
+            crate::i18n::t("driver_manager.retry_and_connect").into()
         } else if resume.is_some()
             && self.driver_manager.needed.len() > 1
             && let Some(profile) = self.profile()
         {
-            format!("Install {} and connect", profile.config.target().label())
+            crate::i18n::tf(
+                "driver_manager.install_and_connect",
+                &[("value1", &(profile.config.target().label()))],
+            )
         } else if resume.is_some() {
-            "Install and connect".into()
+            crate::i18n::t("driver_manager.install_and_connect_2").into()
         } else if self.driver_manager.errors.contains_key(id) {
-            "Retry".into()
+            crate::i18n::t("cleanup.retry").into()
         } else {
-            "Install".into()
+            crate::i18n::t("driver_manager.install").into()
         };
         ui::accent_button(
             format!("install-{id}"),
@@ -586,17 +607,23 @@ impl Workspace {
     }
 
     fn dismiss_driver_setup(&self, busy: bool, t: Theme, cx: &mut Context<Self>) -> AnyElement {
-        button("later-drivers", "Dismiss", Tone::Quiet, Control::Compact, t)
-            .debug_selector(|| "dismiss-driver-setup".into())
-            .disabled(busy)
-            .on_click(cx.listener(|workspace, _, _, cx| {
-                workspace.settings.driver_setup_dismissed = true;
-                workspace.refresh_driver_setup();
-                workspace.remember_profiles(cx);
-                workspace.leave_driver_button();
-                cx.notify();
-            }))
-            .into_any_element()
+        button(
+            "later-drivers",
+            crate::i18n::t("cleanup.dismiss"),
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .debug_selector(|| "dismiss-driver-setup".into())
+        .disabled(busy)
+        .on_click(cx.listener(|workspace, _, _, cx| {
+            workspace.settings.driver_setup_dismissed = true;
+            workspace.refresh_driver_setup();
+            workspace.remember_profiles(cx);
+            workspace.leave_driver_button();
+            cx.notify();
+        }))
+        .into_any_element()
     }
 
     pub(super) fn driver_prompt(
@@ -617,12 +644,15 @@ impl Workspace {
                         .text_color(if error.is_some() { t.danger } else { t.text })
                         .child(error.cloned().unwrap_or_else(|| {
                             if matches!(self.driver_manager.busy.get(id), Some(Job::Migrate(_))) {
-                                format!(
-                                    "Restoring the {} driver for saved connections.",
-                                    target.label()
+                                crate::i18n::tf(
+                                    "driver_manager.restoring_the_driver_for_saved_connections",
+                                    &[("target_label", &(target.label()))],
                                 )
                             } else {
-                                format!("Install the {} driver to connect.", target.label())
+                                crate::i18n::tf(
+                                    "driver_manager.install_the_driver_to_connect",
+                                    &[("target_label", &(target.label()))],
+                                )
                             }
                         })),
                 )
@@ -676,23 +706,23 @@ impl Workspace {
             .iter()
             .any(|(id, _)| self.driver_manager.busy.contains_key(id));
         let label = if busy {
-            "Installing…"
+            crate::i18n::t("driver_manager.installing")
         } else if current.is_some_and(|profile| {
             needed
                 .iter()
                 .any(|(id, _)| profile.config.target().driver_id() == Some(*id))
         }) {
-            "Install all and connect"
+            crate::i18n::t("driver_manager.install_all_and_connect")
         } else if failed.is_some() {
             if needed.len() > 1 {
-                "Retry all"
+                crate::i18n::t("driver_manager.retry_all")
             } else {
-                "Retry"
+                crate::i18n::t("cleanup.retry")
             }
         } else if needed.len() > 1 {
-            "Install all"
+            crate::i18n::t("driver_manager.install_all")
         } else {
-            "Install"
+            crate::i18n::t("driver_manager.install")
         };
         // A saved profile may be the only one the user needs today. Keep
         // installing everything as a secondary action in that case.
@@ -717,7 +747,10 @@ impl Workspace {
                             Some((id, error)) => line
                                 .debug_selector(move || format!("driver-setup-error-{id}"))
                                 .child(error),
-                            None => line.child(format!("Saved connections need {names}.")),
+                            None => line.child(crate::i18n::tf(
+                                "driver_manager.saved_connections_need",
+                                &[("names", &names)],
+                            )),
                         }),
                 )
                 .child(self.dismiss_driver_setup(busy, t, cx))

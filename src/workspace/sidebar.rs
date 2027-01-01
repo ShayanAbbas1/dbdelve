@@ -49,7 +49,9 @@ const TOOLTIP_COMMENT_CHARS: usize = 300;
 
 /// What a pinned or foldered object the connection's filter hides says when
 /// hovered, so it is not taken for one the server dropped.
-pub(super) const HIDDEN_BY_FILTER: &str = "Hidden by this connection's filter, not missing";
+pub(super) fn hidden_by_filter() -> &'static str {
+    crate::i18n::t("sidebar.hidden_by_filter")
+}
 
 /// How far a coloured connection row's fill stops short of its slot, above and
 /// below: half of it on each of two such rows makes the gap between them.
@@ -161,7 +163,9 @@ pub(crate) struct ConnectionsSidebar {
 impl ConnectionsSidebar {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t("sidebar.filter_objects"))
+        });
         cx.subscribe(&filter, |workspace, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 workspace.rebuild_connections(cx);
@@ -293,7 +297,9 @@ impl Workspace {
                                 .missing(profile.config.target())
                                 .is_some() =>
                         {
-                            Content::Failed("Install in Settings → Drivers".into())
+                            Content::Failed(
+                                crate::i18n::t("sidebar.install_in_settings_drivers").into(),
+                            )
                         }
                         (ProfileState::Idle, _) => Content::Unloaded,
                         (ProfileState::Connecting { .. }, _) | (_, CatalogState::Loading) => {
@@ -1339,7 +1345,7 @@ impl Workspace {
                     })
                 })
                 .when(hidden, |row| {
-                    row.tooltip(|window, cx| Tooltip::new(HIDDEN_BY_FILTER).build(window, cx))
+                    row.tooltip(|window, cx| Tooltip::new(hidden_by_filter()).build(window, cx))
                 });
             if matches!(node, Some(Node::Notice)) {
                 return row;
@@ -1478,7 +1484,7 @@ impl Workspace {
             .flex_col()
             .child(ui::sidebar_filter(
                 &self.connections.filter,
-                "Filter loaded objects",
+                crate::i18n::t("sidebar.filter_loaded_objects"),
                 t,
             ))
             .children(empty_filter(state, &self.connections.filter, t, cx))
@@ -1596,11 +1602,11 @@ pub(super) fn empty_filter(
             .text_size(px(layout::chrome(layout::TEXT_MD)))
             .text_color(t.text_muted)
             .child(row_icon(t, icon::SEARCH))
-            .child("No matches")
+            .child(crate::i18n::t("palette.crumb.no_matches"))
             .child(
                 button(
                     "sidebar-clear-filter",
-                    "Clear filter",
+                    crate::i18n::t("palette.clear_filter"),
                     Tone::Primary,
                     Control::Compact,
                     t,
@@ -1621,9 +1627,10 @@ pub(super) fn empty_filter(
 fn unsearched_line(unsearched: usize) -> Option<String> {
     match unsearched {
         0 => None,
-        1 => Some("1 connection is not loaded and was not searched".into()),
-        n => Some(format!(
-            "{n} connections are not loaded and were not searched"
+        1 => Some(crate::i18n::t("sidebar.1_connection_is_not_loaded_and_was").into()),
+        n => Some(crate::i18n::tf(
+            "sidebar.connections_are_not_loaded_and_were_not",
+            &[("n", &n)],
         )),
     }
 }

@@ -4165,9 +4165,9 @@ impl Mode {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Mode::ReadOnly => "Read-only",
-            Mode::ReadWrite => "Read-write",
-            Mode::Full => "Full",
+            Mode::ReadOnly => crate::i18n::t("mode.read_only"),
+            Mode::ReadWrite => crate::i18n::t("mode.read_write"),
+            Mode::Full => crate::i18n::t("mode.full"),
         }
     }
 
@@ -8106,40 +8106,46 @@ pub(crate) fn startup_statements(
     if script.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let refused = |reason: String| format!("The startup script was not run: {reason}");
+    let refused = |reason: String| {
+        crate::i18n::tf("sql.the_startup_script_was_not_run", &[("reason", &reason)])
+    };
     batch_counts(engine, script).map_err(refused)?;
     let units: Vec<String> = queued_statements(engine, script, None)
         .into_iter()
         .map(|range| script[range].to_string())
         .collect();
     if units.is_empty() {
-        return Err("The startup script holds no statement.".into());
+        return Err(crate::i18n::t("sql.the_startup_script_holds_no_statement").into());
     }
     for unit in &units {
         match gate(&classify(engine, unit), mode, confirmed) {
             None => {}
             Some(Stop::Upgrade(needed)) => {
-                return Err(refused(format!(
-                    "it holds a statement that needs {}, and this connection is {}.",
-                    needed.label(),
-                    mode.label()
+                return Err(refused(crate::i18n::tf(
+                    "sql.it_holds_a_statement_that_needs_and",
+                    &[
+                        ("needed_label", &(needed.label())),
+                        ("mode_label", &(mode.label())),
+                    ],
                 )));
             }
             Some(Stop::Confirm(kind)) => {
-                return Err(refused(format!(
-                    "it holds a {} statement, which this connection asks about first.",
-                    kind.label()
+                return Err(refused(crate::i18n::tf(
+                    "sql.it_holds_a_statement_which_this_connection",
+                    &[("kind_label", &(kind.label()))],
                 )));
             }
             Some(Stop::RunOnce) => {
                 return Err(refused(
-                    "DBDelve could not read one of its statements.".into(),
+                    crate::i18n::t("sql.dbdelve_could_not_read_one_of_its").into(),
                 ));
             }
         }
     }
     if leaves(engine, script).transaction == Some(true) || transaction_uncertain(engine, script) {
-        return Err(refused("it would leave a transaction open.".into()));
+        return Err(refused(
+            crate::i18n::t("sql.it_would_leave_a_transaction_open").into(),
+        ));
     }
     Ok(units)
 }
