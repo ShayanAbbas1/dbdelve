@@ -47,12 +47,6 @@ pub(crate) struct K8sCache<K, T> {
     pub(crate) pending: Option<std::rc::Rc<()>>,
 }
 
-struct ReplacedByPreset {
-    command: String,
-    expires: String,
-    preset_expires: String,
-}
-
 pub(crate) struct ConnectionForm {
     pub(crate) return_palette: Option<Entity<crate::palette::Palette>>,
     pub(crate) url: Entity<InputState>,
@@ -279,9 +273,11 @@ pub(crate) struct ConnectionForm {
     /// writes from the fields saved beside it. Not followed, only known again
     /// once those fields have changed.
     opened_preset_command: Option<String>,
-    /// What each preset picked wrote over, oldest first, for undo to bring
-    /// back whole.
-    replaced_by_preset: Vec<ReplacedByPreset>,
+    /// The expiry each command had beside it when a preset was written or
+    /// wrote over it, for undo and redo to bring both back.
+    expiries: Vec<(String, String)>,
+    /// The command as `sync_undone_expiry` last saw it.
+    seen_command: String,
     /// What a duplicate takes from the connection it copies, given on save.
     pub(crate) shortcuts: Shortcuts,
     pub(crate) folds: BTreeMap<String, bool>,
@@ -1074,7 +1070,8 @@ impl ConnectionForm {
             auto_host,
             auto_password_command: None,
             opened_preset_command: None,
-            replaced_by_preset: Vec::new(),
+            expiries: Vec::new(),
+            seen_command: String::new(),
             shortcuts: Shortcuts::default(),
             folds: BTreeMap::new(),
             _subscriptions: subscriptions,
@@ -1901,13 +1898,10 @@ impl ConnectionForm {
             }
         };
         let command = self.password_command.read(cx).value().to_string();
-        if command != filled.command {
-            self.replaced_by_preset.push(ReplacedByPreset {
-                command,
-                expires: self.password_expires.read(cx).value().to_string(),
-                preset_expires: filled.expires.to_string(),
-            });
-        }
+        let expires = self.password_expires.read(cx).value().to_string();
+        self.remember_expiry(command, expires);
+        self.remember_expiry(filled.command.clone(), filled.expires.to_string());
+        self.seen_command = filled.command.clone();
         self.auto_password_command = Some(filled.command.clone());
         // `set_value` would clear the undo history, and with it the only way
         // back to a command of the user's own.
@@ -1923,29 +1917,32 @@ impl ConnectionForm {
         });
     }
 
-    /// Brings back the expiry beside a command that undo brought back. The two
-    /// fields undo apart, and a preset's expiry would have the user's own
-    /// command reused for as long as a token.
-    fn restore_replaced_expiry(&mut self, window: &mut Window, cx: &mut App) {
-        let command = self.password_command.read(cx).value();
-        // Just written by a preset, not undone to.
-        if self.auto_password_command.as_deref() == Some(command.as_str()) {
+    fn remember_expiry(&mut self, command: String, expires: String) {
+        self.expiries.retain(|(known, _)| *known != command);
+        self.expiries.push((command, expires));
+    }
+
+    /// Moves the expiry along when undo or redo swaps one command for another.
+    /// The two fields undo apart, and a command would be left with the other's:
+    /// the user's own reused for as long as a token, or a token past its end.
+    /// An expiry changed since stays.
+    fn sync_undone_expiry(&mut self, window: &mut Window, cx: &mut App) {
+        let command = self.password_command.read(cx).value().to_string();
+        if command == self.seen_command {
             return;
         }
-        let Some(at) = self
-            .replaced_by_preset
-            .iter()
-            .rposition(|replaced| replaced.command == command.as_str())
-        else {
-            return;
+        let left = std::mem::replace(&mut self.seen_command, command);
+        let expiry = |command: &str| {
+            self.expiries
+                .iter()
+                .find(|(known, _)| known == command)
+                .map(|(_, expires)| expires.clone())
         };
-        let undone = self.replaced_by_preset.split_off(at);
-        if let (Some(to), Some(from)) = (undone.first(), undone.last())
-            && self.password_expires.read(cx).value() == from.preset_expires.as_str()
+        if let (Some(from), Some(to)) = (expiry(&left), expiry(&self.seen_command))
+            && self.password_expires.read(cx).value() == from.as_str()
         {
-            self.password_expires.update(cx, |input, cx| {
-                input.set_value(to.expires.clone(), window, cx)
-            });
+            self.password_expires
+                .update(cx, |input, cx| input.set_value(to, window, cx));
         }
     }
 
@@ -1953,7 +1950,7 @@ impl ConnectionForm {
     /// from, until the user edits it: a gcloud path or a host is as likely
     /// typed after the pick as before.
     fn follow_password_preset(&mut self, window: &mut Window, cx: &mut App) {
-        self.restore_replaced_expiry(window, cx);
+        self.sync_undone_expiry(window, cx);
         let Some(written) = &self.auto_password_command else {
             return;
         };
@@ -1968,6 +1965,8 @@ impl ConnectionForm {
         else {
             return;
         };
+        self.remember_expiry(filled.command.clone(), filled.expires.to_string());
+        self.seen_command = filled.command.clone();
         self.auto_password_command = Some(filled.command.clone());
         self.password_command.update(cx, |input, cx| {
             input.replace_all(filled.command, window, cx)

@@ -34395,7 +34395,12 @@ fn undo_brings_back_the_command_and_expiry_a_preset_replaced(cx: &mut TestAppCon
             "60"
         );
 
-        // Each pick is its own step back.
+        let redo = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        };
+        // Each pick is its own step back, and forth.
         for preset in [
             crate::db::PasswordPreset::RdsIam,
             crate::db::PasswordPreset::CloudSqlIam,
@@ -34407,8 +34412,14 @@ fn undo_brings_back_the_command_and_expiry_a_preset_replaced(cx: &mut TestAppCon
             });
             settle(cx);
         }
-        for (command, expires) in [("aws rds", "840"), ("my-token", "60")] {
-            cx.simulate_keystrokes("secondary-z");
+        for (keys, command, expires) in [
+            ("secondary-z", "aws rds", "840"),
+            ("secondary-z", "my-token", "60"),
+            (redo, "aws rds", "840"),
+            (redo, "gcloud", "3000"),
+            ("secondary-z", "aws rds", "840"),
+        ] {
+            cx.simulate_keystrokes(keys);
             settle(cx);
             let undone = form_value(&workspace, cx, |form| &form.password_command);
             assert!(undone.starts_with(command), "{undone}");
