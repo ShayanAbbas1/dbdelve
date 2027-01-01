@@ -3034,6 +3034,144 @@ fn the_close_all_chord_empties_the_strip(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn row_panel_slides_only_when_visibility_changes(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(&workspace, cx, "select 1 as id union all select 2");
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("row-panel-slide").map(|b| b.size.width);
+        ring_on(&grid, cx, 0, 0);
+        advance_motion(cx, 60);
+        let opening = width(cx).expect("opening");
+        assert!(opening > gpui::px(0.) && opening < gpui::px(theme::layout::INSPECTOR_WIDTH));
+        advance_motion(cx, 150);
+        assert_eq!(width(cx), None);
+        ring_on(&grid, cx, 1, 0);
+        assert_eq!(width(cx), None, "ordinary row changes stay instant");
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        advance_motion(cx, 60);
+        let folding = width(cx).expect("folding");
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        assert_eq!(width(cx), Some(folding));
+        advance_motion(cx, 200);
+        grid.update(cx, |table, cx| table.clear_selection(cx));
+        settle(cx);
+        advance_motion(cx, 60);
+        assert!(width(cx).is_some());
+        workspace.read_with(cx, |w, _| {
+            assert!(!w.row_panel.on_screen.get() && !w.row_panel.searched.get())
+        });
+        cx.update(|_, cx| cx.set_animations_enabled(false));
+        advance_motion(cx, 1);
+        assert_eq!(width(cx), None);
+        ring_on(&grid, cx, 0, 0);
+        assert_eq!(width(cx), None);
+        cx.update(|_, cx| {
+            cx.set_animations_enabled(true);
+            cx.set_reduce_motion(true);
+        });
+        cx.dispatch_action(crate::actions::ToggleRowPanel);
+        settle(cx);
+        assert_eq!(width(cx), None);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn row_panel_keeps_dragged_width_when_resized_while_folded(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1440., false);
+        run_in_front(&workspace, cx, "select 1 as id");
+        let (grid, split) = query_tab(&workspace, cx, |tab, _, _| {
+            (tab.shown().1.clone(), tab.row_panel_split.clone())
+        });
+        ring_on(&grid, cx, 0, 0);
+        advance_motion(cx, 200);
+        cx.update(|window, cx| {
+            split.update(cx, |state, cx| {
+                state.resize_panel(1, gpui::px(493.), window, cx)
+            })
+        });
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("row-inspector-body").unwrap().size.width;
+        let dragged = width(cx);
+        assert!((dragged - gpui::px(493.)).abs() <= gpui::px(1.));
+        for size in [1040., 1440.] {
+            cx.dispatch_action(crate::actions::ToggleRowPanel);
+            settle(cx);
+            advance_motion(cx, 200);
+            resize_to(&workspace, cx, size, false);
+            cx.dispatch_action(crate::actions::ToggleRowPanel);
+            settle(cx);
+            advance_motion(cx, 200);
+            assert_eq!(width(cx), dragged);
+            settle(cx);
+            assert_eq!(width(cx), dragged);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+#[ignore = "measures row inspector draw work with and without animation"]
+fn benchmark_row_panel(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(960.)));
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        run_in_front(
+            &workspace,
+            cx,
+            "with recursive seq(i) as (values(1) union all select i+1 from seq where i<30) select i, 'The Glass Orchard' title, 'Maya Chen' author, 'Fiction' genre, 2024 published, 12.5 price, 8 stock, 'A-1' shelf, 'Hardcover' format, 'English' language from seq",
+        );
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        ring_on(&grid, cx, 0, 1);
+        advance_motion(cx, 200);
+        for round in 0..22 {
+            for enabled in [round % 2 == 0, round % 2 != 0] {
+                cx.update(|_, cx| cx.set_animations_enabled(enabled));
+                for action in ["fold", "expand"] {
+                    cx.dispatch_action(crate::actions::ToggleRowPanel);
+                    settle(cx);
+                    // The action already triggered its initial draw. Measure
+                    // explicit draws from t=0 through the settled layout.
+                    for frame in 0..=11 {
+                        if frame > 0 {
+                            cx.executor()
+                                .advance_clock(std::time::Duration::from_micros(16667));
+                        }
+                        let us = cx.update(|window, cx| {
+                            window.refresh();
+                            let start = std::time::Instant::now();
+                            window.draw(cx).clear(cx);
+                            start.elapsed().as_micros()
+                        });
+                        let moving = cx.debug_bounds("row-panel-slide").is_some();
+                        if frame == 0 {
+                            assert_eq!(moving, enabled, "missing transition for {action}");
+                        }
+                        if round >= 2 {
+                            println!("row_draw,{round},{enabled},{action},{frame},{us}");
+                        }
+                        if !moving {
+                            break;
+                        }
+                        assert!(enabled && frame < 11);
+                    }
+                }
+            }
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_row_panel_draft_keeps_its_tab_open_for_the_discard_question(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
@@ -3312,6 +3450,78 @@ fn the_keyboard_moves_between_the_buffer_and_its_rows(cx: &mut TestAppContext) {
         settle(cx);
         assert!(editor_has_keyboard(&workspace, cx));
 
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"\nuse_animations = false",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.settings.use_animations);
+            workspace
+                .connections
+                .filter
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .connections
+                    .filter
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("secondary-shift-s");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_sidebar_releases_focus_that_returns_during_exit(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "view_mode = \"complex\"",
+            &sqlite_profile("e2e", "E2E", ""),
+        );
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_sidebar(&crate::actions::ToggleSidebar, window, cx);
+            assert!(workspace.sidebar_slide.is_some());
+            let filter = workspace.connections.filter.clone();
+            filter.update(cx, |input, cx| input.focus(window, cx));
+            assert!(filter.focus_handle(cx).is_focused(window));
+            cx.set_reduce_motion(true);
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert!(workspace.sidebar_hidden);
+            assert!(workspace.sidebar_slide.is_none());
+        });
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        assert!(sidebar_has_keyboard(&workspace, cx));
         quit(workspace, cx);
     });
 }
@@ -64812,7 +65022,7 @@ fn dashboard_charts_enter_and_respond_to_filters_without_querying_again(cx: &mut
             "{start:?} {middle:?} {end:?}"
         );
         click_selector(cx, "board-filter-0");
-        assert!(top(cx) > end);
+        assert_eq!(top(cx), end, "filtering must not move an existing card");
         advance_motion(cx, 400);
         assert_eq!(top(cx), end);
         cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -64971,6 +65181,17 @@ fn dashboard_controls_keep_keyboard_focus_and_coalesce_a_drag_without_sql(cx: &m
             workspace.read_with(cx, |w, _| assert_eq!(w.board().unwrap().title(), expected));
         };
         check(cx, "A7 on");
+        // Hold the worker pending for a draw, independent of thread timing.
+        let top = |cx: &mut VisualTestContext| cx.debug_bounds("board-card-0").unwrap().top();
+        let settled = top(cx);
+        for dirty in [true, false] {
+            workspace.update_in(cx, |w, window, _| {
+                w.board_mut().unwrap().set_script_dirty(dirty);
+                window.refresh();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(top(cx), settled);
+        }
         let current = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |w, _| w.board().unwrap().control_slider())
         };

@@ -371,6 +371,7 @@ impl Workspace {
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
             sidebar_show_counts: Some(self.settings.show_counts),
+            use_animations: Some(self.settings.use_animations),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),

@@ -55,6 +55,7 @@ mod result_chart;
 mod result_map;
 mod visual;
 pub(crate) use result_chart::{Chart, render_chart};
+pub(crate) mod panel_slide;
 mod sidebar;
 mod stable_import;
 mod tabs;
@@ -175,6 +176,7 @@ pub(crate) struct Settings {
     pub(crate) show_sizes: bool,
     /// Whether the connections tree's rows show how many items they hold.
     pub(crate) show_counts: bool,
+    pub(crate) use_animations: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
     pub(crate) files_order: crate::explorer::FilesOrder,
@@ -232,6 +234,7 @@ impl Default for Settings {
             show_host: true,
             show_sizes: true,
             show_counts: true,
+            use_animations: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
             csv_export: Delimited::default(),
@@ -439,6 +442,7 @@ pub(crate) struct Workspace {
     /// Whether the explorer column is folded away. Not persisted: a hidden
     /// sidebar is a thing done for the next minute, not a preference.
     pub(crate) sidebar_hidden: bool,
+    sidebar_slide: Option<panel_slide::PanelSlide>,
     /// Zoom over each font size, as a percentage. Not persisted: the sizes in
     /// Settings are the preference, and a zoom is for the next screen share
     /// or the one wide cell, with ⌘0 the way back.
@@ -609,6 +613,7 @@ pub(crate) struct Workspace {
     /// Handle to the workspace's single window, so queued agent UI actions can
     /// obtain `&mut Window` even when the window is occluded.
     pub(crate) window_handle: gpui::AnyWindowHandle,
+    sidebar_focus: FocusHandle,
     /// Around the sidebar's tree, whose own handle the library keeps to
     /// itself: what tells an `escape` in the tree from one anywhere else.
     pub(crate) explorer_focus: FocusHandle,
@@ -806,6 +811,7 @@ impl Workspace {
             palette_from_settings: false,
             rebinding: None,
             sidebar_hidden: false,
+            sidebar_slide: None,
             chrome_zoom: 100,
             editor_zoom: 100,
             grid_zoom: 100,
@@ -823,6 +829,7 @@ impl Workspace {
             reference_popup: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
+                reveal: Default::default(),
                 on_screen: Default::default(),
                 copied: None,
                 search: row_panel_search,
@@ -900,6 +907,7 @@ impl Workspace {
             pings: 0,
             focus: cx.focus_handle(),
             window_handle: window.window_handle(),
+            sidebar_focus: cx.focus_handle(),
             explorer_focus: cx.focus_handle(),
             connections: sidebar::ConnectionsSidebar::new(window, cx),
             dialog_focus: cx.focus_handle(),
@@ -1052,6 +1060,8 @@ impl Workspace {
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
                 workspace.settings.show_counts =
                     stored_settings.sidebar_show_counts.unwrap_or(true);
+                workspace.settings.use_animations = stored_settings.use_animations.unwrap_or(true);
+                cx.set_animations_enabled(workspace.settings.use_animations);
                 workspace.settings.show_column_types =
                     stored_settings.grid_show_types.unwrap_or(true);
                 cx.set_global(result_grid::ShowColumnTypes(
@@ -2084,6 +2094,37 @@ fn sidebar_settle(
 }
 
 impl Workspace {
+    pub(crate) fn set_use_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.use_animations = enabled;
+        cx.set_animations_enabled(enabled);
+        self.remember_profiles(cx);
+        cx.notify();
+    }
+
+    fn set_sidebar_hidden(&mut self, hidden: bool, cx: &App) {
+        if self.sidebar_hidden != hidden {
+            self.sidebar_hidden = hidden;
+            self.sidebar_slide = cx.animations_enabled().then(|| {
+                panel_slide::PanelSlide::begin(
+                    self.sidebar_slide,
+                    hidden,
+                    std::time::Instant::now(),
+                )
+            });
+        }
+    }
+
+    fn sidebar_fraction(&mut self, cx: &App) -> Option<f32> {
+        // Recheck the preference during exit so switching motion off settles immediately.
+        let slide = self.sidebar_slide.take()?;
+        if !cx.animations_enabled() {
+            return None;
+        }
+        let fraction = slide.sample(std::time::Instant::now())?;
+        self.sidebar_slide = Some(slide);
+        Some(fraction)
+    }
+
     /// Puts the sidebar back at its width after a window resize, and takes the
     /// width a drag has left it at.
     fn settle_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2285,6 +2326,16 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
+        let slide = self.sidebar_fraction(cx);
+        if slide.is_none() {
+            self.settle_sidebar(window, cx);
+        }
+        // Tab can return to a filter while the closing tree is still mounted.
+        // Hand focus back before the last frame removes its dispatch path.
+        if self.sidebar_hidden && self.sidebar_focus.contains_focused(window, cx) {
+            self.refocus_front();
+        }
+        let folded = self.sidebar_hidden && slide.is_none();
         let window_radii = gpui_component::window_corner_radii(window);
         // The content's bottom-left is a window corner only while the sidebar
         // is folded; otherwise the sidebar owns it and this plane ends against
@@ -2292,7 +2343,7 @@ impl Render for Workspace {
         let edge_corners = gpui::Corners {
             top_left: gpui::px(0.),
             top_right: gpui::px(0.),
-            bottom_left: if self.sidebar_hidden {
+            bottom_left: if folded {
                 window_radii.bottom_left
             } else {
                 gpui::px(0.)
@@ -2317,11 +2368,11 @@ impl Render for Workspace {
             window.set_window_edited(edited);
         }
         self.track_shown_diagram(cx);
-        self.settle_sidebar(window, cx);
         self.reveal_landed_column(window, cx);
         if !self.row_panel.on_screen.get() {
             self.row_panel.revealed.take();
         }
+        self.row_panel.reveal.begin_frame();
         self.row_panel.on_screen.set(false);
         self.row_panel.searched.set(false);
         // The name field is the welcome surface's, and whatever replaces that
@@ -3073,7 +3124,7 @@ impl Render for Workspace {
                         .child(ui::reconnect_button("reconnect", t)),
                 )
             });
-        let (sidebar_status, inline_status) = if self.sidebar_hidden {
+        let (sidebar_status, inline_status) = if folded {
             // Connected, it only says where the connection points, so it gives
             // way before the controls do, down to its dot: the ratio is large
             // because flex shrinks everything at once, by weight. Any other
@@ -3616,46 +3667,61 @@ impl Render for Workspace {
         self.tab_strip.shift.drive(window);
         // With the sidebar folded there is nothing to split, and a split with
         // one panel still paints the handle it no longer divides anything with.
-        let main_pane = if self.sidebar_hidden {
+        let main_pane = if folded {
             content.into_any_element()
         } else {
-            h_resizable("workspace-shell-split")
-                .with_state(&self.shell_split)
+            let sidebar = div()
+                .track_focus(&self.sidebar_focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(match self.view_mode() {
+                    ViewMode::Complex => self.render_connections(cx).into_any_element(),
+                    ViewMode::Simple => self.render_explorer(profile, cx).into_any_element(),
+                }))
                 .child(
-                    resizable_panel()
-                        .size(px(layout::SIDEBAR_DEFAULT_WIDTH))
-                        .flex_none()
-                        .size_range(px(layout::SIDEBAR_MIN_WIDTH)..px(layout::SIDEBAR_MAX_WIDTH))
-                        .child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .child(div().flex_1().min_h_0().child(match self.view_mode() {
-                                    ViewMode::Complex => {
-                                        self.render_connections(cx).into_any_element()
-                                    }
-                                    ViewMode::Simple => {
-                                        self.render_explorer(profile, cx).into_any_element()
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .h(px(layout::chrome(layout::STATUS_HEIGHT)))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .px(px(layout::SPACE_MD))
-                                        .border_t_1()
-                                        .border_color(t.border)
-                                        .text_size(px(layout::chrome(layout::TEXT_SM)))
-                                        .overflow_hidden()
-                                        .children(sidebar_status),
-                                ),
-                        ),
-                )
-                .child(resizable_panel().child(content))
-                .into_any_element()
+                    div()
+                        .h(px(layout::chrome(layout::STATUS_HEIGHT)))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .px(px(layout::SPACE_MD))
+                        .border_t_1()
+                        .border_color(t.border)
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .overflow_hidden()
+                        .children(sidebar_status),
+                );
+            if let Some(fraction) = slide {
+                window.request_animation_frame();
+                let width = self.sidebar_last_size.get();
+                div()
+                    .size_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(panel_slide::clipped_panel(
+                        sidebar,
+                        width,
+                        fraction,
+                        self.sidebar_hidden,
+                    ))
+                    .child(content.flex_1())
+                    .into_any_element()
+            } else {
+                h_resizable("workspace-shell-split")
+                    .with_state(&self.shell_split)
+                    .child(
+                        resizable_panel()
+                            .size(px(layout::SIDEBAR_DEFAULT_WIDTH))
+                            .flex_none()
+                            .size_range(
+                                px(layout::SIDEBAR_MIN_WIDTH)..px(layout::SIDEBAR_MAX_WIDTH),
+                            )
+                            .child(sidebar),
+                    )
+                    .child(resizable_panel().child(content))
+                    .into_any_element()
+            }
         };
 
         // Snapshot cards and chat share the same edge. Keep the split's state

@@ -2698,6 +2698,8 @@
   "settings.row.street_map.title": "Street map",
   "settings.row.theme.description": "Moving through the list previews each theme.",
   "settings.row.theme.title": "Theme",
+  "settings.row.use_animations.description": "Animate transitions across the app, including the sidebar and dashboards. System reduced motion takes priority.",
+  "settings.row.use_animations.title": "Use animations",
   "settings.row.verbose_logging.description": "Adds hostnames, database names, connection errors (which can include the username) and database drivers' own messages to the log, from the moment it is switched on. Driver messages aren't filtered and can contain anything the server sends. Open Logs Folder in the Help menu shows the files.",
   "settings.row.verbose_logging.title": "Verbose logging",
   "settings.search_hint": "Try a category, setting name or keyboard shortcut.",

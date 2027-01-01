@@ -138,6 +138,7 @@ enum SettingId {
     SidebarShowHost,
     SidebarShowSizes,
     SidebarShowCounts,
+    UseAnimations,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
     Keybinding(&'static str),
@@ -440,6 +441,22 @@ fn build_rows() -> Vec<SettingRow> {
             i18n::t("settings.row.color_titlebar.title"),
             i18n::t("settings.row.color_titlebar.description"),
             &["colour", "connection", "band", "tint"],
+        ),
+        row(
+            SettingId::UseAnimations,
+            SettingsTab::Appearance,
+            i18n::t("settings.group.window"),
+            i18n::t("settings.row.use_animations.title"),
+            i18n::t("settings.row.use_animations.description"),
+            &[
+                "motion",
+                "animation",
+                "transition",
+                "sidebar",
+                "charts",
+                "dashboard",
+                "Luau",
+            ],
         ),
         row(
             SettingId::Font(FontSlot::Chrome),
@@ -1512,6 +1529,12 @@ fn render_control(
                 workspace.set_show_sizes(show, cx);
             }))
             .into_any_element(),
+        SettingId::UseAnimations => switch("use-animations", settings.use_animations, t)
+            .debug_selector(|| "use-animations".into())
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                workspace.set_use_animations(!workspace.settings.use_animations, cx);
+            }))
+            .into_any_element(),
         SettingId::SidebarShowCounts => switch("sidebar-show-counts", settings.show_counts, t)
             .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
                 let show = !workspace.settings.show_counts;
@@ -2369,6 +2392,13 @@ mod tests {
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
         assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+    }
+
+    #[test]
+    fn animation_search_reaches_the_app_preference() {
+        for word in ["animations", "motion", "sidebar", "dashboard", "Luau"] {
+            assert!(found(word).contains(&SettingId::UseAnimations));
+        }
     }
 
     #[test]

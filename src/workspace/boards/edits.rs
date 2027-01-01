@@ -1196,12 +1196,19 @@ mod tests {
             canvas.sets[0].range.as_ref().unwrap().endpoints(),
             ("1", "11")
         );
-        assert!(canvas.navigate(false));
+        let navigate = |canvas: &mut Canvas, forward| {
+            assert!(canvas.navigate(forward));
+            assert!(canvas.program.dirty);
+            let result = visual::evaluate(source, &canvas.inputs()).unwrap();
+            canvas.program.dirty = false;
+            canvas.accept(result).unwrap();
+        };
+        navigate(canvas, false);
         assert_eq!(canvas.sets[0].rows.len(), 22);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
-        assert!(canvas.navigate(false));
+        navigate(canvas, false);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1, 2]);
-        assert!(canvas.navigate(true));
+        navigate(canvas, true);
         assert_eq!(canvas.sets[1].rows.as_ref(), [0, 1]);
     }
 
