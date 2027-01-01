@@ -182,12 +182,17 @@ fn rds_region(host: &str) -> Option<&str> {
 }
 
 fn shell_word(value: &str, name: &str) -> Result<String, String> {
-    quoted(value).ok_or_else(|| {
+    let quoted = quoted(value).ok_or_else(|| {
         format!(
             "The {name} has a character the command shell cannot be given safely (a double \
              quote, %, ! or a trailing backslash)."
         )
-    })
+    })?;
+    // A value that spells a placeholder is not one. Closing and reopening the
+    // quotes inside it changes nothing for sh; cmd's quoting refuses any %.
+    Ok(PLACEHOLDERS.iter().fold(quoted, |word, placeholder| {
+        word.replace(placeholder, &format!("%''{}", &placeholder[1..]))
+    }))
 }
 
 /// As long as an ssh tunnel is given to come up, which can wait on a hardware
@@ -714,6 +719,16 @@ mod tests {
         ] {
             assert_eq!(rds_region(host), region, "{host}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_spells_a_placeholder_is_run_as_it_is_written() {
+        let path = "/opt/%USERNAME% it's/%PORT%";
+        let word = shell_word(path, "gcloud path").unwrap();
+        let line = format!("printf %s {word}");
+        let server = server("app", &line, 0);
+        assert_eq!(server.login_password(Engine::Postgres).unwrap(), path);
     }
 
     #[cfg(unix)]
