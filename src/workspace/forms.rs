@@ -339,7 +339,28 @@ impl Workspace {
                         .into_any_element(),
                     );
                 }
-                if form.ssh_file() {
+                if form.libsql() {
+                    connection.push(
+                        field_row(
+                            "libsql-url",
+                            crate::i18n::t("forms.libsql_url"),
+                            &form.libsql_url,
+                            mono_field(&form.libsql_url),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                    connection.push(
+                        field_row(
+                            "password",
+                            crate::i18n::t("forms.access_token"),
+                            &form.password,
+                            secret_field(form, SecretField::Password, t, cx),
+                            t,
+                        )
+                        .into_any_element(),
+                    );
+                } else if form.ssh_file() {
                     for (id, label, input) in [
                         (
                             "file-host",
@@ -8642,7 +8663,7 @@ fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<I
     let fields = form.target().fields();
     match fields {
         Fields::Warehouse => Vec::new(),
-        Fields::File if form.ssh_file() => Vec::new(),
+        Fields::File if form.ssh_file() || form.libsql() => Vec::new(),
         Fields::File => vec![&form.path],
         Fields::Account => vec![&form.private_key],
         Fields::Server | Fields::ConnectionString => {

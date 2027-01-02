@@ -118,7 +118,8 @@ Redshift, IBM Db2, SAP HANA, Microsoft Access and more.
 
 [Open data files](docs/install.md#opening-data-files) such as CSV, Excel,
 JSON and Parquet directly from your file manager to query them in DuckDB.
-You can also work with
+[Connect to Turso Cloud](docs/remote-sqlite.md#turso-cloud-and-hosted-libsql)
+with a `libsql://` URL and an auth token, or open
 [remote SQLite and Turso files](docs/remote-sqlite.md) over SSH.
 [Connection options](docs/connections.md) include SSH tunnels, AWS Session
 Manager, Kubernetes, Google Cloud SQL and proxies.

@@ -1956,6 +1956,9 @@ bar restored, put back or waiting on the tab's edits opens nothing.
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
   SSH key's passphrase, an SSH password and a proxy's password, each as an
   item per profile in a service of its own.
+  Databricks and hosted libSQL tokens have separate services. Each item
+  also records its canonical endpoint so an edit or a failed profile save
+  cannot send a token to another host. Duplicates never prefill a token.
 - **An edit form never holds a saved secret.** It says which are saved
   (`saved_secrets`, a background read whose values are dropped on its
   thread, then `ConnectionForm::show_saved`), so a saved one is the

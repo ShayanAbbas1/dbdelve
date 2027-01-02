@@ -70,6 +70,8 @@ pub(crate) struct ConnectionForm {
     /// Dropping the form or switching targets cancels a pending Save dialog.
     pub(crate) creating_database: Option<Task<()>>,
     pub(crate) file_host: Entity<InputState>,
+    pub(crate) libsql_url: Entity<InputState>,
+    libsql_token: Entity<InputState>,
     pub(crate) remote_path: Entity<InputState>,
     /// A plugin's DSN or connection string, stored as typed.
     pub(crate) connection: Entity<InputState>,
@@ -232,7 +234,7 @@ pub(crate) struct ConnectionForm {
     pub(crate) editing: Option<String>,
     /// A saved bearer token belongs to the workspace that issued it. Neither
     /// Test nor Save may reuse it at another endpoint.
-    saved_workspace: Option<String>,
+    saved_scope: Option<crate::db::TokenScope>,
     /// Whether the Keychain holds each secret for the profile being edited,
     /// in [`SecretField::ALL`]'s order, never what it is. None where it has
     /// not said: until it answers, for one not asked after or that failed to
@@ -357,7 +359,14 @@ impl ConnectionForm {
                 },
             ));
         }
+        if self.engine == Engine::Turso {
+            choices.push(("libSQL", Target::libsql()));
+        }
         choices
+    }
+
+    pub(crate) fn libsql(&self) -> bool {
+        self.driver == Driver::Libsql
     }
 
     pub(crate) fn ssh_file(&self) -> bool {
@@ -371,6 +380,7 @@ impl ConnectionForm {
 
     pub(crate) fn file_hint(&self) -> Option<SharedString> {
         match self.driver {
+            Driver::Libsql => Some(crate::i18n::t("connection_form.libsql_hint").into()),
             Driver::SshFile => {
                 Some(crate::i18n::t("connection_form.uses_your_ssh_config_and_key_install").into())
             }
@@ -382,6 +392,7 @@ impl ConnectionForm {
     pub(crate) fn lead_field(&self) -> Entity<InputState> {
         match self.target().fields() {
             Fields::Server => self.url.clone(),
+            Fields::File if self.libsql() => self.libsql_url.clone(),
             Fields::File if self.driver == Driver::SshFile => self.file_host.clone(),
             Fields::File => self.path.clone(),
             Fields::Account => self.account.clone(),
@@ -409,8 +420,16 @@ impl ConnectionForm {
         // palette hands it back (the lead field). Only a change of field set
         // moves it, to the new set's first field.
         let previous = self.target();
+        // Return each service's credential to its slot before selecting
+        // the next one, including a direct switch between token services.
+        if self.libsql() && previous != target {
+            std::mem::swap(&mut self.password, &mut self.libsql_token);
+        }
         if (previous.fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
             std::mem::swap(&mut self.password, &mut self.other_password);
+        }
+        if target == Target::libsql() && previous != target {
+            std::mem::swap(&mut self.password, &mut self.libsql_token);
         }
         if previous != target {
             self.creating_database = None;
@@ -525,6 +544,15 @@ impl ConnectionForm {
                 .placeholder("/path/to/app.sqlite")
                 .default_value(value(file))
         });
+        let libsql_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t("connection_form.libsql_url_placeholder"))
+                .default_value(match config {
+                    Some(ConnectionConfig::Libsql(config)) => config.url.clone(),
+                    _ => String::new(),
+                })
+        });
+        let libsql_token = cx.new(|cx| InputState::new(window, cx).masked(true));
         let file_host = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::t("connection_form.ssh_alias_or_user_host"))
@@ -886,6 +914,30 @@ impl ConnectionForm {
                 }
             }),
         );
+        // Pasting a connection URL fills this field with set_value, which
+        // suppresses Change events. Observe the value for both paths.
+        let mut previous_url = libsql_url.read(cx).value();
+        subscriptions.push(cx.observe_in(
+            &libsql_url,
+            window,
+            move |workspace, url, window, cx| {
+                let current = url.read(cx).value();
+                if current == previous_url {
+                    return;
+                }
+                previous_url = current;
+                if let Some(form) = &workspace.form {
+                    let token = if form.libsql() {
+                        &form.password
+                    } else {
+                        &form.libsql_token
+                    };
+                    if !token.read(cx).unmask_value().is_empty() {
+                        token.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                }
+            },
+        ));
         // The header reads the display name, which does not change how the
         // connection opens and must keep any Test result.
         subscriptions.push(cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
@@ -899,6 +951,8 @@ impl ConnectionForm {
         for input in [
             &path,
             &file_host,
+            &libsql_url,
+            &libsql_token,
             &remote_path,
             &connection,
             &host,
@@ -1001,6 +1055,8 @@ impl ConnectionForm {
             creating_database: None,
             path,
             file_host,
+            libsql_url,
+            libsql_token,
             remote_path,
             connection,
             host,
@@ -1087,7 +1143,7 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
-            saved_workspace: None,
+            saved_scope: None,
             saved: [None; 4],
             removing: [false; 4],
             project: None,
@@ -1124,9 +1180,7 @@ impl ConnectionForm {
     ) -> Self {
         let mut form = Self::new(Some(&profile.config), window, cx);
         form.editing = Some(profile.id.clone());
-        if let ConnectionConfig::Databricks(config) = &profile.config {
-            form.saved_workspace = Some(crate::db::databricks_host(&config.host));
-        }
+        form.saved_scope = profile.config.token_scope();
         form.color = profile.color;
         form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
@@ -1201,12 +1255,23 @@ impl ConnectionForm {
     /// A password and a warehouse token have distinct Keychain entries.
     fn saved_for_target(&self, field: SecretField, cx: &App) -> Option<bool> {
         if field == SecretField::Password {
-            if self.target().fields() == Fields::Warehouse {
-                let host = crate::db::databricks_host(&self.host.read(cx).value());
-                if self.saved_workspace.as_ref() != Some(&host) {
+            if self.libsql() {
+                let Ok(config) = crate::db::LibsqlConfig::new(
+                    &self.libsql_url.read(cx).value(),
+                    String::new(),
+                    0,
+                ) else {
+                    return Some(false);
+                };
+                if self.saved_scope != Some(crate::db::TokenScope::Libsql(config.url)) {
                     return Some(false);
                 }
-            } else if self.saved_workspace.is_some() {
+            } else if self.target().fields() == Fields::Warehouse {
+                let host = crate::db::databricks_host(&self.host.read(cx).value());
+                if self.saved_scope != Some(crate::db::TokenScope::Databricks(host)) {
+                    return Some(false);
+                }
+            } else if self.saved_scope.is_some() {
                 return Some(false);
             }
         }
@@ -1261,7 +1326,9 @@ impl ConnectionForm {
         cx: &mut Context<Workspace>,
     ) -> Self {
         let mut config = profile.config.clone();
-        if let ConnectionConfig::Databricks(warehouse) = &mut config {
+        if let ConnectionConfig::Libsql(database) = &mut config {
+            database.token.clear();
+        } else if let ConnectionConfig::Databricks(warehouse) = &mut config {
             // A copy can be pointed at another workspace.
             warehouse.token.clear();
         } else if let Some(password) = password
@@ -1365,6 +1432,14 @@ impl ConnectionForm {
             return self.named(ConnectionConfig::External(self.external(plugin, cx)?), cx);
         }
         let statement_timeout = self.statement_timeout(cx)?;
+        if self.libsql() {
+            let config = crate::db::LibsqlConfig::new(
+                &read(&self.libsql_url),
+                self.password.read(cx).unmask_value().to_string(),
+                statement_timeout,
+            )?;
+            return self.named(ConnectionConfig::Libsql(config), cx);
+        }
         if self.driver == Driver::SshFile {
             let config = ConnectionConfig::ssh_file(
                 self.engine,
@@ -1417,7 +1492,10 @@ impl ConnectionForm {
                     statement_timeout,
                 };
                 config.validate_target().map_err(|error| error.message)?;
-                if config.token.is_empty() && self.saved_workspace.as_ref() != Some(&config.host) {
+                if config.token.is_empty()
+                    && self.saved_scope
+                        != Some(crate::db::TokenScope::Databricks(config.host.clone()))
+                {
                     return Err(crate::i18n::t(
                         "connection_form.enter_an_access_token_for_this_databricks",
                     )
@@ -1935,6 +2013,11 @@ impl ConnectionForm {
     /// Where the form points, for the line under its title.
     pub(crate) fn summary(&self, cx: &App) -> Option<String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        if self.libsql() {
+            return crate::db::LibsqlConfig::new(&read(&self.libsql_url), String::new(), 0)
+                .ok()
+                .map(|config| config.url);
+        }
         if self.driver == Driver::SshFile {
             let host = read(&self.file_host);
             let path = self.remote_path.read(cx).value().to_string();
@@ -2240,11 +2323,14 @@ pub(crate) fn placeholders(target: Target) -> Placeholders {
     let hints = engine.spec().hints;
     let plugin = match target.driver {
         Driver::Plugin(plugin) => Some(plugin),
-        Driver::BuiltIn | Driver::SshFile => None,
+        Driver::BuiltIn | Driver::SshFile | Driver::Libsql => None,
     };
     Placeholders {
         name: match (target.fields(), plugin) {
             (Fields::ConnectionString, Some(plugin)) => external_name(plugin, engine),
+            (Fields::File, _) if target == Target::libsql() => {
+                crate::i18n::t("connection_form.named_after_the_host").into()
+            }
             (Fields::File, _) if target.is_temporary_database("") => {
                 crate::i18n::t("connection_form.duckdb_or_the_file_name").into()
             }
@@ -2761,6 +2847,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
             server.database.as_str()
         }
         .to_string(),
+        ConnectionConfig::Libsql(config) => config.authority().to_owned(),
         ConnectionConfig::SshFile { host, path, .. } => format!("{} on {host}", file_stem(path)),
         ConnectionConfig::DuckDb { path, .. } if path == crate::db::DUCKDB_IN_MEMORY => {
             "DuckDB".to_string()

@@ -136,7 +136,7 @@ pub(super) fn run_write(
     engine: Engine,
 ) -> Wrote {
     let mut config = agent_write_config(&config);
-    let workspace = config.databricks_workspace().map(str::to_owned);
+    let scope = config.token_scope();
     // A file engine has nothing to authenticate to, so it never reaches the
     // keychain. Nor does an AWS IAM login, which a password left from before
     // it would get refused.
@@ -144,7 +144,7 @@ pub(super) fn run_write(
         && let Some(slot) = config.password_mut()
         && slot.is_empty()
     {
-        match store::password(profile_id, workspace.as_deref()) {
+        match store::password(profile_id, scope.as_ref()) {
             Ok(Some(password)) => *slot = password,
             Ok(None) => {}
             Err(error) => {

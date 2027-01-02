@@ -30,7 +30,7 @@ available. Check the import summary for skipped profiles or credentials.
 | Database | Connection details |
 | --- | --- |
 | PostgreSQL, MySQL, MariaDB | Use a URL or enter the host, port, database and login. See [private networks](#private-networks) for tunnels. |
-| SQLite and Turso | Open a local file or [access a file over SSH](remote-sqlite.md). |
+| SQLite and Turso | Open a local file, [access a file over SSH](remote-sqlite.md) or [connect to Turso Cloud](remote-sqlite.md#turso-cloud-and-hosted-libsql). |
 | DuckDB | Open an existing file or choose **Create new database**. Leave the path blank for a temporary database. |
 | SQL Server and Oracle | [SQL Server authentication](mssql.md) and [Oracle service names](oracle.md) |
 | ClickHouse, Snowflake and Databricks | [ClickHouse](clickhouse.md), [Snowflake](snowflake.md) and [Databricks SQL](databricks.md) |

@@ -75,8 +75,10 @@ pub use k8s::{K8sResourceKind, K8sTunnel};
 pub use ssm::helper as ssm_helper;
 pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
 pub(crate) use tunnel::ONE_WAY_IN;
+mod libsql;
 mod target;
 mod turso;
+pub use libsql::LibsqlConfig;
 #[cfg(feature = "desktop")]
 mod xlsx;
 
@@ -577,7 +579,7 @@ impl Engine {
     pub fn remote_scheme(scheme: &str) -> Option<Self> {
         match scheme.to_ascii_lowercase().as_str() {
             "sqlite+ssh" => Some(Self::Sqlite),
-            "turso+ssh" => Some(Self::Turso),
+            "turso+ssh" | "libsql" => Some(Self::Turso),
             _ => None,
         }
     }
@@ -1860,6 +1862,13 @@ impl ServerConfig {
     }
 }
 
+/// A bearer token is only valid for the service and origin it was saved for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenScope {
+    Databricks(String),
+    Libsql(String),
+}
+
 /// Where a profile connects.
 ///
 /// An enum rather than one struct carrying an engine tag: SQLite has no host,
@@ -1883,6 +1892,7 @@ pub enum ConnectionConfig {
         path: String,
         statement_timeout: u32,
     },
+    Libsql(LibsqlConfig),
     Turso {
         path: String,
         statement_timeout: u32,
@@ -2036,7 +2046,7 @@ impl ConnectionConfig {
             Self::Oracle(_) => Engine::Oracle,
             Self::SshFile { engine, .. } => *engine,
             Self::Sqlite { .. } => Engine::Sqlite,
-            Self::Turso { .. } => Engine::Turso,
+            Self::Turso { .. } | Self::Libsql(_) => Engine::Turso,
             Self::DuckDb { .. } => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::Databricks(_) => Engine::Databricks,
@@ -2049,6 +2059,7 @@ impl ConnectionConfig {
 
     pub fn target(&self) -> Target {
         match self {
+            Self::Libsql(_) => Target::libsql(),
             Self::SshFile { engine, .. } => Target {
                 engine: *engine,
                 driver: Driver::SshFile,
@@ -2084,6 +2095,7 @@ impl ConnectionConfig {
             Self::SshFile { .. }
             | Self::Sqlite { .. }
             | Self::Turso { .. }
+            | Self::Libsql(_)
             | Self::DuckDb { .. }
             | Self::Databricks(_)
             | Self::Snowflake(_)
@@ -2106,6 +2118,7 @@ impl ConnectionConfig {
             Self::SshFile { .. }
             | Self::Sqlite { .. }
             | Self::Turso { .. }
+            | Self::Libsql(_)
             | Self::DuckDb { .. }
             | Self::Databricks(_)
             | Self::Snowflake(_)
@@ -2183,10 +2196,10 @@ impl ConnectionConfig {
         }
     }
 
-    /// The workspace a Databricks token belongs to in the Keychain.
-    pub fn databricks_workspace(&self) -> Option<&str> {
+    pub fn token_scope(&self) -> Option<TokenScope> {
         match self {
-            Self::Databricks(config) => Some(&config.host),
+            Self::Databricks(config) => Some(TokenScope::Databricks(databricks_host(&config.host))),
+            Self::Libsql(config) => Some(TokenScope::Libsql(config.url.clone())),
             _ => None,
         }
     }
@@ -2195,6 +2208,7 @@ impl ConnectionConfig {
     pub fn password(&self) -> Option<&str> {
         match self {
             Self::Databricks(config) => Some(&config.token),
+            Self::Libsql(config) => Some(&config.token),
             Self::External(external) => Some(&external.password),
             _ => self.server().map(|server| server.password.as_str()),
         }
@@ -2228,6 +2242,7 @@ impl ConnectionConfig {
     pub fn password_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::Databricks(config) => Some(&mut config.token),
+            Self::Libsql(config) => Some(&mut config.token),
             Self::External(external) => Some(&mut external.password),
             _ => self.server_mut().map(|server| &mut server.password),
         }
@@ -2266,8 +2281,11 @@ impl ConnectionConfig {
                 c.options.database = Some(name);
                 c.options.schema = None;
             }
-            Self::SshFile { .. } | Self::Sqlite { .. } | Self::Turso { .. } | Self::External(_) => {
-            }
+            Self::SshFile { .. }
+            | Self::Sqlite { .. }
+            | Self::Turso { .. }
+            | Self::Libsql(_)
+            | Self::External(_) => {}
         }
     }
 
@@ -2365,6 +2383,9 @@ impl ConnectionConfig {
                     .to_string()
             })?;
 
+        if scheme.eq_ignore_ascii_case("libsql") {
+            return LibsqlConfig::new(url, String::new(), 0).map(Self::Libsql);
+        }
         if let Some(engine) = Engine::remote_scheme(scheme) {
             let (host, path) = url
                 .split_once("://")
@@ -2437,6 +2458,7 @@ impl ConnectionConfig {
                 statement_timeout, ..
             } => *statement_timeout,
             Self::Snowflake(account) => account.statement_timeout,
+            Self::Libsql(config) => config.statement_timeout,
             Self::Databricks(config) => config.statement_timeout,
             Self::External(external) => external.statement_timeout,
         }
@@ -2469,6 +2491,7 @@ impl ConnectionConfig {
                 statement_timeout, ..
             } => *statement_timeout = seconds,
             Self::Snowflake(account) => account.statement_timeout = seconds,
+            Self::Libsql(config) => config.statement_timeout = seconds,
             Self::Databricks(config) => config.statement_timeout = seconds,
             Self::External(external) => external.statement_timeout = seconds,
         }
@@ -2539,6 +2562,11 @@ impl ConnectionConfig {
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => found.path(path),
             Self::DuckDb { path, .. } if path == DUCKDB_IN_MEMORY => {}
             Self::DuckDb { path, .. } => found.path(path),
+            Self::Libsql(config) => {
+                found.name(&config.url);
+                found.name(config.authority());
+                found.name(&config.token);
+            }
             Self::Databricks(config) => {
                 found.name(&config.host);
                 found.name(&config.warehouse_id);
@@ -2709,6 +2737,7 @@ impl ConnectionConfig {
             Self::SshFile { host, path, .. } => vec![host.clone(), path.clone()],
             Self::Sqlite { path, .. } | Self::Turso { path, .. } => vec![path.clone()],
             Self::DuckDb { path, database, .. } => vec![path.clone(), database.clone()],
+            Self::Libsql(config) => vec![config.url.clone()],
             Self::Databricks(config) => vec![
                 config.host.clone(),
                 config.warehouse_id.clone(),
@@ -2782,6 +2811,7 @@ impl ConnectionConfig {
             Self::DuckDb { path, .. } if duckdb_in_memory(path) => "Temporary database".to_string(),
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
+            Self::Libsql(config) => config.url.clone(),
             Self::Databricks(config) => config.host.clone(),
             // The string can carry a password of its own, so only a DSN,
             // which is a name and nothing else, is shown.
@@ -2797,7 +2827,7 @@ impl ConnectionConfig {
     pub fn listed_endpoint(&self) -> String {
         let target = self.target();
         match (target.driver, self) {
-            (Driver::BuiltIn | Driver::SshFile, _) => self.endpoint(),
+            (Driver::BuiltIn | Driver::SshFile | Driver::Libsql, _) => self.endpoint(),
             (Driver::Plugin(_), Self::External(external)) if !external.connection.contains('=') => {
                 format!("{} · {}", self.endpoint(), target.label())
             }
@@ -2923,6 +2953,7 @@ pub enum Connection {
     SshFile(Engine, remote::FileSession),
     Sqlite(sqlite::Connection),
     Turso(turso::Connection),
+    Libsql(libsql::Connection),
     #[cfg(feature = "desktop")]
     DuckDb(duckdb::Connection),
     Snowflake(snowflake::Connection),
@@ -2988,6 +3019,7 @@ impl Connection {
                     connection.opened_on(Some(database).filter(|name| !name.is_empty()), schema),
                 )
             }),
+            ConnectionConfig::Libsql(config) => libsql::Connection::open(config).map(Self::Libsql),
             ConnectionConfig::Databricks(config) => {
                 databricks::Connection::open(&config).map(Self::Databricks)
             }
@@ -3175,6 +3207,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.query(sql, fetch),
             Self::Sqlite(connection) => connection.query(sql, fetch),
             Self::Turso(connection) => connection.query(sql, fetch),
+            Self::Libsql(connection) => connection.query(sql, cancel, fetch),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.query(sql, fetch),
             Self::Snowflake(connection) => connection.query_with(sql, cancel, fetch),
@@ -3421,7 +3454,8 @@ impl Connection {
                 // Each statement registers its own run in `cancel`, as `query`
                 // does, so this arm never asks `proceed`.
                 Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
-                Self::Databricks(_)
+                Self::Libsql(_)
+                | Self::Databricks(_)
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
                 | Self::Oracle(_)
@@ -3469,6 +3503,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
+            Self::Libsql(connection) => Ok(Self::Libsql(connection.alongside())),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
@@ -3521,6 +3556,7 @@ impl Connection {
             }
             Self::Sqlite(connection) => connection.alongside().map(Self::Sqlite),
             Self::Turso(connection) => connection.alongside().map(Self::Turso),
+            Self::Libsql(connection) => Ok(Self::Libsql(connection.alongside())),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.alongside().map(Self::DuckDb),
             Self::Redis(connection) => connection.alongside().map(Self::Redis),
@@ -3659,9 +3695,13 @@ impl Connection {
             Self::Postgres(connection) => connection.on_database(database).map(Self::Postgres),
             Self::SqlServer(connection) => connection.on_database(database).map(Self::SqlServer),
             Self::ClickHouse(connection) => connection.on_database(database).map(Self::ClickHouse),
-            Self::SshFile(..) | Self::Sqlite(_) | Self::Turso(_) | Self::Oracle(_) => Err(
-                plain_error("This connection has no other database to open a session on.".into()),
-            ),
+            Self::SshFile(..)
+            | Self::Sqlite(_)
+            | Self::Turso(_)
+            | Self::Libsql(_)
+            | Self::Oracle(_) => Err(plain_error(
+                "This connection has no other database to open a session on.".into(),
+            )),
         }
     }
 
@@ -3808,6 +3848,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::MongoDb(_) => self.query(
                 sql,
                 cancel,
@@ -3840,6 +3881,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
+            Self::Libsql(connection) => connection.schema().catalog(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog(),
@@ -3869,6 +3911,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.catalog(),
             Self::Sqlite(connection) => connection.catalog(),
             Self::Turso(connection) => connection.catalog(),
+            Self::Libsql(connection) => connection.schema_with(cancel.clone()).catalog(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
@@ -3901,6 +3944,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -3947,6 +3991,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.routines(),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
+            Self::Libsql(connection) => connection.schema().routines(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => {
                 with_sequences(Engine::DuckDb, connection.routines(), || {
@@ -3994,6 +4039,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4024,6 +4070,9 @@ impl Connection {
             Self::SshFile(_, connection) => connection.structure(schema, relation),
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
+            Self::Libsql(connection) => connection
+                .schema_with(cancel.clone())
+                .structure(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Databricks(connection) => {
@@ -4072,6 +4121,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.routines(),
             Self::Sqlite(connection) => connection.routines(),
             Self::Turso(connection) => connection.routines(),
+            Self::Libsql(connection) => connection.schema().routines(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => {
                 with_sequences(Engine::DuckDb, connection.routines(), || {
@@ -4118,6 +4168,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4141,6 +4192,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4166,6 +4218,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4200,6 +4253,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            Self::Libsql(connection) => connection.schema().references(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
@@ -4232,6 +4286,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
@@ -4261,6 +4316,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::MongoDb(_)
@@ -4388,6 +4444,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.structure(schema, relation),
             Self::Sqlite(connection) => connection.structure(schema, relation),
             Self::Turso(connection) => connection.structure(schema, relation),
+            Self::Libsql(connection) => connection.schema().structure(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.structure(schema, relation),
             Self::Snowflake(connection) => connection.structure(schema, relation),
@@ -4443,6 +4500,9 @@ impl Connection {
             Self::SshFile(_, connection) => connection.schema_graph(schemas),
             Self::Sqlite(connection) => connection.schema_graph(schemas),
             Self::Turso(connection) => connection.schema_graph(schemas),
+            Self::Libsql(connection) => {
+                connection.schema_with(cancel.clone()).schema_graph(schemas)
+            }
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
@@ -4558,6 +4618,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            Self::Libsql(connection) => connection.schema().ddl(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => connection.ddl(schema, relation, kind),
@@ -4592,6 +4653,9 @@ impl Connection {
             Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            Self::Libsql(connection) => connection
+                .schema_with(cancel.clone())
+                .references(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
@@ -4629,6 +4693,7 @@ impl Connection {
             | Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::External(_) => Ok(Databases::default()),
         }?;
         databases.system_last(engine);
@@ -4655,6 +4720,9 @@ impl Connection {
             Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            Self::Libsql(connection) => {
+                connection.schema_with(cancel.clone()).ddl(schema, relation)
+            }
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => {
@@ -4691,6 +4759,7 @@ impl Connection {
             Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::ClickHouse(_)
             | Self::Oracle(_)
@@ -4811,6 +4880,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.cancel(),
             Self::Sqlite(connection) => connection.cancel(),
             Self::Turso(connection) => connection.cancel(),
+            Self::Libsql(_) => libsql::cancel(cancel),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.cancel(),
             Self::Snowflake(connection) => connection.cancel(cancel),
@@ -4875,6 +4945,7 @@ impl Connection {
             #[cfg(not(feature = "native-redis"))]
             Self::Redis(driver) => driver.is_lost(),
             Self::Turso(driver) => driver.is_lost(),
+            Self::Libsql(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-snowflake"))]
             Self::Snowflake(driver) => driver.is_lost(),
             #[cfg(not(feature = "native-clickhouse"))]
@@ -4904,6 +4975,7 @@ impl Connection {
             Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::Libsql(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4934,7 +5006,7 @@ impl Connection {
             Self::Oracle(_) => Engine::Oracle,
             Self::SshFile(engine, _) => *engine,
             Self::Sqlite(_) => Engine::Sqlite,
-            Self::Turso(_) => Engine::Turso,
+            Self::Turso(_) | Self::Libsql(_) => Engine::Turso,
             #[cfg(feature = "desktop")]
             Self::DuckDb(_) => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
@@ -6034,6 +6106,12 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
+    /// Streamed grid rows are reunited with their tags at completion. A
+    /// bounded export must never retain a tag for every cell it passes on.
+    pub(super) fn keeps_storage_classes(&self) -> bool {
+        !self.skip_edit_target && self.feed.is_none_or(|feed| feed.0.bound.is_none())
+    }
+
     fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
         self.limit.is_some_and(|limit| rows >= limit)
             || self.preview.is_some_and(|p| {

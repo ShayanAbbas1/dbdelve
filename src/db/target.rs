@@ -16,6 +16,7 @@ use super::{
 pub enum Driver {
     BuiltIn,
     SshFile,
+    Libsql,
     Plugin(&'static Plugin),
 }
 
@@ -55,14 +56,21 @@ impl Target {
     pub(crate) fn native_driver_id(self) -> Option<&'static str> {
         match self.driver {
             Driver::BuiltIn => self.engine.native_driver_id(),
-            Driver::SshFile | Driver::Plugin(_) => None,
+            Driver::SshFile | Driver::Libsql | Driver::Plugin(_) => None,
         }
     }
 
     pub fn driver_id(self) -> Option<&'static str> {
         match self.driver {
             Driver::BuiltIn => self.engine.driver_id(),
-            Driver::SshFile | Driver::Plugin(_) => None,
+            Driver::SshFile | Driver::Libsql | Driver::Plugin(_) => None,
+        }
+    }
+
+    pub fn libsql() -> Self {
+        Self {
+            engine: Engine::Turso,
+            driver: Driver::Libsql,
         }
     }
 
@@ -84,7 +92,7 @@ impl Target {
     /// the form picked under it.
     pub fn is_tile_of(self, current: Self) -> bool {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => {
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => {
                 current.engine == self.engine && !matches!(current.driver, Driver::Plugin(_))
             }
             Driver::Plugin(_) => current.driver == self.driver,
@@ -114,6 +122,12 @@ impl Target {
     pub fn abilities(self) -> Abilities {
         match self.driver {
             Driver::BuiltIn | Driver::SshFile => self.engine.spec().abilities,
+            // Hrana describes values but supplies no verified edit target.
+            Driver::Libsql => Abilities {
+                copies_ddl: true,
+                draws_diagrams: true,
+                ..Abilities::NONE
+            },
             Driver::Plugin(_) if self.odbc() && self.engine == Engine::Postgres => Abilities {
                 edits: true,
                 inserts: true,
@@ -148,7 +162,7 @@ impl Target {
     /// its connection string, whatever dialect it speaks.
     pub fn fields(self) -> Fields {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => self.engine.fields(),
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => self.engine.fields(),
             Driver::Plugin(_) => Fields::ConnectionString,
         }
     }
@@ -265,7 +279,9 @@ impl Target {
     /// to the one field it names, and a plugin's process takes none.
     pub fn driver_properties(self) -> &'static [Property] {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => self.engine.spec().driver_properties,
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => {
+                self.engine.spec().driver_properties
+            }
             Driver::Plugin(_) => &[],
         }
     }
@@ -296,7 +312,7 @@ impl Target {
     /// third-party plugin.
     pub fn logo(self) -> &'static str {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => self.engine.logo(),
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => self.engine.logo(),
             Driver::Plugin(_) => "icons/plugin.svg",
         }
     }
@@ -304,6 +320,7 @@ impl Target {
     pub fn label(self) -> String {
         match self.driver {
             Driver::BuiltIn => self.engine.label().to_string(),
+            Driver::Libsql => "Turso Cloud / libSQL".into(),
             Driver::SshFile => crate::i18n::tf(
                 "db.target.over_ssh",
                 &[("self_engine_label", &(self.engine.label()))],
@@ -353,7 +370,7 @@ impl Target {
     pub fn unwritable(self) -> Option<String> {
         match self.driver {
             Driver::Plugin(_) => external::unwritable(self.engine),
-            Driver::BuiltIn | Driver::SshFile => (!self.edits_rows()).then(|| {
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => (!self.edits_rows()).then(|| {
                 crate::i18n::tf(
                     "db.target.rows_are_read_only_here",
                     &[("self_label", &(self.label()))],
@@ -370,7 +387,7 @@ impl Target {
     /// Either way a copy left in the buffer would run without that guard.
     pub fn reviews_query_edits(self) -> bool {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => self.engine.reviews_query_edits(),
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => self.engine.reviews_query_edits(),
             Driver::Plugin(_) => true,
         }
     }
@@ -447,7 +464,7 @@ impl Target {
     /// What the review of a generated write says beyond its statements.
     pub fn review_notes(self, sql: &str) -> Vec<String> {
         match self.driver {
-            Driver::BuiltIn | Driver::SshFile => self.engine.review_notes(sql),
+            Driver::BuiltIn | Driver::SshFile | Driver::Libsql => self.engine.review_notes(sql),
             Driver::Plugin(_) => {
                 vec![crate::i18n::t("db.target.runs_as_one_transaction_through_the_driver").into()]
             }
@@ -618,6 +635,7 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
     let message = error.message.as_str();
     let engine = match target.driver {
         Driver::BuiltIn | Driver::SshFile => target.engine,
+        Driver::Libsql => return message == super::CANCELLED_UNSENT,
         Driver::Plugin(_) => return message.starts_with(external::CANCELLED),
     };
     match engine {
@@ -660,6 +678,7 @@ pub fn cancel_cost(
 ) -> Option<String> {
     let engine = match target.driver {
         Driver::BuiltIn | Driver::SshFile => target.engine,
+        Driver::Libsql => return None,
         Driver::Plugin(_) => {
             return Some(crate::i18n::t("db.target.a_cancel_through_a_plugin_driver_may").into());
         }

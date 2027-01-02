@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::channel::Channel;
 use crate::db::{
     DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
-    Stopped, odbc_string,
+    Stopped, TokenScope, odbc_string,
 };
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
@@ -1555,7 +1555,10 @@ fn readable(tag: &Tag, plugins: &[&'static Plugin]) -> bool {
                 }
                 _ => false,
             },
-            None => Engine::parse(&engine).is_ok_and(Engine::has_built_in_driver),
+            None => {
+                &*engine == "libsql"
+                    || Engine::parse(&engine).is_ok_and(Engine::has_built_in_driver)
+            }
         },
         Some(_) => false,
     }
@@ -1935,38 +1938,49 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
 }
 
 /// Keychain and profile updates can fail independently. Bind a token to
-/// its workspace even when the profile ID survives an edit or failed save.
+/// its endpoint even when the profile ID survives an edit or failed save.
 #[derive(Serialize, Deserialize)]
-struct DatabricksTokenItem {
+struct TokenItem {
     host: String,
     token: String,
 }
 
-fn databricks_token_item(host: &str, token: &str) -> String {
-    serde_json::to_string(&DatabricksTokenItem {
-        host: crate::db::databricks_host(host),
+fn token_item(host: &str, token: &str) -> String {
+    serde_json::to_string(&TokenItem {
+        host: host.to_owned(),
         token: token.to_owned(),
     })
     .expect("a pair of strings serializes")
 }
 
 fn bound_token(item: &str, host: &str) -> Option<String> {
-    let item: DatabricksTokenItem = serde_json::from_str(item).ok()?;
-    (item.host == crate::db::databricks_host(host)).then_some(item.token)
+    let item: TokenItem = serde_json::from_str(item).ok()?;
+    (item.host == host).then_some(item.token)
 }
 
-/// `Ok(None)` for no password matching this profile and workspace. A denied
+fn token_slot(scope: &TokenScope) -> (Secret, &str) {
+    match scope {
+        TokenScope::Databricks(host) => (Secret::DatabricksToken, host),
+        TokenScope::Libsql(url) => (Secret::LibsqlToken, url),
+    }
+}
+
+pub(crate) fn password_kind(scope: Option<&TokenScope>) -> Secret {
+    scope.map_or(Secret::Password, |scope| token_slot(scope).0)
+}
+
+/// `Ok(None)` for no password matching this profile and endpoint. A denied
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
 ///
 /// Waits for every change to the keychain asked for before it, and for a
 /// prompt: never call it on the UI thread.
-pub fn password(profile_id: &str, workspace: Option<&str>) -> Result<Option<String>, String> {
-    match workspace {
-        Some(host) => {
-            Ok(secret(Secret::DatabricksToken, profile_id)?
-                .and_then(|item| bound_token(&item, host)))
+pub fn password(profile_id: &str, scope: Option<&TokenScope>) -> Result<Option<String>, String> {
+    match scope {
+        Some(scope) => {
+            let (kind, host) = token_slot(scope);
+            Ok(secret(kind, profile_id)?.and_then(|item| bound_token(&item, host)))
         }
         None => secret(Secret::Password, profile_id),
     }
@@ -1974,13 +1988,12 @@ pub fn password(profile_id: &str, workspace: Option<&str>) -> Result<Option<Stri
 
 /// Queued behind every keychain read and change asked for before it,
 /// returning at once.
-pub fn set_password(profile_id: &str, workspace: Option<&str>, password: &str) -> Pending<()> {
-    match workspace {
-        Some(host) => set_secret(
-            Secret::DatabricksToken,
-            profile_id,
-            &databricks_token_item(host, password),
-        ),
+pub fn set_password(profile_id: &str, scope: Option<&TokenScope>, password: &str) -> Pending<()> {
+    match scope {
+        Some(scope) => {
+            let (kind, host) = token_slot(scope);
+            set_secret(kind, profile_id, &token_item(host, password))
+        }
         None => set_secret(Secret::Password, profile_id, password),
     }
 }
@@ -2042,15 +2055,8 @@ fn ssh_password_item(ssh: &SshTunnel) -> String {
 
 /// The saved password, removed from an edit by asking. Queued as
 /// [`set_password`] is.
-pub fn delete_password(profile_id: &str, workspace: Option<&str>) -> Pending<()> {
-    delete_secret(
-        if workspace.is_some() {
-            Secret::DatabricksToken
-        } else {
-            Secret::Password
-        },
-        profile_id,
-    )
+pub fn delete_password(profile_id: &str, scope: Option<&TokenScope>) -> Pending<()> {
+    delete_secret(password_kind(scope), profile_id)
 }
 
 /// The same, for the key passphrase.
@@ -6248,13 +6254,27 @@ folder = "Hot"
 
     #[test]
     fn a_persisted_databricks_token_is_usable_only_on_its_saved_workspace() {
-        let item = databricks_token_item("https://ABC.example.com/", "secret");
+        let item = token_item(
+            &crate::db::databricks_host("https://ABC.example.com/"),
+            "secret",
+        );
         assert_eq!(
             bound_token(&item, "abc.example.com").as_deref(),
             Some("secret")
         );
         assert_eq!(bound_token(&item, "abc.example.com.other"), None);
         assert_eq!(bound_token("secret", "abc.example.com"), None);
+    }
+
+    #[test]
+    fn libsql_tokens_are_bound_to_the_endpoint_including_the_port() {
+        let scope = TokenScope::Libsql("libsql://db.example:8443".into());
+        let (kind, endpoint) = token_slot(&scope);
+        assert_eq!(kind, Secret::LibsqlToken);
+        let item = token_item(endpoint, "token");
+        assert_eq!(bound_token(&item, endpoint).as_deref(), Some("token"));
+        assert_eq!(bound_token(&item, "libsql://db.example"), None);
+        assert_eq!(bound_token(&item, "libsql://other.example:8443"), None);
     }
 
     #[test]
