@@ -78,7 +78,7 @@ impl Language {
         }
     }
 
-    /// Display label in pickers and segmented controls. Concrete languages
+    /// Display label in the settings picker and command palette. Concrete languages
     /// always wear their own script so a mis-clicked switch stays recoverable.
     pub(crate) fn label(self) -> &'static str {
         match self {

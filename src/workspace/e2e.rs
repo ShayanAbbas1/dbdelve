@@ -11155,10 +11155,12 @@ fn display_language_upgrade_keeps_the_english_workspace(cx: &mut TestAppContext)
             workspace.read_with(cx, |w, _| w.settings.language),
             Language::En
         );
-        workspace.update_in(cx, |w, window, cx| {
-            w.set_language(Language::Auto, window, cx)
-        });
+        cx.simulate_keystrokes("secondary-,");
         settle(cx);
+        click_selector(cx, "display-language");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
         let (workspace, cx) = relaunch_closing(workspace, cx);
         workspace.read_with(cx, |w, cx| {
             assert_eq!(w.settings.language, Language::Auto);
