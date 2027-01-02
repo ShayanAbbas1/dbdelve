@@ -8,8 +8,8 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::tree::{TreeEvent, TreeState};
 
 use crate::connection_form::{
-    ConnectionTest, Reported, SecretField, duplicate_profile_name, keep_schema, name_is_automatic,
-    wants_saved_proxy_password,
+    ConnectionTest, Reported, SecretField, duplicate_profile_name, keep_schema,
+    key_passphrase_to_persist, name_is_automatic, wants_saved_proxy_password,
 };
 use crate::db::{
     ExternalConfig, Include, PasswordCommand, Plugin, Properties, TableFilter, Target,
@@ -77,6 +77,9 @@ fn forget_what_was_read(profile: &mut Profile, window: &mut Window, cx: &mut Con
     profile.session.clear_prompts();
     profile.session.apply_review = None;
     profile.session.insert_form = None;
+    // A cell's too: its grid can keep rows of the old target until it is read
+    // again, and saved then the text would be written to the new one.
+    profile.session.text_editors.clear();
 }
 
 /// Which grid of `profile` holds cell edits nobody applied, said as the start
@@ -381,6 +384,7 @@ impl Workspace {
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
             sidebar_show_counts: Some(self.settings.show_counts),
+            auto_load_data: Some(self.settings.auto_load_data),
             use_animations: Some(self.settings.use_animations),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
@@ -766,6 +770,7 @@ impl Workspace {
         );
         let scope = config.token_scope();
         let password = password_to_persist(&config, origin).map(str::to_string);
+        let key_passphrase = key_passphrase_to_persist(&config).map(str::to_owned);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
@@ -835,6 +840,7 @@ impl Workspace {
         });
         let saves = [
             password.map(|password| store::set_password(&id, scope.as_ref(), &password)),
+            key_passphrase.map(|phrase| store::set_snowflake_passphrase(&id, &phrase)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(&id, &password)),
@@ -869,7 +875,9 @@ impl Workspace {
         let proxied = profile.config.proxy().is_some();
         // A login the AWS SDK signs reads no password, so none is copied.
         // A duplicate can be pointed elsewhere. Never prefill an endpoint-bound token.
-        let passworded = !profile.config.signs_with_aws() && profile.config.token_scope().is_none();
+        let passworded = !profile.config.signs_with_aws()
+            && profile.config.password().is_some()
+            && profile.config.token_scope().is_none();
         let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
@@ -1638,17 +1646,15 @@ impl Workspace {
         let probe = spawn_blocking(cx.background_executor(), move || {
             let started = std::time::Instant::now();
             let tested = (|| {
-                // A blank password on an existing profile means "keep the saved
-                // one", which is what the connect would use.
+                let login = if config.snowflake().is_some() {
+                    SecretField::KeyPassphrase
+                } else {
+                    SecretField::Password
+                };
                 if let Some(id) = &editing
-                    && keeps(SecretField::Password)
-                    && config.password_command().is_none()
-                    && !config.signs_with_aws()
-                    && config.password().is_some_and(str::is_empty)
-                    && let Some(password) = store::password(id, config.token_scope().as_ref())?
-                    && let Some(slot) = config.password_mut()
+                    && keeps(login)
                 {
-                    *slot = password;
+                    store::fill_login(id, &mut config)?;
                 }
                 if let Some(id) = &editing
                     && let Some(ssh) = config.ssh_mut()
@@ -1739,6 +1745,7 @@ impl Workspace {
 
         let scope = config.token_scope();
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
+        let key_passphrase = key_passphrase_to_persist(&config).map(str::to_owned);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
         let ssh_password = ssh_password_to_persist(&config).cloned();
         let proxy_password = proxy_password_to_persist(&config).map(str::to_string);
@@ -1757,6 +1764,7 @@ impl Workspace {
         }
         let target_changed = profile.config.needs_reconnect(&config);
         let former_scope = profile.config.token_scope();
+        let dropped_key = profile.config.snowflake().is_some() && config.snowflake().is_none();
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
         // One typed with the edit is saved over it instead.
         let orphaned_ssh_password =
@@ -1846,6 +1854,7 @@ impl Workspace {
         // stored password.
         let mut saves: Vec<_> = [
             password.map(|password| store::set_password(id, scope.as_ref(), &password)),
+            key_passphrase.map(|phrase| store::set_snowflake_passphrase(id, &phrase)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
             proxy_password.map(|password| store::set_proxy_password(id, &password)),
@@ -1869,6 +1878,14 @@ impl Workspace {
                 })
             {
                 saves.push(store::delete_password(id, former_scope.as_ref()));
+            }
+            if dropped_key
+                && !self
+                    .profiles
+                    .iter()
+                    .any(|other| other.id == id && other.config.snowflake().is_some())
+            {
+                saves.push(store::delete_snowflake_passphrase(id));
             }
             if orphaned_proxy_password {
                 saves.push(store::delete_proxy_password(id));
@@ -1913,6 +1930,7 @@ impl Workspace {
             if let Some(profile) = self.profiles.get_mut(index) {
                 discarded |= profile.session.apply_review.is_some()
                     || profile.session.insert_form.is_some()
+                    || profile.session.has_unsaved_text(None, cx)
                     || profile
                         .session
                         .queries
@@ -2295,6 +2313,18 @@ impl Workspace {
             );
             return false;
         }
+        // Every one of them closes with what was read. Not part of
+        // `unapplied_edits`: a disconnect asks that too, and keeps them.
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.has_unsaved_text(None, cx))
+        {
+            self.note(
+                crate::i18n::t("profiles.a_text_editor_holds_unsaved_text_so").into(),
+                cx,
+            );
+            return false;
+        }
         // A switch reconnects or drops the sessions open for other
         // databases, and the server rolls back what the transaction ran.
         if self.profile().is_some_and(Profile::any_transaction_open) {
@@ -2626,6 +2656,15 @@ impl Workspace {
             return;
         };
         profile.left_database = false;
+        // Said after what the connect says of the database.
+        if profile.session.has_unsaved_text(None, cx) {
+            let said = profile.session.notice.take().unwrap_or_default();
+            let said = format!(
+                "{said} {}",
+                crate::i18n::t("profiles.the_unsaved_text_of_its_text_editors")
+            );
+            profile.session.notice = Some(said.trim_start().to_string());
+        }
         self.leave_database(window, cx);
         self.remember_profiles(cx);
     }
@@ -2870,6 +2909,7 @@ impl Workspace {
             .iter()
             .map(|field| match field {
                 SecretField::Password => store::delete_password(id, scope.as_ref()),
+                SecretField::KeyPassphrase => store::delete_snowflake_passphrase(id),
                 SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
                 SecretField::SshPassword => store::delete_ssh_password(id),
                 SecretField::ProxyPassword => store::delete_proxy_password(id),
@@ -3280,24 +3320,8 @@ impl Workspace {
                     );
                     message
                 };
-                let scope = config.token_scope();
-                // A file engine has nothing to authenticate to, so it never
-                // reaches the Keychain — and never triggers its prompt. Nor does
-                // a password command: a password saved before it is ignored,
-                // not deleted.
-                if config.password_command().is_none()
-                    && !config.signs_with_aws()
-                    && let Some(slot) = config.password_mut()
-                    && slot.is_empty()
-                {
-                    match store::password(&id, scope.as_ref()) {
-                        Ok(Some(password)) => *slot = password,
-                        // No keychain item is not a missing password: a blank
-                        // one is valid, so this connects with what it has.
-                        Ok(None) => {}
-                        Err(message) => return Err(failed("keychain", message)),
-                    }
-                }
+                store::fill_login(&id, &mut config)
+                    .map_err(|message| failed("keychain", message))?;
                 // Only a profile with a tunnel reaches for them, and blank is
                 // none, as it is for the password.
                 if let Some(ssh) = config.ssh_mut() {
@@ -5614,6 +5638,7 @@ fn stored_config(
             host: Some(stored.host.clone()).filter(|host| !host.is_empty()),
             user: stored.user.clone(),
             private_key: stored.private_key.clone().unwrap_or_default(),
+            passphrase: String::new(),
             database: stored.database.clone(),
             warehouse: stored.warehouse.clone(),
             role: stored.role.clone(),
@@ -5724,7 +5749,10 @@ pub(crate) fn unavailable_reason(
 /// for. One not asked after, or that fails to read, is None, unknown, which
 /// leaves its field as an edit always had it: blank, keeping whatever is
 /// saved.
-fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
+fn saved_secrets(
+    profile: &Profile,
+    cx: &App,
+) -> gpui::Task<[Option<bool>; SecretField::ALL.len()]> {
     let id = profile.id.clone();
     let config = &profile.config;
     let scope = config.token_scope();
@@ -5733,6 +5761,7 @@ fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
         && !config.signs_with_aws();
     let ssh = config.ssh().cloned();
     let proxied = config.proxy().is_some();
+    let key = config.snowflake().is_some();
     spawn_blocking(cx.background_executor(), move || {
         let held = |asked: bool, read: &dyn Fn() -> Result<Option<String>, String>| {
             asked
@@ -5745,6 +5774,7 @@ fn saved_secrets(profile: &Profile, cx: &App) -> gpui::Task<[Option<bool>; 4]> {
             ssh.as_ref()
                 .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),
             held(proxied, &|| store::proxy_password(&id)),
+            held(key, &|| store::snowflake_passphrase(&id)),
         ]
     })
 }

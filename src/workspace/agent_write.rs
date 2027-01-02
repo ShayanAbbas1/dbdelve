@@ -136,27 +136,14 @@ pub(super) fn run_write(
     engine: Engine,
 ) -> Wrote {
     let mut config = agent_write_config(&config);
-    let scope = config.token_scope();
-    // A file engine has nothing to authenticate to, so it never reaches the
-    // keychain. Nor does an AWS IAM login, which a password left from before
-    // it would get refused.
-    if !config.signs_with_aws()
-        && let Some(slot) = config.password_mut()
-        && slot.is_empty()
-    {
-        match store::password(profile_id, scope.as_ref()) {
-            Ok(Some(password)) => *slot = password,
-            Ok(None) => {}
-            Err(error) => {
-                return Wrote::NotOpened {
-                    hidden: config.identifying_text(),
-                    error: DbError {
-                        message: error,
-                        position: None,
-                    },
-                };
-            }
-        }
+    if let Err(message) = store::fill_login(profile_id, &mut config) {
+        return Wrote::NotOpened {
+            hidden: config.identifying_text(),
+            error: DbError {
+                message,
+                position: None,
+            },
+        };
     }
     // Taken after the password is in: it is one of the strings a server's
     // error may echo.

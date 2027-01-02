@@ -49,19 +49,24 @@ The library binds `escape` scoped to the input; DBDelve's `show_editor` binding
 is unscoped, and an unscoped binding wins at every depth (see "GPUI hazards" in `AGENTS.md`).
 `show_editor` must therefore `cx.propagate()` on the paths where DBDelve has
 nothing stacked to close, or the completion popup cannot be dismissed, and
-first of all while a `PopupMenu` holds the keyboard, or `escape` in a
-dropdown takes down the dialog or form under it. Its two
-last stops are focus moves, not dismissals: from the sidebar's tree it hands
-the keyboard to the surface in front, and from a query tab's grid (the table
-itself, never a cell's open input, which is its descendant) to the buffer
-above it, keeping the selection. Both run before the propagate, so on a query
+first of all while a `PopupMenu` or Choose Columns (`ColumnPicker`) holds
+the keyboard, or `escape` in a dropdown or that popover takes down the
+dialog or form under it. Choose Columns draws its options in a
+`uniform_list`, so a wheel scroll can unmount the focused row; the
+picker then puts the keyboard back in Find columns, or Escape has no
+`ColumnPicker` path and closes the form under it. Other popovers, the
+breadcrumb picker among them, still close in `show_editor` so Escape
+returns to the surface in front. Its two last stops are focus moves, not dismissals: from the
+sidebar's tree it hands the keyboard to the surface in front, and from a
+query tab's grid (the table itself, never a cell's open input, which is
+its descendant) to the buffer above it, keeping the selection. Both run before the propagate, so on a query
 tab the table's own `escape`, which clears its selection, never sees it; on an
 object tab's grid, with no buffer to go to, it still does.
 
 It does **not** provide a fuzzy matcher, and its `command` palette filters by
 substring in a fixed layout. Both are ours: `src/fuzzy.rs` is the one matcher
 (`nucleo-matcher`) every list that narrows as it is typed into goes through --
-the palette and its pickers (the connection form's engine among them), completions, the explorer's filter, the connections filter over the complex sidebar (`explorer::Builder`, over every loaded subtree and the connection, database and project names; it never connects or loads anything, and a connection that has not loaded is kept only by its own name) and the settings search -- so a query that finds something in one finds it in the others, and
+the palette and its pickers (the connection form's engine among them), completions, the explorer's filter, the connections filter over the complex sidebar (`explorer::Builder`, over every loaded subtree and the connection, database and project names; it never connects or loads anything, and a connection that has not loaded is kept only by its own name), the settings search and Choose Columns -- so a query that finds something in one finds it in the others, and
 each draws the matched characters with `ui::highlighted`. The connections tree's `Loading…` row is static text, not a spinner: nothing new moves. A palette row carries a `Command`; `Workspace::run_command` routes every one into
 the method its button or keystroke already calls, so the palette is never a
 second implementation of anything. What a sidebar node offers is one list, `sidebar::node_actions` (New Query Here, Copy Name, Show DDL, Refresh, Filter Databases on a connection whose target is not `Flat`, and Filter Tables on the row that directly holds the relation categories -- a schema row on every shape, and on a target whose database is its one schema the database row -- as its kind and target allow; the gates sit with the callers, `Workspace::table_scope_of`, so a row whose catalog is not loaded or has no relations offers none): both trees' menus and the Commands scope's rows for the selected node read it, as `explorer::relation_copies` is the one list of a relation's copies. A node row carries the node it was built for, and `run_node_action` brings that connection forward before it acts. Show DDL is a read-only dialog, never a buffer, and no node action sends a statement dbdelve writes. The connections tree (complex mode only; simple mode keeps one selected row) also keeps a selection of several rows: a Cmd-click (Ctrl elsewhere) adds or removes a row and a Shift-click selects every showing row from the last one clicked, while a plain click is the one row again. The set is DBDelve's (`ConnectionsSidebar.selection`, by row id, kept across rebuilds and dropping rows that no longer exist): `TreeState` selects one row, which is the anchor. With several selected, the menu and the Commands scope offer what `sidebar::selection_actions` says applies to every row (Open All, Copy Names, Copy DDL, Show DDL, Pin, Refresh), under `N tables selected`; Show DDL lists each definition in the one dialog and no selection action sends a statement dbdelve writes. `cmd+p` (`FuzzyOpen`, "Go to Object")
@@ -126,6 +131,13 @@ takes from them instead. While the filter has text, a line under the tree
 counts the listed connections that have not loaded, which it could not search.
 
 Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
+
+Settings > General > Sidebar > Default table view
+(`auto_load_data`, Data by default) chooses the initial view for both trees,
+including pinned tables, Go to Object and editor links. Choosing Structure
+skips the preview. Data and explicit context menu actions still open
+the requested view. Restoring tabs and following a foreign key keep their
+own view and filters.
 
 Settings > General > Sidebar carries four tree display settings. The tree settings are stored in
 `[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
@@ -265,6 +277,55 @@ which is unscoped, and the table's own keys (`end`, `secondary-v`) stop there to
 Scrolled out of sight with its input the card is not drawn, so it gives the
 keyboard back first (`choices::under_input`'s `clipped`). In the row panel a pick
 is staged at once, as one from a list is.
+
+### The editor for text and JSON
+
+A text or JSON value opens in a larger editor (`workspace/text_editor.rs`) from
+the same three inputs: by Edit Text in Editor (`EditText`, `secondary-e`) or the
+button beside the input. It is a dialog and not a taller cell, since the table's
+keys reach the grid from anything focused inside it, and Enter has to be a line
+break. Its text stays its own until Save (the Run Query chord, or the button)
+stages it through the place it came from, so staging, review and the write gates
+are the ones typing goes through. A save the mode refuses leaves the text in the
+editor, and allowing the mode carries on with it. Unchanged text stages nothing.
+`escape` closes the editor alone and drops its text without asking; the next one
+is the edit's or the form's. NULL, DEFAULT and empty stay with the menu and the
+chips.
+
+`Engine::text_kind` reads the column's type. A text column's value that is a
+JSON object or array opens as JSON too, since SQLite, MariaDB and SQL Server
+have no type that says so. JSON gets highlighting, a mark where it stops being
+valid and Format. Invalid JSON can still be saved: the server decides. Nothing
+is formatted unasked, and Format moves whitespace alone
+(`text_editor::format_json`), because a parsed document written back loses
+repeated keys and long numbers.
+
+A value with a line break, of any type and on any engine, has no input in the
+cell: a single-line input drops the breaks, and Enter would stage what is left.
+Enter or a double click opens the editor instead (`ResultGrid::begin_edit`
+refuses it), and stepping onto such a cell from another's input only moves the
+ring there. The row panel and the New row form have inputs of several lines.
+
+Each tab has its own editor, hidden while another tab is in front, and closing
+the tab asks before unsaved text goes (`Workspace::would_lose_on_close`), as
+quitting does for every tab of every connection (`Workspace::may_quit`). While
+the editor is in front, the covered tab's shortcuts, the palette, the settings
+and Import Rows are off. What can still change the rows under it was started
+elsewhere: a reconnect, a Row send, an import or a Commit or Roll Back landing.
+Unsaved text therefore holds off every read of the rows nobody asked for
+(`Workspace::keeps_rows`), the idle close and a database switch. A read already
+out that kept its rows on screen leaves them there when text was typed
+meanwhile, and the tab is still owed it. An editor
+nothing was typed in holds nothing off, and closes once its rows were read again
+or its form is gone (`drop_outdated_text_editor`). A save onto other rows than
+it opened on is refused, and pointing the connection at another target closes
+it. Only a mode prompt its own Save raised saves on approval
+(`PendingRun::save_text`). Text typed in the cell's input or a row panel field
+moves into the editor while it is open, or leaving that input would stage it,
+and back as the editor is closed, where that input still shows. In plain text
+Enter inserts the line break alone, without the editor's indent, which would be
+stored. Values above 1 MB (`MAX_BYTES`) are not opened:
+the text is laid out and the JSON checked on the main thread.
 
 ## The Users and roles tab
 

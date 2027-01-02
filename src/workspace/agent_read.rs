@@ -1591,25 +1591,10 @@ pub(super) fn open_agent(
 ) -> gpui::Task<Result<(Connection, Vec<String>), DbError>> {
     spawn_blocking(executor, move || {
         let mut config = agent_config(&config);
-        let scope = config.token_scope();
-        // A file engine has nothing to authenticate to, so it never reaches
-        // the keychain. Nor does an AWS IAM login, which a password left from before
-        // it would get refused.
-        if !config.signs_with_aws()
-            && let Some(slot) = config.password_mut()
-            && slot.is_empty()
-        {
-            match store::password(&profile_id, scope.as_ref()) {
-                Ok(Some(password)) => *slot = password,
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(DbError {
-                        message: error,
-                        position: None,
-                    });
-                }
-            }
-        }
+        store::fill_login(&profile_id, &mut config).map_err(|message| DbError {
+            message,
+            position: None,
+        })?;
         // Taken after the password is in: it is one of the strings a server's
         // error may echo.
         let hidden = config.identifying_text();

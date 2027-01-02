@@ -10874,6 +10874,46 @@ DELIMITER ;";
         Engine::SqlServer,
     ];
 
+    /// What the text editor saves: line breaks, and JSON's own escapes, which
+    /// an engine that reads a backslash would take for its.
+    #[test]
+    fn the_gate_takes_formatted_json_on_every_engine() {
+        let json = "{\n  \"path\": \"C:\\\\tmp\",\r\n  \"said\": \"it's \\\"so\\\"\\n\"\n}";
+        let named = |engine| match engine {
+            Engine::Databricks => (&["string"][..], "bigint"),
+            Engine::ClickHouse => (&["String"][..], "Int64"),
+            _ => (&["text", "json"][..], "integer"),
+        };
+        for engine in SQL_ENGINES
+            .into_iter()
+            .chain([Engine::Databricks, Engine::ClickHouse])
+        {
+            let (types, key) = named(engine);
+            for data_type in types {
+                let update = update_row(
+                    engine,
+                    "s",
+                    "t",
+                    &[("doc", NewValue::Value(json.into()))],
+                    &[("id", "1")],
+                    &[
+                        ("doc".into(), data_type.to_string()),
+                        ("id".into(), key.into()),
+                    ],
+                )
+                .unwrap_or_else(|| panic!("{engine:?} {data_type}"));
+                assert!(
+                    is_generated_write_on(engine, &update),
+                    "{engine:?} {data_type}: {update}"
+                );
+                assert!(
+                    update.contains(engine.quote_literal(json).trim_start_matches('N')),
+                    "{engine:?} {data_type}: {update}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_gate_refuses_a_comment_anywhere_in_an_insert() {
         // MySQL runs a `/*! … */` comment as SQL, so a comment is never inert.

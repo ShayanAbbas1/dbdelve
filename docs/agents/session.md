@@ -1954,7 +1954,7 @@ bar restored, put back or waiting on the tab's edits opens nothing.
   is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
-  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  SSH or Snowflake key's passphrase, an SSH password and a proxy's password, each as an
   item per profile in a service of its own.
   Databricks and hosted libSQL tokens have separate services. Each item
   also records its canonical endpoint so an edit or a failed profile save
