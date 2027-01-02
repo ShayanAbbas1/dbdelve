@@ -1,0 +1,8 @@
+BEGIN TRANSACTION;
+CREATE TABLE Customers (CustomerId INTEGER PRIMARY KEY, DisplayName TEXT);
+INSERT INTO "Customers" VALUES(7,'Maple Books');
+INSERT INTO "Customers" VALUES(11,'Aspen Goods');
+CREATE TABLE OrderItems (OrderId INTEGER PRIMARY KEY, CustomerId INTEGER REFERENCES Customers(CustomerId), UnitPrice NUMERIC, "Net""USD" NUMERIC, "Line Total" NUMERIC, quantity INTEGER);
+INSERT INTO "OrderItems" VALUES(1001,7,19.95,39.9,39.9,2);
+INSERT INTO "OrderItems" VALUES(1002,11,12.5,37.5,37.5,3);
+COMMIT;

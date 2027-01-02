@@ -1,0 +1,1046 @@
+Linux, Rust 1.99.0. Temporary build manifest linked to the prebuilt DuckDB 2.0.0 library.
+Test filters below can be used with the regular bundled build.
+
+cargo test --locked -- --test-threads=2 completion::tests tab_keeps_mixed_case a_name_is_left_bare_only_in_the_case
+
+running 136 tests
+test completion::tests::a_block_comment_suppresses_until_it_closes ... ok
+test completion::tests::a_backslash_is_read_as_the_engine_reads_it ... ok
+test completion::tests::a_built_in_is_written_as_a_call_or_a_bare_value ... ok
+test completion::tests::a_catalog_keyword_stays_quoted_even_when_case_does_not_matter ... ok
+test completion::tests::a_closed_string_does_not_suppress_what_follows ... ok
+test completion::tests::a_column_bar_offers_the_values_over_the_whole_box ... ok
+test completion::tests::a_column_bar_reads_fzfs_atoms_as_the_characters_they_are ... ok
+test completion::tests::a_column_bar_opens_nothing_over_what_enter_should_apply ... ok
+test completion::tests::a_comment_can_separate_an_enum_value_from_the_next_clause ... ok
+test completion::tests::a_condition_names_only_what_the_query_at_the_caret_can_see ... ok
+test completion::tests::a_complete_clause_after_an_enum_leaves_room_for_its_value ... ok
+test completion::tests::a_dialects_own_built_ins_are_offered_on_its_engine_only ... ok
+test completion::tests::a_double_quoted_string_is_no_code_where_the_engine_reads_one ... ok
+test completion::tests::a_dollar_quoted_routine_still_offers_names ... ok
+test completion::tests::a_filter_bar_writes_no_alias ... ok
+test completion::tests::a_failure_is_retried_until_the_budget_runs_out ... ok
+test completion::tests::a_join_asks_for_the_keys_of_a_relation_not_yet_described ... ok
+test completion::tests::a_join_leads_a_relation_that_matches_better ... ok
+test completion::tests::a_join_outside_the_best_fifty_names_still_leads ... ok
+test completion::tests::a_join_is_offered_with_the_condition_a_foreign_key_implies ... ok
+test completion::tests::a_key_into_a_schema_the_catalog_does_not_hold_joins_nothing ... ok
+test completion::tests::a_join_quotes_catalog_names_but_keeps_the_statements_alias ... ok
+test completion::tests::a_keystroke_asks_for_no_more_relations_than_may_be_in_flight ... ok
+test completion::tests::a_line_comment_suppresses_to_the_end_of_the_line ... ok
+test completion::tests::a_list_bar_completes_the_item_under_the_caret_and_skips_the_ones_named ... ok
+test completion::tests::a_keyword_that_is_also_a_built_in_is_offered_once ... ok
+test completion::tests::a_mongo_raw_filter_offers_the_collections_fields ... ok
+test completion::tests::a_literal_whose_end_is_in_doubt_is_left_alone ... ok
+test completion::tests::a_mongo_string_comment_or_regex_offers_nothing ... ok
+test completion::tests::a_name_in_a_statement_finds_the_one_relation_it_means ... ok
+test completion::tests::a_name_the_catalog_does_not_list_is_never_asked_for ... ok
+test completion::tests::a_negated_qualify_predicate_leaves_room_for_an_enum_value ... ok
+test completion::tests::a_name_that_may_be_a_table_not_shown_offers_no_enum_values ... ok
+test completion::tests::a_postfix_cast_leaves_room_for_the_value_it_casts ... ok
+test completion::tests::a_qualified_edit_replaces_the_word_and_not_the_qualifier ... ok
+test completion::tests::a_postfix_is_predicate_leaves_room_for_the_missing_value ... ok
+test completion::tests::a_qualified_name_quotes_each_part_that_would_not_read_back_unquoted ... ok
+test completion::tests::a_raw_filter_naming_its_own_relation_offers_and_asks_for_it_once ... ok
+test completion::tests::a_raw_filter_offers_built_ins ... ok
+test completion::tests::a_raw_filter_offers_its_relations_columns_over_its_own_text ... ok
+test completion::tests::a_raw_filter_offers_its_relations_enum_values_over_its_own_text ... ok
+test completion::tests::a_quoted_name_is_read_whole_whatever_it_holds ... ok
+test completion::tests::a_raw_filter_offers_nothing_inside_a_string ... ok
+test completion::tests::a_raw_filter_offers_no_enum_value_of_several_lines ... ok
+test completion::tests::a_redis_raw_filter_completes_nothing ... ok
+test completion::tests::a_relation_after_from_is_written_with_its_initials ... ok
+test completion::tests::a_redis_buffer_offers_command_names_in_a_lines_first_word_only ... ok
+test completion::tests::a_relation_is_written_bare_unless_qualifying_is_on ... ok
+test completion::tests::a_relation_link_carries_any_name_back_whole ... ok
+test completion::tests::a_relation_qualifier_offers_its_columns ... ok
+test completion::tests::a_relation_already_held_is_joined_again_only_to_itself ... ok
+test completion::tests::a_relation_the_server_would_not_describe_is_not_asked_again ... ok
+test completion::tests::a_relation_the_table_list_hides_is_not_offered_though_its_record_is_kept ... ok
+test completion::tests::a_relation_the_statement_reaches_into_by_name_keeps_its_name ... ok
+test completion::tests::a_routine_is_offered ... ok
+test completion::tests::a_relation_whose_columns_are_not_held_yet_is_asked_for_once ... ok
+test completion::tests::a_schema_qualifier_offers_its_relations ... ok
+test completion::tests::a_schema_qualified_relation_still_binds_its_columns ... ok
+test completion::tests::a_second_statement_does_not_borrow_the_first_statements_relations ... ok
+test completion::tests::a_single_table_hint_keeps_the_tables_columns ... ok
+test completion::tests::a_straight_join_can_follow_an_enum_value ... ok
+test completion::tests::a_string_literal_suppresses_everything ... ok
+test completion::tests::a_table_function_does_not_inherit_the_choices_of_a_table_with_its_name ... ok
+test completion::tests::a_table_behind_a_straight_join_has_its_enum_values_offered ... ok
+test completion::tests::a_table_of_another_database_offers_no_enum_values ... ok
+test completion::tests::a_value_is_marked_only_where_it_starts_with_what_was_typed ... ok
+test completion::tests::a_table_whose_columns_an_alias_renames_offers_no_enum_values ... ok
+test completion::tests::after_a_collection_its_methods_are_offered ... ok
+test completion::tests::after_db_a_mongo_buffer_offers_collections_then_database_methods ... ok
+test completion::tests::after_find_the_cursor_methods_are_offered ... ok
+test completion::tests::after_from_it_offers_no_keywords ... ok
+test completion::tests::after_from_it_offers_relations ... ok
+test completion::tests::an_alias_beats_a_relation_of_the_same_name ... ok
+test completion::tests::accepting_an_enum_value_replaces_the_literal_and_nothing_else ... ok
+test completion::tests::an_alias_offers_the_relations_columns ... ok
+test completion::tests::an_alias_steps_around_the_statements_own_and_around_keywords ... ok
+test completion::tests::an_apostrophe_in_a_previous_statement_cannot_expose_a_text_value ... ok
+test completion::tests::an_as_alias_is_read_the_same_way ... ok
+test completion::tests::an_enum_column_an_outer_query_spells_in_another_case_is_not_taken_for_this_one ... ok
+test completion::tests::an_alias_hides_the_name_of_its_table_from_an_enum_columns_qualifier ... ok
+test completion::tests::an_enum_column_is_looked_for_in_the_query_the_caret_is_in ... ok
+test completion::tests::an_enum_column_is_not_offered_past_a_source_that_may_have_it ... ok
+test completion::tests::an_enum_columns_qualifier_is_found_across_space_and_told_apart_by_case ... ok
+test completion::tests::an_enum_value_is_spelled_as_the_engine_writes_a_literal ... ok
+test completion::tests::an_enum_value_typed_without_its_quote_is_matched_as_it_stands ... ok
+test completion::tests::an_escape_string_and_a_nested_comment_end_where_the_engine_ends_them ... ok
+test completion::tests::an_escaped_quote_does_not_end_the_literal ... ok
+test completion::tests::an_order_a_range_or_a_pattern_offers_no_values ... ok
+test completion::tests::an_unknown_qualifier_offers_nothing ... ok
+test completion::tests::batch_separators_in_nested_comments_do_not_hide_sources ... ok
+test completion::tests::brackets_protect_a_names_own_quotes_and_comments ... ok
+test completion::tests::columns_of_the_named_relation_come_before_keywords ... ok
+test completion::tests::completing_a_word_only_closes_its_own_opening_quote ... ok
+test completion::tests::completing_catalog_names_preserves_case_and_existing_quotes ... ok
+test completion::tests::current_offers_the_current_values ... ok
+test completion::tests::an_enum_columns_values_are_offered_where_one_is_compared_or_set ... ok
+test completion::tests::definition_words_leave_relation_names_aliases_and_raw_filters_alone ... ok
+test completion::tests::enum_values_are_offered_before_joins_but_not_calls ... ok
+test completion::tests::enum_values_lead_the_columns_and_keywords_that_stay_offered ... ok
+test completion::tests::existing_delimiters_keep_the_name_inside_and_the_alias_outside ... ok
+test completion::tests::grouped_joins_and_routine_bodies_keep_their_ordinary_column_bindings ... ok
+test completion::tests::identifier_quotes_follow_the_dialect_and_leave_collections_alone ... ok
+test completion::tests::inside_a_document_fields_come_before_operators ... ok
+test completion::tests::it_offers_schemas_where_a_relation_belongs ... ok
+test completion::tests::enum_values_are_offered_before_query_options_but_not_calls_or_columns ... ok
+test completion::tests::keys_onto_one_relation_are_told_apart_from_one_key_of_many_columns ... ok
+test completion::tests::many_join_targets_keep_exact_names_and_skip_ambiguous_references ... ok
+test completion::tests::no_built_in_is_offered_where_a_relation_belongs_or_inside_a_literal ... ok
+test completion::tests::no_alias_is_written_where_none_belongs ... ok
+test completion::tests::no_condition_follows_a_join_that_takes_none_or_names_a_relation_out_of_reach ... ok
+test completion::tests::no_condition_is_written_in_front_of_the_statements_own ... ok
+test completion::tests::no_enum_edit_inside_a_dollar_quoted_text_value ... ok
+test completion::tests::no_enum_value_is_offered_anywhere_else ... ok
+test completion::tests::no_enum_edit_in_front_of_an_existing_assignment_value ... ok
+test completion::tests::nothing_typed_and_nothing_qualified_offers_nothing ... ok
+test completion::tests::no_enum_value_is_offered_until_every_relation_is_described ... ok
+test completion::tests::only_the_relations_a_statement_names_are_asked_for ... ok
+test completion::tests::only_real_sources_bind_column_names ... ok
+test completion::tests::partition_selection_precedes_the_alias_and_keeps_the_table_columns ... ok
+test completion::tests::qualifying_does_not_repeat_a_quoted_schema_already_typed ... ok
+test completion::tests::qualifying_does_not_repeat_a_schema_already_typed ... ok
+test completion::tests::qualifying_writes_a_relation_with_its_schema_and_ranks_it_by_its_name ... ok
+test completion::tests::qualify_leaves_room_for_a_value_only_where_it_opens_a_clause ... ok
+test completion::tests::queries_in_a_procedure_have_their_own_aliases ... ok
+test completion::tests::sql_fast_path_only_skips_positions_with_no_completions ... ok
+test completion::tests::shortlisting_preserves_the_full_stable_ranking ... ok
+test completion::tests::table_functions_do_not_inherit_columns_or_keys_from_a_table_of_the_same_name ... ok
+test completion::tests::table_hints_keep_join_keys_while_calls_hide_them ... ok
+test completion::tests::the_edit_replaces_exactly_the_word_being_typed ... ok
+test completion::tests::the_list_is_capped ... ok
+test completion::tests::two_columns_that_differ_only_in_case_offer_no_enum_values ... ok
+test completion::tests::two_keys_of_two_columns_onto_one_relation_stay_whole ... ok
+test completion::tests::what_is_typed_of_an_enum_value_is_matched_as_it_stands ... ok
+test db::tests::a_name_is_left_bare_only_in_the_case_its_server_folds_a_bare_one_to ... ok
+test completion::tests::sql_fast_path_skips_no_place_an_enum_value_is_offered ... ok
+test workspace::e2e::tab_keeps_mixed_case_names_bare_on_sqlite_and_quotes_spaces ... ok
+
+test result: ok. 136 passed; 0 failed; 0 ignored; 0 measured; 6014 filtered out; finished in 3.25s
+
+cargo test --locked -- --test-threads=2 --skip db::duckdb::tests:: --skip a_name_is_left_bare_only_in_the_case db::tests:: sql::tests:: sql_snapshots:: ctrl_space_asks_for_completions enum_completion_leaves tab_accepts_definition_words
+
+running 895 tests
+test db::cloudsql::tests::a_known_failure_is_explained_and_keeps_the_proxys_words ... ok
+test db::cloudsql::tests::a_disabled_api_asks_to_enable_it_though_google_answers_403 ... ok
+test db::cloudsql::tests::an_instance_is_three_plain_names_or_a_domain_and_three ... ok
+test db::cloudsql::tests::an_ip_type_from_a_newer_build_refuses_the_profile_not_the_file ... ok
+test db::cloudsql::tests::an_instance_without_addresses_is_still_listed ... ok
+test db::cloudsql::tests::instances_say_which_addresses_they_have ... ok
+test db::cloudsql::tests::arguments_are_flag_equals_value_and_the_instance_comes_after_a_separator ... ok
+test db::cloudsql::tests::only_our_port_on_loopback_is_listening ... ok
+test db::cloudsql::tests::ready_waits_for_the_connection_test_after_our_listening_line ... ok
+test db::cloudsql::tests::the_proxy_variables_are_found_whatever_their_case ... ok
+test db::mssql::tests::a_blank_application_name_keeps_dbdelve ... ok
+test db::mssql::tests::a_broken_socket_is_a_lost_reply_and_a_server_error_is_not ... ok
+test db::mssql::tests::a_cancel_that_arrived_during_the_login_stops_the_startup_script ... ok
+test db::mssql::tests::a_cancel_while_reconnecting_stops_the_statement_before_it_is_sent ... ok
+test db::mssql::tests::a_composed_sequence_quotes_names_whatever_they_hold ... ok
+test db::mssql::tests::a_computed_or_identity_column_is_not_a_set_target_but_still_locates_its_row ... ok
+test db::mssql::tests::a_cancel_while_a_side_connection_signs_in_stops_its_schema_graph_read ... ok
+test db::mssql::tests::a_float_far_from_one_renders_in_exponent_form ... ok
+test db::mssql::tests::a_failed_batch_that_may_have_committed_never_says_it_rolled_back ... ok
+test db::mssql::tests::a_procedure_that_ended_the_transaction_is_never_said_to_have_rolled_back ... ok
+test db::mssql::tests::a_preview_reads_unreadable_columns_as_text_and_nothing_else_is_rewritten ... ok
+test db::mssql::tests::a_server_line_number_points_at_the_start_of_that_line ... ok
+test db::mssql::tests::a_sql_server_batch_reports_sets_that_have_no_grid ... ok
+test db::mssql::tests::a_table_without_a_primary_key_is_matched_by_every_column_or_read_only_with_a_reason ... ok
+test db::mssql::tests::a_url_fills_the_fields_without_inventing_a_port ... ok
+test db::mssql::tests::a_write_that_returns_rows_is_refused_rather_than_counted_by_them ... ok
+test db::mssql::tests::an_edit_target_names_real_columns_and_locates_the_whole_key ... ok
+test db::mssql::tests::a_reset_at_commit_is_an_unknown_outcome_and_before_it_is_not_applied ... ok
+test db::mssql::tests::an_end_inside_a_nested_transaction_is_told_by_the_depth_left ... ok
+test db::mssql::tests::catalog_queries_work_before_concat_and_string_agg ... ok
+test db::mssql::tests::every_result_set_of_a_batch_is_kept_in_the_order_the_batch_returned_them ... ok
+test db::mssql::tests::every_rung_gets_the_encryption_and_trust_it_asked_for ... ok
+test db::mssql::tests::index_columns_attach_to_their_index_in_row_order ... ok
+test db::mssql::tests::legacy_page_preserves_filter_and_order_and_bounds_the_prefix ... ok
+test db::mssql::tests::live_a_batch_of_plain_reads_runs_a_statement_per_lane ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_binary_or_varchar_key_names_its_row ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_blank_database_holds_a_use_to_where_the_login_landed ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_bound_session_is_put_back_by_the_server_after_a_use ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_cancel_before_a_schema_graph_read_drops_it_unsent ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_cancel_drops_a_reconnect_stuck_in_its_startup_script ... ignored, requires the compose databases
+test db::mssql::tests::live_a_cancel_on_its_own_connection_stops_a_schema_graph_read ... ignored, requires a local SQL Server configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_cancel_stops_every_read_run_at_once ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_cancel_stops_the_statement_on_the_server_and_reconnects ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_cancel_while_queued_behind_a_catalog_load_stops_the_statement_not_the_load ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_column_comment_reads_back_and_an_uncommented_column_has_none ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_commit_inside_a_nested_transaction_says_one_is_still_open ... ignored, requires the compose databases
+test db::mssql::tests::live_a_composed_sequence_recreates_it ... ignored, requires the compose databases
+test db::mssql::tests::live_a_computed_or_identity_column_is_not_editable_but_still_keys_the_row ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_connection_knows_the_logins_default_schema ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_database_named_in_another_case_is_held_as_the_server_spells_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_datetime_literal_reads_the_same_under_any_language ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_failure_says_what_it_did_to_a_transaction_begun_before_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_failure_tells_the_app_whether_the_transaction_outlived_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_join_an_aggregate_a_view_or_a_missing_key_is_not_editable ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_keep_alive_ping_answers_and_never_waits_on_a_busy_session ... ignored, requires the compose databases
+test db::mssql::tests::live_a_keyless_edit_after_a_compacting_delete_is_refused ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_lone_read_is_stopped_at_the_limit_by_the_server_and_the_cap_taken_back ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_low_privilege_login_reads_structure_without_a_null_type_or_definition ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_paged_sorted_filtered_preview_runs_as_generated ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_read_stopped_at_the_limit_leaves_the_users_transaction_open ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_read_that_fails_still_takes_its_cap_back ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_read_under_the_users_own_rowcount_is_drained_and_the_rowcount_kept ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_round_trip_beside_the_statement_is_bounded_by_the_timeout ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_row_limit_keeps_each_sets_first_rows_and_counts_the_rest ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_rowversion_filters_by_its_bare_hex ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_schema_graph_reads_the_seeds_keys_back ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_seeded_binary_or_datetime_key_edits_and_filters_only_its_own_row ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_seeded_spatial_preview_reads_as_text_inside_the_users_transaction ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_sequence_is_listed_in_its_own_kind ... ignored, requires the compose databases
+test db::mssql::tests::live_a_session_on_another_database_is_on_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_session_the_schema_lookup_lost_is_replaced ... ignored, needs a live SQL Server: set dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_single_table_select_is_editable_by_its_primary_key ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_sql_server_batch_can_return_more_sets_than_the_grid_limit ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_startup_rowcount_is_the_users_own_and_kept ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_startup_script_that_leaves_the_database_is_refused ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_startup_statement_past_the_timeout_says_so ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_statement_timeout_stops_a_statement_that_outlasts_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_trigger_that_returns_rows_fails_the_write_it_fired_on ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_type_the_driver_cannot_read_is_refused_without_losing_the_session ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_use_is_moved_back_and_said ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_use_is_moved_back_when_the_batch_fails_too ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_use_that_returns_reports_each_change_of_database ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_users_statement_is_checked_under_the_users_own_quoting ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_a_write_reports_the_rows_it_affected ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_an_apply_under_implicit_transactions_or_the_users_own_is_refused ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_an_edit_round_trips_by_primary_key ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_an_error_inside_a_procedure_points_at_nothing_in_the_batch ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_an_instead_of_trigger_that_writes_nothing_still_counts_its_row ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_binary_edits_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_catalog_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::cancel_stops_a_long_query ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::capped_read_keeps_the_users_transaction ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::catalog_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::comment_forms_agree_with_the_server ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::connects ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::generated_draft_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::generated_writes_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::query_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::read_only_session_refuses_a_write ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::row_limit_drains_an_ineligible_read ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::row_limit_stops_an_eligible_read ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::types_render_as_expected ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::verified_draft_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::verified_keyless_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_dbdelves_statements_run_under_their_own_options_and_leave_the_users_alone ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_describing_a_result_leaves_an_open_transaction_alone ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_driver_properties_reach_the_server ... ignored, requires the compose databases
+test db::mssql::tests::live_each_write_of_a_verified_sequence_is_counted_apart ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_every_listed_type_matches_its_row_by_its_rendered_text ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_every_result_set_of_a_batch_comes_back_in_order ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_every_seeded_type_renders_as_the_server_prints_it ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_export_ddl_adds_foreign_keys_after_the_rows ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_foreign_keys_arrive_one_column_per_key_position_across_schemas ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_foreign_keys_show_actions_and_disabled_state ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_indexes_show_included_columns_a_filter_and_columnstore_indexes ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_legacy_page_skips_before_counting_the_cap ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_only_the_modes_that_tolerate_an_unchecked_certificate_connect ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_only_the_submission_itself_carries_messages ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_print_and_informational_messages_come_back_in_order_without_transaction_changes ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_query_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_ssh_a_query_runs_through_the_bastion_and_after_a_reconnect ... ignored, requires the dev bastions and SQL Server configured through dbdelve_SSH_CONFIG and dbdelve_MSSQL_URL
+test db::mssql::tests::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_databases_list_flags_the_one_connected_to ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_ddl_of_a_nonclustered_descending_key_and_quoted_columns_runs_again ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_ddl_of_a_table_and_a_view_reads_back_as_their_create_statements ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_development_database_is_fully_seeded ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_startup_script_holds_on_every_login ... ignored, requires the compose databases
+test db::mssql::tests::live_the_timeout_applies_again_to_the_set_after_one_past_the_limit ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_the_timeout_leaves_a_capped_read_to_drain_inside_an_open_transaction ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::only_a_failed_handshake_is_retried_without_encryption ... ok
+test db::mssql::tests::only_a_plain_read_of_a_keyless_table_is_edited_by_its_values ... ok
+test db::mssql::tests::only_a_use_as_a_word_asks_where_the_session_is ... ok
+test db::mssql::tests::only_generated_pages_on_pre_2012_servers_need_top ... ok
+test db::mssql::tests::scoped_sql_keeps_the_statement_on_its_own_line_numbers ... ok
+test db::mssql::tests::an_implicit_transaction_opened_behind_a_commit_is_not_the_old_one ... ok
+test db::mssql::tests::sole_table_needs_one_local_table_and_at_least_one ... ok
+test db::mssql::tests::structure_sql_quotes_a_name_containing_a_quote ... ok
+test db::mssql::tests::the_last_set_rowcount_says_whether_the_users_is_in_force ... ok
+test db::mssql::tests::values_render_the_way_the_server_prints_them ... ok
+test db::mysql::tests::a_broken_socket_is_a_lost_reply_and_a_server_error_is_not ... ok
+test db::mysql::tests::a_failed_probe_is_asked_again_and_an_answer_is_kept ... ok
+test db::mysql::tests::a_cancel_dials_the_address_its_session_reached ... ok
+test db::mysql::tests::a_failed_probe_is_unknown ... ok
+test db::mysql::tests::a_held_cancel_session_runs_the_hold ... ok
+test db::mysql::tests::a_mysql_count_is_the_matched_number_read_by_position_and_refuses_when_changed_disagrees ... ok
+test db::mysql::tests::a_name_whose_first_address_refuses_is_tried_at_its_others ... ok
+test db::mysql::tests::a_failure_ahead_of_the_implicit_commit_keeps_the_transaction_open ... ok
+test db::mysql::tests::a_placeholder_inside_a_name_is_not_replaced_again ... ok
+test db::mysql::tests::a_proxy_does_not_weaken_mysql_hostname_verification ... ok
+test db::mysql::tests::a_read_only_hold_and_versioned_timeout_run_at_connect ... ok
+test db::mysql::tests::a_refused_cleartext_password_says_to_require_encryption ... ok
+test db::mysql::tests::a_refused_connect_names_the_endpoint ... ok
+test db::mysql::tests::a_result_set_missing_part_of_the_key_is_not_editable ... ok
+test db::mysql::tests::a_routines_parameters_are_aggregated_once_and_joined_not_read_per_routine ... ok
+test db::mysql::tests::a_schema_named_like_a_placeholder_is_not_substituted_into ... ok
+test db::mysql::tests::a_schema_named_like_a_placeholder_keeps_its_name_in_the_graph_sql ... ok
+test db::mysql::tests::a_self_join_is_not_editable ... ok
+test db::mysql::tests::a_server_without_a_data_dictionary_reads_one_schemas_relations_by_equality ... ok
+test db::mysql::tests::a_system_session_zone_is_fixed_only_where_the_server_runs_on_utc ... ok
+test db::mysql::tests::a_table_found_without_transactions_is_named_in_the_refusal ... ok
+test db::mysql::tests::a_table_is_opened_for_its_metadata_lock_by_a_read_of_no_rows ... ok
+test db::mysql::tests::a_table_with_no_primary_key_comes_back_as_one_row_with_no_column ... ok
+test db::mysql::tests::a_table_without_a_primary_key_is_matched_by_every_column_or_read_only_with_a_reason ... ok
+test db::mysql::tests::a_ping_with_no_answer_gives_up_within_its_bound_and_shuts_the_socket ... ok
+test db::mysql::tests::a_timestamp_under_a_zone_with_daylight_saving_is_not_matched_by_its_value ... ok
+test db::mysql::tests::a_tunnelled_connection_dials_the_tunnel_and_never_a_local_socket ... ok
+test db::mysql::tests::a_url_carries_the_two_keys_dbdelve_owns ... ok
+test db::mysql::tests::a_url_fills_the_fields_without_inventing_a_port ... ok
+test db::mysql::tests::a_url_missing_a_part_or_carrying_an_unknown_one_says_which ... ok
+test db::mysql::tests::a_url_without_a_database_leaves_it_blank ... ok
+test db::mysql::tests::an_address_dialled_for_a_name_never_switches_to_a_local_socket ... ok
+test db::mysql::tests::an_answered_ping_puts_the_sessions_bound_back ... ok
+test db::mysql::tests::an_edit_target_names_real_columns_and_locates_the_whole_key ... ok
+test db::mysql::tests::an_encrypted_attempt_never_moves_to_the_unix_socket ... ok
+test db::mysql::tests::an_unfiltered_catalog_statement_is_byte_identical_to_the_one_before_the_filter ... ok
+test db::mysql::tests::a_timeout_kill_never_outlives_its_statement ... ok
+test db::mysql::tests::column_probe_finds_the_column_in_any_case ... ok
+test db::mysql::tests::column_sql_reads_the_generation_expression_only_when_the_server_has_it ... ok
+test db::mysql::tests::driver_properties_ride_the_options ... ok
+test db::mysql::tests::elevated_grants_detector_flags_super_and_all_privileges_only ... ok
+test db::mysql::tests::every_rung_gets_the_checks_it_asked_for ... ok
+test db::mysql::tests::index_sql_reads_the_expression_column_only_when_the_server_has_it ... ok
+test db::mysql::tests::indexes_assemble_when_a_functional_key_part_has_no_column_name ... ok
+test db::mysql::tests::init_carries_only_the_read_only_hold_and_never_the_timeout_or_time_zone ... ok
+test db::mysql::tests::listed_schemas_follow_relations_once_in_server_order_with_exact_names ... ok
+test db::mysql::tests::literal_defaults_that_look_generated_are_writable_on_both_metadata_paths ... ok
+test db::mysql::tests::live_a_bound_run_moves_a_used_session_back_to_its_database ... ignored, requires the compose databases
+test db::mysql::tests::live_a_cancel_on_another_databases_session_leaves_the_firsts_diagram_alone ... ignored, requires the compose databases
+test db::mysql::tests::live_a_filtered_sizes_read_answers_while_a_statement_holds_the_users_connection ... ignored, requires the compose databases
+test db::mysql::tests::live_a_keep_alive_ping_answers_and_never_waits_on_a_busy_session ... ignored, requires the compose databases
+test db::mysql::tests::live_a_same_value_update_counts_its_matched_row_in_any_server_language_on_mariadb ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_a_same_value_update_counts_its_matched_row_in_any_server_language_on_mysql ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_a_server_before_5_7_opens_structure ... ignored, requires a MySQL before 5.7.6 configured through dbdelve_MYSQL56_URL
+test db::mysql::tests::live_a_server_before_8_reads_another_databases_relations_when_asked ... ignored, requires a MySQL before 8.0 configured through dbdelve_MYSQL56_URL
+test db::mysql::tests::live_a_session_on_another_database_is_held_to_reads_when_asked ... ignored, requires the compose databases
+test db::mysql::tests::live_a_session_on_another_database_is_on_it ... ignored, requires the compose databases
+test db::mysql::tests::live_a_time_zone_the_server_refuses_fails_the_connect_in_one_attempt ... ignored, requires the compose databases
+test db::mysql::tests::live_a_used_sessions_reads_name_their_schema ... ignored, requires the compose databases
+test db::mysql::tests::live_binary_edits_round_trip_on_mariadb ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_binary_edits_round_trip_on_mysql ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mariadb::cancel_stops_a_long_query ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::capped_read_keeps_the_users_transaction ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::catalog_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::comment_forms_agree_with_the_server ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::connects ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::denied_functions_agree_with_the_server ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::executable_comments_agree_with_the_server ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::generated_draft_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::generated_writes_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::query_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::read_only_session_refuses_a_write ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::row_limit_drains_an_ineligible_read ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::row_limit_stops_an_eligible_read ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::session_settings_agree_with_the_server ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::structure_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::types_render_as_expected ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::verified_draft_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mariadb::verified_keyless_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mysql::cancel_stops_a_long_query ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::capped_read_keeps_the_users_transaction ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::catalog_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::comment_forms_agree_with_the_server ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::connects ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::denied_functions_agree_with_the_server ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::executable_comments_agree_with_the_server ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::generated_draft_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::generated_writes_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::query_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::read_only_session_refuses_a_write ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::row_limit_drains_an_ineligible_read ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::row_limit_stops_an_eligible_read ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::session_settings_agree_with_the_server ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::structure_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::types_render_as_expected ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::verified_draft_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_conformance_on_mysql::verified_keyless_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_driver_properties_reach_the_server ... ignored, requires the compose databases
+test db::mysql::tests::live_every_listed_type_matches_its_row_by_its_rendered_text_on_mariadb ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_every_listed_type_matches_its_row_by_its_rendered_text_on_mysql ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::live_mariadb_lists_a_sequence_in_its_own_kind ... ignored, requires the compose databases
+test db::mysql::tests::live_mariadb_lists_a_versioned_table_and_a_sequence ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_mariadb_shows_a_functions_create_statement ... ignored, requires the compose databases
+test db::mysql::tests::live_mariadb_shows_a_sequences_create_statement ... ignored, requires the compose databases
+test db::mysql::tests::live_mysql_lists_no_sequence_and_sends_no_sequence_statement ... ignored, requires the compose databases
+test db::mysql::tests::live_mysql_says_when_a_routines_definition_is_withheld ... ignored, requires the compose databases
+test db::mysql::tests::live_mysql_shows_no_sequence_definition ... ignored, requires the compose databases
+test db::mysql::tests::live_ssh_a_query_and_a_cancel_run_through_the_bastion ... ignored, requires the dev bastions and MySQL configured through dbdelve_SSH_CONFIG and dbdelve_MYSQL_URL
+test db::mysql::tests::live_the_include_list_reads_only_the_listed_databases ... ignored, requires the compose databases
+test db::mysql::tests::live_the_pickers_total_and_a_filtered_total_are_the_unfiltered_count ... ignored, requires the compose databases
+test db::mysql::tests::live_the_side_session_sizes_opens_is_read_only ... ignored, requires the compose databases
+test db::mysql::tests::live_the_startup_script_holds_on_every_user_session ... ignored, requires the compose databases
+test db::mysql::tests::live_the_time_zone_reaches_every_session ... ignored, requires the compose databases
+test db::mysql::tests::metadata_sql_chosen_by_engine_and_version ... ok
+test db::mysql::tests::on_mariadb::live_a_blank_database_connects_to_none ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_call_caps_its_result_sets_and_finishes_the_procedure ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_call_keeps_each_result_set_and_caps_its_rows_separately ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_cancel_before_a_schema_graph_read_drops_it_unsent ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_cancel_on_its_own_connection_stops_a_catalog_statement ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_cancel_stops_a_running_statement_without_closing_the_session ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_cancel_stops_every_read_run_at_once ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_column_comment_reads_back_and_an_uncommented_column_has_none ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_column_is_tagged_with_the_type_the_server_would_name ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_composite_foreign_key_arrives_as_one_key_per_column_in_key_order ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_database_copy_preserves_an_auto_increment_zero_or_stops ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_ddl_statement_failing_after_its_implicit_commit_ends_the_transaction ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_fed_query_hands_its_typed_rows_to_the_feed ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_foreign_key_across_databases_names_the_database_it_references ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_join_an_aggregate_or_a_missing_key_is_not_editable ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_keyless_edit_after_a_write_a_trigger_follows_is_refused ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_killed_session_is_lost_and_a_failed_statement_is_not ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_multi_statement_selection_keeps_one_result_shape ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_multi_statement_submission_counts_the_warnings_it_cannot_list ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_password_command_signs_in_the_session_and_its_cancel ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_procedure_the_server_cannot_parse_leaves_the_transaction_open ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_read_past_the_limit_is_stopped_rather_than_drained ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_row_limit_keeps_the_first_rows_and_counts_the_rest ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_schema_graph_reads_the_seeds_keys_back ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_single_table_select_is_editable_by_its_primary_key ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_statement_timeout_bounds_a_select_and_a_write_only_on_mariadb ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_statements_warnings_arrive_as_messages ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_table_referencing_nothing_reports_no_foreign_keys ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_table_without_transactions_is_not_editable ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_unique_index_on_a_prefix_makes_its_column_unique ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_a_write_reports_the_rows_it_affected ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_aliased_or_computed_column_reports_what_the_table_calls_it ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_apply_to_a_table_moved_off_innodb_is_refused_and_closed ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_apply_with_autocommit_off_is_refused_and_leaves_the_users_write_open ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_approved_write_session_carries_the_lock_wait ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_empty_database_is_listed ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_an_enum_columns_values_read_back_and_a_set_offers_none ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_catalog_round_trip ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_only_the_modes_that_tolerate_an_unchecked_certificate_connect ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_query_round_trip ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_reads_run_at_once_take_the_time_of_one ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_table_copy_preserves_values_over_generated_looking_defaults ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_databases_list_flags_the_one_connected_to ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_ddl_of_a_routine_is_the_whole_statement ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_ddl_of_a_table_and_a_view_is_the_servers_own ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_development_database_is_fully_seeded ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_foreign_key_fixtures_are_seeded ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_selected_database_is_listed_even_when_the_server_owns_it ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mysql::live_a_blank_database_connects_to_none ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_call_caps_its_result_sets_and_finishes_the_procedure ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_call_keeps_each_result_set_and_caps_its_rows_separately ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_cancel_before_a_schema_graph_read_drops_it_unsent ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_cancel_on_its_own_connection_stops_a_catalog_statement ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_cancel_stops_a_running_statement_without_closing_the_session ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_cancel_stops_every_read_run_at_once ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_column_comment_reads_back_and_an_uncommented_column_has_none ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_column_is_tagged_with_the_type_the_server_would_name ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_composite_foreign_key_arrives_as_one_key_per_column_in_key_order ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_database_copy_preserves_an_auto_increment_zero_or_stops ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_ddl_statement_failing_after_its_implicit_commit_ends_the_transaction ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_fed_query_hands_its_typed_rows_to_the_feed ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_foreign_key_across_databases_names_the_database_it_references ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_join_an_aggregate_or_a_missing_key_is_not_editable ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_keyless_edit_after_a_write_a_trigger_follows_is_refused ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_killed_session_is_lost_and_a_failed_statement_is_not ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_multi_statement_selection_keeps_one_result_shape ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_multi_statement_submission_counts_the_warnings_it_cannot_list ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_password_command_signs_in_the_session_and_its_cancel ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_procedure_the_server_cannot_parse_leaves_the_transaction_open ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_read_inside_the_users_transaction_is_stopped_and_the_transaction_kept ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_read_past_the_limit_is_stopped_rather_than_drained ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_row_limit_keeps_the_first_rows_and_counts_the_rest ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_schema_graph_reads_the_seeds_keys_back ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_single_table_select_is_editable_by_its_primary_key ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_statement_timeout_bounds_a_select_and_a_write_only_on_mariadb ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_statements_warnings_arrive_as_messages ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_table_referencing_nothing_reports_no_foreign_keys ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_table_without_transactions_is_not_editable ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_unique_index_on_a_prefix_makes_its_column_unique ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_a_write_reports_the_rows_it_affected ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_aliased_or_computed_column_reports_what_the_table_calls_it ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_apply_to_a_table_moved_off_innodb_is_refused_and_closed ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_apply_with_autocommit_off_is_refused_and_leaves_the_users_write_open ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_approved_write_session_carries_the_lock_wait ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_empty_database_is_listed ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_an_enum_columns_values_read_back_and_a_set_offers_none ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_catalog_round_trip ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_only_the_modes_that_tolerate_an_unchecked_certificate_connect ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_query_round_trip ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_reads_run_at_once_take_the_time_of_one ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_table_copy_preserves_values_over_generated_looking_defaults ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_databases_list_flags_the_one_connected_to ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_ddl_of_a_routine_is_the_whole_statement ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_ddl_of_a_table_and_a_view_is_the_servers_own ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_development_database_is_fully_seeded ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_foreign_key_fixtures_are_seeded ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_selected_database_is_listed_even_when_the_server_owns_it ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::only_an_encrypted_attempt_may_answer_in_cleartext ... ok
+test db::mysql::tests::only_the_matched_names_reach_the_statement_quoted_by_the_engine ... ok
+test db::mysql::tests::prefer_shows_the_encrypted_error_unless_the_server_refused_tls ... ok
+test db::mysql::tests::show_metadata_assemblers_handle_tables_columns_indexes_engines_and_sizes ... ok
+test db::mysql::tests::sole_table_needs_one_table_and_at_least_one ... ok
+test db::mysql::tests::ssm_does_not_weaken_mysql_hostname_verification ... ok
+test db::mysql::tests::structure_sql_quotes_a_name_containing_a_quote ... ok
+test db::mysql::tests::the_cancel_connection_is_bounded_and_carries_no_init_statement ... ok
+test db::mysql::tests::the_in_list_keeps_the_server_order_and_each_listed_spelling_once ... ok
+test db::mysql::tests::the_listing_a_filtered_catalog_counts_over_reads_with_the_schemas_predicate ... ok
+test db::mysql::tests::verify_full_through_a_tunnel_is_refused_before_ssh_starts ... ok
+test db::tests::a_backslash_escapes_only_where_the_engine_writes_one ... ok
+test db::tests::a_boolean_column_is_told_by_its_type_and_spelled_as_its_cells_are ... ok
+test db::tests::a_bounded_feed_holds_a_push_past_its_bound_until_rows_are_taken ... ok
+test db::tests::a_cancel_after_the_last_write_rolls_back_rather_than_committing ... ok
+test db::tests::a_cancel_before_or_between_a_graph_reads_statements_holds_back_the_rest ... ok
+test db::tests::a_cancel_between_statements_rolls_the_sequence_back ... ok
+test db::tests::a_cancelled_clickhouse_mutation_is_said_to_keep_running ... ok
+test db::tests::a_composite_foreign_key_arrives_as_one_row_per_column ... ok
+test db::tests::a_delete_counting_none_is_gone_only_for_a_row_named_by_its_key ... ok
+test db::tests::a_duckdb_profile_picks_an_attached_database_and_a_schema_in_it ... ok
+test db::tests::a_failed_rollback_asks_the_arm_to_abandon_the_transaction ... ok
+test db::tests::a_failed_sequence_read_leaves_the_routines ... ok
+test db::tests::a_fetched_row_matches_its_reread_by_column_name_and_a_changed_or_missing_one_is_drift ... ok
+test db::tests::a_foreign_key_query_missing_a_column_is_an_error_not_a_guess ... ok
+test db::tests::a_key_passphrase_and_an_ssh_password_are_left_out_of_debug_output ... ok
+test db::tests::a_kubernetes_tunnel_retargets_on_kubeconfig_but_not_kubectl ... ok
+test db::tests::a_lost_session_at_commit_is_an_unknown_outcome_and_before_it_is_not_applied ... ok
+test db::tests::a_mongo_option_retargets_only_when_it_picks_the_servers ... ok
+test db::tests::a_packed_row_holds_what_its_cells_did ... ok
+test db::tests::a_panic_part_way_rolls_the_apply_back_and_still_panics ... ok
+test db::tests::a_partly_applied_insert_many_says_how_many_writes_it_kept ... ok
+test db::tests::a_plugin_is_offered_only_dialects_whose_hold_it_can_carry ... ok
+test db::tests::a_plugin_login_retargets_snapshots_even_on_the_same_dsn ... ok
+test db::tests::a_postgres_encoding_is_decoded_as_itself_and_an_unknown_one_as_utf8 ... ok
+test db::tests::a_proxy_retargets_but_its_blank_password_does_not_reconnect ... ok
+test db::tests::a_quoted_identifier_reads_back_as_the_name_it_was ... ok
+test db::tests::a_read_of_another_row_than_the_steps_own_is_refused ... ok
+test db::tests::a_redis_database_is_named_as_the_server_lists_it_however_it_was_typed ... ok
+test db::tests::a_relations_comment_reads_as_text_or_bytes_and_a_blank_one_is_none ... ok
+test db::tests::a_request_with_no_handle_is_counted_while_it_is_out ... ok
+test db::tests::a_reviewed_import_can_be_available_on_a_read_only_grid ... ok
+test db::tests::a_row_key_is_the_primary_key_else_a_unique_one_else_nothing ... ok
+test db::tests::a_service_leaves_a_blank_database_for_the_connection_to_say ... ok
+test db::tests::a_snowflake_config_has_no_server_half ... ok
+test db::tests::a_snowflake_profile_picks_its_schema_and_drops_it_with_the_database ... ok
+test db::tests::a_sqlite_profile_has_no_server_half_and_a_postgres_one_does ... ok
+test db::tests::a_startup_script_replays_on_every_user_session ... ok
+test db::tests::a_table_is_written_back_with_its_constraints_and_only_its_own_indexes ... ok
+test db::tests::a_time_zone_with_a_quote_is_refused ... ok
+test db::tests::a_url_scheme_picks_the_engine_and_an_unknown_one_is_named ... ok
+test db::tests::a_write_that_reports_no_count_is_miscounted_and_rolled_back ... ok
+test db::tests::among_non_ssh_file_profiles_only_duckdb_refuses_an_agent_write ... ok
+test db::tests::an_agent_connection_does_not_open_where_the_profile_did_not_pick ... ok
+test db::tests::an_agent_read_is_held_by_the_database_where_a_file_opens_read_only_or_a_session_holds ... ok
+test db::tests::an_edit_reconnects_for_a_new_destination_but_not_for_a_blank_password ... ok
+test db::tests::an_edit_reconnects_for_a_typed_ssh_secret_but_not_a_blank_one ... ok
+test db::tests::an_edit_retargets_only_for_where_it_connects ... ok
+test db::tests::an_emptied_new_row_field_is_sent_only_where_the_engine_writes_one ... ok
+test db::tests::an_endpoint_names_whatever_was_being_talked_to ... ok
+test db::tests::an_engine_round_trips_through_the_spelling_it_is_stored_as ... ok
+test db::tests::an_engine_that_selects_no_parent_column_assembles_anyway ... ok
+test db::tests::an_enum_is_labelled_only_where_its_type_spells_its_values_out ... ok
+test db::tests::an_enums_labels_read_back_through_quotes_commas_and_case ... ok
+test db::tests::an_unread_schemas_relations_land_on_it_and_it_alone_stops_being_unread ... ok
+test db::tests::another_type_or_a_list_cut_short_offers_no_labels ... ok
+test db::tests::bytes_are_written_as_each_engines_own_literal_and_spelled_as_its_driver_does ... ok
+test db::tests::bytes_read_back_out_of_each_engines_own_spelling_of_them ... ok
+test db::tests::catalog_groups_relations_and_routines_by_schema ... ok
+test db::tests::catalog_rejects_unknown_object_kinds ... ok
+test db::tests::clickhouse_brackets_no_batch_and_says_why_an_import_has_no_transaction ... ok
+test db::tests::clickhouse_is_a_server_engine_with_a_url_that_takes_only_the_tls_keys ... ok
+test db::tests::clickhouse_plans_a_copy_and_has_nothing_to_analyze ... ok
+test db::tests::create_table_leaves_foreign_keys_for_after_the_rows ... ok
+test db::tests::dates_and_times_are_told_by_type_on_every_sql_engine ... ok
+test db::tests::duckdb_is_always_opened_per_call ... ok
+test db::tests::each_engine_names_the_fields_its_connection_is_made_of ... ok
+test db::tests::each_engine_quotes_the_way_its_own_server_reads ... ok
+test db::tests::every_buffer_is_highlighted_by_a_grammar_the_editor_was_built_with ... ok
+test db::tests::every_engine_answers_the_import_questions ... ok
+test db::tests::every_engine_names_its_read_only_hold ... ok
+test db::tests::every_engine_takes_a_position_on_its_plan_basis ... ok
+test db::tests::generic_sql_is_an_engine_with_no_way_to_connect_to_it ... ok
+test db::tests::holding_read_only_is_unchanged_for_the_ten ... ok
+test db::tests::identifying_text_names_every_host_port_user_path_and_password ... ok
+test db::tests::identifying_text_names_the_cloud_sql_instance_its_parts_paths_and_accounts ... ok
+test db::tests::identifying_text_of_a_connection_string_holds_where_and_who_but_not_the_switches ... ok
+test db::tests::identifying_text_of_a_postgres_service_holds_what_the_service_supplies ... ok
+test db::tests::identifying_text_of_every_shape_holds_nothing_blank ... ok
+test db::tests::image_is_binary_on_sql_server_alone ... ok
+test db::tests::mariadb_is_its_own_engine_and_a_mysql_profile_stays_mysql ... ok
+test db::tests::merging_the_second_half_brings_its_sequences_with_its_routines ... ok
+test db::tests::mongodb_explains_by_suffix_and_the_sql_engines_by_prefix ... ok
+test db::tests::numbered_labels_read_back_with_their_numbers_dropped ... ok
+test db::tests::numeric_types_are_per_engine_and_clickhouse_peels_its_wrappers ... ok
+test db::tests::odbc_snapshot_key_follows_the_selected_database ... ok
+test db::tests::only_a_catalog_of_one_database_names_its_objects_by_database ... ok
+test db::tests::only_a_lost_connection_reads_as_a_lost_reply ... ok
+test db::tests::only_an_engine_naming_rows_by_every_value_reviews_a_query_tabs_edits ... ok
+test db::tests::only_clickhouse_gives_another_reason_for_refusing_the_unreadable ... ok
+test db::tests::only_client_timed_engines_say_a_write_may_still_land ... ok
+test db::tests::only_dbdelves_own_timer_reads_as_stopped_waiting ... ok
+test db::tests::only_mysql_and_mariadb_commit_an_open_transaction_at_a_begin ... ok
+test db::tests::only_numbers_are_numeric_across_the_three_engines_spellings ... ok
+test db::tests::only_postgres_and_mysql_hold_read_only ... ok
+test db::tests::only_redis_has_an_agent_catalog_note ... ok
+test db::tests::only_sqlite_has_no_read_only_statement ... ok
+test db::tests::only_sqlite_keeps_a_transaction_whose_end_failed_and_not_when_none_was_active ... ok
+test db::tests::only_the_cancel_itself_reads_as_a_cancel ... ok
+test db::tests::only_the_engine_with_an_implicit_transaction_needs_no_brackets ... ok
+test db::tests::only_the_engines_that_have_sequences_list_them ... ok
+test db::tests::only_the_engines_with_an_arm_verify_an_apply ... ok
+test db::tests::placeholders_are_filled_in_one_pass ... ok
+test db::tests::read_only_statements_are_recorded_per_engine ... ok
+test db::tests::repeated_schema_names_update_the_first_match_even_after_appending ... ok
+test db::tests::sequences_are_read_only_where_the_engine_lists_them ... ok
+test db::tests::sizes_land_on_their_relations_and_nowhere_else ... ok
+test db::tests::snowflake_is_stored_under_its_own_name_and_has_no_url ... ok
+test db::tests::snowflake_offers_no_explain_and_sets_nothing_for_read_only ... ok
+test db::tests::snowflake_quotes_the_standard_way_and_doubles_a_backslash ... ok
+test db::tests::spatial_types_are_geometry_and_geography_and_not_their_lookalikes ... ok
+test db::tests::sql_server_is_a_server_engine_reached_by_either_url_scheme ... ok
+test db::tests::sql_server_quotes_the_standard_way_and_writes_unicode_literals ... ok
+test db::tests::sql_server_spells_a_value_for_its_column_type ... ok
+test db::tests::structure_reads_nullability_and_treats_a_blank_default_or_comment_as_absent ... ok
+test db::tests::system_databases_are_listed_after_the_users_own_in_server_order ... ok
+test db::tests::the_agent_timeout_is_set_on_every_kind_of_connection ... ok
+test db::tests::the_lock_wait_is_spelt_per_engine ... ok
+test db::tests::the_read_only_hold_is_set_only_where_a_session_takes_one ... ok
+test db::tests::the_rendered_constraints_survive_the_structured_form_arriving ... ok
+test db::tests::the_second_half_of_a_catalog_joins_the_first_by_name ... ok
+test db::tests::the_sequences_join_the_routines_where_the_engine_lists_them ... ok
+test db::tests::time_zone_statements_are_recorded_per_engine ... ok
+test sql::tests::a_backslash_escaped_literal_keeps_its_text_and_the_lines_after_it_on_mysql ... ok
+test sql::tests::a_backslash_in_a_dollar_quoted_body_leaves_its_delimiters_alone ... ok
+test sql::tests::a_backticked_name_is_a_column_or_table_and_never_a_value_set ... ok
+test sql::tests::a_batch_joining_an_open_transaction_carries_no_brackets_and_passes_the_gate ... ok
+test sql::tests::a_begin_tran_mid_batch_unread_on_sql_server_may_open_a_transaction ... ok
+test sql::tests::a_buffer_holding_a_dollar_quoted_body_is_refused ... ok
+test sql::tests::a_buffer_of_only_comments_has_nothing_to_run ... ok
+test sql::tests::a_call_the_read_only_hold_does_not_stop_needs_full ... ok
+test sql::tests::a_charset_that_cannot_swallow_a_backslash_stays_a_read ... ok
+test sql::tests::a_clickhouse_mutation_is_classified_as_the_statement_it_amounts_to ... ok
+test sql::tests::a_clickhouse_name_holding_a_backslash_names_no_row ... ok
+test sql::tests::a_clickhouse_statement_is_rerun_stopped_and_kept_by_what_it_is ... ok
+test sql::tests::a_comment_ahead_of_an_indented_statement_stays ... ok
+test sql::tests::a_comment_anywhere_in_an_update_refuses_it ... ok
+test sql::tests::a_comment_marker_inside_a_string_still_unpages_on_sql_server ... ok
+test sql::tests::a_comment_one_server_family_never_runs_is_read_as_skipped ... ok
+test sql::tests::a_comment_the_server_executes_after_a_statement_is_judged_the_same_way ... ok
+test sql::tests::a_comment_the_server_executes_cannot_disarm_the_read_only_hold ... ok
+test sql::tests::a_comment_the_server_executes_fused_with_a_bare_statement_is_unreadable ... ok
+test sql::tests::a_comment_the_server_executes_is_judged_by_the_statement_it_holds ... ok
+test sql::tests::a_comment_the_user_wrote_survives_formatting ... ok
+test sql::tests::a_commit_or_rollback_anywhere_in_a_submission_ends_its_transaction ... ok
+test sql::tests::a_composite_key_matches_on_all_of_its_columns ... ok
+test sql::tests::a_counted_go_is_refused_rather_than_run_once ... ok
+test sql::tests::a_cte_never_exposes_one_statement_from_an_adjacent_transaction ... ok
+test sql::tests::a_cte_still_takes_a_sort ... ok
+test sql::tests::a_cursor_inside_a_gap_comment_selects_the_preceding_statement ... ok
+test sql::tests::a_default_goes_in_as_the_keyword_and_the_typed_word_stays_a_string ... ok
+test sql::tests::a_delete_keyed_on_the_wrong_columns_is_refused_by_the_key_check ... ok
+test sql::tests::a_denied_call_in_a_comment_the_server_executes_is_stopped ... ok
+test sql::tests::a_dialect_that_does_not_expand_the_marker_is_not_affected_by_it ... ok
+test sql::tests::a_double_quoted_name_is_a_string_on_mysql_and_mariadb_only ... ok
+test sql::tests::a_draft_batch_keeps_its_statements_recoverable_in_delete_update_insert_order ... ok
+test sql::tests::a_draft_refuses_a_hidden_delete_a_second_insert_row_and_a_comment_between_statements ... ok
+test sql::tests::a_draft_sets_bytes_in_the_engines_literal_and_no_value_a_lone_update_refuses ... ok
+test sql::tests::a_duplicate_key_skip_names_its_column_as_mysql_reads_a_name ... ok
+test sql::tests::a_failed_root_keeps_comment_gaps_and_dollar_names_between_statements ... ok
+test sql::tests::a_file_or_url_reader_stays_a_read_on_every_engine ... ok
+test sql::tests::a_flat_statement_gains_line_breaks ... ok
+test sql::tests::a_fragment_in_a_comment_the_server_executes_belongs_to_the_statement_around_it ... ok
+test sql::tests::a_function_nobody_listed_stays_a_read_on_every_engine ... ok
+test sql::tests::a_function_stays_a_read_on_an_engine_that_does_not_list_it ... ok
+test sql::tests::a_function_the_engine_lists_stops_being_a_read ... ok
+test sql::tests::a_gated_batch_splits_into_its_writes_without_the_bracket ... ok
+test sql::tests::a_generated_delete_names_the_row_and_only_the_row ... ok
+test sql::tests::a_generated_grant_is_never_read_as_a_read ... ok
+test sql::tests::a_generated_insert_names_only_the_columns_it_was_given ... ok
+test sql::tests::a_generated_update_sets_every_column_it_was_given ... ok
+test sql::tests::a_generated_writes_table_is_read_off_its_parse ... ok
+test sql::tests::a_generic_preview_filter_calling_an_unknown_function_needs_read_write ... ok
+test sql::tests::a_go_line_separates_t_sql_batches_and_is_never_sent ... ok
+test sql::tests::a_grids_statement_is_found_wherever_it_stands_in_the_buffer ... ok
+test sql::tests::a_hash_line_comment_stays_a_silent_read_where_the_dialect_lexes_it_as_a_comment ... ok
+test sql::tests::a_key_the_user_wrote_reads_back_verbatim ... ok
+test sql::tests::a_keyless_rows_writes_with_hostile_names_and_values_pass_the_gates_and_read_back ... ok
+test sql::tests::a_large_object_writer_is_stopped_and_a_large_object_reader_is_not ... ok
+test sql::tests::a_leading_comment_is_not_a_runnable_statement ... ok
+test sql::tests::a_line_comment_a_lone_carriage_return_may_end_is_unreadable_where_lexers_part ... ok
+test sql::tests::a_listed_call_is_found_wherever_the_parser_can_put_one ... ok
+test sql::tests::a_listed_name_inside_a_literal_or_a_comment_is_not_a_call ... ok
+test sql::tests::a_lock_call_needs_more_than_read_only_on_both_mysql_engines ... ok
+test sql::tests::a_marker_that_is_not_a_comment_token_is_left_alone ... ok
+test sql::tests::a_mixed_draft_is_admitted_with_or_without_its_brackets_on_every_row_edit_engine ... ok
+test sql::tests::a_mongo_draft_is_written_key_checked_and_reread_through_the_sql_entry_points ... ok
+test sql::tests::a_mongo_row_send_is_read_back_by_its_id ... ok
+test sql::tests::a_mongo_write_is_never_rerun_to_reload_its_reply ... ok
+test sql::tests::a_mongodb_buffer_runs_by_mongosh_statements_and_read_only_fails_closed ... ok
+test sql::tests::a_mongodb_selection_cutting_through_a_comment_is_refused ... ok
+test sql::tests::a_multi_byte_character_in_an_executable_comment_cannot_split_it ... ok
+test sql::tests::a_mysql_executable_comment_stays_closed ... ok
+test sql::tests::a_mysql_hash_comment_holds_no_quote_and_no_statement ... ok
+test sql::tests::a_mysql_selection_stops_at_its_last_statement_past_a_backslash_escape ... ok
+test sql::tests::a_mysql_statement_runs_with_its_comment_and_escapes_as_typed ... ok
+test sql::tests::a_name_another_engine_lists_does_not_raise_this_engines_verdict ... ok
+test sql::tests::a_name_spelled_as_a_unicode_escape_is_read_as_a_denied_call ... ok
+test sql::tests::a_nested_block_comment_leaves_residue_the_tokenizer_reads_as_code ... ok
+test sql::tests::a_nested_comment_ends_only_at_its_outer_close_in_a_batch ... ok
+test sql::tests::a_non_ascii_character_in_unread_text_is_not_a_byte ... ok
+test sql::tests::a_null_goes_in_as_the_keyword_and_never_as_a_quoted_word ... ok
+test sql::tests::a_nulled_cell_reaches_the_batch_as_the_keyword ... ok
+test sql::tests::a_numbered_placeholder_still_formats ... ok
+test sql::tests::a_pass_through_table_function_needs_more_than_read_only_on_sql_server ... ok
+test sql::tests::a_plan_is_not_a_result_to_sort ... ok
+test sql::tests::a_plugin_is_not_admitted_the_draft_shapes_its_grid_never_writes ... ok
+test sql::tests::a_postgres_buffer_reads_backslashes_and_hashes_as_postgres_does ... ok
+test sql::tests::a_query_calling_on_its_session_is_no_plain_read ... ok
+test sql::tests::a_queue_includes_a_final_statement_with_no_trailing_semicolon ... ok
+test sql::tests::a_queue_is_every_statement_with_no_selection ... ok
+test sql::tests::a_queue_keeps_only_statements_the_selection_overlaps ... ok
+test sql::tests::a_queue_on_sql_server_never_runs_the_go_line ... ok
+test sql::tests::a_read_access_mode_and_an_isolation_level_stay_reads ... ok
+test sql::tests::a_recalled_statement_starts_on_the_line_the_cursor_is_sent_to ... ok
+test sql::tests::a_redis_buffer_takes_its_appended_command_on_a_line_of_its_own ... ok
+test sql::tests::a_respaced_token_is_refused_rather_than_formatted ... ok
+test sql::tests::a_role_change_and_an_authorization_change_need_more_than_read_only ... ok
+test sql::tests::a_row_guard_counts_with_the_writes_own_table_and_predicate ... ok
+test sql::tests::a_row_read_after_an_update_names_the_row_by_the_values_it_now_holds ... ok
+test sql::tests::a_row_read_is_cut_from_the_gated_update ... ok
+test sql::tests::a_row_reread_is_cut_from_the_gated_update_or_delete_and_refuses_anything_else ... ok
+test sql::tests::a_row_with_no_key_to_find_it_by_refuses_the_whole_batch ... ok
+test sql::tests::a_savepoint_opens_a_transaction_on_sqlite_and_turso_only ... ok
+test sql::tests::a_savepoint_released_where_it_was_opened_leaves_the_transaction_as_it_was ... ok
+test sql::tests::a_schema_qualified_listed_call_reads_like_the_bare_one ... ok
+test sql::tests::a_second_key_joins_the_first ... ok
+test sql::tests::a_selection_beside_a_dollar_quoted_body_formats ... ok
+test sql::tests::a_selection_cutting_through_a_literal_or_comment_is_refused ... ok
+test sql::tests::a_selection_inside_a_dollar_quoted_body_is_refused ... ok
+test sql::tests::a_selection_is_sent_as_its_one_batch ... ok
+test sql::tests::a_selection_of_only_an_executable_comment_reaches_the_classifier_whole ... ok
+test sql::tests::a_selection_of_only_whitespace_submits_nothing ... ok
+test sql::tests::a_selection_with_an_executable_comment_inside_a_statement_carries_it_to_the_classifier ... ok
+test sql::tests::a_semicolon_in_a_comment_does_not_cut_a_tail_off_its_statement ... ok
+test sql::tests::a_semicolon_inside_unread_text_only_counts_where_it_separates ... ok
+test sql::tests::a_sequence_advance_needs_more_than_read_only_only_where_sequences_exist ... ok
+test sql::tests::a_server_wide_scope_needs_more_than_read_only_whatever_the_name ... ok
+test sql::tests::a_server_wide_transaction_scope_is_stopped_whatever_the_parser_dropped ... ok
+test sql::tests::a_session_control_call_and_a_bare_sequence_read_need_more_than_read_only_on_snowflake ... ok
+test sql::tests::a_session_scope_and_a_variable_that_begins_with_the_scope_word_stay_reads ... ok
+test sql::tests::a_set_nested_in_a_block_reaches_the_verdict_it_has_alone ... ok
+test sql::tests::a_set_that_leaves_every_statement_in_a_transaction_opens_one ... ok
+test sql::tests::a_set_the_parser_accepts_without_an_assignment_is_stopped ... ok
+test sql::tests::a_setting_left_off_every_list_is_stopped_on_the_engine_that_has_it ... ok
+test sql::tests::a_setting_name_is_normalised_before_the_allow_list_is_asked ... ok
+test sql::tests::a_setting_on_no_list_needs_more_than_read_only_on_every_engine ... ok
+test sql::tests::a_setting_on_the_allow_list_is_found_at_any_nesting_depth ... ok
+test sql::tests::a_silenced_kind_does_not_silence_the_one_beside_it ... ok
+test sql::tests::a_snowflake_slash_comment_holds_no_quote ... ok
+test sql::tests::a_sort_goes_in_before_the_limit ... ok
+test sql::tests::a_sort_spliced_after_a_line_comment_starts_its_own_line ... ok
+test sql::tests::a_spaced_bit_and_of_a_quoted_column_is_still_a_read ... ok
+test sql::tests::a_splice_changes_nothing_but_the_clause ... ok
+test sql::tests::a_sql_server_batch_of_plain_reads_splits_into_its_statements ... ok
+test sql::tests::a_sql_server_batch_opens_the_way_t_sql_spells_it_and_passes_the_gate ... ok
+test sql::tests::a_sql_server_batch_with_anything_but_plain_reads_stays_whole ... ok
+test sql::tests::a_sql_server_preview_is_paged_with_offset_and_fetch ... ok
+test sql::tests::a_sql_server_selection_runs_a_batch_at_a_time_not_a_statement ... ok
+test sql::tests::a_startup_script_is_gated_like_any_statement ... ok
+test sql::tests::a_statement_run_again_moves_to_the_front_rather_than_doubling ... ok
+test sql::tests::a_statement_that_is_not_a_query_takes_no_sort ... ok
+test sql::tests::a_statement_that_lifts_the_read_only_hold_is_a_write ... ok
+test sql::tests::a_statement_the_grammar_has_never_heard_of_is_still_one ... ok
+test sql::tests::a_statement_whose_opening_is_unread_is_sent_whole ... ok
+test sql::tests::a_stored_program_body_unread_on_mysql_ends_the_transaction ... ok
+test sql::tests::a_stored_slug_this_build_cannot_read_is_answerable ... ok
+test sql::tests::a_submission_the_tokenizer_cannot_read_is_not_raised_by_the_scope_rule ... ok
+test sql::tests::a_subquerys_own_sort_is_left_alone ... ok
+test sql::tests::a_t_sql_block_is_one_statement ... ok
+test sql::tests::a_t_sql_bracketed_name_is_quoted ... ok
+test sql::tests::a_t_sql_routine_runs_to_the_end_of_its_batch ... ok
+test sql::tests::a_trailing_comment_does_not_swallow_the_terminator ... ok
+test sql::tests::a_trailing_comment_is_not_a_runnable_statement ... ok
+test sql::tests::a_transaction_block_runs_as_one_statement ... ok
+test sql::tests::a_typed_explain_is_read_from_its_leading_words ... ok
+test sql::tests::a_union_sorts_at_the_end_of_the_whole_query ... ok
+test sql::tests::a_user_variable_stays_a_read_and_a_doubled_at_session_setting_does_not ... ok
+test sql::tests::a_values_cte_survives_an_error_at_the_root_of_the_tree ... ok
+test sql::tests::a_verifier_is_one_only_once_its_parts_decode_as_the_server_reads_them ... ok
+test sql::tests::a_version_the_server_reads_as_part_of_a_plain_comment_stays_one ... ok
+test sql::tests::a_versioned_comment_is_read_both_run_and_ignored ... ok
+test sql::tests::a_whole_buffer_selection_is_found_without_its_semicolon ... ok
+test sql::tests::a_write_access_mode_needs_more_than_read_only_in_every_spelling ... ok
+test sql::tests::a_write_setting_bytes_is_cut_into_steps_and_re_read_as_any_other ... ok
+test sql::tests::advancing_a_sequence_is_a_write_on_every_engine ... ok
+test sql::tests::an_allow_listed_name_on_an_engine_with_an_empty_list_is_stopped ... ok
+test sql::tests::an_already_terminated_buffer_keeps_a_single_semicolon ... ok
+test sql::tests::an_autocommit_on_alone_is_told_apart_from_a_commit ... ok
+test sql::tests::an_empty_batch_of_rows_has_nothing_to_send ... ok
+test sql::tests::an_empty_buffer_yields_just_the_statement ... ok
+test sql::tests::an_empty_or_comment_only_submission_is_unmoved_by_the_escaped_spelling_rule ... ok
+test sql::tests::an_empty_selection_behaves_like_none ... ok
+test sql::tests::an_empty_selection_runs_the_statement_at_the_cursor_and_not_the_selection ... ok
+test sql::tests::an_end_inside_a_block_is_seen_at_any_depth_but_not_at_the_top_level ... ok
+test sql::tests::an_engine_not_read_as_sql_lists_no_function ... ok
+test sql::tests::an_engine_that_lists_no_function_never_reads_the_escaped_spelling_as_a_call ... ok
+test sql::tests::an_engine_whose_requests_keep_no_session_offers_no_manual ... ok
+test sql::tests::an_engine_with_a_session_to_set_lists_its_settings_and_the_rest_list_none ... ok
+test sql::tests::an_engine_without_an_implicit_transaction_gets_explicit_brackets ... ok
+test sql::tests::an_escaped_call_and_a_plain_denied_call_classify_the_same_whichever_comes_first ... ok
+test sql::tests::an_executable_comment_that_cannot_be_read_is_unreadable ... ok
+test sql::tests::an_if_is_as_strict_as_its_conditions ... ok
+test sql::tests::an_indented_statement_comes_back_flush ... ok
+test sql::tests::an_insert_template_leaves_out_what_the_server_generates ... ok
+test sql::tests::an_insert_template_numbers_or_marks_its_placeholders_the_engines_way ... ok
+test sql::tests::an_older_runs_outcome_leaves_the_newer_run_alone ... ok
+test sql::tests::an_opening_unread_or_amid_other_statements_leaves_the_transaction_uncertain ... ok
+test sql::tests::an_oracle_page_is_fetched_without_limit_and_ordered_by_the_key_alone ... ok
+test sql::tests::an_oracle_select_top_sorts_before_the_fetch_and_keeps_its_bound ... ok
+test sql::tests::an_unfinished_nested_comment_does_not_drop_its_batch ... ok
+test sql::tests::an_unpaged_preview_reads_back_the_sort_it_runs_with ... ok
+test sql::tests::an_unparsable_tail_stays_with_the_statement_it_was_typed_into ... ok
+test sql::tests::an_unread_statement_between_two_others_is_neither_of_them ... ok
+test sql::tests::an_unreadable_statement_never_offers_a_mode_and_never_goes_quiet ... ok
+test sql::tests::an_unsorted_clickhouse_page_is_ordered_by_the_key ... ok
+test sql::tests::an_unsorted_sql_server_page_is_ordered_by_the_key ... ok
+test sql::tests::an_unterminated_buffer_is_terminated_before_the_appended_statement ... ok
+test sql::tests::an_update_sets_only_values_dbdelve_writes_and_bytes_in_the_engines_own_literal ... ok
+test sql::tests::an_update_with_nothing_to_match_on_is_refused ... ok
+test sql::tests::classify_agrees_across_engines ... ok
+test sql::tests::classify_calls_replacing_a_data_holding_object_destructive ... ok
+test sql::tests::classify_reads_analyze_from_the_explain_option_list ... ok
+test sql::tests::classify_reads_mariadb_analyze_by_the_statement_it_runs ... ok
+test sql::tests::classify_reads_t_sql_spellings ... ok
+test sql::tests::classify_sees_a_cte_wherever_the_query_hangs ... ok
+test sql::tests::classify_sees_through_data_modifying_ctes ... ok
+test sql::tests::classify_separates_reads_writes_and_destruction ... ok
+test sql::tests::classify_treats_server_side_copy_targets_as_full ... ok
+test sql::tests::clickhouse_floors_what_it_cannot_parse_by_its_first_keyword ... ok
+test sql::tests::clickhouse_needs_full_for_what_writes_outside_the_database ... ok
+test sql::tests::clickhouse_reads_its_listed_settings_and_stops_the_rest ... ok
+test sql::tests::clickhouse_reads_its_own_dialect ... ok
+test sql::tests::clickhouse_writes_and_several_statements_need_what_their_worst_needs ... ok
+test sql::tests::cursor_in_the_gap_selects_the_preceding_statement ... ok
+test sql::tests::cursor_inside_a_statement_selects_it ... ok
+test sql::tests::cursor_just_after_a_semicolon_selects_that_statement ... ok
+test sql::tests::databricks_grid_writes_require_the_same_one_row_predicate_in_the_count ... ok
+test sql::tests::databricks_previews_are_gated_and_warehouse_calls_are_not_plain_reads ... ok
+test db::mysql::tests::client_timeout_cancels_a_long_read_on_an_older_server ... ok
+test sql::tests::delimiter_one_batch_and_selection_stripping ... ok
+test sql::tests::dollar_quoted_body_does_not_split ... ok
+test sql::tests::empty_and_whitespace_buffers_yield_nothing ... ok
+test sql::tests::ending_a_transaction_and_opening_the_next_leaves_one_open ... ok
+test sql::tests::every_engine_that_opens_a_transaction_spells_one_the_gate_reads ... ok
+test sql::tests::every_engines_import_statements_pass_the_write_gate_and_the_mode_check ... ok
+test sql::tests::every_allow_listed_setting_stays_a_read_on_its_engine_unless_server_wide ... ok
+test sql::tests::every_listed_function_stops_being_a_read_on_the_engine_that_lists_it ... ok
+test sql::tests::every_stat_reset_call_is_stopped_on_postgres ... ok
+test sql::tests::finished_sqlite_names_stay_whole_before_an_unfinished_literal ... ok
+test sql::tests::formatting_a_mysql_delimiter_script_preserves_directives ... ok
+test sql::tests::formatting_an_already_formatted_statement_changes_nothing ... ok
+test sql::tests::formatting_keeps_the_text_between_statements_as_written ... ok
+test sql::tests::generic_read_only_refuses_a_call_to_a_function_it_does_not_know ... ok
+test sql::tests::generic_reads_as_unreadable_a_dollar_quote_db2_reads_as_a_name ... ok
+test sql::tests::generic_reads_as_unreadable_a_line_comment_a_lone_carriage_return_may_end ... ok
+test sql::tests::generic_reads_as_unreadable_any_executable_comment ... ok
+test sql::tests::generic_reads_as_unreadable_what_a_server_it_does_not_know_could_lex_otherwise ... ok
+test sql::tests::generic_reads_db2_isolation_clauses_and_bare_values ... ok
+test sql::tests::grammar_loads ... ok
+test sql::tests::incomplete_input_still_reports_something_runnable ... ok
+test sql::tests::insert_rows_quotes_every_name ... ok
+test sql::tests::insert_rows_writes_one_multi_row_insert_in_each_engines_spelling ... ok
+test sql::tests::every_literal_an_import_writes_passes_the_write_gate ... ok
+test sql::tests::mysql_and_mariadb_honor_delimiter_directives ... ok
+test sql::tests::mysql_delimiter_arguments_and_selection_boundaries ... ok
+test sql::tests::mysql_dialect_reads_as_unreadable_a_comment_mariadb_runs ... ok
+test sql::tests::mariadb_analyze_is_read_per_version_reading ... ok
+test sql::tests::mysql_reads_a_statement_that_commits_implicitly_as_ending_the_transaction ... ok
+test sql::tests::navigation_and_comfort_settings_stay_reads_where_the_engine_has_them ... ok
+test sql::tests::nothing_and_a_lone_empty_executable_comment_are_silent_reads ... ok
+test sql::tests::nothing_is_spliced_into_a_statement_dbdelve_cannot_read_whole ... ok
+test sql::tests::only_a_batch_that_brackets_itself_ends_the_transaction_it_runs_in ... ok
+test sql::tests::on_mysql_an_executable_comment_is_ignored_and_unreadable ... ok
+test sql::tests::only_a_query_takes_a_sort ... ok
+test sql::tests::only_a_read_is_rerun_to_reload_its_rows ... ok
+test sql::tests::only_an_engine_naming_rows_by_every_value_reads_the_row_terms ... ok
+test sql::tests::only_a_lone_read_is_stopped_at_the_limit ... ok
+test sql::tests::only_an_open_transaction_or_a_changed_session_is_left_behind ... ok
+test sql::tests::only_the_text_up_to_a_selection_must_tokenize ... ok
+test sql::tests::only_what_follows_the_last_end_belongs_to_the_next_transaction ... ok
+test sql::tests::opening_a_transaction_is_not_the_same_question_as_bracketing_a_batch ... ok
+test sql::tests::oracle_locks_need_write_access_and_leave_a_transaction ... ok
+test sql::tests::oracle_tracks_pending_work_until_a_transaction_end_or_ddl ... ok
+test sql::tests::parsed_reads_redis_and_mongo_flags_as_their_text_readers_do ... ok
+test sql::tests::postgres_do_dollar_quoted_body_is_one_statement ... ok
+test sql::tests::postgres_nested_comment_contents_never_become_statement_choices ... ok
+test sql::tests::postgres_relation_links_honor_cte_scope_and_quoted_case ... ok
+test sql::tests::read_only_refuses_what_it_cannot_read_where_the_server_would_not ... ok
+test sql::tests::only_sql_server_reads_t_sql_boundaries ... ok
+test sql::tests::reordering_the_assignments_of_one_set_does_not_change_its_verdict ... ok
+test sql::tests::select_into_is_a_write ... ok
+test sql::tests::semicolon_inside_a_string_literal_does_not_split ... ok
+test sql::tests::several_pending_rows_become_one_semicolon_joined_batch ... ok
+test sql::tests::root_recovery_never_drops_the_tail_of_a_following_statement ... ok
+test sql::tests::sorting_again_replaces_the_clause_it_wrote ... ok
+test sql::tests::splits_simple_statements ... ok
+test sql::tests::snapshot_refresh_only_repeats_a_single_plain_read ... ok
+test sql::tests::sql_server_formatting_keeps_bracketed_names_and_go_lines ... ok
+test sql::tests::sqlite_bracketed_names_keep_embedded_semicolons ... ok
+test sql::tests::statements_on_one_line_are_formatted_onto_lines_of_their_own ... ok
+test sql::tests::sql_server_writes_a_key_the_way_its_column_type_compares ... ok
+test sql::tests::the_cross_check_and_a_parse_error_refuse_with_one_verdict ... ok
+test sql::tests::the_cursor_cannot_run_text_inside_a_nested_comment ... ok
+test sql::tests::the_extension_loader_needs_more_than_read_only_on_both_sqlite_engines ... ok
+test sql::tests::the_gate_accepts_a_batch_bracketed_by_a_transaction ... ok
+test sql::tests::the_gate_accepts_an_update_and_a_batch_of_updates ... ok
+test sql::tests::the_gate_accepts_what_update_row_writes ... ok
+test sql::tests::the_gate_admits_a_lone_transaction_bracket ... ok
+test sql::tests::the_gate_admits_a_multi_row_insert_of_literals ... ok
+test sql::tests::the_gate_admits_an_insert_and_still_admits_an_update ... ok
+test sql::tests::the_gate_offers_exactly_the_mode_a_statement_needs ... ok
+test sql::tests::the_gate_admits_the_delete_dbdelve_writes_and_reads_its_key_back ... ok
+test sql::tests::the_gate_reads_sql_server_spellings_and_refuses_what_it_always_refused ... ok
+test sql::tests::the_gate_refuses_a_batch_with_one_destructive_statement_in_it ... ok
+test sql::tests::the_gate_refuses_a_bracket_beside_anything_else ... ok
+test sql::tests::the_gate_refuses_a_conflict_clause_other_than_the_fixed_form ... ok
+test sql::tests::the_gate_refuses_a_destructive_statement_inside_the_brackets ... ok
+test sql::tests::the_gate_refuses_a_destructive_statement_wrapped_in_a_cte ... ok
+test sql::tests::the_gate_refuses_a_comment_anywhere_in_an_insert ... ok
+test sql::tests::the_gate_refuses_a_transaction_it_does_not_see_closed ... ok
+test sql::tests::the_gate_refuses_a_quote_a_backslash_escapes_where_the_engine_reads_one ... ok
+test sql::tests::the_gate_refuses_an_insert_carrying_something_else ... ok
+test sql::tests::the_gate_refuses_an_insert_whose_values_are_not_literals ... ok
+test sql::tests::the_gate_refuses_every_delete_that_is_not_one_named_row ... ok
+test sql::tests::the_gate_refuses_everything_that_is_not_a_write_dbdelve_writes ... ok
+test sql::tests::the_gate_refuses_what_the_grammar_cannot_read_whole ... ok
+test sql::tests::the_gate_still_refuses_a_delete_matching_null ... ok
+test sql::tests::the_gates_refuse_a_backticked_name_the_server_ends_elsewhere ... ok
+test sql::tests::the_grant_gate_admits_what_db_roles_writes ... ok
+test sql::tests::the_gate_refuses_a_value_that_is_more_than_one_literal ... ok
+test sql::tests::the_grant_gate_refuses_everything_else ... ok
+test sql::tests::the_mode_cycle_runs_read_only_to_full_and_back ... ok
+test sql::tests::the_name_at_a_caret_is_the_whole_dotted_name_unquoted ... ok
+test sql::tests::the_key_check_of_a_draft_reads_kinds_and_table_from_the_tree ... ok
+test sql::tests::the_one_way_configuration_ratchets_on_the_embedded_analytics_engine_are_stopped ... ok
+test sql::tests::the_opt_in_runs_the_unreadable_but_never_past_the_mode ... ok
+test sql::tests::the_raise_reaches_a_statement_read_by_its_first_keyword ... ok
+test sql::tests::the_role_gate_refuses_anything_else ... ok
+test sql::tests::the_select_gate_accepts_the_shape_a_preview_has ... ok
+test sql::tests::the_select_gate_admits_no_write_at_all ... ok
+test sql::tests::the_select_gate_refuses_a_destructive_statement_hidden_in_a_cte ... ok
+test sql::tests::the_select_gate_refuses_a_filter_carrying_a_second_statement ... ok
+test sql::tests::the_select_gate_refuses_a_filter_that_does_not_parse ... ok
+test sql::tests::the_two_mysql_family_servers_name_their_timeout_and_isolation_differently ... ok
+test sql::tests::trailing_whitespace_in_the_buffer_does_not_ragged_the_join ... ok
+test sql::tests::transaction_brackets_stay_reads ... ok
+test sql::tests::transaction_recovery_keeps_comments_and_handles_repeated_ctes ... ok
+test sql::tests::two_listed_calls_classify_the_same_whichever_comes_first ... ok
+test sql::tests::unpaging_keeps_a_marker_in_a_filter_literal ... ok
+test sql::tests::unreadable_is_never_suppressible ... ok
+test sql::tests::unterminated_final_statement_is_still_found ... ok
+test sql::tests::user_data_is_quoted_rather_than_interpolated ... ok
+test sql_snapshots::a_record_keeps_line_ends_and_spells_control_characters ... ok
+test sql_snapshots::agent::agent_gate_corpus_for_composed_explains ... ok
+test sql::tests::the_role_gate_admits_what_db_roles_writes ... ok
+test sql_snapshots::agent::agent_gate_corpus_for_mongodb_and_redis ... ok
+test sql_snapshots::agent::agent_gate_corpus_for_egress ... ok
+test sql_snapshots::agent::every_engine_has_cells ... ok
+test sql_snapshots::agent::agent_gate_corpus_for_sql_engines ... ok
+test sql_snapshots::agent::every_refusal_in_the_corpus_states_a_rule_and_gives_no_advice ... ok
+test sql_snapshots::agent::every_run_cell_is_a_rerunnable_read ... ok
+test sql_snapshots::agent::the_full_column_equals_the_read_write_column ... ok
+test sql_snapshots::agent::every_run_or_approve_cell_is_one_the_mode_already_allows ... ok
+test sql_snapshots::batches::appended_statements_per_engine ... ok
+test sql_snapshots::batches::a_row_sends_update_is_one_gated_statement_wherever_row_mode_is_offered ... ok
+test sql_snapshots::batches::draft_batches_per_engine ... ok
+test sql_snapshots::batches::every_draft_output_is_gated_wherever_row_mode_is_offered ... ok
+test sql_snapshots::batches::mongo_draft_batches ... ok
+test sql_snapshots::batches::transaction_brackets_per_engine ... ok
+test sql_snapshots::batches::update_batches_per_engine ... ok
+test sql_snapshots::distinct_texts_record_distinctly ... ok
+test sql_snapshots::engines::engine_answers_per_engine ... ok
+test sql_snapshots::engines::form_placeholders_per_engine ... ok
+test sql_snapshots::explain::explains_per_engine ... ok
+test sql_snapshots::batches::import_chunks_per_engine ... ok
+test sql_snapshots::fake_spec::a_cell_writes_back_by_its_type_alone ... ok
+test sql_snapshots::fake_spec::a_fake_engine_spec_writes_sql_through_the_shared_strategies ... ok
+test sql_snapshots::fake_spec::a_per_request_hold_is_a_hold_with_no_session_statement ... ok
+test sql_snapshots::fake_spec::a_row_named_by_every_value_is_matched_through_the_hook_and_is_null ... ok
+test sql_snapshots::fake_spec::a_spec_without_transactions_brackets_no_batch ... ok
+test sql_snapshots::fake_spec::a_value_the_hook_cannot_spell_leaves_the_row_unwritten ... ok
+test sql_snapshots::fake_spec::an_alter_update_batch_waits_for_every_replica ... ok
+test sql_snapshots::fake_spec::an_edit_target_stored_before_row_match_reads_as_a_key ... ok
+test sql_snapshots::fake_spec::an_engine_in_the_read_only_tier_inserts_nothing ... ok
+test sql_snapshots::fake_spec::engine_spec_is_static_data ... ok
+test sql_snapshots::fake_spec::identifier_backslashes_are_doubled_only_where_the_spec_says ... ok
+test sql_snapshots::fake_spec::without_the_hook_a_null_key_is_still_matched_with_is_null ... ok
+test sql_snapshots::explain::formats_per_engine ... ok
+test sql_snapshots::filters::bars_fold_per_engine ... ok
+test sql_snapshots::filters::typed_predicates_per_engine ... ok
+test sql_snapshots::gates::clickhouse_gate_corpus ... ok
+test sql_snapshots::gates::clickhouse_row_terms_corpus ... ok
+test sql_snapshots::filters::every_offered_operator_per_engine ... ok
+test sql_snapshots::gates::dialect_corpus_per_engine ... ok
+test sql_snapshots::gates::keyless_gate_corpus_per_engine ... ok
+test sql_snapshots::gates::mongo_and_redis_gate_corpus ... ok
+test sql_snapshots::gates::mongo_draft_gate_corpus ... ok
+test sql_snapshots::gates::draft_gate_corpus_per_engine ... ok
+test sql_snapshots::gates::unreadable_corpus_per_engine ... ok
+test sql_snapshots::gates::sql_gate_corpus_per_engine ... ok
+test sql_snapshots::hardening::executable_comment_corpus_per_engine ... ok
+test sql_snapshots::hardening::session_setting_corpus_per_engine ... ok
+test sql_snapshots::previews::copy_menu_text_per_engine ... ok
+test sql_snapshots::hardening::denied_function_corpus_per_engine ... ok
+test sql_snapshots::previews::opened_keys_per_engine ... ok
+test sql_snapshots::previews::counts_and_probes_per_engine ... ok
+test sql_snapshots::redis_writes::redact_touches_only_a_complete_lowercase_sentinel ... ok
+test sql_snapshots::redis_writes::redis_collection_edits ... ok
+test sql_snapshots::redis_writes::redis_family_deletes ... ok
+test sql_snapshots::redis_writes::redis_family_updates ... ok
+test sql_snapshots::rows::deletes_per_engine ... ok
+test sql_snapshots::rows::insert_templates_per_engine ... ok
+test sql_snapshots::rows::single_inserts_per_engine ... ok
+test sql_snapshots::rows::update_rows_per_engine ... ok
+test sql_snapshots::sessions::statement_units_per_engine ... ok
+test sql_snapshots::sessions::typed_statements_per_engine ... ok
+test sql_snapshots::sorts::order_by_reads_back_per_engine ... ok
+test sql_snapshots::sorts::order_by_splices_per_engine ... ok
+test sql_snapshots::sorts::sort_expressions_per_engine ... ok
+test sql_snapshots::previews::previews_per_engine ... ok
+test sql_snapshots::spellings::engine_spellings_per_engine ... ok
+test sql_snapshots::spellings::identifiers_are_quoted_per_engine ... ok
+test sql_snapshots::spellings::literals_are_quoted_per_engine ... ok
+test sql_snapshots::spellings::values_are_spelled_per_column_type ... ok
+test workspace::e2e::ctrl_space_asks_for_completions_in_the_query_buffer ... ok
+test sql_snapshots::sorts::sorted_pages_per_engine ... ok
+test workspace::e2e::enum_completion_leaves_existing_values_and_dollar_quoted_text_alone ... ok
+test workspace::e2e::tab_accepts_definition_words_without_rewriting_the_rest_of_the_query ... ok
+
+test result: ok. 631 passed; 0 failed; 264 ignored; 0 measured; 5255 filtered out; finished in 24.87s
+

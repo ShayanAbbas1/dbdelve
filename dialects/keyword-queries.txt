@@ -1,0 +1,11 @@
+SQLite 3.53.1 | 147 keywords from sqlite3_keyword_name
+For each keyword, create a quoted table and column with a mixed-case spelling.
+Try the table in FROM, the qualified column in SELECT and the table in CREATE TABLE.
+Then rerun each statement with the keyword guard from src/completion.rs.
+This is a separate SQL replay of the guard. App screenshots cover completion itself.
+FROM rejected 58 bare names.
+SELECT t.column rejected 58 bare names.
+CREATE TABLE rejected 59 bare names.
+Unique bare names rejected: 59
+Rejected names outside the editor keyword set: ADD, ALTER, AUTOINCREMENT, CHECK, COLLATE, COMMIT, CONSTRAINT, CREATE, DEFAULT, DEFERRABLE, DELETE, DROP, ESCAPE, FOREIGN, IF, INDEX, ISNULL, NOTHING, NOTNULL, PRIMARY, REFERENCES, TO, TRANSACTION, UNIQUE
+Guarded statements passed: 441
