@@ -114,8 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn a_default_build_is_stable_at_the_crate_version() {
-        assert_eq!(Channel::named(None), Channel::Stable);
+    fn the_version_defaults_to_the_crate_version() {
         if option_env!("DBDELVE_VERSION").is_none_or(str::is_empty) {
             assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         }

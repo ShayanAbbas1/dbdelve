@@ -6484,7 +6484,11 @@ mod tests {
         let started = Instant::now();
         let error = connection
             .query(
-                "WAITFOR DELAY '00:00:03'; INSERT INTO ##dbdelve_cancel_probe VALUES (1)",
+                // SQL Server can end WAITFOR early under worker pressure.
+                // Check the server clock before letting the probe run.
+                "DECLARE @end datetime2 = DATEADD(second, 3, SYSUTCDATETIME()); \
+                 WHILE SYSUTCDATETIME() < @end WAITFOR DELAY '00:00:00.100'; \
+                 INSERT INTO ##dbdelve_cancel_probe VALUES (1)",
                 Fetch::default(),
             )
             .expect_err("the statement should be cancelled");

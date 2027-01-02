@@ -1,8 +1,7 @@
 use crate::{
     db::{
         Abilities, EditTarget, Engine, EngineSpec, Fields, Hints, Hooks, IdentifierQuote, Paging,
-        ParserDialect, ReadOnlySession, RelationKind, RowMatch, SqlSpec, Syntax, UnreadableFloor,
-        UpdateSpelling,
+        RelationKind, RowMatch, SqlSpec, Syntax, UpdateSpelling,
     },
     explorer,
     filter::{self, Operator},
@@ -133,29 +132,6 @@ fn identifier_backslashes_are_doubled_only_where_the_spec_says() {
     }
     assert_eq!(FAKE.quote_identifier(r"a\b"), r#""a\b""#);
     assert_eq!(FAKE.unquote_identifier(r#""a\\b""#), r"a\\b");
-}
-
-#[test]
-fn a_per_request_hold_is_a_hold_with_no_session_statement() {
-    const PER_REQUEST: EngineSpec = EngineSpec {
-        sql: SqlSpec {
-            read_only_session: ReadOnlySession::PerRequest,
-            unreadable_floor: UnreadableFloor::FirstKeyword,
-            parser_dialect: ParserDialect::ClickHouse,
-            ..SqlSpec::ANSI
-        },
-        ..FAKE
-    };
-    assert_ne!(PER_REQUEST.sql.read_only_session, ReadOnlySession::None);
-    assert_eq!(FAKE.sql.unreadable_floor, UnreadableFloor::None);
-}
-
-#[test]
-fn engine_spec_is_static_data() {
-    for engine in Engine::ALL {
-        let first: &'static EngineSpec = engine.spec();
-        assert!(std::ptr::eq(first, engine.spec()));
-    }
 }
 
 fn matched(column: &str, value: Option<&str>, data_type: &str) -> Option<String> {

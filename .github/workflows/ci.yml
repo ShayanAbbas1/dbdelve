@@ -169,6 +169,12 @@ jobs:
       - name: offline tests
         if: needs.plan.outputs.live == 'false'
         run: cargo nextest run
+      # Some tests build helper binaries with Cargo. Reuse the same test
+      # executable across all live suites so those builds cannot trigger
+      # another link of the app before the timing tests.
+      - name: build live tests
+        if: needs.plan.outputs.live == 'true'
+        run: cargo nextest list --list-type binaries-only --message-format json > "$RUNNER_TEMP/tests.json"
       # nextest for the retries .config/nextest.toml gives the live tests. Its
       # test() matches any part of a name, as cargo test's filters do. CI has
       # no Snowflake or Databricks account or AWS SSM credentials; those live tests
@@ -196,7 +202,7 @@ jobs:
           # compose's http-proxy, for the live_proxy_ tests.
           dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
         run: >-
-          cargo nextest run --run-ignored all -E 'not (test(snowflake::native::tests::live_)
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored all -E 'not (test(snowflake::native::tests::live_)
           | test(live_databricks_) | test(turso::native::tests::live_) | test(live_ssm_)
           | test(reads_run_at_once) | test(live_conformance) | test(driver_benchmark::)
           | test(external::db2::) | test(external::psqlodbc::))'
@@ -207,15 +213,14 @@ jobs:
         if: needs.plan.outputs.live == 'true'
         env: *database-env
         run: >-
-          cargo nextest run --run-ignored all --test-threads 1 -E 'test(reads_run_at_once)
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored all --test-threads 1 -E 'test(reads_run_at_once)
           - test(snowflake::native::tests::live_) - test(turso::native::tests::live_)'
-      # Own step: each DuckDB subject seeds a 1M-row table, which would add
-      # contention to the timing assertions above.
+      # Keep the conformance databases off the timing tests' cores.
       - name: conformance
         if: needs.plan.outputs.live == 'true'
         env: *database-env
         run: >-
-          cargo nextest run --run-ignored all --test-threads 4
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored all --test-threads 4
           -E 'test(live_conformance) - test(db::conformance::turso::)
           - test(db::conformance::snowflake::) - test(db::conformance::databricks::)
           - test(external::)'
@@ -225,7 +230,7 @@ jobs:
         env:
           dbdelve_TURSO_PATH: ${{ github.workspace }}/dev/dbdelve_turso.db
         run: >-
-          cargo nextest run --run-ignored only --test-threads 1
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored only --test-threads 1
           -E 'test(db::conformance::turso::live_conformance::) | test(turso::native::tests::live_)'
       # Postgres through psqlODBC and the ODBC bridge, which the test builds
       # itself. The driver is named by path: the package registers it in
@@ -241,7 +246,7 @@ jobs:
         # The throughput test only measures; a debug build drains its million
         # rows for nothing.
         run: |
-          cargo nextest run --run-ignored all --test-threads 4 -E 'test(external::psqlodbc::)'
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored all --test-threads 4 -E 'test(external::psqlodbc::)'
           cargo test -p dbdelve-plugin-odbc --test bridge -- --ignored live_postgres_ --skip live_postgres_read_throughput
       # The one live Snowflake test that needs no account: it is what proves
       # the TLS provider is linked at run time.
@@ -249,7 +254,7 @@ jobs:
         if: needs.plan.outputs.live == 'true'
         env: *database-env
         run: >-
-          cargo nextest run --run-ignored only
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/tests.json" --run-ignored only
           -E 'test(snowflake::native::tests::live_an_account_that_does_not_exist)'
       # The backdrop blur's pixel tests live in the vendored wgpu renderer,
       # which isn't a default workspace member, so `cargo test` alone never
@@ -347,15 +352,22 @@ jobs:
       DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
       - name: clippy
         shell: bash
         run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
-      - name: test
+      # with_home serializes changes to HOME inside one process. Give
+      # each headless workspace test its own process so they can overlap.
+      # Keep the smaller unit tests together to avoid process startup costs.
+      - &desktop-tests
+        name: test
         shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: |
+          cargo test $DRIVER_FLAGS -- --skip workspace::e2e::
+          cargo nextest run $DRIVER_FLAGS --no-fail-fast -E 'test(/^workspace::e2e::/)'
       - *plugins
       # The patched adapter has a main-thread AppKit test harness outside
       # the default workspace members.
@@ -371,6 +383,7 @@ jobs:
       DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
@@ -378,9 +391,7 @@ jobs:
         shell: bash
         run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
-      - name: test
-        shell: bash
-        run: cargo test $DRIVER_FLAGS
+      - *desktop-tests
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone

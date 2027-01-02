@@ -3695,8 +3695,16 @@ mod tests {
         assert!(Engine::DuckDb.skips_duplicates_into(&keyed));
     }
 
+    // The million events measure grid paging. These tests need the schema
+    // and representative rows, and conformance has its own unbounded reads.
+    fn test_seed() -> String {
+        std::fs::read_to_string(fixture("001-dbdelve-demo.sql"))
+            .expect("the dev seed")
+            .replace("range(1, 1000001)", "range(1, 101)")
+    }
+
     fn seeded() -> Connection {
-        memory(&std::fs::read_to_string(fixture("001-dbdelve-demo.sql")).expect("the dev seed"))
+        memory(&test_seed())
     }
 
     fn edit_of(connection: &Connection, sql: &str) -> Option<super::super::EditTarget> {
@@ -4704,7 +4712,7 @@ mod tests {
             0,
         ))
         .expect("connection should open");
-        let seed = std::fs::read_to_string(fixture("001-dbdelve-demo.sql")).expect("the dev seed");
+        let seed = test_seed();
         connection
             .query(&seed, &crate::db::CancelToken::default(), Fetch::default())
             .expect("the dev seed loads");
