@@ -2120,6 +2120,8 @@ fn ran(
             if let Some(feed) = fetch.feed {
                 feed.begin(columns.clone());
             }
+            let typed = fetch.keeps_storage_classes();
+            result.cell_types.clear();
             let mut rows = Vec::new();
             let mut bytes = 0;
             // This set's rows, kept or not, and kept: a fed row is not in
@@ -2149,10 +2151,20 @@ fn ran(
                         feed.fill();
                     }
                 }
+                let mut types = typed.then(|| Vec::with_capacity(columns.len()));
                 for index in 0..columns.len() {
                     let value = row
                         .get_ref(index)
                         .map_err(|error| query_error(&error, sql))?;
+                    if let Some(types) = &mut types {
+                        types.push(match value {
+                            ValueRef::Null => "null",
+                            ValueRef::Integer(_) => "integer",
+                            ValueRef::Real(_) => "real",
+                            ValueRef::Text(_) => "text",
+                            ValueRef::Blob(_) => "blob",
+                        });
+                    }
                     if let Some((binary, numeric)) =
                         copy_types.as_ref().and_then(|types| types[index])
                     {
@@ -2183,6 +2195,9 @@ fn ran(
                     }
                     let cell = render(value, &columns, index, returned)?;
                     builder.push(cell.as_deref());
+                }
+                if let Some(types) = types {
+                    result.cell_types.push(types);
                 }
                 let cells = builder.finish()?;
                 bytes += cells.text_len();
@@ -3455,12 +3470,29 @@ SELECT n FROM counting
         assert_eq!(result.capped_from, Some(2));
         assert_eq!(fed.rows, vec![vec![Some("1".into()), Some("Ada".into())]]);
         assert!(fed.filled.is_some());
+        assert_eq!(result.cell_types, [["integer", "text"]]);
         let fed_types: Vec<_> = fed
             .columns
             .iter()
             .map(|column| column.data_type.as_deref())
             .collect();
         assert_eq!(fed_types, vec![Some("integer"), Some("text")]);
+    }
+
+    #[test]
+    fn bounded_exports_do_not_accumulate_storage_classes() {
+        let feed = crate::db::Feed::bounded(3);
+        let result = memory(ACCOUNTS)
+            .query(
+                "SELECT * FROM accounts",
+                Fetch {
+                    feed: Some(&feed),
+                    ..Fetch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(feed.take().rows.len(), 2);
+        assert!(result.cell_types.is_empty());
     }
 
     #[test]
@@ -3677,6 +3709,10 @@ CREATE TRIGGER accounts_touch AFTER INSERT ON Accounts BEGIN SELECT 1; END;"
                 Some("text".into()),
                 Some("x'00FF'".into()),
             ]
+        );
+        assert_eq!(
+            result.cell_types,
+            [["null", "integer", "real", "real", "text", "blob"]]
         );
         // NULL is not counted, and the blob is counted as what it renders to.
         assert_eq!(result.bytes, 2 + 3 + 3 + 4 + 7);

@@ -2287,6 +2287,10 @@ impl Workspace {
         if self.close_agent_popover(cx) {
             return;
         }
+        if self.dialog_in_front.get() == Some("key-preview") {
+            self.close_key_preview(cx);
+            return;
+        }
         if self.reference_popup.take().is_some() {
             cx.notify();
             return;

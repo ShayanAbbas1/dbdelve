@@ -83,6 +83,10 @@ pub(crate) struct CopyRows {
     pub(crate) kind: FixedCopy,
 }
 
+#[derive(Clone, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = dbdelve, no_json)]
+pub(crate) struct PreviewForeignKey;
+
 /// The arrow on a key cell: find which relations hold rows that reference the
 /// key in the active cell, and offer them.
 #[derive(Clone, PartialEq, Eq, Deserialize, Action)]

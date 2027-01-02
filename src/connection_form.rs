@@ -797,7 +797,7 @@ impl ConnectionForm {
         // Never seed a new or duplicate form with a key's saved passphrase.
         let key_passphrase = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional")
+                .placeholder(crate::i18n::t("connection_form.optional"))
                 .masked(true)
         });
         let warehouse = cx.new(|cx| {

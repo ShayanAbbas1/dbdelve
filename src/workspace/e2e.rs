@@ -10917,6 +10917,108 @@ fn ask_for_references(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn key_preview_keeps_sqlite_storage_classes_distinct(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table parents(id primary key, label text);
+             create table children(id integer primary key, ref blob references parents(id));
+             insert into parents values (7,'integer'),('7','text'),(1.25,'real'),('1.25','decimal'),
+                 (x'37','blob'),('x''37''','literal');
+             insert into children(ref) select id from parents order by rowid;",
+        );
+        let id = open_own_table(&workspace, cx, "children");
+        let grid = relation_grid(&workspace, cx, id);
+        for (row, label) in ["integer", "text", "real", "decimal", "blob", "literal"]
+            .into_iter()
+            .enumerate()
+        {
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, row, 1);
+            cx.dispatch_action(crate::actions::PreviewForeignKey);
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let preview = workspace.key_preview.as_ref().unwrap();
+                let fields = preview.fields.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(fields[1].value.as_deref(), Some(label));
+            });
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn key_preview_reads_the_whole_staged_key_and_returns_to_the_same_grid(cx: &mut TestAppContext) {
+    use crate::result_grid::NewValue;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (area text, id integer, name text, primary key(area, id));
+             create table sightings (id integer primary key, region text, bird integer,
+               foreign key(region, bird) references birds(area, id));
+             insert into birds values (' west ', 1, 'wren'), (' west ', 2, 'jay'), ('west', 2, 'tit');
+             insert into sightings values (1, ' west ', 1), (2, ' west ', null);",
+        );
+        let id = open_own_table(&workspace, cx, "sightings");
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        stage(&grid, cx, 0, 2, NewValue::Value("2".into()));
+        let before = relation_view(&workspace, cx, id);
+        cx.dispatch_action(crate::actions::PreviewForeignKey);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("key-preview"));
+        workspace.read_with(cx, |workspace, _| {
+            let preview = workspace.key_preview.as_ref().unwrap();
+            let fields = preview.fields.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(fields[2].value.as_deref(), Some("jay"));
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        assert_eq!(front_object(&workspace, cx).as_deref(), Some("sightings"));
+        assert!(grid_holds_keyboard(&grid, cx));
+        assert_eq!(ring_of(&grid, cx), Some((0, 1)));
+        assert_eq!(relation_view(&workspace, cx, id), before);
+        assert_eq!(pending_of(&grid, cx), 1);
+        assert_eq!(
+            on_disk("select bird from sightings where id=1").as_deref(),
+            Some("1")
+        );
+
+        cx.dispatch_action(crate::actions::DiscardEdits);
+        settle(cx);
+        ring_on(&grid, cx, 1, 1);
+        cx.dispatch_action(crate::actions::PreviewForeignKey);
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let preview = workspace.key_preview.as_ref().unwrap();
+            assert_eq!(
+                preview
+                    .fields
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .err()
+                    .map(String::as_str),
+                Some(crate::i18n::t("key_preview.incomplete"))
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None);
+        ring_on(&grid, cx, 1, 2);
+        cx.dispatch_action(crate::actions::PreviewForeignKey);
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), None, "NULL has no lookup");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn show_references_lists_the_referencing_tables_in_the_palette(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_a_referenced_key(cx);

@@ -5951,8 +5951,8 @@ pub struct QueryResult {
     /// Each cell's type, row by row, where a column's type is not every one of
     /// its cells': a MongoDB field holds whatever each document put there. The
     /// server's `$type` names (`int`, `objectId`, …), and [`MISSING`] for a
-    /// field the document does not have. Turso also retains each value’s
-    /// storage class for drift checks independently of the declared type.
+    /// field the document does not have. SQLite and Turso retain each value’s
+    /// storage class for key lookups and drift checks independently of the declared type.
     #[serde(deserialize_with = "decode_cell_types")]
     pub cell_types: Vec<Vec<&'static str>>,
     /// Where these rows can be written back to, when they can be at all.
@@ -6055,6 +6055,12 @@ pub struct Fetch<'a> {
 }
 
 impl<'a> Fetch<'a> {
+    /// Streamed grid rows are reunited with their tags at completion. A
+    /// bounded export must never retain a tag for every cell it passes on.
+    pub(super) fn keeps_storage_classes(&self) -> bool {
+        !self.skip_edit_target && self.feed.is_none_or(|feed| feed.0.bound.is_none())
+    }
+
     fn full(&self, rows: usize, bytes: usize, columns: usize) -> bool {
         self.limit.is_some_and(|limit| rows >= limit)
             || self.preview.is_some_and(|p| {
