@@ -614,7 +614,6 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         assemble_references(&result)
     }
 
-    #[cfg(feature = "native-turso")]
     pub(super) fn schema_graph(&self, schemas: &[String]) -> Result<SchemaGraph, DbError> {
         let [columns, unique_keys, foreign_keys] = self.graph_results(schemas)?;
         assemble_schema_graph(schemas, &columns, &unique_keys, &foreign_keys)

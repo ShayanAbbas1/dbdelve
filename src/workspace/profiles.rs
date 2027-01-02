@@ -768,7 +768,7 @@ impl Workspace {
             window,
             cx,
         );
-        let workspace = config.databricks_workspace().map(str::to_owned);
+        let scope = config.token_scope();
         let password = password_to_persist(&config, origin).map(str::to_string);
         let key_passphrase = key_passphrase_to_persist(&config).map(str::to_owned);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
@@ -839,7 +839,7 @@ impl Workspace {
             session,
         });
         let saves = [
-            password.map(|password| store::set_password(&id, workspace.as_deref(), &password)),
+            password.map(|password| store::set_password(&id, scope.as_ref(), &password)),
             key_passphrase.map(|phrase| store::set_snowflake_passphrase(&id, &phrase)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(&id, &ssh)),
@@ -874,10 +874,10 @@ impl Workspace {
         let tunnelled = profile.config.ssh().is_some();
         let proxied = profile.config.proxy().is_some();
         // A login the AWS SDK signs reads no password, so none is copied.
-        // A duplicate can be pointed elsewhere. Never prefill a warehouse token.
+        // A duplicate can be pointed elsewhere. Never prefill an endpoint-bound token.
         let passworded = !profile.config.signs_with_aws()
             && profile.config.password().is_some()
-            && profile.config.target().fields() != Fields::Warehouse;
+            && profile.config.token_scope().is_none();
         let formless = self.form.is_none();
         let secrets_task = {
             let id = id.clone();
@@ -968,6 +968,10 @@ impl Workspace {
         // throw away a half-typed connection to a different database, which the
         // user never asked to lose by pasting a URL.
         let filled = match &config {
+            ConnectionConfig::Libsql(config) => vec![
+                (&form.name, name.clone()),
+                (&form.libsql_url, config.url.clone()),
+            ],
             ConnectionConfig::SshFile { host, path, .. } => vec![
                 (&form.name, name.clone()),
                 (&form.file_host, host.clone()),
@@ -1739,7 +1743,7 @@ impl Workspace {
             return;
         };
 
-        let workspace = config.databricks_workspace().map(str::to_owned);
+        let scope = config.token_scope();
         let password = password_to_persist(&config, Origin::Form).map(str::to_string);
         let key_passphrase = key_passphrase_to_persist(&config).map(str::to_owned);
         let passphrase = passphrase_to_persist(&config).map(str::to_string);
@@ -1759,7 +1763,7 @@ impl Workspace {
             profile.generation = self.next_generation;
         }
         let target_changed = profile.config.needs_reconnect(&config);
-        let former_workspace = profile.config.databricks_workspace().map(str::to_owned);
+        let former_scope = profile.config.token_scope();
         let dropped_key = profile.config.snowflake().is_some() && config.snowflake().is_none();
         let orphaned_proxy_password = drops_saved_proxy_password(&profile.config, &config);
         // One typed with the edit is saved over it instead.
@@ -1849,7 +1853,7 @@ impl Workspace {
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
         let mut saves: Vec<_> = [
-            password.map(|password| store::set_password(id, workspace.as_deref(), &password)),
+            password.map(|password| store::set_password(id, scope.as_ref(), &password)),
             key_passphrase.map(|phrase| store::set_snowflake_passphrase(id, &phrase)),
             passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
             ssh_password.map(|ssh| store::set_ssh_password(id, &ssh)),
@@ -1865,16 +1869,15 @@ impl Workspace {
             && !self.store_unreadable
             && !held_by_unavailable(id, &self.unavailable)
         {
-            // Switching between a warehouse and another engine changes the
-            // Keychain service. Keep the old entry if another profile uses it.
-            if former_workspace.is_some() != workspace.is_some()
+            // A hand-edited file can share the old Keychain service and ID.
+            let former_kind = store::password_kind(former_scope.as_ref());
+            if former_kind != store::password_kind(scope.as_ref())
                 && !self.profiles.iter().any(|other| {
                     other.id == id
-                        && other.config.databricks_workspace().is_some()
-                            == former_workspace.is_some()
+                        && store::password_kind(other.config.token_scope().as_ref()) == former_kind
                 })
             {
-                saves.push(store::delete_password(id, former_workspace.as_deref()));
+                saves.push(store::delete_password(id, former_scope.as_ref()));
             }
             if dropped_key
                 && !self
@@ -2897,15 +2900,15 @@ impl Workspace {
         if removed.is_empty() || held_by_unavailable(id, &self.unavailable) {
             return;
         }
-        let workspace = self
+        let scope = self
             .profiles
             .iter()
             .find(|p| p.id == id)
-            .and_then(|p| p.config.databricks_workspace());
+            .and_then(|p| p.config.token_scope());
         let deletes = removed
             .iter()
             .map(|field| match field {
-                SecretField::Password => store::delete_password(id, workspace),
+                SecretField::Password => store::delete_password(id, scope.as_ref()),
                 SecretField::KeyPassphrase => store::delete_snowflake_passphrase(id),
                 SecretField::SshPassphrase => store::delete_ssh_passphrase(id),
                 SecretField::SshPassword => store::delete_ssh_password(id),
@@ -3090,7 +3093,7 @@ impl Workspace {
                     profile.name.clone(),
                     store::set_password(
                         &profile.id,
-                        profile.config.databricks_workspace(),
+                        profile.config.token_scope().as_ref(),
                         &password,
                     ),
                 ));
@@ -5359,6 +5362,17 @@ fn restored_config(
     if transports > 1 {
         return Err(crate::db::ONE_WAY_IN.into());
     }
+    if stored.engine.as_deref() == Some("libsql") {
+        if transports != 0 {
+            return Err(crate::db::ONE_WAY_IN.into());
+        }
+        let config = crate::db::LibsqlConfig::new(
+            &stored.host,
+            String::new(),
+            stored.statement_timeout.unwrap_or_default(),
+        )?;
+        return Ok((ConnectionConfig::Libsql(config), None));
+    }
     if let Some(store::StoredEngine::SshFile { ssh_file }) = &stored.engine {
         let config = ConnectionConfig::ssh_file(
             Engine::parse(ssh_file)?,
@@ -5741,7 +5755,7 @@ fn saved_secrets(
 ) -> gpui::Task<[Option<bool>; SecretField::ALL.len()]> {
     let id = profile.id.clone();
     let config = &profile.config;
-    let workspace = config.databricks_workspace().map(str::to_owned);
+    let scope = config.token_scope();
     let password = config.password().is_some()
         && config.password_command().is_none()
         && !config.signs_with_aws();
@@ -5755,7 +5769,7 @@ fn saved_secrets(
                 .flatten()
         };
         [
-            held(password, &|| store::password(&id, workspace.as_deref())),
+            held(password, &|| store::password(&id, scope.as_ref())),
             held(ssh.is_some(), &|| store::ssh_passphrase(&id)),
             ssh.as_ref()
                 .and_then(|ssh| held(true, &|| store::ssh_password(&id, ssh))),

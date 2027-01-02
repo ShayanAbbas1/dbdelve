@@ -1322,6 +1322,7 @@ impl Profile {
                 .or_else(|| snowflake.and_then(|account| account.host.clone()))
                 .or_else(|| warehouse.map(|config| config.host.clone()))
                 .or_else(|| match &self.config {
+                    ConnectionConfig::Libsql(config) => Some(config.url.clone()),
                     ConnectionConfig::SshFile { host, .. } => Some(host.clone()),
                     _ => None,
                 })
@@ -1344,6 +1345,7 @@ impl Profile {
                 ConnectionConfig::External(external) => {
                     format!("{}{}", store::PLUGIN_TAG, external.plugin.id).into()
                 }
+                ConnectionConfig::Libsql(_) => "libsql".into(),
                 ConnectionConfig::SshFile { .. } => store::StoredEngine::SshFile {
                     ssh_file: engine.as_str().into(),
                 },

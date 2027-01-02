@@ -985,12 +985,28 @@ Decided, and not to be re-litigated:
   empty or all-`NULL` one still reads `datetime` (known limitation). Driver
   panics (unimplemented tokens, an empty trust store) are caught and reported
   rather than poisoning the mutex.
+- **Turso Cloud uses the libSQL driver** on the Turso tile. The profile tag
+  `libsql` keeps the HTTPS endpoint out of the local and SSH file paths.
+  A dedicated Keychain item binds the token to the canonical `libsql://`
+  authority. The client verifies HTTPS against the system roots and ignores
+  redirects and alternate Hrana base URLs to keep that token on its origin.
+  Hrana 3 sends one verbatim statement per pipeline. Outside a transaction
+  a known read closes the stream in the same request. Other statements ask
+  for the autocommit flag. Only a transaction keeps the rotating baton, and
+  losing its reply retires the session so later writes cannot silently commit.
+  The server may expire an idle transaction. A timeout bounds the wait for
+  a reply, and Cancel cannot interrupt a submitted statement. Results are
+  limited to 32 MiB on the wire after decompression, with the row limit applied
+  locally. The SQLite schema reader can use schema-qualified pragma functions
+  here. No startup script, verified edits, imports or agent read-only hold.
+  The ignored `live_libsql_catalog_and_query` reads `DBDELVE_LIBSQL_URL` and
+  `DBDELVE_LIBSQL_TOKEN`.
 - **Turso files use `turso_sdk_kit::rsapi` locally and in the SSH worker.** `turso` forces async IO and keeps `interrupt` and the statement
   timeout private, and its default `mimalloc` installs a global allocator.
   With `async_io: false` the rsapi blocks like rusqlite, so no runtime is
   involved; Cancel is `interrupt`, the timeout is `set_query_timeout`, both
   reporting `interrupted`. `fts` is required to open any database holding a
-  `USING fts` index. Turso Cloud and remote libSQL are not supported. The
+  `USING fts` index. The
   catalog, structure, DDL and references run through `sqlite::Schema`, the same
   pragmas as SQLite minus the schema argument, which Turso's pragma functions
   refuse; its `__turso_internal_` tables are hidden. The ER diagram's graph

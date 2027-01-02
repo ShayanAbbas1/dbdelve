@@ -198,6 +198,7 @@ jobs:
         run: >-
           cargo nextest run --run-ignored all -E 'not (test(snowflake::native::tests::live_)
           | test(live_databricks_) | test(turso::native::tests::live_) | test(live_ssm_)
+          | test(live_libsql_catalog_and_query)
           | test(reads_run_at_once) | test(live_conformance) | test(driver_benchmark::)
           | test(external::db2::) | test(external::psqlodbc::))'
       # These time two reads run at once against the same two in turn. With

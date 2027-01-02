@@ -18458,6 +18458,63 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
 }
 
 #[gpui::test]
+fn libsql_profile_keeps_the_endpoint_and_isolates_the_token(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            "[[profiles]]\nid = 'cloud'\nname = 'Cloud'\nengine = 'libsql'\n\
+             host = 'libsql://db.example:8443'\ndatabase = ''\nuser = ''\nstatement_timeout = 17\n",
+        );
+        let config = workspace.update_in(cx, |workspace, window, cx| {
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == "cloud")
+                .unwrap();
+            *profile.config.password_mut().unwrap() = "test-libsql-token".into();
+            let config = profile.config.clone();
+            workspace.remember_profiles(cx);
+            workspace.form = Some(ConnectionForm::new(Some(&config), window, cx));
+            config
+        });
+        settle(cx);
+        let file = store::dbdelve_directory().unwrap().join("profiles.toml");
+        let saved = std::fs::read_to_string(file).unwrap();
+        assert!(!saved.contains("test-libsql-token"));
+        let saved = store::decode_profiles(&saved, &[]).unwrap();
+        let profile = saved.profiles.iter().find(|p| p.id == "cloud").unwrap();
+        let mut restored = super::profiles::stored_target(profile, &[]).unwrap();
+        assert_eq!(restored.password(), Some(""));
+        assert_eq!(restored.statement_timeout(), 17);
+        *restored.password_mut().unwrap() = "test-libsql-token".into();
+        assert_eq!(restored, config);
+        assert_eq!(
+            form_value(&workspace, cx, |f| &f.libsql_url),
+            "libsql://db.example:8443"
+        );
+        set_form_value(&workspace, cx, |f| &f.password, "typed-token");
+        for engine in [Engine::Databricks, Engine::Postgres] {
+            update_form(&workspace, cx, |form| {
+                form.set_target(crate::db::Target::built_in(engine))
+            });
+            assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        }
+        update_form(&workspace, cx, |form| {
+            form.set_target(crate::db::Target::libsql())
+        });
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "typed-token");
+        set_form_value(
+            &workspace,
+            cx,
+            |f| &f.libsql_url,
+            "libsql://another.example",
+        );
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn a_snowflake_passphrase_stays_out_of_other_logins_and_the_saved_profile(cx: &mut TestAppContext) {
     use crate::connection_form::SecretField;
     store::tests::with_home(|| {

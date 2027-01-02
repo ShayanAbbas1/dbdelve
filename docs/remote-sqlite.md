@@ -6,6 +6,35 @@ In **New connection**, choose **SQLite** or **Turso**, then pick a **Location**.
 | --- | --- | --- | --- |
 | SQLite file on a VPS | SQLite | SSH | SSH host and absolute remote file path |
 | Turso file on a VPS | Turso | SSH | SSH host and absolute remote file path |
+| Turso Cloud or a hosted libSQL database | Turso | libSQL | Database URL and access token |
+
+## Turso Cloud and hosted libSQL
+
+Paste the `libsql://` database URL on the welcome screen, or open **New
+connection → Turso → Location → libSQL**. Enter the database URL and the
+token in separate fields. The URL accepts `libsql://` or `https://` followed
+by a host and optional port. Choose **Test** to check the connection.
+DBDelve uses HTTPS and the system trust store. Saved tokens are bound to
+the database address in the credential store. Changing the address clears
+the token field.
+
+New profiles start in **Read-only** mode. Use a read-only token for browsing
+to enforce that limit on the server. You can browse tables, inspect keys and
+DDL, draw diagrams and run SQL. To write, use a token with write permission
+and choose the appropriate connection mode. Grid editing and imports are
+unavailable.
+
+The server must support Hrana 3 over HTTPS at `/v3/pipeline`. Run one SQL
+statement per request. Explicit transactions keep a stream until commit or
+rollback, subject to the server's idle timeout. DBDelve sends the token only
+to the configured endpoint. Transactions may fail on servers that require
+subsequent requests to use a different `base_url`. Outside a transaction, session
+settings and temporary objects do not persist. Cancel cannot interrupt a
+statement the server has received. Check the outcome of a timed-out write
+before retrying. If a reply exceeds 32 MiB, narrow the query or use a
+`LIMIT` in the editor. The grid row limit applies after download.
+
+## SSH connection permissions
 
 Choose **Test** to check the connection. New profiles start in **Read-only**
 mode. This limits the statements DBDelve sends. The desktop still opens a
