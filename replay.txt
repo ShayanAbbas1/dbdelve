@@ -1,0 +1,61 @@
+SELECT * FROM "OrderItems" oi;
+ OrderId | CustomerId | UnitPrice | Net"USD | quantity 
+---------+------------+-----------+---------+----------
+    1001 |          7 |     19.95 |   39.90 |        2
+    1002 |         11 |     12.50 |   37.50 |        3
+(2 rows)
+
+SELECT oi."UnitPrice", oi.quantity FROM "OrderItems" oi;
+ UnitPrice | quantity 
+-----------+----------
+     19.95 |        2
+     12.50 |        3
+(2 rows)
+
+SELECT * FROM "OrderItems" oi WHERE oi."UnitPrice" > 15;
+ OrderId | CustomerId | UnitPrice | Net"USD | quantity 
+---------+------------+-----------+---------+----------
+    1001 |          7 |     19.95 |   39.90 |        2
+(1 row)
+
+SELECT * FROM "SalesData"."OrderReport";
+ OrderId | quantity 
+---------+----------
+    1001 |        2
+    1002 |        3
+(2 rows)
+
+SELECT * FROM "OrderItems" oi WHERE oi."Net""USD" > 39;
+ OrderId | CustomerId | UnitPrice | Net"USD | quantity 
+---------+------------+-----------+---------+----------
+    1001 |          7 |     19.95 |   39.90 |        2
+(1 row)
+
+SELECT "OrderItems"."UnitPrice" FROM "OrderItems";
+ UnitPrice 
+-----------
+     19.95
+     12.50
+(2 rows)
+
+SELECT * FROM "OrderItems" "OI" JOIN "Customers" c ON c."CustomerId" = "OI"."CustomerId";
+ OrderId | CustomerId | UnitPrice | Net"USD | quantity | CustomerId | DisplayName 
+---------+------------+-----------+---------+----------+------------+-------------
+    1001 |          7 |     19.95 |   39.90 |        2 |          7 | Maple Books
+    1002 |         11 |     12.50 |   37.50 |        3 |         11 | Aspen Goods
+(2 rows)
+
+SELECT * FROM "OrderItems"OI JOIN "Customers" c ON c."CustomerId" = OI."CustomerId";
+ OrderId | CustomerId | UnitPrice | Net"USD | quantity | CustomerId | DisplayName 
+---------+------------+-----------+---------+----------+------------+-------------
+    1001 |          7 |     19.95 |   39.90 |        2 |          7 | Maple Books
+    1002 |         11 |     12.50 |   37.50 |        3 |         11 | Aspen Goods
+(2 rows)
+
+SELECT 1 AS "ID "FROM "OrderItems" oi;
+ ID  
+-----
+   1
+   1
+(2 rows)
+
