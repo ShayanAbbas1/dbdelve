@@ -343,5 +343,7 @@ actions!(
         UsersListNext,
         UsersListFirst,
         UsersListLast,
+        ColumnPickerNext,
+        ColumnPickerPrev,
     ]
 );

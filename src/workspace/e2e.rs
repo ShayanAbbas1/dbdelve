@@ -11283,7 +11283,10 @@ fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut Te
         });
         settle(cx);
         assert!(cx.debug_bounds("keybind-edit-run_query").is_some());
-        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+        assert!(
+            cx.debug_bounds("keybind-edit-column_picker_previous")
+                .is_none()
+        );
 
         let body = cx.debug_bounds("settings-body").unwrap();
         for _ in 0..4 {
@@ -11297,7 +11300,7 @@ fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut Te
         settle(cx);
         assert!(
             body.contains(
-                &cx.debug_bounds("keybind-edit-users_list_last")
+                &cx.debug_bounds("keybind-edit-column_picker_previous")
                     .unwrap()
                     .center()
             )
@@ -11305,7 +11308,10 @@ fn settings_scrolls_through_shortcuts_and_starts_a_search_at_the_top(cx: &mut Te
         cx.simulate_input("keyboard");
         settle(cx);
         assert!(body.contains(&cx.debug_bounds("keybind-edit-run_query").unwrap().center()));
-        assert!(cx.debug_bounds("keybind-edit-users_list_last").is_none());
+        assert!(
+            cx.debug_bounds("keybind-edit-column_picker_previous")
+                .is_none()
+        );
 
         // A wheel tick must start from the search results, even if the last
         // scroll before the search was far down the list.
@@ -48336,6 +48342,371 @@ fn an_updated_row_is_marked_on_the_gutter_and_unmarked_when_discarded(cx: &mut T
         assert!(cx.debug_bounds("row-updated-0").is_none());
         quit(workspace, cx);
     });
+}
+
+#[gpui::test]
+fn column_picker_returns_focus_when_a_new_result_replaces_the_grid(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1 AS a, 2 AS b");
+        open_column_picker(cx);
+        click_selector(cx, "column-search");
+        cx.simulate_input("b");
+        settle(cx);
+        assert!(cx.debug_bounds("column-option-0").is_none());
+        run_in_front(&workspace, cx, "SELECT 3 AS c");
+        assert!(cx.debug_bounds("column-search").is_none());
+        let grid = query_tab(&workspace, cx, |tab, _, _| tab.shown().1.clone());
+        assert!(grid_holds_keyboard(&grid, cx));
+
+        run_in_front(&workspace, cx, "SELECT 1 AS a, 2 AS b");
+        open_column_picker(cx);
+        click_selector(cx, "column-option-1");
+        press(cx, "space");
+        settle(cx);
+        assert!(!grid_holds_keyboard(&grid, cx));
+        run_in_front(&workspace, cx, "SELECT 4 AS d");
+        assert!(cx.debug_bounds("column-search").is_none());
+        assert!(grid_holds_keyboard(&grid, cx));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_toggles_the_focused_option_by_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1 AS a, 2 AS b");
+        open_column_picker(cx);
+        click_selector(cx, "column-option-1");
+        assert!(cx.debug_bounds("column-header-1").is_none());
+        press(cx, "space");
+        settle(cx);
+        assert!(cx.debug_bounds("column-header-1").is_some());
+        press(cx, "enter");
+        settle(cx);
+        assert!(cx.debug_bounds("column-header-1").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_keeps_the_last_visible_column(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1 AS a, 2 AS b");
+        open_column_picker(cx);
+        click_selector(cx, "column-option-1");
+        assert!(cx.debug_bounds("column-header-1").is_none());
+        click_selector(cx, "column-option-0");
+        assert!(cx.debug_bounds("column-header-0").is_some());
+        click_selector(cx, "column-option-1");
+        assert!(cx.debug_bounds("column-header-1").is_some());
+        press(cx, "escape");
+        settle(cx);
+        assert!(cx.debug_bounds("column-search").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_search_limits_a_wide_result_and_restores_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let columns = (0..200)
+            .map(|i| format!("1 AS field_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        run_in_front(&workspace, cx, &format!("SELECT {columns}"));
+        open_column_picker(cx);
+        assert!(cx.debug_bounds("column-option-0").is_some());
+        assert!(cx.debug_bounds("column-option-199").is_none());
+        click_selector(cx, "column-search");
+        cx.simulate_input("199");
+        settle(cx);
+        assert!(cx.debug_bounds("column-option-199").is_some());
+        click_selector(cx, "only-matches");
+        let grid = workspace.read_with(cx, |workspace, _| {
+            workspace
+                .profile()
+                .unwrap()
+                .session
+                .active_results()
+                .unwrap()
+                .clone()
+        });
+        grid.read_with(cx, |table, _| {
+            assert_eq!(table.delegate().hidden_columns(), 199);
+            assert!(table.delegate().visible_columns()[199]);
+        });
+        click_selector(cx, "show-all-columns");
+        assert_eq!(
+            grid.read_with(cx, |table, _| table.delegate().hidden_columns()),
+            0
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_escape_keeps_the_insert_draft(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        open_in_classic_mode(&workspace, cx);
+        cx.dispatch_action(crate::actions::NewRow);
+        settle(cx);
+        let field = |index: usize, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace
+                    .profile()
+                    .unwrap()
+                    .session
+                    .insert_form
+                    .as_ref()
+                    .unwrap()
+                    .fields[index]
+                    .input
+                    .clone()
+            })
+        };
+        let focus = |index: usize, cx: &mut VisualTestContext| {
+            let input = field(index, cx);
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            settle(cx);
+        };
+        focus(0, cx);
+        cx.simulate_input("104");
+        focus(1, cx);
+        cx.simulate_input("Unsaved Customer");
+        settle(cx);
+        open_column_picker(cx);
+        click_selector(cx, "column-search");
+        press(cx, "escape");
+        settle(cx);
+        assert!(cx.debug_bounds("column-search").is_none());
+        workspace.read_with(cx, |workspace, cx| {
+            let form = workspace
+                .profile()
+                .unwrap()
+                .session
+                .insert_form
+                .as_ref()
+                .expect("Insert stays open");
+            assert_eq!(form.fields[0].input.read(cx).value().as_ref(), "104");
+            assert_eq!(
+                form.fields[1].input.read(cx).value().as_ref(),
+                "Unsaved Customer"
+            );
+        });
+        let inputs = [field(0, cx), field(1, cx)];
+        let form_holds_keyboard = cx.update(|window, cx| {
+            inputs
+                .iter()
+                .any(|input| input.focus_handle(cx).is_focused(window))
+        });
+        assert!(form_holds_keyboard, "focus returns to the Insert form");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_keyboard_scrolls_past_the_first_page(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let columns = (0..200)
+            .map(|i| format!("1 AS field_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        run_in_front(&workspace, cx, &format!("SELECT {columns}"));
+        open_column_picker(cx);
+        click_selector(cx, "column-option-9");
+        press(cx, "tab");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-10").is_some(),
+            "Tab leaves the first page"
+        );
+        press(cx, "space");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-header-10").is_none(),
+            "Tab focuses the option it scrolled to"
+        );
+        press(cx, "space");
+        settle(cx);
+        press(cx, "tab");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-11").is_some(),
+            "Tab keeps moving after the first page"
+        );
+        press(cx, "space");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-header-11").is_none(),
+            "the next Tab focuses the next option"
+        );
+        press(cx, "space");
+        settle(cx);
+        click_selector(cx, "column-search");
+        press(cx, "down");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-0").is_some(),
+            "Down from the search field enters the list"
+        );
+        press(cx, "pagedown");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-10").is_some(),
+            "Page Down advances the list"
+        );
+        press(cx, "shift-tab");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-9").is_some(),
+            "Shift-Tab moves back through the list"
+        );
+        for _ in 0..9 {
+            press(cx, "shift-tab");
+            settle(cx);
+        }
+        assert!(
+            cx.debug_bounds("column-option-0").is_some(),
+            "Shift-Tab reaches the first option"
+        );
+        press(cx, "shift-tab");
+        settle(cx);
+        cx.simulate_input("199");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-199").is_some(),
+            "Shift-Tab from the first option returns to the search field"
+        );
+        click_selector(cx, "column-option-199");
+        press(cx, "tab");
+        settle(cx);
+        cx.simulate_input("0");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-199").is_none(),
+            "Tab from the last option returns to the search field"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_down_skips_the_disabled_last_column(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(&workspace, cx, "SELECT 1 AS a, 2 AS b");
+        open_column_picker(cx);
+        click_selector(cx, "column-option-1");
+        assert!(cx.debug_bounds("column-header-1").is_none());
+        click_selector(cx, "column-search");
+        press(cx, "down");
+        settle(cx);
+        press(cx, "space");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-header-1").is_some(),
+            "Down skips the disabled last visible column"
+        );
+        press(cx, "escape");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-search").is_none(),
+            "Escape still closes the picker"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_wheel_keeps_escape_on_the_picker(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        let columns = (0..200)
+            .map(|i| format!("1 AS field_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        run_in_front(&workspace, cx, &format!("SELECT {columns}"));
+        open_column_picker(cx);
+        click_selector(cx, "column-option-0");
+        for _ in 0..20 {
+            if cx.debug_bounds("column-option-0").is_none() {
+                break;
+            }
+            let at = cx
+                .debug_bounds("column-option-0")
+                .or_else(|| cx.debug_bounds("column-option-10"))
+                .expect("the picker list")
+                .center();
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        }
+        assert!(
+            cx.debug_bounds("column-option-0").is_none(),
+            "wheel scrolling unmounts the first option"
+        );
+        cx.simulate_input("199");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-option-199").is_some(),
+            "the keyboard returns to Find columns"
+        );
+        press(cx, "escape");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("column-search").is_none(),
+            "Escape still closes the picker"
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn column_picker_search_uses_the_shared_matcher(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        run_in_front(
+            &workspace,
+            cx,
+            "SELECT 1 AS created_date, 2 AS updated_date, 3 AS name",
+        );
+        open_column_picker(cx);
+        click_selector(cx, "column-search");
+        cx.simulate_input("date$");
+        settle(cx);
+        assert!(cx.debug_bounds("column-option-0").is_some());
+        assert!(cx.debug_bounds("column-option-1").is_some());
+        assert!(cx.debug_bounds("column-option-2").is_none());
+        quit(workspace, cx);
+    });
+}
+
+fn open_column_picker(cx: &mut VisualTestContext) {
+    let at = cx.debug_bounds("column-header-0").unwrap().center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+    settle(cx);
+    // A header menu with every column drawn is Hide, Pin, Choose Columns.
+    // The first Down selects Hide, so three Downs land on Choose Columns.
+    for _ in 0..3 {
+        cx.simulate_keystrokes("down");
+    }
+    press(cx, "enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("column-search").is_some(),
+        "Choose Columns opens the picker"
+    );
 }
 
 /// A table with no rows shows its message and no grid; adding a row replaces the

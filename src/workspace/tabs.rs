@@ -2264,11 +2264,14 @@ impl Workspace {
         }
         // A menu open from a dropdown or a cell closes on its own `escape`,
         // which this unscoped binding would otherwise beat to it and take
-        // the dialog or form under the menu down instead.
+        // the dialog or form under the menu down instead. Choose Columns is
+        // a popover, not a `PopupMenu`; other popovers, the breadcrumb
+        // picker among them, still close here so Escape returns to the
+        // surface in front.
         if window
             .context_stack()
             .iter()
-            .any(|context| context.contains("PopupMenu"))
+            .any(|context| context.contains("PopupMenu") || context.contains("ColumnPicker"))
         {
             cx.propagate();
             return;
