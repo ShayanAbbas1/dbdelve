@@ -10,6 +10,8 @@
 //! each hold a `Dev`, a cycle cannot be written, and a build from before this
 //! lists the same projects flat and saves them back unchanged.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 /// Whether the project called `name` is nested in the one called `above`, at
@@ -113,16 +115,60 @@ fn lifted(name: &str, projects: &[store::StoredProject]) -> HashMap<String, Stri
     names
 }
 
+/// Bulk lookups while restoring or drawing the tree. Project names are
+/// unique by the time either builds its index.
+pub(crate) struct ProjectIndex<'a> {
+    by_name: HashMap<&'a str, usize>,
+    // Avoid hashing successively longer prefixes of a slash-heavy name
+    // where no project could match.
+    lengths: BTreeSet<usize>,
+}
+
+impl<'a> ProjectIndex<'a> {
+    pub(crate) fn new(projects: &'a [store::StoredProject]) -> Self {
+        let mut by_name = HashMap::with_capacity(projects.len());
+        let mut lengths = BTreeSet::new();
+        for (at, project) in projects.iter().enumerate() {
+            by_name.insert(project.name.as_str(), at);
+            lengths.insert(project.name.len());
+        }
+        Self { by_name, lengths }
+    }
+
+    // A slash is only a possible boundary: an older name may itself end
+    // in one. Keep the same rule as single-project lookups.
+    fn ancestors<'b>(
+        &'b self,
+        name: &'b str,
+    ) -> impl DoubleEndedIterator<Item = (usize, usize)> + 'b {
+        self.lengths.range(..name.len()).filter_map(move |&end| {
+            if name.as_bytes()[end] != b'/' {
+                return None;
+            }
+            let prefix = &name[..end];
+            let &at = self.by_name.get(prefix)?;
+            within(name, prefix).then_some((at, end))
+        })
+    }
+
+    pub(crate) fn parent_and_label<'b>(&self, name: &'b str) -> (Option<usize>, &'b str) {
+        match self.ancestors(name).next_back() {
+            Some((at, end)) => (Some(at), &name[end + 1..]),
+            None => (None, name),
+        }
+    }
+}
+
 /// Every project followed by the ones nested in it, and otherwise in the order
 /// they were in, which is the order every list of them draws.
 fn in_tree_order(projects: Vec<store::StoredProject>) -> Vec<store::StoredProject> {
+    let index = ProjectIndex::new(&projects);
     let path = |at: usize| {
-        let mut path: Vec<usize> = (0..projects.len())
-            .filter(|&above| within(&projects[at].name, &projects[above].name))
-            .collect();
-        path.sort_by_key(|&above| projects[above].name.len());
-        path.push(at);
-        path
+        index
+            .ancestors(&projects[at].name)
+            .map(|(above, _)| above)
+            .chain(std::iter::once(at))
+            .collect()
     };
     let paths: Vec<Vec<usize>> = (0..projects.len()).map(path).collect();
     let mut ordered: Vec<_> = paths.into_iter().zip(projects).collect();
@@ -562,12 +608,15 @@ pub(crate) fn normalized_projects(
     mut projects: Vec<store::StoredProject>,
     live: &[&str],
 ) -> Vec<store::StoredProject> {
-    let mut seen = std::collections::HashSet::new();
-    let mut names = std::collections::HashSet::new();
+    if projects.is_empty() {
+        return projects;
+    }
+    let mut unclaimed: HashSet<_> = live.iter().copied().collect();
+    let mut names = HashSet::new();
     for project in &mut projects {
         project
             .connections
-            .retain(|id| live.contains(&id.as_str()) && seen.insert(id.clone()));
+            .retain(|id| unclaimed.remove(id.as_str()));
         let base = project.name.clone();
         let mut suffix = 2;
         while !names.insert(project.name.clone()) {
@@ -720,6 +769,19 @@ mod tests {
                 ("A//Dev", 1, "Dev")
             ]
         );
+    }
+
+    #[test]
+    fn indexed_projects_agree_with_single_lookups_across_missing_levels_and_legacy_names() {
+        let names = ["É", "É/深/Dev", "É/深/Dev/QA", "É/", "É//Test", "É///", "/"];
+        let projects = names.map(|name| project(name, &[]));
+        let index = ProjectIndex::new(&projects);
+        for name in names {
+            assert_eq!(
+                index.parent_and_label(name),
+                (parent_of(name, &projects), short_name(name, &projects))
+            );
+        }
     }
 
     #[test]
