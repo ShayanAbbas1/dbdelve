@@ -72,14 +72,17 @@ pub struct EngineSpec {
 impl EngineSpec {
     pub fn quote_identifier(&self, identifier: &str) -> String {
         let quote = self.sql.identifier_quote.character();
+        format!("{quote}{}{quote}", self.escape_identifier(identifier))
+    }
+
+    /// The text between the delimiters, for completion inside an existing pair.
+    pub fn escape_identifier(&self, identifier: &str) -> String {
+        let quote = self.sql.identifier_quote.character();
         let identifier = match self.sql.identifier_backslash_escapes {
             true => identifier.replace('\\', r"\\"),
             false => identifier.to_string(),
         };
-        format!(
-            "{quote}{}{quote}",
-            identifier.replace(quote, &format!("{quote}{quote}"))
-        )
+        identifier.replace(quote, &format!("{quote}{quote}"))
     }
 
     /// The inverse of [`Self::quote_identifier`]; anything that is not a

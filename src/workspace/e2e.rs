@@ -3378,6 +3378,31 @@ fn tab_accepts_definition_words_without_rewriting_the_rest_of_the_query(cx: &mut
 }
 
 #[gpui::test]
+fn tab_quotes_mixed_case_table_and_column_names(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) =
+            launch_on_sqlite_holding(cx, r#"CREATE TABLE "OrderItems" ("UnitPrice" INTEGER)"#);
+        cx.simulate_input("SELECT * FROM OrderI");
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(buffer(&workspace, cx), r#"SELECT * FROM "OrderItems" oi"#);
+
+        cx.simulate_input(" WHERE oi.");
+        settle(cx);
+        cx.simulate_input("Uni");
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            r#"SELECT * FROM "OrderItems" oi WHERE oi."UnitPrice""#
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn ctrl_space_asks_for_completions_in_the_query_buffer(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
