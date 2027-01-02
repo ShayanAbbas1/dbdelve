@@ -41,6 +41,14 @@ source: src/sql_snapshots.rs
 [turso] Analyze of update => (none)
 [turso] Analyze of delete => (none)
 [turso] Analyze of writable cte => (none)
+[d1] Plan of read: EXPLAIN QUERY PLAN SELECT a FROM t => |ro=run rw=run full=run|
+[d1] Plan of update: EXPLAIN QUERY PLAN UPDATE t SET a = 1 WHERE id = 1 => |ro=run rw=run full=run|
+[d1] Plan of delete: EXPLAIN QUERY PLAN DELETE FROM t WHERE id = 1 => |ro=run rw=run full=run|
+[d1] Plan of writable cte: EXPLAIN QUERY PLAN WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d => |ro=run rw=run full=run|
+[d1] Analyze of read => (none)
+[d1] Analyze of update => (none)
+[d1] Analyze of delete => (none)
+[d1] Analyze of writable cte => (none)
 [duckdb] Plan of read => (none)
 [duckdb] Plan of update => (none)
 [duckdb] Plan of delete => (none)

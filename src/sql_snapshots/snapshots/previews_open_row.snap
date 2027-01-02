@@ -542,6 +542,114 @@ source: src/sql_snapshots.rs
 [turso] rows=0 key=a key "q" type=unknown
   (none)
 
+[d1] rows=100 key=k type=string
+  (none)
+
+[d1] rows=100 key=k type=hash
+  (none)
+
+[d1] rows=100 key=k type=list
+  (none)
+
+[d1] rows=100 key=k type=set
+  (none)
+
+[d1] rows=100 key=k type=zset
+  (none)
+
+[d1] rows=100 key=k type=stream
+  (none)
+
+[d1] rows=100 key=k type=ReJSON-RL
+  (none)
+
+[d1] rows=100 key=k type=TSDB-TYPE
+  (none)
+
+[d1] rows=100 key=k type=unknown
+  (none)
+
+[d1] rows=100 key=a key "q" type=string
+  (none)
+
+[d1] rows=100 key=a key "q" type=hash
+  (none)
+
+[d1] rows=100 key=a key "q" type=list
+  (none)
+
+[d1] rows=100 key=a key "q" type=set
+  (none)
+
+[d1] rows=100 key=a key "q" type=zset
+  (none)
+
+[d1] rows=100 key=a key "q" type=stream
+  (none)
+
+[d1] rows=100 key=a key "q" type=ReJSON-RL
+  (none)
+
+[d1] rows=100 key=a key "q" type=TSDB-TYPE
+  (none)
+
+[d1] rows=100 key=a key "q" type=unknown
+  (none)
+
+[d1] rows=0 key=k type=string
+  (none)
+
+[d1] rows=0 key=k type=hash
+  (none)
+
+[d1] rows=0 key=k type=list
+  (none)
+
+[d1] rows=0 key=k type=set
+  (none)
+
+[d1] rows=0 key=k type=zset
+  (none)
+
+[d1] rows=0 key=k type=stream
+  (none)
+
+[d1] rows=0 key=k type=ReJSON-RL
+  (none)
+
+[d1] rows=0 key=k type=TSDB-TYPE
+  (none)
+
+[d1] rows=0 key=k type=unknown
+  (none)
+
+[d1] rows=0 key=a key "q" type=string
+  (none)
+
+[d1] rows=0 key=a key "q" type=hash
+  (none)
+
+[d1] rows=0 key=a key "q" type=list
+  (none)
+
+[d1] rows=0 key=a key "q" type=set
+  (none)
+
+[d1] rows=0 key=a key "q" type=zset
+  (none)
+
+[d1] rows=0 key=a key "q" type=stream
+  (none)
+
+[d1] rows=0 key=a key "q" type=ReJSON-RL
+  (none)
+
+[d1] rows=0 key=a key "q" type=TSDB-TYPE
+  (none)
+
+[d1] rows=0 key=a key "q" type=unknown
+  (none)
+
 [duckdb] rows=100 key=k type=string
   (none)
 

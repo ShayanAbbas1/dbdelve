@@ -962,12 +962,14 @@ impl Workspace {
         let Some(form) = &mut self.form else {
             return;
         };
-        if matches!(engine.fields(), Fields::Account | Fields::Warehouse)
-            || (text
-                .split_once(':')
-                .and_then(|(scheme, _)| Engine::remote_scheme(scheme))
-                .is_some()
-                && ConnectionConfig::from_url(&text).is_err())
+        if matches!(
+            engine.fields(),
+            Fields::Account | Fields::Warehouse | Fields::D1
+        ) || (text
+            .split_once(':')
+            .and_then(|(scheme, _)| Engine::remote_scheme(scheme))
+            .is_some()
+            && ConnectionConfig::from_url(&text).is_err())
         {
             // A later switch to a server engine would reveal the rejected
             // credentials in the shared URL field. Keep only the guidance.

@@ -484,11 +484,23 @@ Decided, and not to be re-litigated:
   refresh runs an `EXPLAIN ANALYZE` again.
 - **`SET column = DEFAULT` is withheld on SQLite** (`Engine::assigns_default`),
   where `DEFAULT` is not an expression.
-- **Read-only has no server-side backstop on SQLite, DuckDB, Snowflake or SQL
-  Server.** Postgres gets `default_transaction_read_only`, MySQL `SET SESSION
+- **Read-only has no server-side backstop on SQLite, DuckDB, Snowflake,
+  Cloudflare D1 or SQL Server.** Postgres gets `default_transaction_read_only`, MySQL `SET SESSION
   TRANSACTION READ ONLY`, ClickHouse `readonly=2` on each request. So on the
-  other four, Read-only refuses a statement `sql::classify` cannot
+  others, Read-only refuses a statement `sql::classify` cannot
   read rather than offering to run it once (`Engine::holds_read_only`).
+- **Cloudflare D1 speaks SQLite over Cloudflare's stateless REST API.**
+  Statements run via `POST /accounts/{account_id}/d1/database/{database_id}/raw`
+  so column order and duplicate names are preserved, and `BLOB` arrays render
+  as `x'…'`. `Connection::databases` paginates `GET /accounts/{account_id}/d1/database`
+  and caches `name -> uuid` so `on_database` switches between databases in the
+  same account without a second handshake (`Levels::DatabaseHoldsObjects`).
+  Catalog, structure, references and DDL reuse `sqlite::Schema` with `main`
+  assumed (avoiding `pragma_database_list`) and `_cf_%`/`d1_%` hidden beside
+  `sqlite_%`. The bearer token is stored in the OS Keychain under
+  `Secret::D1Token` bound to the normalized Account ID (macOS vault version 5).
+  Grid editing, imports and multi-request transactions are off. See
+  [Cloudflare D1](../cloudflare-d1.md).
 - **Databricks SQL uses one warehouse and catalog per profile.** The
   Statement Execution API takes a single statement with its catalog and
   optional schema on every request. A generated preview names its own

@@ -1955,18 +1955,44 @@ fn bound_token(item: &str, host: &str) -> Option<String> {
     (item.host == crate::db::databricks_host(host)).then_some(item.token)
 }
 
-/// `Ok(None)` for no password matching this profile and workspace. A denied
+#[derive(Serialize, Deserialize)]
+struct D1TokenItem {
+    account_id: String,
+    token: String,
+}
+
+fn d1_token_item(account_id: &str, token: &str) -> String {
+    serde_json::to_string(&D1TokenItem {
+        account_id: crate::db::d1_account_id(account_id),
+        token: token.to_owned(),
+    })
+    .expect("a pair of strings serializes")
+}
+
+fn bound_d1_token(item: &str, account_id: &str) -> Option<String> {
+    let item: D1TokenItem = serde_json::from_str(item).ok()?;
+    (item.account_id == crate::db::d1_account_id(account_id)).then_some(item.token)
+}
+
+/// `Ok(None)` for no password matching this profile and token scope. A denied
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
 ///
 /// Waits for every change to the keychain asked for before it, and for a
 /// prompt: never call it on the UI thread.
-pub fn password(profile_id: &str, workspace: Option<&str>) -> Result<Option<String>, String> {
-    match workspace {
-        Some(host) => {
+pub fn password(
+    profile_id: &str,
+    scope: Option<&crate::db::TokenScope>,
+) -> Result<Option<String>, String> {
+    match scope {
+        Some(crate::db::TokenScope::Databricks(host)) => {
             Ok(secret(Secret::DatabricksToken, profile_id)?
                 .and_then(|item| bound_token(&item, host)))
+        }
+        Some(crate::db::TokenScope::D1(account_id)) => {
+            Ok(secret(Secret::D1Token, profile_id)?
+                .and_then(|item| bound_d1_token(&item, account_id)))
         }
         None => secret(Secret::Password, profile_id),
     }
@@ -1974,12 +2000,21 @@ pub fn password(profile_id: &str, workspace: Option<&str>) -> Result<Option<Stri
 
 /// Queued behind every keychain read and change asked for before it,
 /// returning at once.
-pub fn set_password(profile_id: &str, workspace: Option<&str>, password: &str) -> Pending<()> {
-    match workspace {
-        Some(host) => set_secret(
+pub fn set_password(
+    profile_id: &str,
+    scope: Option<&crate::db::TokenScope>,
+    password: &str,
+) -> Pending<()> {
+    match scope {
+        Some(crate::db::TokenScope::Databricks(host)) => set_secret(
             Secret::DatabricksToken,
             profile_id,
             &databricks_token_item(host, password),
+        ),
+        Some(crate::db::TokenScope::D1(account_id)) => set_secret(
+            Secret::D1Token,
+            profile_id,
+            &d1_token_item(account_id, password),
         ),
         None => set_secret(Secret::Password, profile_id, password),
     }
@@ -2042,12 +2077,12 @@ fn ssh_password_item(ssh: &SshTunnel) -> String {
 
 /// The saved password, removed from an edit by asking. Queued as
 /// [`set_password`] is.
-pub fn delete_password(profile_id: &str, workspace: Option<&str>) -> Pending<()> {
+pub fn delete_password(profile_id: &str, scope: Option<&crate::db::TokenScope>) -> Pending<()> {
     delete_secret(
-        if workspace.is_some() {
-            Secret::DatabricksToken
-        } else {
-            Secret::Password
+        match scope {
+            Some(crate::db::TokenScope::Databricks(_)) => Secret::DatabricksToken,
+            Some(crate::db::TokenScope::D1(_)) => Secret::D1Token,
+            None => Secret::Password,
         },
         profile_id,
     )
@@ -6255,6 +6290,17 @@ folder = "Hot"
         );
         assert_eq!(bound_token(&item, "abc.example.com.other"), None);
         assert_eq!(bound_token("secret", "abc.example.com"), None);
+    }
+
+    #[test]
+    fn a_persisted_d1_token_is_usable_only_on_its_saved_account() {
+        let item = d1_token_item("0123456789ABCDEF", "secret");
+        assert_eq!(
+            bound_d1_token(&item, "0123456789abcdef").as_deref(),
+            Some("secret")
+        );
+        assert_eq!(bound_d1_token(&item, "fedcba9876543210"), None);
+        assert_eq!(bound_d1_token("secret", "0123456789abcdef"), None);
     }
 
     #[test]

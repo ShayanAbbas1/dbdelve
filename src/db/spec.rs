@@ -2024,6 +2024,67 @@ pub(crate) const TURSO: EngineSpec = EngineSpec {
     hooks: Hooks::NONE,
 };
 
+pub(crate) const D1: EngineSpec = EngineSpec {
+    id: "d1",
+    built_in_driver: true,
+    dbms_names: &[],
+    label: "Cloudflare D1",
+    schemes: &["d1"],
+    file_extensions: &[],
+    logo: "icons/engine-d1.svg",
+    brand: 0xF38020,
+    syntax: Syntax::Sql,
+    layout: Fields::D1,
+    default_port: None,
+    takes_options: false,
+    takes_service: false,
+    takes_startup_script: false,
+    keeps_alive: false,
+    driver_properties: &[],
+    resolves_srv: false,
+    system_databases: &[],
+    binary_types: &[],
+    binary_text: Some(BinaryText::QuotedX),
+    numeric_types: &[],
+    type_wrappers: &[],
+    hints: Hints {
+        host: "Account ID",
+        database: "Database name or UUID",
+        ..Hints::DEFAULT
+    },
+    sql: SqlSpec {
+        break_text: BreakText::PipedChar,
+        boolean_literal: BooleanLiteral::OneZero,
+        boolean_cells: ["1", "0"],
+        truncate: Truncate::DeleteFrom,
+        skip_duplicates: SkipDuplicates::OnConflictDoNothing {
+            needs_unique_key: false,
+        },
+        explain_plan: Some(ExplainPrefix::ExplainQueryPlan),
+        typed_explain: TypedExplain::Sqlite,
+        parser_dialect: ParserDialect::Sqlite,
+        stateless_requests: true,
+        transactions: false,
+        substring: SubstringMatch::Instr,
+        generated_defaults: SQLITE_GENERATED,
+        denied_functions: &["load_extension"],
+        builtin_functions: include_str!("functions/sqlite.txt"),
+        builtins: builtins::sqlite::BUILTINS,
+        binary_literal: Some(BinaryLiteral::XQuoted),
+        ..SqlSpec::ANSI
+    },
+    abilities: Abilities {
+        copies_ddl: true,
+        switches_database: true,
+        one_schema_per_database: true,
+        chunk_refusal: Some(
+            "Cloudflare D1 runs each request independently, so no transaction can span the chunks.",
+        ),
+        ..Abilities::NONE
+    },
+    hooks: Hooks::NONE,
+};
+
 pub(crate) const DUCKDB: EngineSpec = EngineSpec {
     id: "duckdb",
     built_in_driver: true,

@@ -11,6 +11,8 @@ source: src/sql_snapshots.rs
 [sqlite] read_only=false => (none)
 [turso] read_only=true => (none)
 [turso] read_only=false => (none)
+[d1] read_only=true => (none)
+[d1] read_only=false => (none)
 [duckdb] read_only=true => (none)
 [duckdb] read_only=false => (none)
 [snowflake] read_only=true => (none)

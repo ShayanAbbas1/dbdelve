@@ -628,7 +628,7 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         // Followed by what became of the transaction a bracketed batch opened.
         Engine::DuckDb => message.starts_with(duckdb_info::INTERRUPTED),
         // The second is dbdelve's own, a cancel between partitions.
-        Engine::Databricks => message == "Cancelled.",
+        Engine::Databricks | Engine::D1 => message == "Cancelled.",
         Engine::Snowflake => matches!(message, "SQL execution canceled" | "Cancelled."),
         Engine::SqlServer => message.starts_with(mssql::CANCELLED),
         Engine::Oracle => oracle::is_cancel(message),
@@ -697,6 +697,7 @@ pub fn cancel_cost(
         | Engine::MySql
         | Engine::MariaDb
         | Engine::Databricks
+        | Engine::D1
         | Engine::Snowflake
         | Engine::MongoDb
         | Engine::Generic => None,
@@ -1138,7 +1139,7 @@ mod tests {
                     Levels::DatabaseThenSchema
                 }
                 Engine::MySql | Engine::MariaDb | Engine::ClickHouse => Levels::DatabaseIsSchema,
-                Engine::MongoDb | Engine::Redis => Levels::DatabaseHoldsObjects,
+                Engine::MongoDb | Engine::Redis | Engine::D1 => Levels::DatabaseHoldsObjects,
                 Engine::Sqlite | Engine::Turso | Engine::Oracle | Engine::Generic => Levels::Flat,
             };
             assert_eq!(Target::built_in(engine).levels(), levels, "{engine:?}");

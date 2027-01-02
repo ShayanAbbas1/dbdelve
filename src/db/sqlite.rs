@@ -452,7 +452,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     fn pragma_functions_take_a_schema(&self) -> bool {
         match self.engine {
             Engine::Sqlite => true,
-            Engine::Turso => false,
+            Engine::Turso | Engine::D1 => false,
             Engine::Postgres
             | Engine::MySql
             | Engine::MariaDb
@@ -472,6 +472,7 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
         match self.engine {
             Engine::Sqlite => &[],
             Engine::Turso => &["__turso_internal_"],
+            Engine::D1 => &["_cf_", "d1_"],
             Engine::Postgres
             | Engine::MySql
             | Engine::MariaDb
@@ -558,6 +559,9 @@ impl<F: Fn(&str) -> Result<QueryResult, DbError>> Schema<F> {
     /// `main`, `temp`, and anything `ATTACH`ed — under SQLite's own names for
     /// them, which is what the user typed if they attached it.
     fn schemas(&self) -> Result<Vec<String>, DbError> {
+        if self.engine == Engine::D1 {
+            return Ok(vec!["main".to_string()]);
+        }
         let result =
             (self.run)("SELECT name AS schema_name FROM pragma_database_list ORDER BY seq")?;
 

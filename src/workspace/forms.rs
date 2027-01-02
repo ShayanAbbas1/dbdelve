@@ -502,6 +502,38 @@ impl Workspace {
                     .into_any_element(),
                 );
             }
+            Fields::D1 => {
+                connection.extend(
+                    [
+                        field_row(
+                            "account",
+                            crate::i18n::t("forms.account_id"),
+                            &form.account,
+                            bare(&form.account),
+                            t,
+                        ),
+                        field_row(
+                            "database",
+                            crate::i18n::t("form.database"),
+                            &form.database,
+                            bare(&form.database),
+                            t,
+                        ),
+                    ]
+                    .map(IntoElement::into_any_element),
+                );
+                connection.extend(self.only_database_row(form, t, cx));
+                connection.push(
+                    field_row(
+                        "password",
+                        crate::i18n::t("forms.api_token"),
+                        &form.password,
+                        secret_field(form, SecretField::Password, t, cx),
+                        t,
+                    )
+                    .into_any_element(),
+                );
+            }
             Fields::Server => {
                 // An SRV name takes no port: its records name each server's
                 // own.
@@ -8641,7 +8673,7 @@ fn bare(input: &Entity<InputState>) -> Input {
 fn shown_file_fields<'a>(form: &'a ConnectionForm, cx: &App) -> Vec<&'a Entity<InputState>> {
     let fields = form.target().fields();
     match fields {
-        Fields::Warehouse => Vec::new(),
+        Fields::Warehouse | Fields::D1 => Vec::new(),
         Fields::File if form.ssh_file() => Vec::new(),
         Fields::File => vec![&form.path],
         Fields::Account => vec![&form.private_key],

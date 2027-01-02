@@ -26,6 +26,7 @@ mod builtins;
 mod clickhouse;
 #[cfg(test)]
 mod conformance;
+mod d1;
 pub(crate) mod data_file;
 mod databricks;
 #[cfg(all(test, target_os = "linux"))]
@@ -108,6 +109,7 @@ pub use ssh::askpass;
 pub(crate) use ssh::kill_on_close_job;
 
 pub use aws::aws_profiles;
+pub use d1::{D1Config, normalize_account_id as d1_account_id};
 pub use databricks::{DatabricksConfig, normalize_host as databricks_host};
 pub use mongo::{AWS_NEEDS_TLS, MongoConfig, aws_secret_in, uses_aws_iam, with_aws_iam};
 pub use postgres::PostgresConfig;
@@ -436,6 +438,7 @@ pub enum Engine {
     MariaDb,
     Sqlite,
     Turso,
+    D1,
     DuckDb,
     Snowflake,
     Databricks,
@@ -478,6 +481,8 @@ pub enum Fields {
     Account,
     /// A SQL warehouse reached over HTTPS with an access token.
     Warehouse,
+    /// A Cloudflare D1 account and database reached over HTTPS with an API token.
+    D1,
     /// A plugin driver's own connection string, a user and a password: the
     /// address is in the string, in keys only the driver knows.
     ConnectionString,
@@ -613,6 +618,7 @@ impl Engine {
             Self::MariaDb => &spec::MARIADB,
             Self::Sqlite => &spec::SQLITE,
             Self::Turso => &spec::TURSO,
+            Self::D1 => &spec::D1,
             Self::DuckDb => &spec::DUCKDB,
             Self::Snowflake => &spec::SNOWFLAKE,
             Self::Databricks => &spec::DATABRICKS,
@@ -657,6 +663,7 @@ impl Engine {
         Self::MariaDb,
         Self::Sqlite,
         Self::Turso,
+        Self::D1,
         Self::DuckDb,
         Self::Snowflake,
         Self::Databricks,
@@ -827,7 +834,7 @@ impl Engine {
             // time a node could be weighed by.
             Self::MariaDb => PlanBasis::NONE,
             // `EXPLAIN QUERY PLAN` is a tree of steps and nothing else.
-            Self::Sqlite => PlanBasis::NONE,
+            Self::Sqlite | Self::D1 => PlanBasis::NONE,
             // Never asked for a plan: `explain_prefix` is `None` for each of
             // these.
             Self::Turso
@@ -871,8 +878,8 @@ impl Engine {
     /// [`Connection::generated`], and one added later must be decided here.
     pub fn verifies_applies(self) -> bool {
         match self {
-            // The warehouse commits submissions independently.
-            Self::Databricks => false,
+            // The warehouse and D1 commit submissions independently.
+            Self::Databricks | Self::D1 => false,
             Self::Sqlite
             | Self::Turso
             | Self::DuckDb
@@ -913,7 +920,7 @@ impl Engine {
             // Each request is a session of its own (`stateless_requests`), so
             // a `BEGIN` ends with its request and every later write commits
             // on its own under a switch that would read Manual.
-            Self::Databricks | Self::Snowflake => None,
+            Self::Databricks | Self::Snowflake | Self::D1 => None,
             // `MULTI` queues commands and rolls none of them back, and
             // MongoDB's transactions need a client session dbdelve does not
             // hold open across statements.
@@ -1168,7 +1175,7 @@ impl Engine {
     pub fn times_out_on_the_client(self) -> bool {
         // Every engine named, so a new one is a decision rather than a default.
         match self {
-            Self::MongoDb | Self::Redis | Self::Databricks => true,
+            Self::MongoDb | Self::Redis | Self::Databricks | Self::D1 => true,
             Self::Postgres
             | Self::MySql
             | Self::MariaDb
@@ -1862,6 +1869,13 @@ impl ServerConfig {
 
 /// Where a profile connects.
 ///
+/// Which account or workspace a bound API token belongs to in the OS Keychain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenScope {
+    Databricks(String),
+    D1(String),
+}
+
 /// An enum rather than one struct carrying an engine tag: SQLite has no host,
 /// no port, no user, no password and no TLS. Six permanently-empty fields would
 /// be six dead inputs on the form, six dead keys in `profiles.toml`, and a
@@ -1898,6 +1912,7 @@ pub enum ConnectionConfig {
     },
     Snowflake(SnowflakeConfig),
     Databricks(DatabricksConfig),
+    D1(D1Config),
     ClickHouse(ServerConfig),
     MongoDb(MongoConfig),
     /// `database` is the database's number, blank for 0.
@@ -2040,6 +2055,7 @@ impl ConnectionConfig {
             Self::DuckDb { .. } => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::Databricks(_) => Engine::Databricks,
+            Self::D1(_) => Engine::D1,
             Self::ClickHouse(_) => Engine::ClickHouse,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
@@ -2086,6 +2102,7 @@ impl ConnectionConfig {
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::External(_) => None,
         }
@@ -2108,6 +2125,7 @@ impl ConnectionConfig {
             | Self::Turso { .. }
             | Self::DuckDb { .. }
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::External(_) => None,
         }
@@ -2183,10 +2201,11 @@ impl ConnectionConfig {
         }
     }
 
-    /// The workspace a Databricks token belongs to in the Keychain.
-    pub fn databricks_workspace(&self) -> Option<&str> {
+    /// The workspace a Databricks token or account a Cloudflare D1 token belongs to in the Keychain.
+    pub fn token_scope(&self) -> Option<TokenScope> {
         match self {
-            Self::Databricks(config) => Some(&config.host),
+            Self::Databricks(config) => Some(TokenScope::Databricks(config.host.clone())),
+            Self::D1(config) => Some(TokenScope::D1(config.account_id.clone())),
             _ => None,
         }
     }
@@ -2195,6 +2214,7 @@ impl ConnectionConfig {
     pub fn password(&self) -> Option<&str> {
         match self {
             Self::Databricks(config) => Some(&config.token),
+            Self::D1(config) => Some(&config.token),
             Self::External(external) => Some(&external.password),
             _ => self.server().map(|server| server.password.as_str()),
         }
@@ -2228,6 +2248,7 @@ impl ConnectionConfig {
     pub fn password_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::Databricks(config) => Some(&mut config.token),
+            Self::D1(config) => Some(&mut config.token),
             Self::External(external) => Some(&mut external.password),
             _ => self.server_mut().map(|server| &mut server.password),
         }
@@ -2252,6 +2273,7 @@ impl ConnectionConfig {
                 config.catalog = name;
                 config.schema = None;
             }
+            Self::D1(config) => config.database = name,
             // Listed as `db3`, stored as the number a URL's path holds.
             Self::Redis(server) => {
                 server.database = name.strip_prefix("db").unwrap_or(&name).to_string();
@@ -2284,6 +2306,7 @@ impl ConnectionConfig {
         match self {
             Self::Snowflake(account) => Some(&account.database),
             Self::Databricks(config) => Some(&config.catalog),
+            Self::D1(config) => Some(&config.database),
             Self::External(c) if self.target().switches_database() => {
                 Some(c.options.database.as_deref().unwrap_or_default())
             }
@@ -2403,6 +2426,9 @@ impl ConnectionConfig {
                 "Enter the Databricks workspace host and warehouse ID in the connection form."
                     .into(),
             ),
+            Engine::D1 => Err(
+                "Enter the Cloudflare Account ID and D1 database in the connection form.".into(),
+            ),
             // Nobody pastes a Snowflake URL, because there is no such form.
             Engine::Snowflake => {
                 Err("Snowflake has no connection URL. Fill the fields in instead.".to_string())
@@ -2438,6 +2464,7 @@ impl ConnectionConfig {
             } => *statement_timeout,
             Self::Snowflake(account) => account.statement_timeout,
             Self::Databricks(config) => config.statement_timeout,
+            Self::D1(config) => config.statement_timeout,
             Self::External(external) => external.statement_timeout,
         }
     }
@@ -2470,6 +2497,7 @@ impl ConnectionConfig {
             } => *statement_timeout = seconds,
             Self::Snowflake(account) => account.statement_timeout = seconds,
             Self::Databricks(config) => config.statement_timeout = seconds,
+            Self::D1(config) => config.statement_timeout = seconds,
             Self::External(external) => external.statement_timeout = seconds,
         }
         self
@@ -2543,6 +2571,11 @@ impl ConnectionConfig {
                 found.name(&config.host);
                 found.name(&config.warehouse_id);
                 found.name(&config.catalog);
+                found.name(&config.token);
+            }
+            Self::D1(config) => {
+                found.name(&config.account_id);
+                found.name(&config.database);
                 found.name(&config.token);
             }
             Self::Snowflake(account) => {
@@ -2714,6 +2747,7 @@ impl ConnectionConfig {
                 config.warehouse_id.clone(),
                 config.catalog.clone(),
             ],
+            Self::D1(config) => vec![config.account_id.clone(), config.database.clone()],
             Self::Snowflake(account) => vec![
                 account.account.clone(),
                 format!("{:?}", account.host),
@@ -2783,6 +2817,7 @@ impl ConnectionConfig {
             Self::DuckDb { path, .. } => path.clone(),
             Self::Snowflake(account) => account.host(),
             Self::Databricks(config) => config.host.clone(),
+            Self::D1(config) => config.account_id.clone(),
             // The string can carry a password of its own, so only a DSN,
             // which is a name and nothing else, is shown.
             Self::External(external) if !external.connection.contains('=') => {
@@ -2927,6 +2962,7 @@ pub enum Connection {
     DuckDb(duckdb::Connection),
     Snowflake(snowflake::Connection),
     Databricks(databricks::Connection),
+    D1(d1::Connection),
     ClickHouse(clickhouse::Connection),
     MongoDb(mongo::Connection),
     Redis(redis::Connection),
@@ -2991,6 +3027,7 @@ impl Connection {
             ConnectionConfig::Databricks(config) => {
                 databricks::Connection::open(&config).map(Self::Databricks)
             }
+            ConnectionConfig::D1(config) => d1::Connection::open(&config).map(Self::D1),
             ConnectionConfig::Snowflake(account) => {
                 snowflake::Connection::open(&account).map(Self::Snowflake)
             }
@@ -3179,6 +3216,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.query(sql, fetch),
             Self::Snowflake(connection) => connection.query_with(sql, cancel, fetch),
             Self::Databricks(connection) => connection.query_with(sql, cancel, fetch),
+            Self::D1(connection) => connection.query_with(sql, cancel, fetch),
             Self::ClickHouse(connection) => connection.query(sql, cancel, fetch),
             Self::MongoDb(connection) => connection.query(sql, cancel, fetch),
             Self::Redis(connection) => connection.query(sql, fetch),
@@ -3422,6 +3460,7 @@ impl Connection {
                 // does, so this arm never asks `proceed`.
                 Self::MongoDb(connection) => connection.apply_verified(steps, cancel),
                 Self::Databricks(_)
+                | Self::D1(_)
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
                 | Self::Oracle(_)
@@ -3452,7 +3491,7 @@ impl Connection {
                 return self.query(sql, cancel, fetch);
             }
             Self::External(connection) => connection.apart().map(Self::External),
-            Self::Databricks(_) | Self::Snowflake(_) | Self::MongoDb(_) => {
+            Self::Databricks(_) | Self::D1(_) | Self::Snowflake(_) | Self::MongoDb(_) => {
                 return self.query(sql, cancel, fetch);
             }
             // Never joined to the arm above: that would put every statement
@@ -3507,7 +3546,9 @@ impl Connection {
     /// keep no session to hold apart, so it is this one.
     pub fn apart(&self) -> Result<Self, DbError> {
         match self {
-            Self::Databricks(_) | Self::Snowflake(_) | Self::MongoDb(_) => Ok(self.clone()),
+            Self::Databricks(_) | Self::D1(_) | Self::Snowflake(_) | Self::MongoDb(_) => {
+                Ok(self.clone())
+            }
             #[cfg(not(feature = "native-clickhouse"))]
             Self::ClickHouse(connection) => connection.apart().map(Self::ClickHouse),
             #[cfg(feature = "native-clickhouse")]
@@ -3643,6 +3684,7 @@ impl Connection {
             Self::Databricks(_) => Err(plain_error(
                 "A Databricks profile is bound to one catalog.".into(),
             )),
+            Self::D1(connection) => connection.on_database(database).map(Self::D1),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.on_database(database).map(Self::DuckDb),
             Self::MySql(connection) => connection.on_database(database).map(Self::MySql),
@@ -3774,6 +3816,15 @@ impl Connection {
                     ..Fetch::default()
                 },
             ),
+            Self::D1(connection) => connection.generated(
+                sql,
+                cancel,
+                Fetch {
+                    feed,
+                    limit,
+                    ..Fetch::default()
+                },
+            ),
             Self::ClickHouse(connection) => connection.generated(
                 sql,
                 cancel,
@@ -3844,6 +3895,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog(),
             Self::Databricks(connection) => connection.catalog_cancellable(&CancelToken::default()),
+            Self::D1(connection) => connection.catalog(),
             Self::ClickHouse(connection) => connection.catalog(shown),
             Self::MongoDb(connection) => connection.catalog(),
             Self::Redis(connection) => connection.catalog(),
@@ -3873,6 +3925,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.catalog(),
             Self::Snowflake(connection) => connection.catalog_cancellable(cancel),
             Self::Databricks(connection) => connection.catalog_cancellable(cancel),
+            Self::D1(connection) => connection.catalog(),
             Self::ClickHouse(connection) => connection.catalog_cancellable(shown, cancel),
             Self::Oracle(connection) => connection.catalog(cancel),
             Self::MongoDb(connection) => connection.catalog_cancellable(cancel),
@@ -3902,6 +3955,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
@@ -3964,7 +4018,9 @@ impl Connection {
             Self::ClickHouse(_) => Ok(Catalog::default()),
             Self::Oracle(connection) => connection.routines(cancel),
             Self::MongoDb(connection) => connection.routines(),
-            Self::Databricks(_) | Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
+            Self::Databricks(_) | Self::D1(_) | Self::Redis(_) | Self::External(_) => {
+                Ok(Catalog::default())
+            }
         }?;
         Ok(shown.narrow_routines(routines))
     }
@@ -3995,6 +4051,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::Redis(_)
@@ -4029,6 +4086,7 @@ impl Connection {
             Self::Databricks(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
+            Self::D1(connection) => connection.structure(schema, relation),
             Self::Snowflake(connection) => {
                 connection.structure_cancellable(schema, relation, cancel)
             }
@@ -4083,7 +4141,7 @@ impl Connection {
                     connection.sequences()
                 })
             }
-            Self::Databricks(_) | Self::ClickHouse(_) => Ok(Catalog::default()),
+            Self::Databricks(_) | Self::D1(_) | Self::ClickHouse(_) => Ok(Catalog::default()),
             Self::MongoDb(connection) => connection.routines(),
             Self::Redis(_) | Self::External(_) => Ok(Catalog::default()),
         }?;
@@ -4119,6 +4177,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::Redis(_)
@@ -4142,6 +4201,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
@@ -4167,6 +4227,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
             | Self::MongoDb(_)
@@ -4200,6 +4261,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            Self::D1(connection) => connection.references(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
@@ -4225,6 +4287,7 @@ impl Connection {
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases(),
+            Self::D1(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases(),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
@@ -4262,6 +4325,7 @@ impl Connection {
             | Self::Sqlite(_)
             | Self::Turso(_)
             | Self::Databricks(_)
+            | Self::D1(_)
             | Self::Snowflake(_)
             | Self::MongoDb(_)
             | Self::Redis(_)
@@ -4394,6 +4458,7 @@ impl Connection {
             Self::Databricks(connection) => {
                 connection.structure_cancellable(schema, relation, &CancelToken::default())
             }
+            Self::D1(connection) => connection.structure(schema, relation),
             Self::ClickHouse(connection) => connection.structure(schema, relation),
             Self::MongoDb(connection) => connection.structure(schema, relation),
             Self::Redis(connection) => connection.structure(schema, relation),
@@ -4447,9 +4512,9 @@ impl Connection {
             Self::DuckDb(connection) => connection.schema_graph(schemas),
             Self::Snowflake(connection) => connection.schema_graph(schemas),
             Self::Oracle(connection) => connection.schema_graph(schemas, cancel),
-            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) => Err(plain_error(
-                "This engine declares no foreign keys to draw.".into(),
-            )),
+            Self::ClickHouse(_) | Self::MongoDb(_) | Self::Redis(_) | Self::D1(_) => Err(
+                plain_error("This engine declares no foreign keys to draw.".into()),
+            ),
             Self::External(connection) => connection.schema_graph(schemas),
         }
     }
@@ -4558,6 +4623,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            Self::D1(connection) => connection.ddl(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => connection.ddl(schema, relation, kind),
@@ -4592,6 +4658,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.references(schema, relation),
             Self::Sqlite(connection) => connection.references(schema, relation),
             Self::Turso(connection) => connection.references(schema, relation),
+            Self::D1(connection) => connection.references(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.references(schema, relation),
             Self::External(connection) => connection.references(schema, relation),
@@ -4622,6 +4689,7 @@ impl Connection {
             Self::MongoDb(connection) => connection.databases(),
             Self::Redis(connection) => connection.databases(),
             Self::Snowflake(connection) => connection.databases_cancellable(cancel),
+            Self::D1(connection) => connection.databases(),
             Self::ClickHouse(connection) => connection.databases_cancellable(cancel),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.databases(),
@@ -4655,6 +4723,7 @@ impl Connection {
             Self::SshFile(_, connection) => connection.ddl(schema, relation),
             Self::Sqlite(connection) => connection.ddl(schema, relation),
             Self::Turso(connection) => connection.ddl(schema, relation),
+            Self::D1(connection) => connection.ddl(schema, relation),
             #[cfg(feature = "desktop")]
             Self::DuckDb(connection) => connection.ddl(schema, relation),
             Self::Snowflake(connection) => {
@@ -4691,6 +4760,7 @@ impl Connection {
             Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::D1(_)
             | Self::Databricks(_)
             | Self::ClickHouse(_)
             | Self::Oracle(_)
@@ -4783,6 +4853,7 @@ impl Connection {
         let stops_alongside = !matches!(
             self,
             Self::Databricks(_)
+                | Self::D1(_)
                 | Self::Snowflake(_)
                 | Self::ClickHouse(_)
                 | Self::MongoDb(_)
@@ -4815,6 +4886,7 @@ impl Connection {
             Self::DuckDb(connection) => connection.cancel(),
             Self::Snowflake(connection) => connection.cancel(cancel),
             Self::Databricks(connection) => connection.cancel(cancel),
+            Self::D1(connection) => connection.cancel(cancel),
             Self::ClickHouse(connection) => connection.cancel(cancel),
             Self::MongoDb(connection) => connection.cancel(cancel),
             Self::Redis(connection) => connection.cancel(),
@@ -4904,6 +4976,7 @@ impl Connection {
             Self::SshFile(..)
             | Self::Sqlite(_)
             | Self::Turso(_)
+            | Self::D1(_)
             | Self::Databricks(_)
             | Self::Snowflake(_)
             | Self::ClickHouse(_)
@@ -4939,6 +5012,7 @@ impl Connection {
             Self::DuckDb(_) => Engine::DuckDb,
             Self::Snowflake(_) => Engine::Snowflake,
             Self::Databricks(_) => Engine::Databricks,
+            Self::D1(_) => Engine::D1,
             Self::ClickHouse(_) => Engine::ClickHouse,
             Self::MongoDb(_) => Engine::MongoDb,
             Self::Redis(_) => Engine::Redis,
@@ -8080,6 +8154,7 @@ pub(crate) fn every_shape() -> Vec<ConnectionConfig> {
         },
         ConnectionConfig::Snowflake(SnowflakeConfig::default()),
         ConnectionConfig::Databricks(DatabricksConfig::default()),
+        ConnectionConfig::D1(D1Config::default()),
         ConnectionConfig::ClickHouse(ServerConfig::default()),
         ConnectionConfig::MongoDb(MongoConfig::default()),
         ConnectionConfig::Redis(ServerConfig::default()),
@@ -9360,7 +9435,7 @@ mod tests {
             );
             assert_eq!(
                 target.takes_imports(RelationKind::Table),
-                engine != Engine::Redis,
+                !matches!(engine, Engine::Redis | Engine::D1),
                 "{engine:?}"
             );
         }
@@ -11555,7 +11630,10 @@ mod tests {
         for engine in Engine::ALL {
             assert_eq!(
                 engine.times_out_on_the_client(),
-                matches!(engine, Engine::MongoDb | Engine::Redis | Engine::Databricks),
+                matches!(
+                    engine,
+                    Engine::MongoDb | Engine::Redis | Engine::Databricks | Engine::D1
+                ),
                 "{engine:?}"
             );
         }
