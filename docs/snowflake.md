@@ -6,26 +6,24 @@ not work yet.
 
 ## Signing in
 
-Key-pair authentication only. There is no password, OAuth, browser SSO or
-access-token sign-in.
+DBDelve uses key-pair authentication. A passphrase unlocks the key locally.
+Snowflake receives a signed token. Account passwords, OAuth, browser SSO and
+access-token sign-in are unavailable.
 
-The private key has to be:
-
-- **RSA**, 2048 bits or more.
-- **Unencrypted.** A key protected by a passphrase is refused with "is
-  encrypted". To make an unencrypted copy of one you already have:
-
-  ```sh
-  openssl pkcs8 -topk8 -nocrypt -in rsa_key.p8 -out rsa_key_plain.p8
-  ```
-
-- **PEM**, either PKCS#8 (`BEGIN PRIVATE KEY`, what Snowflake's own
-  instructions produce) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).
-
-To make a new pair and register it:
+Use an **RSA** key of at least **2048 bits** in PEM format. DBDelve reads
+encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`) and unencrypted PKCS#8
+or PKCS#1. For a traditional encrypted PKCS#1 key (`BEGIN RSA PRIVATE KEY`
+with a `Proc-Type` header), convert it to encrypted PKCS#8 with OpenSSL.
+The command prompts for the old and new passphrases.
 
 ```sh
-openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out snowflake.p8
+openssl pkcs8 -topk8 -v2 aes-256-cbc -in rsa_key.pem -out snowflake.p8
+```
+
+To create a new key pair, encrypt the private key and register the public key.
+
+```sh
+openssl genrsa 2048 | openssl pkcs8 -topk8 -v2 aes-256-cbc -out snowflake.p8
 openssl rsa -in snowflake.p8 -pubout -out snowflake.pub
 chmod 600 snowflake.p8
 ```
@@ -38,8 +36,10 @@ The form takes the key as a file, and the path has to be **absolute**, such as
 `/Users/me/.ssh/snowflake.p8`. A relative path or one starting with `~` is
 refused: DBDelve does not expand `~`, and an app opened from Finder has no
 working directory a relative path could mean anything against. The profile
-stores the path and nothing else; the key is read from the file each time it
-is needed and never copied anywhere.
+stores the path. DBDelve reads the key from that file for each request and
+keeps the optional passphrase in the system keyring. When editing a profile,
+leave a saved passphrase blank to keep it, type a replacement, or click the
+remove button to forget it on save.
 
 If your key lives in a secrets store as one base64 string, write it to a file
 first:
@@ -55,7 +55,8 @@ chmod 600 ~/.ssh/snowflake.p8
 | --- | --- |
 | Account | The account identifier, such as `myorg-myaccount`. Pasting the sign-in URL works; the identifier is taken out of it. |
 | Username | The Snowflake user the public key is registered on. |
-| Private key file | Absolute path to the unencrypted key. |
+| Private key file | Absolute path to the private key. |
+| Key passphrase | Enter the passphrase for an encrypted PKCS#8 key. Leave blank for an unencrypted key. |
 | Database | Required. A profile browses one database, as a Postgres connection does. |
 | Warehouse | Optional; blank uses the user's default. **Needed in practice**: see below. |
 | Role | Optional; blank uses the user's default. |

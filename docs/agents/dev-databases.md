@@ -35,7 +35,8 @@ sequences, error statuses and truncated or stalled bodies for the failure
 paths. A test build alone accepts an `http://` host, which is how a
 connection reaches it; everywhere else the API is HTTPS. Its live tests are
 `#[ignore]`d and read `DBDELVE_SNOWFLAKE_ACCOUNT`, `_USER`, `_PRIVATE_KEY` (an
-absolute path) and `_DATABASE`, plus `_WAREHOUSE`, `_ROLE` and `_HOST` when set,
+absolute path) and `_DATABASE`, plus `_PRIVATE_KEY_PASSPHRASE`, `_WAREHOUSE`, `_ROLE`
+and `_HOST` when set,
 run with `cargo test snowflake -- --ignored`. The catalog test replaces and
 drops a `DBDELVE_TEST` schema, and creates and drops a `DBDELVE_TEST_ARCHIVE`
 schema beside it with plain `CREATE SCHEMA`, so an archive already in the
@@ -235,3 +236,20 @@ its rows, because the listener answers before the seed has run. The URL is in
 The `live_` tests in `src/db/oracle.rs` read `dbdelve_ORACLE_URL`. Most assert
 the seed; `live_every_listed_relation_can_be_described_and_read` only reads, so
 it can be pointed at any Oracle (12.1 or later, for `ORACLE_MAINTAINED`).
+
+The 10G password verifier (a vendored patch, `stack.md`) has its own live test,
+`cargo test -p oracledb --lib -- --ignored live_a_10g`, which reads
+`dbdelve_ORACLE_10G_CONNECT` (`host:port/service`), `_USER` and `_PASSWORD`.
+`gvenzl/oracle-free` cannot serve it; `gvenzl/oracle-xe:18-slim-faststart` can.
+Add `SQLNET.ALLOWED_LOGON_VERSION_SERVER=8` to its `sqlnet.ora`, then as
+SYSDBA:
+
+```sql
+ALTER SYSTEM SET sec_case_sensitive_logon = FALSE;
+ALTER SESSION SET CONTAINER = XEPDB1;
+CREATE USER t10g IDENTIFIED BY Tiger10g;
+GRANT CREATE SESSION TO t10g;
+-- Leave only the 10G verifier: the 16 hex digits this prints.
+SELECT password FROM sys.user$ WHERE name = 'T10G';
+ALTER USER t10g IDENTIFIED BY VALUES '<those digits>';
+```

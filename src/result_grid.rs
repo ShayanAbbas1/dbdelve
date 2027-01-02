@@ -449,6 +449,7 @@ pub struct ResultGrid {
     /// A fitted width changed since the table last read the widths, which it
     /// does only on a refresh.
     resized: bool,
+    pub(crate) column_picker_open: bool,
     /// The columns as drawn, left to right: indices into `columns`, the pinned
     /// ones first. A column missing from it is hidden. Everything else in the
     /// grid -- `active`, the pending edits, the sort -- speaks in indices into
@@ -894,6 +895,7 @@ impl ResultGrid {
             fetched_in: None,
             rows_id: next_rows_id(),
             replaced: 0,
+            column_picker_open: false,
             view: (0..result.columns.len()).collect(),
             pinned: 0,
             columns,
@@ -1467,6 +1469,52 @@ impl ResultGrid {
         self.view.insert(at, col);
     }
 
+    /// Hide Column drops the ring and any open input on that column. Refuse
+    /// Choose Columns while a cell is being edited, a draft is waiting, or a
+    /// Row send is out, so the picker cannot hide the cell those still name.
+    pub(crate) fn can_choose_columns(&self) -> bool {
+        !self.input_open() && !self.has_pending() && self.sending_row().is_none()
+    }
+
+    pub(crate) fn toggle_picker_column(&mut self, index: usize) {
+        // An edit can start after the picker opened.
+        if !self.can_choose_columns() {
+            return;
+        }
+        if self.position_of(index).is_some() {
+            self.hide_column(index);
+        } else {
+            self.show_column(index);
+        }
+    }
+
+    /// Replace the visible set in one pass, preserving the order of any
+    /// matching pinned columns and restoring the rest in fetched order.
+    pub(crate) fn show_only_columns(&mut self, indices: &[usize]) {
+        if !self.can_choose_columns() {
+            return;
+        }
+        let mut wanted = vec![false; self.columns.len()];
+        for &index in indices {
+            if let Some(slot) = wanted.get_mut(index) {
+                *slot = true;
+            }
+        }
+        if !wanted.contains(&true) {
+            return;
+        }
+        self.leave_hidden_columns(|col| !wanted[col]);
+        self.view.truncate(self.pinned);
+        self.view.retain(|&col| std::mem::take(&mut wanted[col]));
+        self.pinned = self.view.len();
+        self.view.extend(
+            wanted
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, show)| show.then_some(i)),
+        );
+    }
+
     pub fn show_all_columns(&mut self) {
         let pinned: Vec<usize> = self.view[..self.pinned].to_vec();
         self.view = pinned
@@ -1484,6 +1532,14 @@ impl ResultGrid {
                 .iter()
                 .map(|&col| f32::from(self.columns[col].width))
                 .sum::<f32>()
+    }
+
+    pub(crate) fn visible_columns(&self) -> Vec<bool> {
+        let mut visible = vec![false; self.columns.len()];
+        for &index in &self.view {
+            visible[index] = true;
+        }
+        visible
     }
 
     pub fn hidden_columns(&self) -> usize {
@@ -2375,6 +2431,50 @@ impl ResultGrid {
                 self.column_type(col)
                     .and_then(|ty| self.engine.temporal(ty))
             })
+    }
+
+    /// What the text editor opens this cell as, as far as its type says.
+    /// `None` for a cell of any other type, and for one with a list of values.
+    pub fn text_kind(&self, row: usize, col: usize) -> Option<db::TextKind> {
+        let listed = self.choices.iter().any(|(index, _)| *index == col);
+        self.cell_type(row, col)
+            .or_else(|| self.column_type(col))
+            .filter(|_| !listed)
+            .and_then(|data_type| self.engine.text_kind(data_type))
+    }
+
+    /// What the input open on this cell holds, and what it opened with.
+    pub(crate) fn input_text(
+        &self,
+        row: usize,
+        col: usize,
+        cx: &App,
+    ) -> Option<(SharedString, SharedString)> {
+        let editing = self.editing.as_ref()?;
+        let open = editing.input.as_ref()?;
+        ((editing.row, editing.col) == (row, col)).then(|| (open.text(cx), open.seed.clone()))
+    }
+
+    /// Put `text` in the input open on this cell, where one is.
+    pub(crate) fn refill_input(
+        &self,
+        cell: (usize, usize),
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(editing) = &self.editing
+            && (editing.row, editing.col) == cell
+            && let Some(open) = &editing.input
+        {
+            (open.input).update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    /// The open input's focus, where a cell has one open.
+    pub(crate) fn input_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        let open = self.editing.as_ref()?.input.as_ref()?;
+        Some(open.input.focus_handle(cx))
     }
 
     /// Record which columns are enums and what they hold, by name for the
@@ -3894,6 +3994,11 @@ impl ResultGrid {
         if self.unconfirmed || !self.editable(row, col) {
             return false;
         }
+        // Its line breaks would be gone from the input, and the text left
+        // would be staged as a change. The text editor takes it.
+        if spans_lines(&self.edit_seed(row, col)) {
+            return false;
+        }
         self.editing = Some(Editing {
             row,
             col,
@@ -5233,6 +5338,11 @@ impl ResultGrid {
     }
 }
 
+/// Whether a value holds a line break, which a single-line input drops.
+pub(crate) fn spans_lines(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
 /// What an enum column shows of its type.
 #[derive(Clone)]
 struct EnumColumn {
@@ -5554,6 +5664,22 @@ pub(crate) fn snap_back(
     dropped
 }
 
+fn choose_columns(table: &Entity<TableState<ResultGrid>>, grid: &ResultGrid) -> PopupMenuItem {
+    let table = table.clone();
+    PopupMenuItem::new(crate::i18n::t("result_grid.choose_columns"))
+        .disabled(!grid.can_choose_columns())
+        .on_click(move |_, window, cx| {
+            table.update(cx, |table, cx| {
+                let grid = table.delegate_mut();
+                if grid.can_choose_columns() {
+                    grid.column_picker_open = true;
+                    window.refresh();
+                    cx.notify();
+                }
+            });
+        })
+}
+
 /// A header's menu: hide, pin or unpin that column, bring back the hidden
 /// ones, and parse a binary one.
 fn column_menu(
@@ -5598,6 +5724,7 @@ fn column_menu(
             .on_click(relay(|grid, _| grid.show_all_columns())),
         )
     })
+    .item(choose_columns(table, grid))
     .when_some(parsing, |menu, current| {
         let table = table.clone();
         menu.separator().submenu(
@@ -6354,6 +6481,7 @@ impl TableDelegate for ResultGrid {
                     Box::new(crate::ShowAllColumns),
                 )
             })
+            .item(choose_columns(&cx.entity(), self))
             .when_some(parse_as, |menu, parse_as| {
                 menu.item(PopupMenuItem::submenu(
                     crate::i18n::tf("result_grid.parse_as_2", &[("name", &(name))]),
@@ -6688,6 +6816,22 @@ impl ResultGrid {
                             .when(numeric, |input| input.text_right()),
                     ),
                 )
+                .children(self.text_kind(row_ix, col_ix).map(|_| {
+                    icon_button(
+                        "edit-cell-text",
+                        icon::TEXT_EDITOR,
+                        Tone::Quiet,
+                        Control::Inline,
+                        palette,
+                    )
+                    .debug_selector(|| "edit-cell-text".into())
+                    .tab_stop(false)
+                    .tooltip(crate::i18n::t("result_grid.edit_in_a_larger_editor"))
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(crate::actions::EditText), cx);
+                    })
+                }))
                 // The library's row click would reselect the row under the
                 // caret, the same reason the read-only cell stops it.
                 .on_click(|_, _, cx| cx.stop_propagation())
@@ -10224,6 +10368,48 @@ mod tests {
             view.hidden,
             (0..33).map(|i| ("x".into(), i)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn column_picker_cannot_hide_an_open_input() {
+        let mut grid = filled(&["a", "b", "c"]);
+        grid.set_active(0, 1);
+        grid.editing = Some(Editing {
+            row: 0,
+            col: 1,
+            input: None,
+        });
+        grid.toggle_picker_column(1);
+        grid.show_only_columns(&[0]);
+        assert_eq!(grid.view, [0, 1, 2]);
+        assert_eq!(grid.active(), Some((0, 1)));
+        assert!(grid.input_open());
+    }
+
+    #[test]
+    fn column_picker_leaves_columns_alone_while_an_edit_is_pending() {
+        let mut grid = editable_grid();
+        assert!(grid.set_pending(0, 1, value("changed")));
+        assert!(!grid.can_choose_columns());
+        grid.toggle_picker_column(1);
+        grid.show_only_columns(&[0]);
+        assert_eq!(grid.view, [0, 1, 2]);
+        assert!(grid.has_pending());
+    }
+
+    #[test]
+    fn showing_only_matches_keeps_matching_pins_and_ignores_missing_indices() {
+        let mut grid = abcd();
+        grid.toggle_pinned(3);
+        grid.toggle_pinned(0);
+        grid.hide_column(2);
+        grid.show_only_columns(&[1, 2, 3, 1, 42]);
+        assert_eq!(grid.view, [3, 1, 2]);
+        assert_eq!(grid.pinned, 1);
+        grid.show_only_columns(&[]);
+        assert_eq!(grid.view, [3, 1, 2]);
+        grid.show_all_columns();
+        assert_eq!(grid.view, [3, 0, 1, 2]);
     }
 
     #[test]

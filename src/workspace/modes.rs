@@ -298,6 +298,7 @@ impl Workspace {
             },
             dont_ask: false,
             commit_cell: false,
+            save_text: false,
             own_run: false,
         });
         cx.notify();
@@ -407,6 +408,7 @@ impl Workspace {
             verdict,
             dont_ask,
             commit_cell,
+            save_text,
             own_run,
         }) = self
             .profile_mut()
@@ -447,6 +449,9 @@ impl Workspace {
                     // The input the prompt went up over closes with the
                     // commit, so the dialog hands the keyboard to the grid.
                     self.focus_before_dialog.replace(Some(grid));
+                }
+                if save_text {
+                    self.save_cell_text(cx);
                 }
                 // Re-checked rather than run outright: raising Read-only to
                 // Full for a DROP answers "may this connection do this at

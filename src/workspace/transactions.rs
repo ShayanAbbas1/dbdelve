@@ -311,8 +311,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Quit, unless a transaction is open that quitting would roll back: then
-    /// ask first. Quit again, or its button, quits whatever is open.
+    /// Quit, unless a transaction is open that quitting would roll back or a
+    /// text editor holds unsaved text: then ask first. Quit again, or its
+    /// button, quits whatever is open.
     pub(crate) fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         self.leave(Leaving::Quit, cx);
     }
@@ -327,8 +328,19 @@ impl Workspace {
         }
     }
 
-    /// Whether the app may go now: nothing a quit would roll back is open, or
-    /// the user was asked and asked again. Otherwise the question goes up.
+    /// [`Self::leave`] for work that ended in the background. Landing under the
+    /// question it is not the user asking again: the answer then carries it out.
+    pub(crate) fn leave_when_done(&mut self, leaving: Leaving, cx: &mut Context<Self>) {
+        if self.quit_prompt {
+            self.leaving = leaving;
+        } else {
+            self.leave(leaving, cx);
+        }
+    }
+
+    /// Whether the app may go now: nothing a quit would roll back or lose is
+    /// open, or the user was asked and asked again. Otherwise the question goes
+    /// up.
     pub(crate) fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(profile) = self
             .profiles
@@ -344,7 +356,7 @@ impl Workspace {
             );
             return false;
         }
-        if self.open_transactions().is_empty() {
+        if self.open_transactions().is_empty() && self.unsaved_text(cx).is_empty() {
             self.quit_prompt = false;
             return !self.hold_boards(boards::Exit::Quit, cx);
         }
@@ -361,6 +373,15 @@ impl Workspace {
         self.profiles
             .iter()
             .filter(|profile| profile.any_transaction_open())
+            .map(|profile| profile.name.as_str())
+            .collect()
+    }
+
+    /// The connections a text editor holds unsaved text on, by name.
+    pub(crate) fn unsaved_text(&self, cx: &App) -> Vec<&str> {
+        self.profiles
+            .iter()
+            .filter(|profile| profile.session.has_unsaved_text(None, cx))
             .map(|profile| profile.name.as_str())
             .collect()
     }

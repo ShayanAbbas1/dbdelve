@@ -1962,7 +1962,7 @@ bar restored, put back or waiting on the tab's edits opens nothing.
   is centred on the primary display.
 - **Passwords** go through `keyring`, never into `profiles.toml`: Keychain on
   macOS, Secret Service on Linux, Credential Manager on Windows. So do an
-  SSH key's passphrase, an SSH password and a proxy's password, each as an
+  SSH or Snowflake key's passphrase, an SSH password and a proxy's password, each as an
   item per profile in a service of its own.
 - **An edit form never holds a saved secret.** It says which are saved
   (`saved_secrets`, a background read whose values are dropped on its

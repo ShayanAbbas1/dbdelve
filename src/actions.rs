@@ -246,6 +246,9 @@ actions!(
         // `cmd-v` nothing else took -- in the sidebar, say -- by importing.
         MenuImportRowsFromClipboard,
         EditCell,
+        // The larger editor for a text or JSON value, on whatever is being
+        // edited: a cell, a row panel field or a field of the New row form.
+        EditText,
         CopySelection,
         CopyCell,
         HideColumn,
@@ -344,5 +347,7 @@ actions!(
         UsersListNext,
         UsersListFirst,
         UsersListLast,
+        ColumnPickerNext,
+        ColumnPickerPrev,
     ]
 );

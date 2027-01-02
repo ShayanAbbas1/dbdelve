@@ -19,9 +19,10 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Div,
-    Entity, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, StyledText, Task, Window, div, prelude::FluentBuilder, px,
+    Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Task,
+    Window, div, prelude::FluentBuilder, px,
 };
 use gpui_base::{
     SelectableText,
@@ -47,13 +48,14 @@ use gpui_component::{
 use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
-        AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
-        CustomRowLimit, ExplainQuery, FormatQuery, HidePane, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
-        RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
-        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitLeft,
-        SplitRight, SplitUp, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
-        ToggleResults, ToggleRowPanel, ToggleSplit,
+        AcceptCompletion, AddFilter, CancelQuery, ColumnPickerNext, ColumnPickerPrev,
+        CommitTransaction, CopyCell, CopySelection, CustomRowLimit, ExplainQuery, FormatQuery,
+        HidePane, ImportRows, ImportRowsFromClipboard, LimitTarget, NewQuery, NewRow, NextPage,
+        PreviousPage, QueryChoice, QueryMenu, RemoveFilter, RollbackTransaction, RunQuery,
+        SaveQuery, SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator,
+        SetFilterRaw, SetRowLimit, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleAutoCommit,
+        ToggleComment, ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel,
+        ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -82,8 +84,8 @@ use crate::{
     theme::{ConnectionColor, Theme, fonts, layout, theme},
     ui::{
         Code, Control, Tone, button, choice_button, chord_for, chord_hint, code_highlights,
-        compact_count, group_thousands, icon_button, icon_label_button, keycap_text, keycaps,
-        kind_color, object_icon, reconnect_button, row_icon, rows_label, section_label,
+        compact_count, group_thousands, highlighted, icon_button, icon_label_button, keycap_text,
+        keycaps, kind_color, object_icon, reconnect_button, row_icon, rows_label, section_label,
     },
     workspace::{DdlText, error_in_buffer},
 };
@@ -2314,6 +2316,23 @@ fn render_new_row_panel(
                                 .text_color(t.text_faint)
                                 .child(field.data_type.clone()),
                         )
+                        .children(field.text_kind(engine).map(|_| {
+                            icon_button(
+                                ("insert-text", index),
+                                icon::TEXT_EDITOR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("insert-text-{index}"))
+                            .tab_stop(false)
+                            .tooltip(crate::i18n::t("result_grid.edit_in_a_larger_editor"))
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    workspace.edit_field_text(index, window, cx)
+                                },
+                            ))
+                        }))
                         .child(
                             choice_button(
                                 ("insert-default", index),
@@ -2348,7 +2367,7 @@ fn render_new_row_panel(
                 .child(
                     div()
                         .relative()
-                        .child(Input::new(&field.input).small())
+                        .child(Textarea::new(&field.input).small())
                         .children(
                             field
                                 .date_card
@@ -2381,7 +2400,7 @@ fn render_new_row_panel(
                                     )
                                 }),
                         )
-                        // Captured: a single-line input swallows `up` and
+                        // Captured: the input would move its caret on `up` and
                         // `down`, and Enter would otherwise be its own.
                         .capture_action(cx.listener(move |workspace, _: &input::MoveUp, _, cx| {
                             if workspace.step_insert_choice(index, -1, cx) {
@@ -2396,7 +2415,11 @@ fn render_new_row_panel(
                             },
                         ))
                         .capture_action(cx.listener(
-                            move |workspace, _: &input::Enter, window, cx| {
+                            move |workspace, enter: &input::Enter, window, cx| {
+                                // `shift-enter` stays a newline.
+                                if enter.shift {
+                                    return;
+                                }
                                 if workspace.pick_insert_choice(index, None, window, cx) {
                                     cx.stop_propagation();
                                 }
@@ -3422,7 +3445,18 @@ fn render_result_body(
     };
 
     let mut max_width = px(layout::INSPECTOR_MAX_WIDTH);
-    let mut body = div().size_full().flex().min_h_0();
+    let mut body = div().size_full().flex().min_h_0().relative().when(
+        results.read(cx).delegate().column_picker_open,
+        |body| {
+            body.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .child(column_picker(results, t)),
+            )
+        },
+    );
     if let Some(panel) = row_panel {
         let available = panel.reveal.available.clone();
         if available.get() > px(0.) {
@@ -4430,6 +4464,9 @@ fn render_row_inspector(
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
                             .map(|field| field.input.clone());
+                        let text = input
+                            .as_ref()
+                            .and_then(|_| results.read(cx).delegate().text_kind(row_ix, col_ix));
                         let chips = input
                             .is_some()
                             .then(|| chips.get(col_ix).cloned().flatten())
@@ -4509,6 +4546,32 @@ fn render_row_inspector(
                                                             })
                                                         },
                                                     )
+                                            }))
+                                            .children(text.map(|_| {
+                                                icon_button(
+                                                    ("edit-row-text", col_ix),
+                                                    icon::TEXT_EDITOR,
+                                                    Tone::Quiet,
+                                                    Control::Compact,
+                                                    t,
+                                                )
+                                                .debug_selector(move || {
+                                                    format!("edit-row-text-{col_ix}")
+                                                })
+                                                .tab_stop(false)
+                                                .tooltip(crate::i18n::t(
+                                                    "result_grid.edit_in_a_larger_editor",
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |workspace, _, window, cx| {
+                                                        workspace.edit_cell_text(
+                                                            (row_ix, col_ix),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
                                             }))
                                             .children(copy),
                                     ),
@@ -5267,6 +5330,493 @@ pub(crate) fn render_hidden_columns(
         }))
         .into_any_element()
     })
+}
+
+/// Keyboard place in Choose Columns: the uniform list only mounts the rows
+/// on screen, so Tab, Down and Page Down have to move this cursor and scroll.
+struct ColumnPickerNav {
+    scroll: gpui::UniformListScrollHandle,
+    cursor: usize,
+    query: String,
+    handles: Vec<FocusHandle>,
+    pending_focus: Option<usize>,
+}
+
+/// A disabled checkbox does not track focus, so the last visible column and
+/// every column while an edit is pending stay off the keyboard.
+fn column_picker_locked(grid: &ResultGrid, index: usize) -> bool {
+    if !grid.can_choose_columns() {
+        return true;
+    }
+    let visible = grid.columns().len().saturating_sub(grid.hidden_columns());
+    visible == 1 && grid.visible_columns().get(index).copied() == Some(true)
+}
+
+fn column_picker_enabled_position(
+    shown: &[usize],
+    table: &Entity<TableState<ResultGrid>>,
+    cx: &App,
+    start: usize,
+    dir: isize,
+) -> Option<usize> {
+    let grid = table.read(cx).delegate();
+    let mut position = start as isize;
+    while position >= 0 && (position as usize) < shown.len() {
+        let index = position as usize;
+        if !column_picker_locked(grid, shown[index]) {
+            return Some(index);
+        }
+        position += dir;
+    }
+    None
+}
+
+fn column_picker(results: &Entity<TableState<ResultGrid>>, t: Theme) -> impl IntoElement {
+    let results = results.clone();
+    let target = results.clone();
+    gpui_component::popover::Popover::new(("column-picker", results.entity_id()))
+        .anchor(gpui::Anchor::TopLeft)
+        .trigger(button("columns-anchor", "", Tone::Quiet, Control::Compact, t).invisible())
+        .open(true)
+        .on_open_change(move |open, window, cx| {
+            window.refresh();
+            target.update(cx, |table, cx| {
+                table.delegate_mut().column_picker_open = *open;
+                cx.notify();
+            });
+        })
+        .content(move |_, window, cx| {
+            // A new result drops the picker without a dismiss event. Return
+            // focus only if it still belongs to a control inside this picker.
+            let scope = window.use_keyed_state("column-picker-focus", cx, |window, cx| {
+                cx.observe_in(
+                    &results,
+                    window,
+                    |scope: &mut gpui::FocusHandle, table, window, cx| {
+                        if !table.read(cx).delegate().column_picker_open
+                            && scope.contains_focused(window, cx)
+                        {
+                            table.focus_handle(cx).focus(window, cx);
+                        }
+                    },
+                )
+                .detach();
+                cx.focus_handle()
+            });
+            let search = window.use_keyed_state("column-search", cx, |window, cx| {
+                let input =
+                    InputState::new(window, cx).placeholder(crate::i18n::t("views.find_columns"));
+                input.focus(window, cx);
+                input
+            });
+            let typed = search.read(cx).value().to_string();
+            let query = crate::fuzzy::Query::new(&typed);
+            let mut fuzzy = crate::fuzzy::Fuzzy::new();
+            let (total, visible, selection, can_choose, matches) = {
+                let grid = results.read(cx).delegate();
+                let total = grid.columns().len();
+                let visible = total - grid.hidden_columns();
+                let matches = (!query.is_empty()).then(|| {
+                    grid.columns()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, column)| {
+                            fuzzy.matches(&query, &column.name).then_some(index)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (
+                    total,
+                    visible,
+                    grid.visible_columns(),
+                    grid.can_choose_columns(),
+                    matches,
+                )
+            };
+            let count = matches.as_ref().map_or(total, Vec::len);
+            let shown = matches
+                .clone()
+                .unwrap_or_else(|| (0..total).collect::<Vec<_>>());
+            let row_height = layout::chrome(28.);
+            let nav = window.use_keyed_state("column-picker-nav", cx, |_, cx| ColumnPickerNav {
+                scroll: gpui::UniformListScrollHandle::new(),
+                cursor: 0,
+                query: String::new(),
+                handles: (0..total).map(|_| cx.focus_handle()).collect(),
+                pending_focus: None,
+            });
+            nav.update(cx, |nav, cx| {
+                if nav.handles.len() != total {
+                    nav.handles = (0..total).map(|_| cx.focus_handle()).collect();
+                    nav.cursor = 0;
+                    nav.pending_focus = None;
+                }
+                if nav.query != typed {
+                    nav.query = typed.clone();
+                    nav.cursor = 0;
+                    nav.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                }
+                if nav.cursor >= count {
+                    nav.cursor = count.saturating_sub(1);
+                }
+            });
+            let search_focus = search.read(cx).focus_handle(cx);
+            let pending = nav.read(cx).pending_focus;
+            if let Some(index) = pending {
+                nav.update(cx, |nav, _| nav.pending_focus = None);
+                // A disabled checkbox never mounts its handle.
+                if column_picker_locked(results.read(cx).delegate(), index) {
+                    search_focus.focus(window, cx);
+                } else if let Some(handle) = nav.read(cx).handles.get(index).cloned() {
+                    handle.focus(window, cx);
+                }
+            }
+            let rows_table = results.clone();
+            let matches = matches.map(Rc::new);
+            let indices = matches.clone();
+            let handles = nav.read(cx).handles.clone();
+            let draw_query = crate::fuzzy::Query::new(&typed);
+            let restore_search = search_focus.clone();
+            let rows = gpui::uniform_list(
+                "column-options",
+                count,
+                cx.processor(move |_, range: std::ops::Range<usize>, window, cx| {
+                    // The list also asks for one item to measure row height.
+                    // That range is not the viewport.
+                    let measuring = count > 1 && range.len() == 1;
+                    // A wheel scroll unmounts rows outside this range. Focus
+                    // left on that handle has no dispatch path, so Escape
+                    // would miss the picker and close the form under it.
+                    if !measuring
+                        && let Some(column) =
+                            handles.iter().position(|handle| handle.is_focused(window))
+                    {
+                        let mounted = range.clone().any(|position| {
+                            indices.as_ref().map_or(position, |rows| rows[position]) == column
+                        });
+                        if !mounted {
+                            restore_search.focus(window, cx);
+                        }
+                    }
+                    let grid = rows_table.read(cx).delegate();
+                    let mut fuzzy = crate::fuzzy::Fuzzy::new();
+                    range
+                        .filter_map(|position| {
+                            let index = indices.as_ref().map_or(position, |rows| rows[position]);
+                            let column = grid.columns().get(index)?;
+                            let checked = *selection.get(index)?;
+                            let locked = !grid.can_choose_columns() || (checked && visible == 1);
+                            let table = rows_table.clone();
+                            let handle = handles.get(index)?.clone();
+                            let ranges = fuzzy.highlights(&draw_query, &column.name);
+                            Some(
+                                div().key_context("ColumnPickerOption").child(
+                                    gpui_base::Checkbox::new(("column-option", index))
+                                        .track_focus(&handle)
+                                        .checked(checked)
+                                        .disabled(locked)
+                                        .accessibility_label(column.name.clone())
+                                        .focus(|style| style.bg(t.element_hover))
+                                        .debug_selector(move || format!("column-option-{index}"))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(layout::SPACE_SM))
+                                        .h(px(row_height))
+                                        .px(px(layout::SPACE_SM))
+                                        .rounded_md()
+                                        .child(
+                                            div()
+                                                .w(px(layout::chrome(layout::ICON_SIZE)))
+                                                .children(
+                                                    checked.then(|| row_icon(t, icon::CHECK)),
+                                                ),
+                                        )
+                                        .child(
+                                            div().min_w_0().flex_1().truncate().child(highlighted(
+                                                column.name.clone(),
+                                                &ranges,
+                                                t,
+                                            )),
+                                        )
+                                        .when_some(column.data_type.clone(), |row, kind| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(layout::chrome(104.)))
+                                                    .truncate()
+                                                    .text_color(t.text_muted)
+                                                    .child(kind),
+                                            )
+                                        })
+                                        .when(locked, |row| row.text_color(t.text_muted))
+                                        .when(!locked, |row| {
+                                            row.cursor_pointer()
+                                                .hover(|style| style.bg(t.element_hover))
+                                                .on_change(move |_, _, window, cx| {
+                                                    table.update(cx, |table, cx| {
+                                                        if !table.delegate().can_choose_columns() {
+                                                            return;
+                                                        }
+                                                        table
+                                                            .delegate_mut()
+                                                            .toggle_picker_column(index);
+                                                        result_grid::relaid(table, cx);
+                                                        cx.notify();
+                                                    });
+                                                    window.refresh();
+                                                })
+                                        }),
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .w_full()
+            .h(px(row_height * count.min(10) as f32))
+            .track_scroll(&nav.read(cx).scroll);
+            let key_nav = nav.clone();
+            let key_shown = shown.clone();
+            let key_table = results.clone();
+            let tab_nav = nav.clone();
+            let tab_shown = shown.clone();
+            let tab_table = results.clone();
+            let prev_nav = nav.clone();
+            let prev_shown = shown.clone();
+            let prev_table = results.clone();
+            let key_search = search_focus.clone();
+            let tab_search = search_focus.clone();
+            let prev_search = search_focus;
+            div()
+                .id("column-picker")
+                .key_context("ColumnPicker")
+                .track_focus(scope.read(cx))
+                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                    column_picker_key(
+                        event,
+                        &key_nav,
+                        &key_shown,
+                        &key_search,
+                        &key_table,
+                        window,
+                        cx,
+                    );
+                })
+                .capture_action(move |_: &ColumnPickerNext, window, cx| {
+                    column_picker_step(
+                        1,
+                        &tab_nav,
+                        &tab_shown,
+                        false,
+                        Some(&tab_search),
+                        &tab_table,
+                        window,
+                        cx,
+                    );
+                })
+                .capture_action(move |_: &ColumnPickerPrev, window, cx| {
+                    column_picker_step(
+                        -1,
+                        &prev_nav,
+                        &prev_shown,
+                        false,
+                        Some(&prev_search),
+                        &prev_table,
+                        window,
+                        cx,
+                    );
+                })
+                .w(px(layout::chrome(310.)))
+                .flex()
+                .flex_col()
+                .gap(px(layout::SPACE_XS))
+                .text_size(px(layout::chrome(layout::TEXT_SM)))
+                .text_color(t.text)
+                .child(
+                    div()
+                        .debug_selector(|| "column-search".into())
+                        .child(Input::new(&search).cleanable(true).w_full()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(crate::i18n::tf(
+                            "views.visible_of_total",
+                            &[("visible", &visible), ("total", &total)],
+                        ))
+                        .child({
+                            let table = results.clone();
+                            button(
+                                "show-all-columns",
+                                crate::i18n::t("views.show_all"),
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(|| "show-all-columns".into())
+                            .disabled(!can_choose || visible == total)
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    table.update(cx, |table, cx| {
+                                        if !table.delegate().can_choose_columns() {
+                                            return;
+                                        }
+                                        table.delegate_mut().show_all_columns();
+                                        result_grid::relaid(table, cx);
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                )
+                .when_some(matches, |panel, indices| {
+                    let table = results.clone();
+                    panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(crate::i18n::tf("views.matching", &[("count", &count)]))
+                            .child(
+                                button(
+                                    "only-matches",
+                                    crate::i18n::t("views.show_only_matches"),
+                                    Tone::Quiet,
+                                    Control::Compact,
+                                    t,
+                                )
+                                .debug_selector(|| "only-matches".into())
+                                .disabled(!can_choose || count == 0)
+                                .on_click(cx.listener(
+                                    move |_, _, _, cx| {
+                                        table.update(cx, |table, cx| {
+                                            table.delegate_mut().show_only_columns(&indices);
+                                            result_grid::relaid(table, cx);
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                })
+                .when(count == 0, |list| {
+                    list.child(crate::i18n::t("views.no_matching_columns"))
+                })
+                .when(count > 0, |list| list.child(rows))
+        })
+}
+
+fn column_picker_key(
+    event: &KeyDownEvent,
+    nav: &Entity<ColumnPickerNav>,
+    shown: &[usize],
+    search: &FocusHandle,
+    table: &Entity<TableState<ResultGrid>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if shown.is_empty() {
+        return;
+    }
+    let key = event.keystroke.key.as_str();
+    let option_focused = nav
+        .read(cx)
+        .handles
+        .iter()
+        .any(|handle| handle.is_focused(window));
+    let step = match key {
+        "down" => 1,
+        "up" => -1,
+        "pagedown" => 10,
+        "pageup" => -10,
+        _ => return,
+    };
+    // Left and right stay with the search caret. Down from the field enters
+    // the list; Tab from the field still walks Show All and the first options.
+    if !option_focused && !search.is_focused(window) {
+        return;
+    }
+    column_picker_step(
+        step,
+        nav,
+        shown,
+        search.is_focused(window),
+        None,
+        table,
+        window,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn column_picker_step(
+    step: isize,
+    nav: &Entity<ColumnPickerNav>,
+    shown: &[usize],
+    from_search: bool,
+    leave_to: Option<&FocusHandle>,
+    table: &Entity<TableState<ResultGrid>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if shown.is_empty() {
+        return;
+    }
+    let option_focused = nav
+        .read(cx)
+        .handles
+        .iter()
+        .any(|handle| handle.is_focused(window));
+    let current = nav
+        .read(cx)
+        .handles
+        .iter()
+        .enumerate()
+        .find_map(|(index, handle)| handle.is_focused(window).then_some(index))
+        .and_then(|column| shown.iter().position(|&shown| shown == column))
+        .unwrap_or_else(|| {
+            if from_search && step > 0 {
+                usize::MAX
+            } else {
+                nav.read(cx).cursor
+            }
+        });
+    let dir = if step >= 0 { 1 } else { -1 };
+    let next = if current == usize::MAX {
+        column_picker_enabled_position(shown, table, cx, 0, 1)
+    } else {
+        let raw = current.saturating_add_signed(step).min(shown.len() - 1);
+        if raw == current {
+            None
+        } else {
+            column_picker_enabled_position(shown, table, cx, raw, dir)
+        }
+    };
+    let Some(next) = next.filter(|&next| current == usize::MAX || next != current) else {
+        // Tab and Shift-Tab leave the list at its ends. Stopping here would
+        // trap the keyboard; Down and Page Down stay clamped.
+        if option_focused && let Some(search) = leave_to {
+            search.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if option_focused || from_search {
+            cx.stop_propagation();
+        }
+        return;
+    };
+    let column = shown[next];
+    nav.update(cx, |nav, _| {
+        nav.cursor = next;
+        nav.pending_focus = Some(column);
+        nav.scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+    });
+    cx.stop_propagation();
+    window.refresh();
 }
 
 /// Whether the view in front is sorted in memory, on any grid with columns to

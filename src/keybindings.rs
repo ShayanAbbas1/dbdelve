@@ -26,29 +26,29 @@ use crate::actions::CloseRelative;
 use crate::{
     actions::{
         About, AcceptCompletion, AddFilter, ApplyEdits, CancelQuery, CheckForUpdates, ClearFilter,
-        CloseAllTabs, CloseTab, CollapseAllSchemas, CommandPalette, CommitTransaction,
-        ConfirmDialog, CopyCell, CopyDiagnostics, CopyPlan, CopyResults, CopyRow, CopyRows,
-        CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
-        DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
-        Disconnect, DisconnectAgents, EditCell, ExpandAllSchemas, ExplainQuery, FindInDiagram,
-        FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar, FollowForeignKey,
-        FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers, HidePane,
-        ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
-        MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
-        NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
-        OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
-        PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious, PalettePreviousScope,
-        PaletteRowActions, PaletteScopeLeft, PaletteScopeRight, PreviousDialogButton, PreviousEdit,
-        PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
-        RefreshRelation, ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery,
-        SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-        SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
-        ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
-        SubmitConnection, SwitchConnection, TickDialogBox, ToggleAgentPanel, ToggleAutoCommit,
-        ToggleComment, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
-        ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
-        ToggleSplit, ToggleStructure, UsersListFirst, UsersListLast, UsersListNext,
-        UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
+        CloseAllTabs, CloseTab, CollapseAllSchemas, ColumnPickerNext, ColumnPickerPrev,
+        CommandPalette, CommitTransaction, ConfirmDialog, CopyCell, CopyDiagnostics, CopyPlan,
+        CopyResults, CopyRow, CopyRows, CopySelection, CycleMode, DeleteRow, DiagramFindNext,
+        DiagramFindPick, DiagramFindPrevious, DiagramFocusDown, DiagramFocusLeft,
+        DiagramFocusRight, DiagramFocusUp, DiscardEdits, Disconnect, DisconnectAgents, EditCell,
+        EditText, ExpandAllSchemas, ExplainQuery, FindInDiagram, FocusPaneDown, FocusPaneLeft,
+        FocusPaneRight, FocusPaneUp, FocusSidebar, FollowForeignKey, FormatQuery, FuzzyOpen,
+        GoToColumn, Hide, HideColumn, HideOthers, HidePane, ImportConnections, ImportRows,
+        ImportRowsFromClipboard, Minimize, MoveTabLeft, MoveTabRight, NewConnection, NewProject,
+        NewQuery, NewRow, NextDialogButton, NextEdit, NextPage, NextProfile, NextResult, NextTab,
+        OpenDiagramStructure, OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem,
+        OpenSqlFiles, PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope,
+        PalettePrevious, PalettePreviousScope, PaletteRowActions, PaletteScopeLeft,
+        PaletteScopeRight, PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile,
+        PreviousResult, PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations,
+        ResetEditorZoom, RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything,
+        SelectDatabase, SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll,
+        ShowAllColumns, ShowEditor, ShowMessages, ShowReferences, SortActiveColumn, SplitDown,
+        SplitLeft, SplitRight, SplitUp, SubmitConnection, SwitchConnection, TickDialogBox,
+        ToggleAgentPanel, ToggleAutoCommit, ToggleComment, ToggleJsonResults, ToggleMapResults,
+        ToggleNextJoin, TogglePinColumn, ToggleResults, ToggleResultsFocus, ToggleRowEdit,
+        ToggleRowPanel, ToggleSidebar, ToggleSplit, ToggleStructure, UsersListFirst, UsersListLast,
+        UsersListNext, UsersListPrevious, ZoomEditorIn, ZoomEditorOut,
     },
     db::ExplainMode,
     export::FixedCopy,
@@ -267,6 +267,8 @@ registry! {
     ("zoom_editor_out", "keybindings.zoom_editor_out", None, ["secondary--"], ZoomEditorOut),
     ("reset_editor_zoom", "keybindings.reset_editor_zoom", None, ["secondary-0"], ResetEditorZoom),
     ("edit_cell", "keybindings.edit_cell", Some("DataTable"), ["enter"], EditCell),
+    // Unscoped: a cell, the row panel and the New row form share no context.
+    ("edit_text", "keybindings.edit_text", None, ["secondary-e"], EditText),
     ("copy", "keybindings.copy", Some("DataTable"), ["secondary-c"], CopySelection),
     // Copy's chord before Copy copied rows, kept so a chord put on it still
     // copies the active cell alone.
@@ -401,6 +403,10 @@ registry! {
     ("users_list_next", "keybindings.users_list_next", Some("UsersList"), ["down"], UsersListNext),
     ("users_list_first", "keybindings.users_list_first", Some("UsersList"), ["home"], UsersListFirst),
     ("users_list_last", "keybindings.users_list_last", Some("UsersList"), ["end"], UsersListLast),
+    // Tab is the window root's focus move. A focused column option takes it
+    // so the uniform list can scroll the next option into view.
+    ("column_picker_next", "keybindings.column_picker_next", Some("ColumnPickerOption"), ["tab"], ColumnPickerNext),
+    ("column_picker_previous", "keybindings.column_picker_previous", Some("ColumnPickerOption"), ["shift-tab"], ColumnPickerPrev),
 }
 
 /// The bindings that exist on this platform. macOS-only actions stay out of
@@ -484,6 +490,7 @@ pub(crate) fn chords_for<'a>(
         // Preserve shortcuts assigned before this default was introduced.
         _ if (spec.macos_only
             || spec.id == "toggle_agent_panel"
+            || spec.id == "edit_text"
             || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
                 other.id != spec.id
@@ -566,6 +573,14 @@ mod tests {
             .unwrap();
         let overrides = HashMap::from([("run_query".into(), "secondary-i x".into())]);
         assert!(chords_for(spec, &overrides).is_empty());
+    }
+
+    #[test]
+    fn the_text_editor_yields_to_an_existing_shortcut() {
+        let spec = available_registry().find(|s| s.id == "edit_text").unwrap();
+        let overrides = HashMap::from([("run_query".into(), "secondary-e".into())]);
+        assert!(chords_for(spec, &overrides).is_empty());
+        assert_eq!(chords_for(spec, &HashMap::new()), ["secondary-e"]);
     }
 
     #[test]
