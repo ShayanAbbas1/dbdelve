@@ -4073,6 +4073,12 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("{selector} is not drawn"));
     cx.simulate_click(bounds.center(), gpui::Modifiers::default());
     settle(cx);
+    // A following click needs the panel controls at their final positions.
+    if matches!(selector, "agent-chat" | "agent-chat-pending" | "hide-chat")
+        && cx.debug_bounds("agent-panel-slide").is_some()
+    {
+        advance_motion(cx, 200);
+    }
 }
 
 /// A failed cleanup with no profile or region of its own.
@@ -60458,6 +60464,91 @@ fn a_chart_and_its_dashboard_never_rerun_the_query(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn agent_panel_slides_reverses_and_respects_motion_settings(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        resize_to(&workspace, cx, 1400., false);
+        workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
+        settle(cx);
+        let width =
+            |cx: &mut VisualTestContext| cx.debug_bounds("agent-panel-slide").map(|b| b.size.width);
+        cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 60);
+        let opening = width(cx).expect("opening");
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        assert!(opening > gpui::px(0.) && opening < panel.size.width);
+        assert!(cx.update(|window, cx| workspace.read(cx).chat_input_focused(window, cx)));
+        advance_motion(cx, 150);
+        assert_eq!(width(cx), None);
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            panel.size.width
+        );
+
+        cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 60);
+        let closing = width(cx).expect("closing");
+        assert!(closing > gpui::px(0.) && closing < opening);
+        assert!(editor_has_keyboard(&workspace, cx));
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert_eq!(width(cx), Some(closing));
+        workspace.update(cx, |w, cx| w.set_use_animations(false, cx));
+        settle(cx);
+        assert_eq!(width(cx), None);
+        assert!(cx.debug_bounds("agent-panel").is_some());
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+
+        workspace.update(cx, |w, cx| {
+            w.set_use_animations(true, cx);
+            cx.set_reduce_motion(true);
+        });
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
+        assert_eq!(width(cx), None);
+        assert!(cx.debug_bounds("agent-panel").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn narrow_welcome_slides_the_full_agent_panel_and_restores_focus(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        crate::IGNORE_ENVIRONMENT.set(true);
+        let (workspace, cx) = launch_with_settings(cx, "ai_features = true\nwelcomed = true", "");
+        resize_to(&workspace, cx, 700., true);
+        cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 60);
+        let panel = cx.debug_bounds("agent-panel").unwrap();
+        assert!(panel.size.width >= gpui::px(696.));
+        assert!(panel.left() > gpui::px(0.) && panel.left() < panel.size.width);
+        cx.update(|window, cx| {
+            let url = workspace.read(cx).welcome_url.focus_handle(cx);
+            url.focus(window, cx);
+            assert!(url.is_focused(window));
+        });
+        advance_motion(cx, 150);
+        assert_eq!(cx.debug_bounds("agent-panel-slide"), None);
+        assert!(cx.update(|window, cx| workspace.read(cx).chat_input_focused(window, cx)));
+        cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 60);
+        assert!(cx.debug_bounds("agent-panel-slide").is_some());
+        advance_motion(cx, 150);
+        assert!(cx.debug_bounds("agent-panel").is_none());
+        assert!(cx.update(|window, cx| {
+            workspace
+                .read(cx)
+                .welcome_url
+                .focus_handle(cx)
+                .is_focused(window)
+        }));
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite(cx);
@@ -60470,6 +60561,7 @@ fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &m
         cx.simulate_input("select 42");
         let before = history_sql(&workspace, cx);
         cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 200);
         settle(cx);
         assert!(!editor_has_keyboard(&workspace, cx));
         cx.simulate_keystrokes("secondary-enter");
@@ -60498,6 +60590,7 @@ fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &m
             "{panel:?} to {wider:?}"
         );
         cx.simulate_keystrokes("secondary-i");
+        advance_motion(cx, 200);
         settle(cx);
         assert!(cx.debug_bounds("agent-panel").is_none());
         assert!(editor_has_keyboard(&workspace, cx));
@@ -60509,6 +60602,13 @@ fn the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out(cx: &m
         cx.simulate_keystrokes("secondary-shift-p");
         cx.simulate_input("Toggle agent panel");
         cx.simulate_keystrokes("enter");
+        advance_motion(cx, 60);
+        assert!(cx.debug_bounds("agent-panel-slide").is_some());
+        assert_eq!(
+            cx.debug_bounds("agent-panel").unwrap().size.width,
+            wider.size.width
+        );
+        advance_motion(cx, 150);
         settle(cx);
         assert_eq!(
             cx.debug_bounds("agent-panel").unwrap().size.width,
@@ -65845,7 +65945,8 @@ fn chat_composer_enters_once_without_moving_on_input(cx: &mut TestAppContext) {
         cx.update(|_, cx| cx.set_reduce_motion(false));
         workspace.update(cx, |w, cx| w.set_ai_features(true, cx));
         settle(cx);
-        click_selector(cx, "agent-chat");
+        cx.simulate_keystrokes("secondary-i");
+        settle(cx);
         let top = |cx: &mut VisualTestContext| cx.debug_bounds("chat-composer").unwrap().top();
         let start = top(cx);
         advance_motion(cx, 75);

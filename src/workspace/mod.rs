@@ -595,6 +595,9 @@ pub(crate) struct Workspace {
     dashboard: Option<result_chart::Dashboard>,
     chat: Option<chat::Chat>,
     chat_open: bool,
+    chat_slide: Option<panel_slide::PanelSlide>,
+    chat_focus: FocusHandle,
+    welcome_focus: FocusHandle,
     /// Whether the titlebar MCP popover is open.
     pub(crate) agent_popover_open: bool,
     /// Whether the confirmation dialog for setting `execute_sql` writes to Auto
@@ -888,6 +891,9 @@ impl Workspace {
             dashboard: None,
             chat: None,
             chat_open: false,
+            chat_slide: None,
+            chat_focus: cx.focus_handle(),
+            welcome_focus: cx.focus_handle(),
             agent_popover_open: false,
             agent_writes_auto_prompt: false,
             ai_listed_profiles: HashSet::new(),
@@ -2111,25 +2117,8 @@ impl Workspace {
     fn set_sidebar_hidden(&mut self, hidden: bool, cx: &App) {
         if self.sidebar_hidden != hidden {
             self.sidebar_hidden = hidden;
-            self.sidebar_slide = cx.animations_enabled().then(|| {
-                panel_slide::PanelSlide::begin(
-                    self.sidebar_slide,
-                    hidden,
-                    std::time::Instant::now(),
-                )
-            });
+            self.sidebar_slide = panel_slide::PanelSlide::toggle(self.sidebar_slide, hidden, cx);
         }
-    }
-
-    fn sidebar_fraction(&mut self, cx: &App) -> Option<f32> {
-        // Recheck the preference during exit so switching motion off settles immediately.
-        let slide = self.sidebar_slide.take()?;
-        if !cx.animations_enabled() {
-            return None;
-        }
-        let fraction = slide.sample(std::time::Instant::now())?;
-        self.sidebar_slide = Some(slide);
-        Some(fraction)
     }
 
     /// Puts the sidebar back at its width after a window resize, and takes the
@@ -2300,15 +2289,62 @@ impl Workspace {
             .into_any_element()
         })
     }
+
+    fn sliding_chat(
+        &self,
+        main: AnyElement,
+        chat: AnyElement,
+        width: gpui::Pixels,
+        fraction: f32,
+        window: &Window,
+    ) -> AnyElement {
+        window.request_animation_frame();
+        div()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(main),
+            )
+            .child(
+                panel_slide::clipped_panel(
+                    div().h_full().child(chat),
+                    width,
+                    fraction,
+                    !self.chat_open,
+                )
+                .debug_selector(|| "agent-panel-slide".into()),
+            )
+            .into_any_element()
+    }
+
     fn with_side_panel(
         &self,
         main_pane: AnyElement,
         right: Option<AnyElement>,
+        slide: Option<f32>,
         window: &Window,
+        cx: &App,
     ) -> AnyElement {
         if let Some(panel) = right {
             let max = window.viewport_size().width / 2.;
             let min = px(layout::AGENT_PANEL_MIN_WIDTH).min(max);
+            if let Some(fraction) = slide {
+                let width = self
+                    .right_split
+                    .read(cx)
+                    .sizes()
+                    .get(1)
+                    .copied()
+                    .unwrap_or(px(layout::AGENT_PANEL_WIDTH))
+                    .clamp(min, max);
+                return self.sliding_chat(main_pane, panel, width, fraction, window);
+            }
             h_resizable("workspace-right-split")
                 .with_state(&self.right_split)
                 .child(
@@ -2333,13 +2369,15 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
-        let slide = self.sidebar_fraction(cx);
+        let slide = panel_slide::PanelSlide::fraction(&mut self.sidebar_slide, cx);
         if slide.is_none() {
             self.settle_sidebar(window, cx);
         }
-        // Tab can return to a filter while the closing tree is still mounted.
+        // Tab can return to a control while its closing panel is still mounted.
         // Hand focus back before the last frame removes its dispatch path.
-        if self.sidebar_hidden && self.sidebar_focus.contains_focused(window, cx) {
+        if (self.sidebar_hidden && self.sidebar_focus.contains_focused(window, cx))
+            || (!self.chat_open && self.chat_focus.contains_focused(window, cx))
+        {
             self.refocus_front();
         }
         let folded = self.sidebar_hidden && slide.is_none();
@@ -2725,7 +2763,18 @@ impl Render for Workspace {
                 .children(self.render_agent_popover(cx))
                 .children(self.palette.clone());
         }
+        let chat_slide = panel_slide::PanelSlide::fraction(&mut self.chat_slide, cx);
         let Some(profile) = self.profile() else {
+            let narrow = window.viewport_size().width
+                < px(2. * (layout::WELCOME_WIDTH + 2. * layout::SPACE_LG));
+            // Tab can also reach the welcome form as the full-width chat replaces it.
+            if narrow
+                && self.chat_open
+                && self.welcome_focus.contains_focused(window, cx)
+                && let Some(chat) = &self.chat
+            {
+                chat.focus(window, cx);
+            }
             return div()
                 .id("welcome")
                 // A data file dropped anywhere on the window opens in DuckDB.
@@ -2776,11 +2825,8 @@ impl Render for Workspace {
                 .children(self.render_queries_notice(t, cx))
                 .child(div().flex_1().min_h_0().overflow_hidden().child({
                     let right = self.render_chat(window, cx);
-                    if window.viewport_size().width
-                        < px(2. * (layout::WELCOME_WIDTH + 2. * layout::SPACE_LG))
-                        && let Some(chat) = right
-                    {
-                        div()
+                    if narrow && let Some(chat) = right {
+                        let chat = div()
                             .size_full()
                             .flex()
                             .flex_col()
@@ -2795,12 +2841,36 @@ impl Render for Workspace {
                                     .child(message)
                             }))
                             .child(div().flex_1().min_h_0().child(chat))
-                            .into_any_element()
+                            .into_any_element();
+                        if let Some(fraction) = chat_slide {
+                            // On small windows chat replaces the entire welcome surface.
+                            let width = window.viewport_size().width;
+                            let welcome = div()
+                                .relative()
+                                .track_focus(&self.welcome_focus)
+                                .w(width)
+                                .h_full()
+                                .child(self.render_welcome(window, cx))
+                                .when(self.chat_open, |pane| {
+                                    pane.child(div().absolute().inset_0().occlude())
+                                });
+                            self.sliding_chat(
+                                welcome.into_any_element(),
+                                chat,
+                                width,
+                                fraction,
+                                window,
+                            )
+                        } else {
+                            chat
+                        }
                     } else {
                         self.with_side_panel(
                             self.render_welcome(window, cx).into_any_element(),
                             right,
+                            chat_slide,
                             window,
+                            cx,
                         )
                     }
                 }))
@@ -3760,7 +3830,7 @@ impl Render for Workspace {
         let right = self
             .render_chat(window, cx)
             .or_else(|| self.render_dashboard(window, cx));
-        let main_pane = self.with_side_panel(main_pane, right, window);
+        let main_pane = self.with_side_panel(main_pane, right, chat_slide, window, cx);
         let tab_exposed = profile.session.import_rows.is_none()
             && !self.settings_open
             && self.text_editor_in_front().is_none();

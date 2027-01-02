@@ -901,8 +901,20 @@ impl Chat {
     }
 }
 
-// Keep the input mounted and focused. Only the outer surface moves on
-// entry. Typing never resets it or starts an animation per keystroke.
+// Sample on the workspace so moving the composer into the resizable split
+// at the end of the panel slide does not replay its entrance.
+pub(super) fn enter(pane: gpui::Div, window: &mut Window, cx: &mut App) -> gpui::Div {
+    let enter = Presence::new("composer-enter", true)
+        .transition(Transition::new(Duration::from_millis(200)))
+        .sample(window, cx)
+        .progress;
+    pane.when(enter < 1., |pane| {
+        pane.relative()
+            .top(px(8. * (1. - enter)))
+            .opacity(0.55 + 0.45 * enter)
+    })
+}
+
 #[derive(gpui::IntoElement)]
 struct Surface {
     pane: gpui::Div,
@@ -914,10 +926,6 @@ struct Surface {
 impl gpui::RenderOnce for Surface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = self.theme;
-        let enter = Presence::new("composer-enter", true)
-            .transition(Transition::new(Duration::from_millis(200)))
-            .sample(window, cx)
-            .progress;
         let focus = transition(
             "composer-focus",
             if self.focused { 1_f32 } else { 0. },
@@ -926,11 +934,6 @@ impl gpui::RenderOnce for Surface {
             cx,
         );
         self.pane
-            .when(enter < 1., |pane| {
-                pane.relative()
-                    .top(px(8. * (1. - enter)))
-                    .opacity(0.55 + 0.45 * enter)
-            })
             .border_color(if self.warning {
                 t.danger.alpha(0.7)
             } else {
