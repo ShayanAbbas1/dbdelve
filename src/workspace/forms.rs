@@ -3181,6 +3181,12 @@ impl Workspace {
         if self.palette.is_none() && (raised || !self.dialogs_hold_keyboard(window, cx)) {
             if front == Some("settings") {
                 self.settings_search.focus_handle(cx).focus(window, cx);
+            } else if front == Some("text-editor")
+                && let Some(open) = self.text_editor_in_front()
+            {
+                // As it opens, and again as a prompt over it goes.
+                open.editor
+                    .update(cx, |editor, cx| editor.focus(window, cx));
             } else {
                 self.dialog_focus.focus(window, cx);
             }
@@ -3269,7 +3275,7 @@ impl Workspace {
             // The role form's Tab reaches its buttons (`step_role_form`).
             Some(
                 "board" | "import-rows" | "schema-export" | "csv-options" | "filter-picker"
-                | "role-form" | "settings",
+                | "role-form" | "settings" | "text-editor",
             )
             | None => 0,
             Some("show-grants") => 1,
@@ -3773,12 +3779,12 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn render_discard_confirmation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = popup_theme(cx);
-        let pending = self.profile()?.session.pending_discard.as_ref()?;
-        if pending.unsaved {
-            return None;
-        }
+    /// The discard prompt's title and its sentence.
+    pub(crate) fn discard_question(
+        &self,
+        pending: &crate::session::PendingDiscard,
+        cx: &App,
+    ) -> (&'static str, String) {
         // Close All Tabs holds the unsaved files with them, for the question
         // after this one.
         let held = 1 + pending
@@ -3786,17 +3792,40 @@ impl Workspace {
             .iter()
             .filter(|tab| self.would_lose_on_close(**tab, cx))
             .count();
-        let (title, sentence) = match pending.row {
+        // Only a close drops a text editor's text.
+        let text = matches!(pending.then, crate::session::AfterEdits::Close { .. })
+            && self.profile().is_some_and(|profile| {
+                pending
+                    .tabs()
+                    .any(|tab| profile.session.has_unsaved_text(Some(tab), cx))
+            });
+        match pending.row {
             _ if held > 1 => (
                 crate::i18n::t("forms.close_tabs"),
                 crate::i18n::tf(
-                    "forms.tabs_have_cell_edits_that_have_not",
+                    match text {
+                        true => "forms.tabs_have_unsaved_text_or_cell_edits",
+                        false => "forms.tabs_have_cell_edits_that_have_not",
+                    },
                     &[("held", &held)],
                 ),
             ),
             Some(_) => pending.then.discards_refused_row(),
+            None if text => (
+                crate::i18n::t("palette.close_tab"),
+                crate::i18n::t("forms.this_tab_has_unsaved_text_or_cell_edits").into(),
+            ),
             None => pending.then.discards(),
-        };
+        }
+    }
+
+    pub(crate) fn render_discard_confirmation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = popup_theme(cx);
+        let pending = self.profile()?.session.pending_discard.as_ref()?;
+        if pending.unsaved {
+            return None;
+        }
+        let (title, sentence) = self.discard_question(pending, cx);
         let cancel_workspace = cx.entity().downgrade();
         let discard_workspace = cancel_workspace.clone();
 
@@ -4210,23 +4239,35 @@ impl Workspace {
         )
     }
 
-    /// What Quit asks while a transaction is open: quitting ends every
-    /// session, and the server rolls back what an open transaction ran.
+    /// What Quit asks while a transaction is open or a text editor holds
+    /// unsaved text: quitting ends every session, the server rolls back what
+    /// an open transaction ran, and the text is kept nowhere.
     pub(crate) fn render_quit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_prompt {
             return None;
         }
         let open = self.open_transactions();
-        if open.is_empty() {
+        let unsaved = self.unsaved_text(cx);
+        let mut said = Vec::new();
+        if !open.is_empty() {
+            said.push(crate::i18n::tf(
+                "forms.a_transaction_is_open_on_quitting_ends",
+                &[("open_join", &(open.join(", ")))],
+            ));
+        }
+        if !unsaved.is_empty() {
+            said.push(crate::i18n::tf(
+                "forms.a_text_editor_holds_unsaved_text_on_quitting",
+                &[("names", &(unsaved.join(", ")))],
+            ));
+        }
+        if said.is_empty() {
             return None;
         }
         Some(self.question(
             "quit",
             crate::i18n::t("forms.quit"),
-            crate::i18n::tf(
-                "forms.a_transaction_is_open_on_quitting_ends",
-                &[("open_join", &(open.join(", ")))],
-            ),
+            said.join(" "),
             [
                 (
                     "cancel-quit",

@@ -77,6 +77,9 @@ fn forget_what_was_read(profile: &mut Profile, window: &mut Window, cx: &mut Con
     profile.session.clear_prompts();
     profile.session.apply_review = None;
     profile.session.insert_form = None;
+    // A cell's too: its grid can keep rows of the old target until it is read
+    // again, and saved then the text would be written to the new one.
+    profile.session.text_editors.clear();
 }
 
 /// Which grid of `profile` holds cell edits nobody applied, said as the start
@@ -1911,6 +1914,7 @@ impl Workspace {
             if let Some(profile) = self.profiles.get_mut(index) {
                 discarded |= profile.session.apply_review.is_some()
                     || profile.session.insert_form.is_some()
+                    || profile.session.has_unsaved_text(None, cx)
                     || profile
                         .session
                         .queries
@@ -2293,6 +2297,18 @@ impl Workspace {
             );
             return false;
         }
+        // Every one of them closes with what was read. Not part of
+        // `unapplied_edits`: a disconnect asks that too, and keeps them.
+        if self
+            .profile()
+            .is_some_and(|profile| profile.session.has_unsaved_text(None, cx))
+        {
+            self.note(
+                crate::i18n::t("profiles.a_text_editor_holds_unsaved_text_so").into(),
+                cx,
+            );
+            return false;
+        }
         // A switch reconnects or drops the sessions open for other
         // databases, and the server rolls back what the transaction ran.
         if self.profile().is_some_and(Profile::any_transaction_open) {
@@ -2624,6 +2640,15 @@ impl Workspace {
             return;
         };
         profile.left_database = false;
+        // Said after what the connect says of the database.
+        if profile.session.has_unsaved_text(None, cx) {
+            let said = profile.session.notice.take().unwrap_or_default();
+            let said = format!(
+                "{said} {}",
+                crate::i18n::t("profiles.the_unsaved_text_of_its_text_editors")
+            );
+            profile.session.notice = Some(said.trim_start().to_string());
+        }
         self.leave_database(window, cx);
         self.remember_profiles(cx);
     }

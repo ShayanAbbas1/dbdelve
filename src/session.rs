@@ -22,7 +22,7 @@ use std::{
 
 use gpui::{App, AppContext, Context, Entity, SharedString, Window};
 use gpui_component::{
-    input::{CompletionProvider, EditorState, InputEvent, InputState},
+    input::{CompletionProvider, EditorState, InputEvent, InputState, TextareaState},
     resizable::ResizableState,
     table::TableState,
     tree::{TreeEvent, TreeState},
@@ -34,7 +34,7 @@ use crate::{
     db::{
         CancelToken, Catalog, Connection, ConnectionConfig, Databases, DbError, Engine,
         ExplainMode, Include, Levels, Relation, RelationKind, Routine, Row, Shown, Structure,
-        Syntax, Target,
+        Syntax, Target, TextKind,
     },
     explain::{self, Plan, analysis::Analysis},
     explorer::{
@@ -53,7 +53,7 @@ use crate::{
     structure_grid::StructureGrid,
     theme::ConnectionColor,
     ui::row_readout,
-    workspace::{DdlText, SchemaExportDialog},
+    workspace::{DdlText, SchemaExportDialog, TextEditor},
 };
 
 /// Asked by a keep-alive ping once it holds its session: whether the session
@@ -1714,6 +1714,8 @@ pub(crate) struct Session {
     /// because the two are halves of one flow: the form collects, the review
     /// shows the statement it generated, and only Run sends it.
     pub(crate) insert_form: Option<InsertForm>,
+    /// The larger editors open on text and JSON values, one to a tab.
+    pub(crate) text_editors: Vec<TextEditor>,
     /// The Import Rows dialog, over the whole workspace while this profile is
     /// in front. Tied to no tab: the table need not be open.
     pub(crate) import_rows: Option<ImportDialog>,
@@ -1942,7 +1944,9 @@ pub(crate) struct InsertForm {
 pub(crate) struct InsertField {
     pub(crate) column: String,
     pub(crate) data_type: String,
-    pub(crate) input: Entity<InputState>,
+    /// Of several lines, for the values that have them. Enter breaks none,
+    /// Shift-Enter does.
+    pub(crate) input: Entity<TextareaState>,
     /// The `NULL` chip is on. Exclusive with `touched`: whichever happened
     /// last wins, and NULL clears the box.
     pub(crate) nulled: bool,
@@ -1958,6 +1962,16 @@ pub(crate) struct InsertField {
     /// The calendar and time field under it, where the column holds dates or
     /// times.
     pub(crate) date_card: Option<Entity<crate::date_card::DateCard>>,
+}
+
+impl InsertField {
+    /// What the text editor opens the field as. Not where a list is offered:
+    /// a value of those has nothing to edit.
+    pub(crate) fn text_kind(&self, engine: Engine) -> Option<TextKind> {
+        engine
+            .text_kind(&self.data_type)
+            .filter(|_| self.choices.is_none())
+    }
 }
 
 /// A catalog a database switch kept, with the configuration the switch
@@ -2127,6 +2141,8 @@ pub(crate) struct PendingRun {
     /// The mode refused a grid cell's commit, whose input waits open behind
     /// the prompt: raising the mode carries the commit through.
     pub(crate) commit_cell: bool,
+    /// The mode refused the text editor's save, whose text waits in it.
+    pub(crate) save_text: bool,
     /// Raised by `execute_own`, so `Settings::run_unreadable` applies to it.
     pub(crate) own_run: bool,
 }
@@ -2247,6 +2263,11 @@ pub(crate) enum StaleResume {
     /// The cell as well as the value: the row panel stages into cells other
     /// than the active one.
     Stage((usize, usize), NewValue),
+    /// The text editor on a cell, from the row panel's field or the grid's.
+    Text {
+        cell: (usize, usize),
+        panel: bool,
+    },
     Delete,
     NewRow,
 }
@@ -2390,6 +2411,7 @@ impl Session {
             apply_review: None,
             draft_out: Vec::new(),
             insert_form: None,
+            text_editors: Vec::new(),
             import_rows: None,
             pending_run: None,
             pending_export: None,
@@ -2486,6 +2508,18 @@ impl Session {
     /// to bring it forward from.
     pub(crate) fn forget(&mut self, tab: Tab) {
         forget_tab(&mut self.insert_form, &mut self.apply_review, tab);
+        self.close_text_editor(tab);
+    }
+
+    /// Whether a text editor on `tab`, or on any tab, holds text not saved.
+    pub(crate) fn has_unsaved_text(&self, tab: Option<Tab>, cx: &App) -> bool {
+        self.text_editors
+            .iter()
+            .any(|open| tab.is_none_or(|tab| open.tab == tab) && open.is_unsaved(cx))
+    }
+
+    pub(crate) fn close_text_editor(&mut self, tab: Tab) {
+        self.text_editors.retain(|open| open.tab != tab);
     }
 
     pub(crate) fn apply_review_covers(&self, tab: Tab) -> bool {

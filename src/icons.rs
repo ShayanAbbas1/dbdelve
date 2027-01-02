@@ -32,6 +32,7 @@ const PIN_FILLED_DATA: IconData = IconData {
 
 const ICONS: &[(&str, &IconData)] = &[
     ("icons/chart.svg", icondata_lu::LuChartColumn),
+    ("icons/maximize-2.svg", icondata_lu::LuMaximize2),
     ("icons/git-fork.svg", icondata_lu::LuGitFork),
     ("icons/chevron-down.svg", icondata_lu::LuChevronDown),
     ("icons/chevron-right.svg", icondata_lu::LuChevronRight),
@@ -218,6 +219,7 @@ pub mod icon {
     pub const RESULTS: &str = "icons/panel-bottom.svg";
     /// Switches the row panel between reading a row and editing it.
     pub const EDIT: &str = "icons/pencil.svg";
+    pub const TEXT_EDITOR: &str = "icons/maximize-2.svg";
     /// A column header's sort state: which way the server ordered the rows, or
     /// that it could be asked to.
     pub const SORT_UP: &str = "icons/sort-ascending.svg";
@@ -477,6 +479,7 @@ mod tests {
             icon::CHECK,
             icon::CLOSE,
             icon::COPY,
+            icon::TEXT_EDITOR,
             icon::SAVE,
             icon::RENAME,
             icon::RUN,

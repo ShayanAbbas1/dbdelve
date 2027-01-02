@@ -2316,6 +2316,23 @@ fn render_new_row_panel(
                                 .text_color(t.text_faint)
                                 .child(field.data_type.clone()),
                         )
+                        .children(field.text_kind(engine).map(|_| {
+                            icon_button(
+                                ("insert-text", index),
+                                icon::TEXT_EDITOR,
+                                Tone::Quiet,
+                                Control::Compact,
+                                t,
+                            )
+                            .debug_selector(move || format!("insert-text-{index}"))
+                            .tab_stop(false)
+                            .tooltip(crate::i18n::t("result_grid.edit_in_a_larger_editor"))
+                            .on_click(cx.listener(
+                                move |workspace, _, window, cx| {
+                                    workspace.edit_field_text(index, window, cx)
+                                },
+                            ))
+                        }))
                         .child(
                             choice_button(
                                 ("insert-default", index),
@@ -2350,7 +2367,7 @@ fn render_new_row_panel(
                 .child(
                     div()
                         .relative()
-                        .child(Input::new(&field.input).small())
+                        .child(Textarea::new(&field.input).small())
                         .children(
                             field
                                 .date_card
@@ -2383,7 +2400,7 @@ fn render_new_row_panel(
                                     )
                                 }),
                         )
-                        // Captured: a single-line input swallows `up` and
+                        // Captured: the input would move its caret on `up` and
                         // `down`, and Enter would otherwise be its own.
                         .capture_action(cx.listener(move |workspace, _: &input::MoveUp, _, cx| {
                             if workspace.step_insert_choice(index, -1, cx) {
@@ -2398,7 +2415,11 @@ fn render_new_row_panel(
                             },
                         ))
                         .capture_action(cx.listener(
-                            move |workspace, _: &input::Enter, window, cx| {
+                            move |workspace, enter: &input::Enter, window, cx| {
+                                // `shift-enter` stays a newline.
+                                if enter.shift {
+                                    return;
+                                }
                                 if workspace.pick_insert_choice(index, None, window, cx) {
                                     cx.stop_propagation();
                                 }
@@ -4438,6 +4459,9 @@ fn render_row_inspector(
                         let input = inputs
                             .and_then(|inputs| inputs.fields.get(col_ix)?.as_ref())
                             .map(|field| field.input.clone());
+                        let text = input
+                            .as_ref()
+                            .and_then(|_| results.read(cx).delegate().text_kind(row_ix, col_ix));
                         let chips = input
                             .is_some()
                             .then(|| chips.get(col_ix).cloned().flatten())
@@ -4514,6 +4538,32 @@ fn render_row_inspector(
                                                                 .build(window, cx)
                                                         })
                                                     })
+                                            }))
+                                            .children(text.map(|_| {
+                                                icon_button(
+                                                    ("edit-row-text", col_ix),
+                                                    icon::TEXT_EDITOR,
+                                                    Tone::Quiet,
+                                                    Control::Compact,
+                                                    t,
+                                                )
+                                                .debug_selector(move || {
+                                                    format!("edit-row-text-{col_ix}")
+                                                })
+                                                .tab_stop(false)
+                                                .tooltip(crate::i18n::t(
+                                                    "result_grid.edit_in_a_larger_editor",
+                                                ))
+                                                .on_click(cx.listener(
+                                                    move |workspace, _, window, cx| {
+                                                        workspace.edit_cell_text(
+                                                            (row_ix, col_ix),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
                                             }))
                                             .children(copy),
                                     ),

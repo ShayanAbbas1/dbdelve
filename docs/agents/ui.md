@@ -271,6 +271,55 @@ Scrolled out of sight with its input the card is not drawn, so it gives the
 keyboard back first (`choices::under_input`'s `clipped`). In the row panel a pick
 is staged at once, as one from a list is.
 
+### The editor for text and JSON
+
+A text or JSON value opens in a larger editor (`workspace/text_editor.rs`) from
+the same three inputs: by Edit Text in Editor (`EditText`, `secondary-e`) or the
+button beside the input. It is a dialog and not a taller cell, since the table's
+keys reach the grid from anything focused inside it, and Enter has to be a line
+break. Its text stays its own until Save (the Run Query chord, or the button)
+stages it through the place it came from, so staging, review and the write gates
+are the ones typing goes through. A save the mode refuses leaves the text in the
+editor, and allowing the mode carries on with it. Unchanged text stages nothing.
+`escape` closes the editor alone and drops its text without asking; the next one
+is the edit's or the form's. NULL, DEFAULT and empty stay with the menu and the
+chips.
+
+`Engine::text_kind` reads the column's type. A text column's value that is a
+JSON object or array opens as JSON too, since SQLite, MariaDB and SQL Server
+have no type that says so. JSON gets highlighting, a mark where it stops being
+valid and Format. Invalid JSON can still be saved: the server decides. Nothing
+is formatted unasked, and Format moves whitespace alone
+(`text_editor::format_json`), because a parsed document written back loses
+repeated keys and long numbers.
+
+A value with a line break, of any type and on any engine, has no input in the
+cell: a single-line input drops the breaks, and Enter would stage what is left.
+Enter or a double click opens the editor instead (`ResultGrid::begin_edit`
+refuses it), and stepping onto such a cell from another's input only moves the
+ring there. The row panel and the New row form have inputs of several lines.
+
+Each tab has its own editor, hidden while another tab is in front, and closing
+the tab asks before unsaved text goes (`Workspace::would_lose_on_close`), as
+quitting does for every tab of every connection (`Workspace::may_quit`). While
+the editor is in front, the covered tab's shortcuts, the palette, the settings
+and Import Rows are off. What can still change the rows under it was started
+elsewhere: a reconnect, a Row send, an import or a Commit or Roll Back landing.
+Unsaved text therefore holds off every read of the rows nobody asked for
+(`Workspace::keeps_rows`), the idle close and a database switch. A read already
+out that kept its rows on screen leaves them there when text was typed
+meanwhile, and the tab is still owed it. An editor
+nothing was typed in holds nothing off, and closes once its rows were read again
+or its form is gone (`drop_outdated_text_editor`). A save onto other rows than
+it opened on is refused, and pointing the connection at another target closes
+it. Only a mode prompt its own Save raised saves on approval
+(`PendingRun::save_text`). Text typed in the cell's input or a row panel field
+moves into the editor while it is open, or leaving that input would stage it,
+and back as the editor is closed, where that input still shows. In plain text
+Enter inserts the line break alone, without the editor's indent, which would be
+stored. Values above 1 MB (`MAX_BYTES`) are not opened:
+the text is laid out and the JSON checked on the main thread.
+
 ## The Users and roles tab
 
 `users_view.rs` draws it and only asks: what a row or a button wants goes back as a `UsersEvent`, and `workspace/users.rs` does it through the review and `sql::is_generated_role_change`. The list has its own key context, `UsersList` (the list's focus handle, taken when the tab comes to the front and by a click on a row), so a form's field or a dialog keeps its arrows. `users_list_previous`, `_next`, `_first` and `_last` (Up, Down, Home, End, rebindable in Settings) move the pick as a click does, with a fresh `Select` so the reach is read, and scroll the row into view. Up and Down wrap, as the palette's do. No list in the app binds PageUp or PageDown, so these do not.

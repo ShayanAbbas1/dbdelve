@@ -421,7 +421,7 @@ impl Workspace {
         // The rows on screen carry edits nobody has applied. A visit is not a
         // request to replace them, so the tab stays owed its reload, and asks
         // nothing: the next refresh the user asks for is the one that asks.
-        if self.has_unapplied_edits(Tab::Object(id), cx) {
+        if self.keeps_rows(Tab::Object(id), cx) {
             return;
         }
 
@@ -1985,8 +1985,7 @@ impl Workspace {
                         return;
                     }
                     // The page `requery_relation` held back for this key.
-                    if waited && pages_by_key && !workspace.has_unapplied_edits(Tab::Object(id), cx)
-                    {
+                    if waited && pages_by_key && !workspace.keeps_rows(Tab::Object(id), cx) {
                         workspace.requery_relation(id, |_, _, _, _| true, cx);
                     }
                 })
