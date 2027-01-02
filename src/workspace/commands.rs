@@ -1355,12 +1355,7 @@ impl Workspace {
             Command::SetViewSorting(client) => self.set_view_sorting(client, window, cx),
             Command::SetEditMode(mode) => self.set_edit_mode(mode, cx),
             Command::FollowForeignKey => self.follow_foreign_key(&FollowForeignKey, window, cx),
-            // The button only adds the bar, and the pointer that pressed it
-            // goes on to click into it; the keyboard has to be put there.
-            Command::AddFilter => {
-                self.add_filter(&AddFilter, window, cx);
-                self.focus_filter(window, cx);
-            }
+            Command::AddFilter => self.add_filter(&AddFilter, window, cx),
             Command::ToggleNextJoin => self.toggle_next_join(&ToggleNextJoin, window, cx),
             Command::ShowReferences => self.show_references(&ShowReferences, window, cx),
             Command::OpenReference(source, index) => {

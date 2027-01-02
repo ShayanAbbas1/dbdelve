@@ -119,6 +119,7 @@ impl Workspace {
         &mut self,
         id: u64,
         before: Option<Vec<FilterRow>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let engine = self.engine();
@@ -159,10 +160,15 @@ impl Workspace {
         };
         // A filter the tab already has runs nothing, as `changed_filter` will
         // say, so it asks nothing either.
-        if current.trim() != derived.trim()
-            && self.held_for_edits(Tab::Object(id), AfterEdits::Filter { before }, cx)
-        {
-            return false;
+        if current.trim() != derived.trim() {
+            let then = AfterEdits::Filter { before };
+            if !self.stage_open_inputs(id, window, cx) {
+                self.put_back(Tab::Object(id), then);
+                return false;
+            }
+            if self.held_for_edits(Tab::Object(id), then, cx) {
+                return false;
+            }
         }
         self.clear_notice();
         self.requery_relation(
@@ -173,6 +179,64 @@ impl Workspace {
         true
     }
 
+    /// Stage what is typed in tab `id`'s open cell and in the row panel, which
+    /// new rows would drop without a word. `false` when either refused its
+    /// text, which then stays where it was typed.
+    fn stage_open_inputs(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(grid) = self
+            .profile()
+            .and_then(|profile| profile.session.results(Tab::Object(id)).cloned())
+        else {
+            return true;
+        };
+        // A bar's menu hands the keyboard back to what had it before, and an
+        // open cell's input goes with the rows.
+        let input = grid.read(cx).delegate().input_focus(cx);
+        if input.is_some() && self.left_with_filter != window.focused(cx) {
+            self.left_with_filter = input;
+        }
+        // Writes being sent take no edit. `held_for_edits` stops for staged
+        // ones and not for text, nor for a Delete row, which stages nothing.
+        if self
+            .profile()
+            .is_some_and(|profile| !profile.session.may_stage_into(Tab::Object(id)))
+        {
+            let typed = self.has_unstaged_text(Tab::Object(id), cx);
+            if typed {
+                self.note(
+                    crate::i18n::t("tabs.this_tab_s_edits_are_still_being").into(),
+                    cx,
+                );
+            }
+            return !typed;
+        }
+        if self.stage_row_inputs(cx).1 {
+            return false;
+        }
+        let cell = grid.read(cx).delegate();
+        if cell.has_draft(cx)
+            && let Some(reason) = cell.commit_refusal(cx)
+        {
+            self.note(reason.into(), cx);
+            return false;
+        }
+        let staged = grid.update(cx, |table, cx| {
+            cx.notify();
+            let typing = table.focus_handle(cx).contains_focused(window, cx);
+            let staged = table.delegate_mut().commit_edit(cx);
+            // The input is gone, and a filter box may have the keyboard.
+            if staged && typing {
+                table.focus_handle(cx).focus(window, cx);
+            }
+            staged
+        });
+        if !staged {
+            self.ask_mode_for_cell(cx);
+            self.note(crate::i18n::t("filters.press_esc_in_the_cell").into(), cx);
+        }
+        staged
+    }
+
     /// [`Self::apply_filter`] after a change to the bars, or the bars put back
     /// as they were in `before` when the engine refuses the result. Left
     /// changed, the bars would not be the ones the tab's filter came from, and
@@ -181,6 +245,7 @@ impl Workspace {
         &mut self,
         id: u64,
         before: Option<Vec<FilterRow>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let engine = self.engine();
@@ -196,7 +261,7 @@ impl Workspace {
                 self.note(sentence.to_string(), cx);
                 false
             }
-            (_, before) => self.apply_filter(id, before, cx),
+            (_, before) => self.apply_filter(id, before, window, cx),
         }
     }
 
@@ -257,6 +322,7 @@ impl Workspace {
         &mut self,
         id: u64,
         input: &Entity<EditorState>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let value = input.read(cx).value().to_string();
@@ -267,10 +333,10 @@ impl Workspace {
         {
             row.applied = value;
         }
-        self.apply_changed_filter(id, before, cx);
+        self.apply_changed_filter(id, before, window, cx);
     }
 
-    /// Add a bar to the active preview, ready to be filled in. Nothing runs
+    /// Add a bar to the active preview and put the cursor in it. Nothing runs
     /// yet: a bar with no value narrows nothing.
     pub(crate) fn add_filter(
         &mut self,
@@ -278,11 +344,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Over a modal the stroke is the modal's, as in `focus_sidebar`.
+        if self.palette.is_some() || self.dialog_in_front.get().is_some() || self.form.is_some() {
+            return;
+        }
         let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
             return;
         };
         self.push_filter_row(id, window, cx);
-        cx.notify();
+        self.focus_filter(window, cx);
     }
 
     /// Take a bar away and ask again without it.
@@ -295,6 +365,7 @@ impl Workspace {
         let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
             return;
         };
+        self.left_with_filter = window.focused(cx);
         let row = action.row;
         let before = self.filter_rows_mut(id).map(|rows| rows.clone());
         match self.filter_rows_mut(id) {
@@ -312,7 +383,7 @@ impl Workspace {
             }
             _ => return,
         }
-        self.apply_changed_filter(id, before, cx);
+        self.apply_changed_filter(id, before, window, cx);
         cx.notify();
     }
 
@@ -348,7 +419,7 @@ impl Workspace {
                 input.set_placeholder(value_placeholder(engine, false, operator), window, cx);
             });
         }
-        let ran = self.apply_changed_filter(id, before, cx);
+        let ran = self.apply_changed_filter(id, before, window, cx);
         if was_raw {
             self.leave_filter_box(id, action.row, input, ran, window, cx);
         }
@@ -388,7 +459,7 @@ impl Workspace {
                 .clone()
                 .update(cx, |input, cx| input.set_selected_range(caret, cx));
         }
-        let ran = self.apply_changed_filter(id, before, cx);
+        let ran = self.apply_changed_filter(id, before, window, cx);
         self.leave_filter_box(id, action.row, input, ran, window, cx);
         cx.notify();
     }
@@ -482,7 +553,7 @@ impl Workspace {
                 cx,
             );
         });
-        if self.apply_changed_filter(id, before, cx) {
+        if self.apply_changed_filter(id, before, window, cx) {
             self.show_filter_choices(id, action.row, window, cx);
         }
         // An operator that takes no value takes the box away, and the focus path
@@ -503,7 +574,7 @@ impl Workspace {
     pub(crate) fn toggle_filter_join(
         &mut self,
         action: &ToggleFilterJoin,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.active_object_id() else {
@@ -514,7 +585,7 @@ impl Workspace {
             Some(filter) => filter.conjunction = filter.conjunction.toggled(),
             None => return,
         }
-        self.apply_changed_filter(id, before, cx);
+        self.apply_changed_filter(id, before, window, cx);
         cx.notify();
     }
 
@@ -542,6 +613,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Over a modal the stroke is the modal's, as in `focus_sidebar`.
+        if self.palette.is_some() || self.dialog_in_front.get().is_some() || self.form.is_some() {
+            return;
+        }
         let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
             return;
         };
@@ -549,26 +624,27 @@ impl Workspace {
             return;
         };
         let before = std::mem::take(filters);
+        self.left_with_filter = window.focused(cx);
         if before
             .iter()
             .any(|row| row.value.focus_handle(cx).is_focused(window))
         {
             self.refocus_front();
         }
-        self.apply_filter(id, Some(before), cx);
+        self.apply_filter(id, Some(before), window, cx);
         cx.notify();
     }
 
     /// Put the cursor in the active preview's filter, adding the bar to type
-    /// into when the stack is empty: the ask is to filter, and an empty stack
-    /// has nowhere to do it.
+    /// into when none has a box: the ask is to filter, and an empty stack, or
+    /// one only asking whether values are there, has nowhere to do it.
     pub(crate) fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Tab::Object(id)) = self.profile().map(|profile| profile.session.active) else {
             return;
         };
         if self
             .filter_rows_mut(id)
-            .is_some_and(|filters| filters.is_empty())
+            .is_some_and(|filters| !filters.iter().any(FilterRow::shows_value))
         {
             self.push_filter_row(id, window, cx);
         }

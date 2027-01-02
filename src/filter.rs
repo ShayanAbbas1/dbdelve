@@ -350,11 +350,15 @@ pub(crate) fn filter_row(
         shape_value(&mut state, engine, raw, operator, completions, window, cx);
         state
     });
-    cx.subscribe(&input, move |workspace, input, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            workspace.submit_filter(id, &input, cx);
-        }
-    })
+    cx.subscribe_in(
+        &input,
+        window,
+        move |workspace, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                workspace.submit_filter(id, input, window, cx);
+            }
+        },
+    )
     .detach();
     // A column's bar holds a bare value, whose quotes are its own.
     if raw {

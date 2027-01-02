@@ -18852,7 +18852,7 @@ fn a_refused_bar_edit_leaves_the_bars_as_they_ran(cx: &mut TestAppContext) {
             workspace.update(cx, |workspace, cx| {
                 let input = workspace.filter_rows_mut(id).unwrap()[0].value.clone();
                 input.update(cx, |input, cx| input.set_value("a%b", window, cx));
-                workspace.submit_filter(id, &input, cx);
+                workspace.submit_filter(id, &input, window, cx);
             })
         });
         let (bars, notice) = saved(cx);
@@ -43968,7 +43968,9 @@ fn a_refresh_sort_filter_or_row_limit_over_a_draft_asks_first(cx: &mut TestAppCo
             input.update(cx, |input, cx| input.set_value("id = 2", window, cx));
             input
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), Some("discard"));
         assert!(matches!(
@@ -44056,7 +44058,9 @@ fn cancelling_the_discard_prompt_puts_a_changed_filter_bar_back(cx: &mut TestApp
             input.update(cx, |input, cx| input.set_value("tit", window, cx));
             input
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         settle(cx);
         assert_eq!(front_dialog(&workspace, cx), Some("discard"));
         press(cx, "escape");
@@ -44581,7 +44585,9 @@ fn row_mode_saves_the_dirty_row_before_a_sort_a_filter_a_refresh_or_a_row_limit(
             input.update(cx, |input, cx| input.set_value("id > 2", window, cx));
             input
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         settle_through(cx);
         assert_no_discard_prompt(&workspace, cx);
         assert_eq!(name_of(&key).as_deref(), Some("charlie"));
@@ -45625,7 +45631,9 @@ fn a_sort_or_a_filter_over_a_row_the_server_refused_asks_to_discard_the_row(
         input.update_in(cx, |input, window, cx| {
             input.set_value("id > 2", window, cx)
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         assert_asks_about_the_refused_row(&workspace, cx, &grid, history);
         answer_discard(&workspace, cx, false);
         assert_eq!(
@@ -45813,7 +45821,9 @@ fn a_refused_row_puts_a_changed_filter_bar_back(cx: &mut TestAppContext) {
         input.update_in(cx, |input, window, cx| {
             input.set_value("id = 2", window, cx)
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         settle_through(cx);
 
         assert_eq!(relation_view(&workspace, cx, id), view, "the filter stays");
@@ -45854,7 +45864,9 @@ fn filter_waiting_on_a_row_send(
     input.update_in(cx, |input, window, cx| {
         input.set_value("id = 2", window, cx)
     });
-    workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.submit_filter(id, &input, window, cx)
+    });
     (id, bars)
 }
 
@@ -45926,6 +45938,78 @@ fn a_filter_waiting_on_a_row_send_goes_back_when_the_landing_finds_another_conne
             "the filter did not run"
         );
         assert_eq!(bars_of(&workspace, cx, id), bars);
+        quit(workspace, cx);
+    });
+}
+
+/// The send has landed and released the filter, with another cell being typed
+/// in since. Nobody asked for that one to be saved.
+#[gpui::test]
+fn a_filter_released_by_a_row_send_never_saves_a_cell_being_typed_in(cx: &mut TestAppContext) {
+    use crate::session::AfterEdits;
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx)
+        });
+        let bars = bars_of(&workspace, cx, id);
+        type_in_a_cell(&grid, cx);
+        workspace.update(cx, |workspace, cx| {
+            let rows = workspace.filter_rows_mut(id).unwrap();
+            let before = Some(rows.clone());
+            rows[0].applied = "id = 2".into();
+            workspace.profile_mut().unwrap().session.resume_after =
+                Some((Tab::Object(id), AfterEdits::Filter { before }));
+            cx.notify();
+        });
+        settle_through(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
+        assert!(grid.read_with(cx, |grid, cx| grid.delegate().has_draft(cx)));
+        assert_eq!(
+            relation_view(&workspace, cx, id).0,
+            "",
+            "the filter did not run"
+        );
+        assert_eq!(bars_of(&workspace, cx, id), bars);
+        quit(workspace, cx);
+    });
+}
+
+/// The panel's text is the user's own act's, so the filter goes on once it is
+/// saved rather than taking it for something typed since.
+#[gpui::test]
+fn a_filter_saves_row_panel_text_first_and_then_runs(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let field = row_panel_input(&workspace, cx, 1);
+        cx.update(|window, cx| {
+            field.update(cx, |input, cx| input.set_value("robin", window, cx));
+        });
+        let bar = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx);
+            workspace.filter_rows_mut(id).unwrap()[0].value.clone()
+        });
+        bar.update_in(cx, |bar, window, cx| bar.set_value("id < 2", window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &bar, window, cx)
+        });
+        settle_through(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        assert_eq!(relation_view(&workspace, cx, id).0, "id < 2");
         quit(workspace, cx);
     });
 }
@@ -46581,7 +46665,9 @@ fn a_filter_asked_for_while_a_tabs_edits_are_being_sent_puts_its_bars_back(
         input.update_in(cx, |input, window, cx| {
             input.set_value("id = 2", window, cx)
         });
-        workspace.update(cx, |workspace, cx| workspace.submit_filter(id, &input, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &input, window, cx)
+        });
         assert_eq!(
             shown_notice(&workspace, cx).as_deref(),
             Some("This tab's edits are still being sent.")
@@ -46848,6 +46934,411 @@ fn reopening_filter_after_removing_its_focused_editor(cx: &mut TestAppContext) {
         assert!(cx.debug_bounds("remove-filter-0").is_none());
         click_selector(cx, "add-filter");
         assert!(cx.debug_bounds("remove-filter-0").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn add_filter_takes_typing_and_clear_all_shows_from_two_bars(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let bars = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                (workspace.filter_rows_mut(id).unwrap().iter())
+                    .map(|bar| bar.value.read(cx).value().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        click_selector(cx, "add-filter");
+        cx.simulate_input("id < 9");
+        settle(cx);
+        assert_eq!(bars(cx), ["id < 9"]);
+        assert!(cx.debug_bounds("clear-filters").is_none());
+
+        click_selector(cx, "add-filter");
+        cx.simulate_input("id > 0");
+        settle(cx);
+        assert_eq!(bars(cx), ["id < 9", "id > 0"]);
+        click_selector(cx, "clear-filters");
+        settle(cx);
+        assert!(bars(cx).is_empty());
+        assert!(cx.debug_bounds("clear-filters").is_none());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn secondary_f_on_the_grid_filters_its_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // With rows, and with the message an empty table draws for its grid.
+        for seed in [BIRDS, EMPTY_BIRDS] {
+            let (workspace, cx) = launch_on_sqlite_holding(cx, seed);
+            let id = open_own_table(&workspace, cx, "birds");
+            let grid = cx.update(|window, cx| window.focused(cx));
+            cx.simulate_keystrokes("secondary-f");
+            cx.simulate_input("id");
+            settle(cx);
+            // Back on the grid, the chord returns to the bar there is.
+            cx.update(|window, cx| grid.unwrap().focus(window, cx));
+            settle(cx);
+            cx.simulate_keystrokes("secondary-f");
+            cx.simulate_input(" < 9");
+            settle(cx);
+            let bars = workspace.update(cx, |workspace, cx| {
+                (workspace.filter_rows_mut(id).unwrap().iter())
+                    .map(|bar| bar.value.read(cx).value().to_string())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(bars, ["id < 9"]);
+            quit(workspace, cx);
+        }
+    });
+}
+
+/// The value boxes of relation tab `id`, as their text.
+fn bar_texts(workspace: &Entity<Workspace>, cx: &mut VisualTestContext, id: u64) -> Vec<String> {
+    workspace.update(cx, |workspace, cx| {
+        (workspace.filter_rows_mut(id).unwrap().iter())
+            .map(|bar| bar.value.read(cx).value().to_string())
+            .collect()
+    })
+}
+
+/// Type `robin` into the first bird's name, leaving the input open.
+fn type_in_a_cell(grid: &Grid, cx: &mut VisualTestContext) {
+    focus_grid(grid, cx);
+    ring_on(grid, cx, 0, 1);
+    cx.dispatch_action(crate::actions::EditCell);
+    settle(cx);
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("robin");
+    settle(cx);
+    assert_eq!(pending_of(grid, cx), 0, "typed, never committed");
+}
+
+#[gpui::test]
+fn a_filter_asks_about_text_typed_in_an_open_cell(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        type_in_a_cell(&grid, cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("id < 9");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.pending_discard.is_some(), "asked before it goes");
+        });
+        assert_eq!(pending_of(&grid, cx), 1);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert_eq!(pending_of(&grid, cx), 1, "kept by Cancel");
+        assert_eq!(bar_texts(&workspace, cx, id), ["id < 9"]);
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_filter_saves_text_typed_in_an_open_cell_in_row_mode(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        type_in_a_cell(&grid, cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("id < 2");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("robin")
+        );
+        assert_eq!(feelings_shown(&workspace, cx, id), "1");
+        quit(workspace, cx);
+    });
+}
+
+/// The grid's input goes with the change, and the keyboard was in it.
+#[gpui::test]
+fn removing_a_filter_while_a_cell_is_open_keeps_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "add-filter");
+        cx.simulate_input("id < 9");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let grid = relation_grid(&workspace, cx, id);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.dispatch_action(crate::actions::EditCell);
+        settle(cx);
+        click_selector(cx, "remove-filter-0");
+        settle(cx);
+        assert!(bar_texts(&workspace, cx, id).is_empty());
+        assert!(cx.update(|window, _| !window.context_stack().is_empty()));
+        quit(workspace, cx);
+    });
+}
+
+/// The bar's menu hands the keyboard back to the cell it was opened from, whose
+/// input has gone with the old rows.
+#[gpui::test]
+fn picking_an_operator_over_an_open_cell_keeps_the_keyboard(cx: &mut TestAppContext) {
+    use crate::{actions::SetFilterColumn, filter::Operator};
+
+    store::tests::with_home(|| {
+        for sending in [false, true] {
+            let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+            let id = open_own_table(&workspace, cx, "birds");
+            cx.update(|window, _| window.activate_window());
+            click_selector(cx, "add-filter");
+            cx.dispatch_action(SetFilterColumn {
+                row: 0,
+                column: "name".into(),
+            });
+            settle(cx);
+            press(cx, "escape");
+            let grid = relation_grid(&workspace, cx, id);
+            focus_grid(&grid, cx);
+            ring_on(&grid, cx, 0, 1);
+            cx.dispatch_action(crate::actions::EditCell);
+            settle(cx);
+            // A Delete row whose review was closed while it runs.
+            if sending {
+                workspace.update(cx, |workspace, _| {
+                    let session = &mut workspace.profile_mut().unwrap().session;
+                    session.draft_out.push(Tab::Object(id));
+                });
+            }
+            click_selector(cx, "filter-operator-0");
+            for operator in Operator::ALL {
+                press(cx, "down");
+                if operator == Operator::IsNull {
+                    break;
+                }
+            }
+            press(cx, "enter");
+            settle_through(cx);
+            assert_eq!(relation_view(&workspace, cx, id).0, "\"name\" IS NULL");
+            assert!(cx.update(|window, _| !window.context_stack().is_empty()));
+            quit(workspace, cx);
+        }
+    });
+}
+
+/// A filter released by one row's send and refused over the next puts its bars
+/// back: they are what the tab's filter came from.
+#[gpui::test]
+fn a_released_filter_refused_over_another_row_puts_the_bars_back(cx: &mut TestAppContext) {
+    use crate::{result_grid::NewValue, session::AfterEdits};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx)
+        });
+        let bars = bars_of(&workspace, cx, id);
+        stage(&grid, cx, 0, 1, NewValue::Value("robin".into()));
+        workspace.update(cx, |workspace, cx| {
+            let rows = workspace.filter_rows_mut(id).unwrap();
+            let before = Some(rows.clone());
+            rows[0].applied = "id = 2".into();
+            workspace.profile_mut().unwrap().session.resume_after =
+                Some((Tab::Object(id), AfterEdits::Filter { before }));
+            cx.notify();
+        });
+        settle_through(cx);
+        press(cx, "escape");
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).0, "");
+        assert_eq!(bars_of(&workspace, cx, id), bars);
+        quit(workspace, cx);
+    });
+}
+
+/// A write being sent takes no edit, so text typed meanwhile holds the filter.
+#[gpui::test]
+fn a_filter_over_a_write_being_sent_keeps_text_in_an_open_cell(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        let grid = relation_grid(&workspace, cx, id);
+        type_in_a_cell(&grid, cx);
+        workspace.update(cx, |workspace, _| {
+            let session = &mut workspace.profile_mut().unwrap().session;
+            session.draft_out.push(Tab::Object(id));
+        });
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("id < 9");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).0, "");
+        assert!(grid.read_with(cx, |grid, cx| grid.delegate().has_draft(cx)));
+        quit(workspace, cx);
+    });
+}
+
+/// Read-only refuses the cell's text, and says how to filter without it.
+#[gpui::test]
+fn a_filter_over_cell_text_read_only_refuses_says_the_way_out(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_mode(crate::sql::Mode::ReadOnly, cx)
+        });
+        let grid = relation_grid(&workspace, cx, id);
+        type_in_a_cell(&grid, cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("id < 9");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.pending_run.is_some());
+            let on_tab = session.tab_notice.as_ref().map(|(_, text)| text);
+            let notice = session.notice.as_ref().or(on_tab).expect("a notice");
+            assert!(notice.contains("press Esc in it"), "{notice}");
+        });
+        assert!(grid.read_with(cx, |grid, cx| grid.delegate().has_draft(cx)));
+
+        workspace.update(cx, |workspace, cx| workspace.approve_pending_run(cx));
+        settle(cx);
+        assert_eq!(pending_of(&grid, cx), 1, "approved, so staged");
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.profile().unwrap().session.notice, None);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn a_filter_keeps_the_keyboard_in_the_pane_it_was_started_in(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        // A pane takes the front as focus enters it, which only an active
+        // window reports.
+        cx.update(|window, _| window.activate_window());
+        let id = open_own_table(&workspace, cx, "birds");
+        let left = workspace.read_with(cx, |workspace, _| workspace.active_pane);
+        cx.dispatch_action(crate::actions::SplitRight);
+        settle(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_pane(left, window, cx)
+        });
+        settle(cx);
+        cx.simulate_keystrokes("secondary-f");
+        settle(cx);
+        settle(cx);
+        cx.simulate_input("id");
+        settle(cx);
+        assert_eq!(bar_texts(&workspace, cx, id), ["id"]);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.active_pane),
+            left
+        );
+        assert!(cx.debug_bounds("filter-mirror").is_some());
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn secondary_f_adds_a_bar_where_none_has_a_box(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "add-filter");
+        cx.dispatch_action(crate::actions::SetFilterColumn {
+            row: 0,
+            column: "name".into(),
+        });
+        settle(cx);
+        cx.dispatch_action(crate::actions::SetFilterOperator {
+            row: 0,
+            operator: crate::filter::Operator::IsNotNull,
+        });
+        settle(cx);
+        focus_grid(&relation_grid(&workspace, cx, id), cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("id < 9");
+        settle(cx);
+        assert_eq!(bar_texts(&workspace, cx, id), ["", "id < 9"]);
+        quit(workspace, cx);
+    });
+}
+
+/// Pressed from the keyboard, each of these buttons has the focus and goes with
+/// its bar.
+#[gpui::test]
+fn a_filter_button_that_goes_gives_the_grid_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        // One bar: from its box to its close button. Two: on from the last
+        // one's over AND/OR and Add filter to Clear all.
+        for (bars, stops) in [(1, 1), (2, 4)] {
+            let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+            let id = open_own_table(&workspace, cx, "birds");
+            for _ in 0..bars {
+                click_selector(cx, "add-filter");
+            }
+            for _ in 0..stops {
+                cx.update(|window, cx| window.focus_next(cx));
+                settle(cx);
+            }
+            let keystroke = gpui::Keystroke::parse("space").unwrap();
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            settle_through(cx);
+            assert!(bar_texts(&workspace, cx, id).is_empty());
+            let grid = relation_grid(&workspace, cx, id);
+            assert!(cx.update(|window, cx| grid.focus_handle(cx).is_focused(window)));
+            quit(workspace, cx);
+        }
+    });
+}
+
+#[gpui::test]
+fn clearing_unapplied_filters_leaves_an_open_cell_the_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let id = open_own_table(&workspace, cx, "birds");
+        click_selector(cx, "add-filter");
+        click_selector(cx, "add-filter");
+        let grid = relation_grid(&workspace, cx, id);
+        type_in_a_cell(&grid, cx);
+        click_selector(cx, "clear-filters");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(pending_of(&grid, cx), 1, "Enter still commits the cell");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn add_filter_leaves_an_open_dialog_its_keyboard(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_duckdb_seeded(cx, "", "", "CREATE TABLE t (id INTEGER);", "");
+        let id = open_own_table(&workspace, cx, "t");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.run_command(Command::FilterDatabases, window, cx)
+        });
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("filter-picker"));
+        let field = cx.update(|window, cx| window.focused(cx));
+        cx.dispatch_action(crate::actions::AddFilter);
+        cx.dispatch_action(crate::actions::ClearFilter);
+        settle(cx);
+        assert!(bar_texts(&workspace, cx, id).is_empty());
+        assert!(cx.update(|window, cx| window.focused(cx)) == field);
         quit(workspace, cx);
     });
 }

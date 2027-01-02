@@ -1269,7 +1269,7 @@ impl Engine {
     /// What the filter bar's raw input asks for.
     pub fn raw_filter_placeholder(self) -> &'static str {
         match self.syntax() {
-            Syntax::Sql => "SQL…",
+            Syntax::Sql => "status = 'active'",
             Syntax::Mongo => "{ status: \"active\" }",
             Syntax::Redis => "user:*",
         }

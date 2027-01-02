@@ -47,13 +47,13 @@ use gpui_component::{
 use crate::{
     InsertForm, TabKey, Workspace,
     actions::{
-        AcceptCompletion, AddFilter, CancelQuery, CommitTransaction, CopyCell, CopySelection,
-        CustomRowLimit, ExplainQuery, FormatQuery, HidePane, ImportRows, ImportRowsFromClipboard,
-        LimitTarget, NewQuery, NewRow, NextPage, PreviousPage, QueryChoice, QueryMenu,
-        RemoveFilter, RollbackTransaction, RunQuery, SaveQuery, SetDefaultRowLimit, SetEditMode,
-        SetFilterColumn, SetFilterOperator, SetFilterRaw, SetRowLimit, SplitDown, SplitLeft,
-        SplitRight, SplitUp, ToggleAutoCommit, ToggleComment, ToggleFilterJoin, ToggleNextJoin,
-        ToggleResults, ToggleRowPanel, ToggleSplit,
+        AcceptCompletion, AddFilter, CancelQuery, ClearFilter, CommitTransaction, CopyCell,
+        CopySelection, CustomRowLimit, ExplainQuery, FilterRows, FormatQuery, HidePane, ImportRows,
+        ImportRowsFromClipboard, LimitTarget, NewQuery, NewRow, NextPage, PreviousPage,
+        QueryChoice, QueryMenu, RemoveFilter, RollbackTransaction, RunQuery, SaveQuery,
+        SetDefaultRowLimit, SetEditMode, SetFilterColumn, SetFilterOperator, SetFilterRaw,
+        SetRowLimit, SplitDown, SplitLeft, SplitRight, SplitUp, ToggleAutoCommit, ToggleComment,
+        ToggleFilterJoin, ToggleNextJoin, ToggleResults, ToggleRowPanel, ToggleSplit,
     },
     db,
     db::{Engine, ExplainMode, RoutineKind, Target},
@@ -1908,8 +1908,19 @@ fn render_object(
         .size_full()
         .flex()
         .flex_col()
+        // Here rather than on the window's root, where the chord would reach
+        // past a dialog's own table to the filter behind it.
+        .on_action(cx.listener(|workspace, _: &FilterRows, window, cx| {
+            workspace.focus_filter(window, cx);
+        }))
         .child(render_filter_bar(
-            filters, results, engine, *next_join, controls, t,
+            filters,
+            results,
+            engine,
+            *next_join,
+            mirrored && row_panel.is_none(),
+            controls,
+            t,
         ))
         .child(div().flex_1().min_h_0().child(render_results(
             group,
@@ -1947,6 +1958,7 @@ fn render_filter_bar(
     results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
     next_join: Conjunction,
+    mirror: bool,
     controls: AnyElement,
     t: Theme,
 ) -> AnyElement {
@@ -1959,7 +1971,7 @@ fn render_filter_bar(
         .border_b_1()
         .border_color(t.border)
         .when(!filters.is_empty(), |bar| {
-            bar.child(filter_conditions(filters, results, engine, t))
+            bar.child(filter_conditions(filters, results, engine, mirror, t))
         })
         .child(
             control_row()
@@ -1987,6 +1999,21 @@ fn render_filter_bar(
                         window.dispatch_action(Box::new(AddFilter), cx);
                     }),
                 )
+                // One bar has its own close button for this.
+                .children((filters.len() > 1).then(|| {
+                    icon_label_button(
+                        "clear-filters",
+                        icon::CLEAR_FILTERS,
+                        crate::i18n::t("views.clear_all_filters"),
+                        Tone::Quiet,
+                        Control::Compact,
+                        t,
+                    )
+                    .debug_selector(|| "clear-filters".into())
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ClearFilter), cx);
+                    })
+                }))
                 .child(div().flex_1())
                 .child(controls),
         )
@@ -2000,6 +2027,7 @@ fn filter_conditions(
     filters: &[FilterRow],
     results: &Entity<TableState<ResultGrid>>,
     engine: Engine,
+    mirror: bool,
     t: Theme,
 ) -> Div {
     div()
@@ -2136,7 +2164,16 @@ fn filter_conditions(
                         }
                     })
                 }))
-                .children(filter.shows_value().then(|| FilterValue {
+                .children((mirror && filter.shows_value()).then(|| FilterMirror {
+                    editor: filter.value.clone(),
+                    raw: filter.raw,
+                    placeholder: crate::filter::value_placeholder(
+                        engine,
+                        filter.raw,
+                        filter.operator,
+                    ),
+                }))
+                .children((!mirror && filter.shows_value()).then(|| FilterValue {
                     editor: filter.value.clone(),
                     raw: filter.raw,
                 }))
@@ -2248,6 +2285,51 @@ impl RenderOnce for FilterValue {
                             )
                     }),
             )
+    }
+}
+
+/// A bar's value as text, for a pane behind the one in front on the same tab.
+/// An editor mounted in both panes gives its keyboard to the one painted last,
+/// so what is typed would leave the pane in front.
+#[derive(IntoElement)]
+struct FilterMirror {
+    editor: Entity<EditorState>,
+    raw: bool,
+    placeholder: &'static str,
+}
+
+impl RenderOnce for FilterMirror {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = *theme(cx);
+        let font = match self.raw {
+            true => fonts(cx).editor.clone(),
+            false => fonts(cx).chrome.clone(),
+        };
+        let height = window.rem_size() * 1.5;
+        let value = self.editor.read(cx).value();
+        let (text, color): (gpui::SharedString, gpui::Hsla) = match value.is_empty() {
+            true => (self.placeholder.into(), cx.theme().muted_foreground),
+            false => (value.to_string().into(), t.text.into()),
+        };
+        div()
+            .debug_selector(|| "filter-mirror".into())
+            .flex_1()
+            .min_w_0()
+            .h(height)
+            .px(px(layout::SPACE_SM))
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().input)
+            .bg(cx.theme().input_background())
+            .when(t.is_glass, |field| {
+                field.bg(t.element_active).border_color(t.border_strong)
+            })
+            .font_family(font)
+            .text_sm()
+            .line_height(height - px(2.))
+            .text_color(color)
+            .truncate()
+            .child(text)
     }
 }
 
