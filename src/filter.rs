@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use gpui::{AppContext, Context, Entity, Window};
+use gpui::{AppContext, Context, Entity, EntityId, Window};
 use gpui_component::input::{CompletionProvider, EditorState, InputEvent};
 use serde::Deserialize;
 
@@ -293,6 +293,9 @@ pub(crate) struct FilterBar {
 /// editor highlights and completes, and a raw bar is SQL being written.
 #[derive(Clone)]
 pub(crate) struct FilterRow {
+    /// Which bar this is: its first box, kept when a change of shape gives it
+    /// another.
+    pub(crate) id: EntityId,
     pub(crate) column: Option<String>,
     pub(crate) operator: Operator,
     pub(crate) conjunction: Conjunction,
@@ -350,17 +353,22 @@ pub(crate) fn filter_row(
         shape_value(&mut state, engine, raw, operator, completions, window, cx);
         state
     });
-    cx.subscribe(&input, move |workspace, input, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::PressEnter { .. }) {
-            workspace.submit_filter(id, &input, cx);
-        }
-    })
+    cx.subscribe_in(
+        &input,
+        window,
+        move |workspace, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                workspace.submit_filter(id, input, window, cx);
+            }
+        },
+    )
     .detach();
     // A column's bar holds a bare value, whose quotes are its own.
     if raw {
         crate::completion::close_past_literal(&input, cx);
     }
     FilterRow {
+        id: input.entity_id(),
         column: bar.column,
         operator: bar.operator,
         conjunction: bar.conjunction,

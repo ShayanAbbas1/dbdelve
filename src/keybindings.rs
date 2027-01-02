@@ -31,19 +31,19 @@ use crate::{
         CopySelection, CycleMode, DeleteRow, DiagramFindNext, DiagramFindPick, DiagramFindPrevious,
         DiagramFocusDown, DiagramFocusLeft, DiagramFocusRight, DiagramFocusUp, DiscardEdits,
         Disconnect, DisconnectAgents, EditCell, EditText, ExpandAllSchemas, ExplainQuery,
-        FindInDiagram, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, FocusSidebar,
-        FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn, HideOthers,
-        HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize, MoveTabLeft,
-        MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton, NextEdit,
-        NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure, OpenDiagramTable,
-        OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles, PaletteHistoryFilter,
-        PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious, PalettePreviousScope,
-        PaletteRowActions, PaletteScopeLeft, PaletteScopeRight, PreviousDialogButton, PreviousEdit,
-        PreviousPage, PreviousProfile, PreviousResult, PreviousTab, Quit, RefreshConnection,
-        RefreshRelation, ResetConfirmations, ResetEditorZoom, RollbackTransaction, RunQuery,
-        SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase, SelectTheme, SetDefault,
-        SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor, ShowMessages,
-        ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
+        FilterRows, FindInDiagram, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
+        FocusSidebar, FollowForeignKey, FormatQuery, FuzzyOpen, GoToColumn, Hide, HideColumn,
+        HideOthers, HidePane, ImportConnections, ImportRows, ImportRowsFromClipboard, Minimize,
+        MoveTabLeft, MoveTabRight, NewConnection, NewProject, NewQuery, NewRow, NextDialogButton,
+        NextEdit, NextPage, NextProfile, NextResult, NextTab, OpenDiagramStructure,
+        OpenDiagramTable, OpenLogsFolder, OpenSettings, OpenSidebarItem, OpenSqlFiles,
+        PaletteHistoryFilter, PaletteHistorySort, PaletteNext, PaletteNextScope, PalettePrevious,
+        PalettePreviousScope, PaletteRowActions, PaletteScopeLeft, PaletteScopeRight,
+        PreviousDialogButton, PreviousEdit, PreviousPage, PreviousProfile, PreviousResult,
+        PreviousTab, Quit, RefreshConnection, RefreshRelation, ResetConfirmations, ResetEditorZoom,
+        RollbackTransaction, RunQuery, SaveQuery, SaveQueryAs, SearchEverything, SelectDatabase,
+        SelectTheme, SetDefault, SetEmpty, SetMode, SetNull, ShowAll, ShowAllColumns, ShowEditor,
+        ShowMessages, ShowReferences, SortActiveColumn, SplitDown, SplitLeft, SplitRight, SplitUp,
         SubmitConnection, SwitchConnection, TickDialogBox, ToggleAgentPanel, ToggleAutoCommit,
         ToggleComment, ToggleJsonResults, ToggleMapResults, ToggleNextJoin, TogglePinColumn,
         ToggleResults, ToggleResultsFocus, ToggleRowEdit, ToggleRowPanel, ToggleSidebar,
@@ -350,6 +350,9 @@ registry! {
     ("previous_page", "keybindings.previous_page", None, [], PreviousPage),
     ("clear_filter", "keybindings.clear_filter", None, [], ClearFilter),
     ("add_filter", "keybindings.add_filter", None, [], AddFilter),
+    // The grid's alone: the query editor's search and a diagram's Find Table
+    // hold the same chord where they have the keyboard.
+    ("filter_rows", "keybindings.filter_rows", Some("DataTable"), ["secondary-f"], FilterRows),
     ("toggle_next_join", "keybindings.toggle_next_join", None, [], ToggleNextJoin),
     ("new_row", "keybindings.new_row", None, [], NewRow),
     ("import_rows", "keybindings.import_rows", None, [], ImportRows),
@@ -457,7 +460,8 @@ fn same_chord(a: &str, b: &str) -> bool {
 
 /// The chords currently in force for `spec`: its override if it has one,
 /// its shipped defaults otherwise, except that a new platform default is
-/// dropped while another action's override starts with it.
+/// dropped while another action's override starts with it in a context that
+/// overlaps.
 pub(crate) fn chords_for<'a>(
     spec: &'a KeybindingSpec,
     overrides: &'a HashMap<String, String>,
@@ -485,11 +489,11 @@ pub(crate) fn chords_for<'a>(
         }
         // Preserve shortcuts assigned before this default was introduced.
         _ if (spec.macos_only
-            || spec.id == "toggle_agent_panel"
-            || spec.id == "edit_text"
+            || matches!(spec.id, "toggle_agent_panel" | "edit_text" | "filter_rows")
             || (cfg!(target_os = "linux") && spec.id == "previous_profile"))
             && available_registry().any(|other| {
                 other.id != spec.id
+                    && contexts_overlap(spec.context, other.context)
                     && overrides.get(other.id).is_some_and(|chord| {
                         is_parseable(chord)
                             && chord.split_whitespace().next().is_some_and(|first| {
@@ -577,6 +581,17 @@ mod tests {
         let overrides = HashMap::from([("run_query".into(), "secondary-e".into())]);
         assert!(chords_for(spec, &overrides).is_empty());
         assert_eq!(chords_for(spec, &HashMap::new()), ["secondary-e"]);
+    }
+
+    #[test]
+    fn filter_rows_yields_only_to_a_shortcut_that_reaches_the_grid() {
+        let spec = available_registry()
+            .find(|s| s.id == "filter_rows")
+            .unwrap();
+        let overrides = HashMap::from([("run_query".into(), "secondary-f".into())]);
+        assert!(chords_for(spec, &overrides).is_empty());
+        let overrides = HashMap::from([("toggle_comment".into(), "secondary-f".into())]);
+        assert_eq!(chords_for(spec, &overrides), spec.defaults);
     }
 
     #[test]

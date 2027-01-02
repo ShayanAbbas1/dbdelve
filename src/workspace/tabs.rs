@@ -3040,8 +3040,8 @@ impl Workspace {
         then: AfterEdits,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Text not yet staged is lost only by a close: any other action keeps
-        // the inputs, and the row panel stages its text when it is left.
+        // Text not yet staged is asked about only on a close. A filter stages
+        // it before it asks here (`stage_open_inputs`).
         let held = match then {
             AfterEdits::Close { .. } => self.would_lose_on_close(tab, cx),
             _ => self.has_unapplied_edits(tab, cx),
@@ -3151,7 +3151,16 @@ impl Workspace {
         else {
             return;
         };
-        if open {
+        // Text typed since the send went out is not finished, and a filter
+        // stages what it finds: resumed now, it would save a half-typed row.
+        let typing = matches!(then, AfterEdits::Filter { .. }) && self.has_unstaged_text(tab, cx);
+        if typing {
+            self.note(
+                crate::i18n::t("tabs.finish_editing_the_row_before_filtering").into(),
+                cx,
+            );
+        }
+        if open && !typing {
             self.resume_after_edits(tab, then, window, cx);
         } else {
             self.put_back(tab, then);
@@ -3183,6 +3192,11 @@ impl Workspace {
     /// a row panel field whose staging was refused, or the text editor. A
     /// close would lose any of them without a word.
     pub(crate) fn would_lose_on_close(&self, tab: Tab, cx: &App) -> bool {
+        self.has_unapplied_edits(tab, cx) || self.has_unstaged_text(tab, cx)
+    }
+
+    /// The drafts of [`Self::would_lose_on_close`] alone.
+    pub(super) fn has_unstaged_text(&self, tab: Tab, cx: &App) -> bool {
         let Some(profile) = self.profile() else {
             return false;
         };
@@ -3200,7 +3214,7 @@ impl Workspace {
                     .flatten()
                     .any(|field| field.input.read(cx).value().as_str() != field.seed.as_str())
         });
-        self.keeps_rows(tab, cx) || drafts || row_draft
+        drafts || row_draft || profile.session.has_unsaved_text(Some(tab), cx)
     }
 
     /// Carry out a close that has been decided on.
@@ -3414,9 +3428,9 @@ impl Workspace {
                     self.refresh_relation(id, cx);
                 }
             }
-            AfterEdits::Filter { .. } => {
+            AfterEdits::Filter { before } => {
                 if let Tab::Object(id) = tab {
-                    self.apply_filter(id, None, cx);
+                    self.apply_filter(id, before, window, cx);
                 }
             }
             AfterEdits::ViewSorting(client) => self.set_view_sorting(client, window, cx),

@@ -1875,6 +1875,18 @@ every raw bar as well, from `Session::completions`, the provider it last built,
 which is also where a bar turned raw later takes it from. A new bar starts raw:
 one waiting on a column ignores whatever is typed into it.
 
+Add filter and `FilterRows` (`secondary-f`, in the `DataTable` context) both put
+the caret in a bar. `FilterRows` is handled on the relation tab rather than the
+window's root, so the chord in a dialog's own table never reaches the filter
+behind the dialog. As with pane focus, a conflicting saved shortcut leaves the
+default unbound. A filter that runs stages what an open cell or the row panel
+holds first (`stage_open_inputs`), so the usual save or discard question covers
+it. Text the cell refuses, a Read-only connection, or different text for one
+cell in the grid and the row panel stops the filter and puts the bars back; a
+bar added meanwhile stays. With one table in two panes, the pane behind draws
+its bars' values as text (`FilterMirror`): an editor mounted twice gives its
+keyboard to the pane painted last.
+
 A column's bar on an enum column completes `ColumnDefinition::choices` through
 `ValueCompletions`: the whole box under `=`, `!=` and the substring operators,
 the item under the caret of an `IN` list (less the values it already names, and

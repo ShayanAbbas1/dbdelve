@@ -2028,6 +2028,11 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ask_mode_for_cell(cx);
+    }
+
+    /// Ask for the mode an open cell's text needs, staging it once raised.
+    pub(super) fn ask_mode_for_cell(&mut self, cx: &mut Context<Self>) {
         if !self.require(Mode::ReadWrite, cx)
             && let Some(pending) = self
                 .profile_mut()

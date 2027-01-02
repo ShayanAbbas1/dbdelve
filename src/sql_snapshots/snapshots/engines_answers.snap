@@ -29,7 +29,7 @@ source: src/sql_snapshots.rs
 [postgres] draws_diagrams => |true|
 [postgres] edits_query_rows => |false|
 [postgres] sort_clause => |an ORDER BY|
-[postgres] raw_filter_placeholder => |SQL…|
+[postgres] raw_filter_placeholder => |status = 'active'|
 [postgres] raw_filter_label => |Raw SQL|
 [postgres] review_label => |Review SQL|
 [postgres] reads_literal_offsets => |true|
@@ -158,7 +158,7 @@ source: src/sql_snapshots.rs
 [postgres] filters_on key => |true|
 [postgres] filters_on type => |true|
 [postgres] filters_on Name => |true|
-[postgres] value_placeholder raw Equals => |SQL…|
+[postgres] value_placeholder raw Equals => |status = 'active'|
 [mysql] label => |MySQL|
 [mysql] as_str => |mysql|
 [mysql] logo => |icons/engine-mysql.svg|
@@ -187,7 +187,7 @@ source: src/sql_snapshots.rs
 [mysql] draws_diagrams => |true|
 [mysql] edits_query_rows => |false|
 [mysql] sort_clause => |an ORDER BY|
-[mysql] raw_filter_placeholder => |SQL…|
+[mysql] raw_filter_placeholder => |status = 'active'|
 [mysql] raw_filter_label => |Raw SQL|
 [mysql] review_label => |Review SQL|
 [mysql] reads_literal_offsets => |true|
@@ -316,7 +316,7 @@ source: src/sql_snapshots.rs
 [mysql] filters_on key => |true|
 [mysql] filters_on type => |true|
 [mysql] filters_on Name => |true|
-[mysql] value_placeholder raw Equals => |SQL…|
+[mysql] value_placeholder raw Equals => |status = 'active'|
 [mariadb] label => |MariaDB|
 [mariadb] as_str => |mariadb|
 [mariadb] logo => |icons/engine-mariadb.svg|
@@ -345,7 +345,7 @@ source: src/sql_snapshots.rs
 [mariadb] draws_diagrams => |true|
 [mariadb] edits_query_rows => |false|
 [mariadb] sort_clause => |an ORDER BY|
-[mariadb] raw_filter_placeholder => |SQL…|
+[mariadb] raw_filter_placeholder => |status = 'active'|
 [mariadb] raw_filter_label => |Raw SQL|
 [mariadb] review_label => |Review SQL|
 [mariadb] reads_literal_offsets => |false|
@@ -474,7 +474,7 @@ source: src/sql_snapshots.rs
 [mariadb] filters_on key => |true|
 [mariadb] filters_on type => |true|
 [mariadb] filters_on Name => |true|
-[mariadb] value_placeholder raw Equals => |SQL…|
+[mariadb] value_placeholder raw Equals => |status = 'active'|
 [sqlite] label => |SQLite|
 [sqlite] as_str => |sqlite|
 [sqlite] logo => |icons/engine-sqlite.svg|
@@ -503,7 +503,7 @@ source: src/sql_snapshots.rs
 [sqlite] draws_diagrams => |true|
 [sqlite] edits_query_rows => |false|
 [sqlite] sort_clause => |an ORDER BY|
-[sqlite] raw_filter_placeholder => |SQL…|
+[sqlite] raw_filter_placeholder => |status = 'active'|
 [sqlite] raw_filter_label => |Raw SQL|
 [sqlite] review_label => |Review SQL|
 [sqlite] reads_literal_offsets => |true|
@@ -632,7 +632,7 @@ source: src/sql_snapshots.rs
 [sqlite] filters_on key => |true|
 [sqlite] filters_on type => |true|
 [sqlite] filters_on Name => |true|
-[sqlite] value_placeholder raw Equals => |SQL…|
+[sqlite] value_placeholder raw Equals => |status = 'active'|
 [turso] label => |Turso|
 [turso] as_str => |turso|
 [turso] logo => |icons/engine-turso.svg|
@@ -661,7 +661,7 @@ source: src/sql_snapshots.rs
 [turso] draws_diagrams => |true|
 [turso] edits_query_rows => |false|
 [turso] sort_clause => |an ORDER BY|
-[turso] raw_filter_placeholder => |SQL…|
+[turso] raw_filter_placeholder => |status = 'active'|
 [turso] raw_filter_label => |Raw SQL|
 [turso] review_label => |Review SQL|
 [turso] reads_literal_offsets => |true|
@@ -790,7 +790,7 @@ source: src/sql_snapshots.rs
 [turso] filters_on key => |true|
 [turso] filters_on type => |true|
 [turso] filters_on Name => |true|
-[turso] value_placeholder raw Equals => |SQL…|
+[turso] value_placeholder raw Equals => |status = 'active'|
 [duckdb] label => |DuckDB|
 [duckdb] as_str => |duckdb|
 [duckdb] logo => |icons/engine-duckdb.svg|
@@ -819,7 +819,7 @@ source: src/sql_snapshots.rs
 [duckdb] draws_diagrams => |true|
 [duckdb] edits_query_rows => |false|
 [duckdb] sort_clause => |an ORDER BY|
-[duckdb] raw_filter_placeholder => |SQL…|
+[duckdb] raw_filter_placeholder => |status = 'active'|
 [duckdb] raw_filter_label => |Raw SQL|
 [duckdb] review_label => |Review SQL|
 [duckdb] reads_literal_offsets => |true|
@@ -948,7 +948,7 @@ source: src/sql_snapshots.rs
 [duckdb] filters_on key => |true|
 [duckdb] filters_on type => |true|
 [duckdb] filters_on Name => |true|
-[duckdb] value_placeholder raw Equals => |SQL…|
+[duckdb] value_placeholder raw Equals => |status = 'active'|
 [snowflake] label => |Snowflake|
 [snowflake] as_str => |snowflake|
 [snowflake] logo => |icons/engine-snowflake.svg|
@@ -977,7 +977,7 @@ source: src/sql_snapshots.rs
 [snowflake] draws_diagrams => |true|
 [snowflake] edits_query_rows => |false|
 [snowflake] sort_clause => |an ORDER BY|
-[snowflake] raw_filter_placeholder => |SQL…|
+[snowflake] raw_filter_placeholder => |status = 'active'|
 [snowflake] raw_filter_label => |Raw SQL|
 [snowflake] review_label => |Review SQL|
 [snowflake] reads_literal_offsets => |true|
@@ -1106,7 +1106,7 @@ source: src/sql_snapshots.rs
 [snowflake] filters_on key => |true|
 [snowflake] filters_on type => |true|
 [snowflake] filters_on Name => |true|
-[snowflake] value_placeholder raw Equals => |SQL…|
+[snowflake] value_placeholder raw Equals => |status = 'active'|
 [databricks] label => |Databricks|
 [databricks] as_str => |databricks|
 [databricks] logo => |icons/engine-databricks.svg|
@@ -1135,7 +1135,7 @@ source: src/sql_snapshots.rs
 [databricks] draws_diagrams => |true|
 [databricks] edits_query_rows => |true|
 [databricks] sort_clause => |an ORDER BY|
-[databricks] raw_filter_placeholder => |SQL…|
+[databricks] raw_filter_placeholder => |status = 'active'|
 [databricks] raw_filter_label => |Raw SQL|
 [databricks] review_label => |Review SQL|
 [databricks] reads_literal_offsets => |true|
@@ -1264,7 +1264,7 @@ source: src/sql_snapshots.rs
 [databricks] filters_on key => |true|
 [databricks] filters_on type => |true|
 [databricks] filters_on Name => |true|
-[databricks] value_placeholder raw Equals => |SQL…|
+[databricks] value_placeholder raw Equals => |status = 'active'|
 [clickhouse] label => |ClickHouse|
 [clickhouse] as_str => |clickhouse|
 [clickhouse] logo => |icons/engine-clickhouse.svg|
@@ -1293,7 +1293,7 @@ source: src/sql_snapshots.rs
 [clickhouse] draws_diagrams => |false|
 [clickhouse] edits_query_rows => |true|
 [clickhouse] sort_clause => |an ORDER BY|
-[clickhouse] raw_filter_placeholder => |SQL…|
+[clickhouse] raw_filter_placeholder => |status = 'active'|
 [clickhouse] raw_filter_label => |Raw SQL|
 [clickhouse] review_label => |Review SQL|
 [clickhouse] reads_literal_offsets => |false|
@@ -1422,7 +1422,7 @@ source: src/sql_snapshots.rs
 [clickhouse] filters_on key => |true|
 [clickhouse] filters_on type => |true|
 [clickhouse] filters_on Name => |true|
-[clickhouse] value_placeholder raw Equals => |SQL…|
+[clickhouse] value_placeholder raw Equals => |status = 'active'|
 [mssql] label => |SQL Server|
 [mssql] as_str => |mssql|
 [mssql] logo => |icons/engine-sqlserver.svg|
@@ -1451,7 +1451,7 @@ source: src/sql_snapshots.rs
 [mssql] draws_diagrams => |true|
 [mssql] edits_query_rows => |false|
 [mssql] sort_clause => |an ORDER BY|
-[mssql] raw_filter_placeholder => |SQL…|
+[mssql] raw_filter_placeholder => |status = 'active'|
 [mssql] raw_filter_label => |Raw SQL|
 [mssql] review_label => |Review SQL|
 [mssql] reads_literal_offsets => |true|
@@ -1580,7 +1580,7 @@ source: src/sql_snapshots.rs
 [mssql] filters_on key => |true|
 [mssql] filters_on type => |true|
 [mssql] filters_on Name => |true|
-[mssql] value_placeholder raw Equals => |SQL…|
+[mssql] value_placeholder raw Equals => |status = 'active'|
 [oracle] label => |Oracle|
 [oracle] as_str => |oracle|
 [oracle] logo => |icons/engine-oracle.svg|
@@ -1609,7 +1609,7 @@ source: src/sql_snapshots.rs
 [oracle] draws_diagrams => |true|
 [oracle] edits_query_rows => |false|
 [oracle] sort_clause => |an ORDER BY|
-[oracle] raw_filter_placeholder => |SQL…|
+[oracle] raw_filter_placeholder => |status = 'active'|
 [oracle] raw_filter_label => |Raw SQL|
 [oracle] review_label => |Review SQL|
 [oracle] reads_literal_offsets => |true|
@@ -1738,7 +1738,7 @@ source: src/sql_snapshots.rs
 [oracle] filters_on key => |true|
 [oracle] filters_on type => |true|
 [oracle] filters_on Name => |true|
-[oracle] value_placeholder raw Equals => |SQL…|
+[oracle] value_placeholder raw Equals => |status = 'active'|
 [mongodb] label => |MongoDB|
 [mongodb] as_str => |mongodb|
 [mongodb] logo => |icons/engine-mongodb.svg|
@@ -2083,7 +2083,7 @@ source: src/sql_snapshots.rs
 [generic] draws_diagrams => |false|
 [generic] edits_query_rows => |false|
 [generic] sort_clause => |an ORDER BY|
-[generic] raw_filter_placeholder => |SQL…|
+[generic] raw_filter_placeholder => |status = 'active'|
 [generic] raw_filter_label => |Raw SQL|
 [generic] review_label => |Review SQL|
 [generic] reads_literal_offsets => |false|
@@ -2212,7 +2212,7 @@ source: src/sql_snapshots.rs
 [generic] filters_on key => |true|
 [generic] filters_on type => |true|
 [generic] filters_on Name => |true|
-[generic] value_placeholder raw Equals => |SQL…|
+[generic] value_placeholder raw Equals => |status = 'active'|
 parse |postgres| => postgres
 parse |POSTGRES| => postgres
 parse |\u{9}postgres | => postgres

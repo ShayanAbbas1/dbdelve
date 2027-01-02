@@ -449,6 +449,13 @@ impl Workspace {
                     // The input the prompt went up over closes with the
                     // commit, so the dialog hands the keyboard to the grid.
                     self.focus_before_dialog.replace(Some(grid));
+                    // Its way out was Esc in that input.
+                    if let Some(profile) = self.profile_mut()
+                        && profile.session.notice.as_deref()
+                            == Some(crate::i18n::t("filters.press_esc_in_the_cell"))
+                    {
+                        profile.session.notice = None;
+                    }
                 }
                 if save_text {
                     self.save_cell_text(cx);

@@ -233,6 +233,7 @@ actions!(
         PreviousPage,
         ClearFilter,
         AddFilter,
+        FilterRows,
         ToggleNextJoin,
         NewRow,
         ImportRows,

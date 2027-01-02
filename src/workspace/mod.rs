@@ -519,6 +519,11 @@ pub(crate) struct Workspace {
     /// The welcome surface's half of `editor_needs_focus`: set when whatever
     /// held focus over it has gone, applied on the next frame.
     pub(crate) welcome_needs_focus: bool,
+    /// What a filter change takes away while it has the keyboard, or is to get
+    /// it back: a button pressed from the keyboard goes with its bar, an open
+    /// cell's input with its rows. `on_focus_lost` then hands the
+    /// keyboard to the tab.
+    left_with_filter: Option<gpui::FocusHandle>,
     /// The welcome surface's connection URL field. Kept rather than built
     /// with the surface: a fresh one every frame would lose what was typed.
     pub(crate) welcome_url: Entity<InputState>,
@@ -861,6 +866,7 @@ impl Workspace {
             window_edited: false,
             project_name_error: None,
             welcome_needs_focus: true,
+            left_with_filter: None,
             welcome_url,
             welcome_entrance: None,
             reveal_on_rows: None,
@@ -1291,6 +1297,11 @@ impl Workspace {
                     workspace.shortcut_cursor = None;
                 }
                 workspace.settings_focus.focus(window, cx);
+            }
+            let left = workspace.left_with_filter.take();
+            if left.is_some() && left == window.focused(cx) {
+                workspace.refocus_unless_asking();
+                cx.notify();
             }
         })
         .detach();

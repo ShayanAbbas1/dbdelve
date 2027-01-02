@@ -2564,7 +2564,8 @@ impl Session {
     }
 
     /// Undoes what an action that is not going ahead changed before it asked:
-    /// a filter bar the user edited goes back to what it was. Every way a
+    /// a filter bar the user edited goes back to what it was, and one added
+    /// since stays: it is not that action's. Every way a
     /// parked [`AfterEdits`] can be dropped ends here, so the bars never show
     /// a filter that did not run.
     pub(crate) fn put_back(&mut self, tab: Tab, then: AfterEdits) {
@@ -2576,7 +2577,11 @@ impl Session {
                 .map(|tab| &mut tab.body)
         {
             let replaced = std::mem::replace(filters, rows);
-            let gone = replaced
+            let (known, added): (Vec<_>, Vec<_>) = replaced
+                .into_iter()
+                .partition(|bar| filters.iter().any(|row| row.id == bar.id));
+            filters.extend(added);
+            let gone = known
                 .into_iter()
                 .map(|bar| bar.value)
                 .filter(|value| {

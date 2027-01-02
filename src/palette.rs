@@ -5480,11 +5480,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     ROWS,
                 ));
             }
-            items.push(command(
-                crate::i18n::t("palette.filter_rows"),
-                icon::SEARCH,
-                Command::FilterRows,
-                ROWS,
+            items.push(bound(
+                command(
+                    crate::i18n::t("palette.filter_rows"),
+                    icon::SEARCH,
+                    Command::FilterRows,
+                    ROWS,
+                ),
+                "filter_rows",
             ));
             // With no bar yet, Filter rows… adds the first.
             if !filters.is_empty() {
