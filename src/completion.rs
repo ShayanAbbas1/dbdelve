@@ -297,6 +297,7 @@ struct Candidate {
     /// A flag rather than the name, which is spelled only for the few that
     /// survive ranking; ranking reads the label alone either way.
     qualified: bool,
+    quotes: NameQuotes,
     /// The built-in it offers, whose call and documentation are spelled, like
     /// a qualified name, only for the few that survive ranking.
     builtin: Option<&'static Builtin>,
@@ -314,6 +315,7 @@ impl Candidate {
             detail,
             kind,
             qualified: false,
+            quotes: NameQuotes::Bare,
             builtin: None,
             alias: None,
             on: None,
@@ -337,6 +339,16 @@ impl Candidate {
         }
     }
 
+    fn is_identifier(&self) -> bool {
+        matches!(
+            self.kind,
+            CompletionItemKind::STRUCT
+                | CompletionItemKind::INTERFACE
+                | CompletionItemKind::FIELD
+                | CompletionItemKind::MODULE
+        )
+    }
+
     /// What accepting it writes into the buffer.
     ///
     /// A function is written up to its open parenthesis, ready for the first
@@ -349,13 +361,25 @@ impl Candidate {
                 _ => format!("{}(", builtin.name),
             };
         }
-        let name = match (self.qualified, &self.detail) {
-            (true, Some(schema)) => format!(
+        if engine.syntax() != Syntax::Sql || !self.is_identifier() {
+            return self.label.clone();
+        }
+        let name = match (self.quotes, self.qualified, &self.detail) {
+            (NameQuotes::Paired(close), _, _) => {
+                return engine.spec().escape_identifier(&self.label, close);
+            }
+            (NameQuotes::Open(close), _, _) => {
+                format!(
+                    "{}{close}",
+                    engine.spec().escape_identifier(&self.label, close)
+                )
+            }
+            (NameQuotes::Bare, true, Some(schema)) => format!(
                 "{}.{}",
-                engine.quote_identifier_if_needed(schema),
-                engine.quote_identifier_if_needed(&self.label)
+                catalog_identifier(engine, schema),
+                catalog_identifier(engine, &self.label)
             ),
-            _ => self.label.clone(),
+            _ => catalog_identifier(engine, &self.label),
         };
         format!("{name}{}", self.aliasing())
     }
@@ -679,7 +703,13 @@ impl SchemaCompletions {
                     }
                     let join = Join {
                         target,
-                        onto: source.alias.clone().unwrap_or(source.relation.clone()),
+                        onto: match &source.alias {
+                            Some(alias) if source.quoted_alias => {
+                                self.engine.quote_identifier(alias)
+                            }
+                            Some(alias) => alias.clone(),
+                            None => catalog_identifier(self.engine, &key.1),
+                        },
                         columns,
                     };
                     if !joins.contains(&join) {
@@ -729,13 +759,16 @@ impl SchemaCompletions {
         }
         // Without the word being typed, which `FROM o` would otherwise bind
         // as a relation called `o` and cost `orders` its alias.
-        let rest = code(&format!("{} {}", around.head, around.tail), self.engine);
+        let rest = spelled_out(&code(
+            &format!("{} {}", around.head, around.tail),
+            self.engine,
+        ));
         let taken = sources(&rest, self.engine)
             .into_iter()
             .flat_map(|source| std::iter::once(source.relation).chain(source.alias))
             .collect::<Vec<_>>();
         let here = sources(
-            &reach(&code(around.head, self.engine), self.engine),
+            &spelled_out(&reach(&code(around.head, self.engine), self.engine)),
             self.engine,
         );
         // A relation the statement already reaches into by name keeps it:
@@ -744,8 +777,9 @@ impl SchemaCompletions {
         let alias = |relation: &str| {
             let named = words.iter().any(|token| {
                 token
-                    .split_once('.')
-                    .is_some_and(|(qualifier, _)| qualifier.eq_ignore_ascii_case(relation))
+                    .rsplit('.')
+                    .nth(1)
+                    .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(relation))
             });
             // Unless it is held already: a second `employees` beside the
             // first needs a name of its own.
@@ -763,11 +797,17 @@ impl SchemaCompletions {
                     continue;
                 };
                 let alias = alias(relation.label);
-                let name = alias.as_deref().unwrap_or(relation.label);
+                let name = alias
+                    .clone()
+                    .unwrap_or_else(|| catalog_identifier(self.engine, relation.label));
                 let on = join
                     .columns
                     .iter()
-                    .map(|(theirs, ours)| format!("{name}.{theirs} = {}.{ours}", join.onto))
+                    .map(|(theirs, ours)| {
+                        let theirs = catalog_identifier(self.engine, theirs);
+                        let ours = catalog_identifier(self.engine, ours);
+                        format!("{name}.{theirs} = {}.{ours}", join.onto)
+                    })
                     .collect::<Vec<_>>()
                     .join(" AND ");
                 candidates.push(Candidate {
@@ -843,8 +883,7 @@ impl SchemaCompletions {
             return self.aliased(around, Some(qualifier), false, query, scope, wanted);
         }
 
-        // A qualifier `qualifier_before` cannot read, `"audit".` say, is still
-        // one, and qualifying after it would write a second.
+        // Even when the qualifier cannot be read, never write a second one.
         let qualify = self.qualify && !before.ends_with('.');
         if expects_relation(before) {
             let mut candidates = self.aliased(around, None, qualify, query, scope, wanted);
@@ -987,6 +1026,7 @@ impl SchemaCompletions {
                 schema: Some(schema.clone()),
                 relation: relation.clone(),
                 alias: None,
+                quoted_alias: false,
                 doubtful: false,
                 unknown_columns: false,
             };
@@ -1275,11 +1315,10 @@ impl SchemaCompletions {
                 return (ranked, wanted);
             }
         }
-        let mut in_name = false;
         // A dollar-quote delimiter is itself made of identifier bytes.
-        match enclosing(sql, offset, self.engine) {
-            None => {}
-            Some(Enclosing::Name) => in_name = true,
+        let quotes = match enclosing(sql, offset, self.engine) {
+            None => NameQuotes::Bare,
+            Some(Enclosing::Name(quotes)) => quotes,
             Some(Enclosing::Silent) => return (Vec::new(), wanted),
             Some(Enclosing::Literal { open }) => {
                 let (literal, values) =
@@ -1294,20 +1333,30 @@ impl SchemaCompletions {
                     .collect();
                 return (ranked, wanted);
             }
-        }
+        };
 
         // Straight behind a list's parenthesis or comma Enter breaks the line,
         // and a menu nobody asked for would take it for its first row.
         let breaks = trigger != CompletionTriggerKind::INVOKED
             && word.is_empty()
             && sql[..offset].ends_with(['(', ',']);
-        let values = match !breaks && !in_name && room_for_value(&sql[offset..], self.engine) {
+        let values = match !breaks
+            && quotes == NameQuotes::Bare
+            && room_for_value(&sql[offset..], self.engine)
+        {
             true => self.values(sql, word.clone(), scope, &mut wanted),
             false => Vec::new(),
         };
 
         let prefix = &sql[word.clone()];
-        let qualifier = qualifier_before(sql, word.start);
+        let before = &sql[..word.start];
+        let qualifier = match quotes {
+            NameQuotes::Bare => before,
+            _ => before.strip_suffix(['"', '`', '[']).unwrap_or(before),
+        }
+        .strip_suffix('.')
+        .and_then(|before| name_before(self.engine, before))
+        .map(|(_, name)| name);
 
         // Nothing typed and nothing to qualify is not a question. Opening the
         // whole catalog on every space would put a popup over the buffer for
@@ -1329,7 +1378,7 @@ impl SchemaCompletions {
         };
 
         let query = Query::new(prefix);
-        let candidates = self.candidates(&around, qualifier, &query, scope, &mut wanted);
+        let candidates = self.candidates(&around, qualifier.as_deref(), &query, scope, &mut wanted);
         let fuzzy = &mut self.fuzzy.borrow_mut();
         // The values lead, matched as they stand like those inside a literal.
         let mut ranked = rank(values, &Query::literal(prefix), fuzzy);
@@ -1337,7 +1386,12 @@ impl SchemaCompletions {
         ranked.truncate(MAX_ITEMS);
         let ranked = ranked
             .into_iter()
-            .map(|candidate| (word.clone(), candidate))
+            .map(|mut candidate| {
+                if candidate.is_identifier() {
+                    candidate.quotes = quotes;
+                }
+                (word.clone(), candidate)
+            })
             .collect();
         (ranked, wanted)
     }
@@ -2099,20 +2153,13 @@ fn word_before(sql: &str, offset: usize) -> Range<usize> {
     start..offset
 }
 
-/// The identifier before the `.` that precedes the word being typed — the `o`
-/// of `o.`, the `public` of `public.acc`.
-fn qualifier_before(sql: &str, word_start: usize) -> Option<&str> {
-    let bytes = sql.as_bytes();
-    if word_start == 0 || bytes[word_start - 1] != b'.' {
-        return None;
-    }
-
-    let dot = word_start - 1;
-    let mut start = dot;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    (start < dot).then(|| &sql[start..dot])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameQuotes {
+    Bare,
+    /// The closing delimiter to supply after the name.
+    Open(char),
+    /// The closing delimiter already in the buffer.
+    Paired(char),
 }
 
 /// What a caret inside no code is inside of.
@@ -2121,7 +2168,7 @@ enum Enclosing {
     /// A string literal, and where its quote opens.
     Literal { open: usize },
     /// A quoted name, in which a name is completed and no value.
-    Name,
+    Name(NameQuotes),
     /// A comment, or a string no value is completed in.
     Silent,
 }
@@ -2164,7 +2211,8 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             },
             b'[' if spec.bracketed_names() => match bracket_end(sql, index) {
                 Some(end) if end <= at => index = end,
-                _ => return Some(Enclosing::Name),
+                Some(_) => return Some(Enclosing::Name(NameQuotes::Paired(']'))),
+                None => return Some(Enclosing::Name(NameQuotes::Open(']'))),
             },
             b'"' | b'`' => match name_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
@@ -2175,7 +2223,15 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                         .iter()
                         .any(|opener| sql[index..at].contains(opener)) =>
                 {
-                    return Some(Enclosing::Name);
+                    return Some(Enclosing::Name(NameQuotes::Paired(bytes[index] as char)));
+                }
+                // Only the forward scan can tell an unmatched opener from
+                // the closing delimiter of the preceding name.
+                None if index + 1 < at
+                    && name_start(&sql[..index]) == index
+                    && sql[index + 1..at].bytes().all(is_ident_byte) =>
+                {
+                    return Some(Enclosing::Name(NameQuotes::Open(bytes[index] as char)));
                 }
                 _ => index += 1,
             },
@@ -2640,6 +2696,44 @@ fn opens_clause(word: &str) -> bool {
         .any(|opener| opener.eq_ignore_ascii_case(word))
 }
 
+/// A catalog name like `Order` still needs quoting where `OrderItems` does not.
+fn catalog_identifier(engine: Engine, name: &str) -> String {
+    // SQLite rejects these as bare table or column names even though the
+    // editor doesn't treat them as clause keywords. Keep them out of the
+    // alias and suggestion logic that also uses `is_keyword`.
+    const RESERVED: &[&str] = &[
+        "add",
+        "alter",
+        "autoincrement",
+        "check",
+        "collate",
+        "commit",
+        "constraint",
+        "create",
+        "default",
+        "deferrable",
+        "delete",
+        "drop",
+        "escape",
+        "foreign",
+        "if",
+        "index",
+        "isnull",
+        "nothing",
+        "notnull",
+        "primary",
+        "references",
+        "to",
+        "transaction",
+        "unique",
+    ];
+    if is_keyword(name) || RESERVED.iter().any(|word| word.eq_ignore_ascii_case(name)) {
+        engine.quote_identifier(name)
+    } else {
+        engine.quote_identifier_if_needed(name)
+    }
+}
+
 fn is_keyword(token: &str) -> bool {
     KEYWORDS.iter().any(|keyword| {
         keyword
@@ -2732,7 +2826,7 @@ impl Around<'_> {
         let inside = rest.len() == self.tail.len() && is_ident_byte(first);
         // Nor is it known past a comment, which may sit in front of an alias.
         let comment = rest.starts_with("--") || rest.starts_with("/*");
-        if inside || comment || matches!(first, b'"' | b'`' | b'[' | b'(' | b'.') {
+        if inside || comment || matches!(first, b'"' | b'`' | b'[' | b']' | b'(' | b'.') {
             return Some(Next::Name);
         }
         if !is_ident_byte(first) {
@@ -2920,14 +3014,20 @@ fn spelled_out(query: &str) -> String {
                 index = literal_end(query, start, false).unwrap_or(bytes.len());
                 let name = query[start..index].trim_matches(quote as char);
                 let bare = name.bytes().all(is_ident_byte) && !is_keyword(name);
-                // Without its quotes, at which `sources` would cut the schema
-                // from the relation and read it as one.
-                if !spelled.ends_with('.') {
-                    spelled.push(' ');
-                }
-                spelled.push_str(if bare { name } else { ".." });
-                if bytes.get(index) != Some(&b'.') {
-                    spelled.push(' ');
+                // Keep a standalone name's quotes for aliases in generated
+                // joins. Inside a dotted name they would split the token.
+                let first = !spelled.ends_with('.');
+                let last = bytes.get(index) != Some(&b'.');
+                if bare && first && last {
+                    spelled.push_str(&query[start..index]);
+                } else {
+                    if first {
+                        spelled.push(' ');
+                    }
+                    spelled.push_str(if bare { name } else { ".." });
+                    if last {
+                        spelled.push(' ');
+                    }
                 }
                 due = false;
             }
@@ -3325,6 +3425,7 @@ struct Source {
     schema: Option<String>,
     relation: String,
     alias: Option<String>,
+    quoted_alias: bool,
     /// Whether the alias may be no alias but the word that opens the next
     /// clause.
     doubtful: bool,
@@ -3336,6 +3437,12 @@ struct Source {
 fn sources(statement: &str, engine: Engine) -> Vec<Source> {
     let ranges = token_ranges(statement);
     let tokens = tokens(statement);
+    // In `"OrderItems"OI` the quote before OI belongs to the table.
+    let quoted = |i: usize| {
+        let bytes = statement.as_bytes();
+        let open = bytes[..ranges[i].start].last();
+        matches!(open, Some(b'"' | b'`')) && open == bytes.get(ranges[i].end)
+    };
     let mut sources = Vec::new();
     let mut index = 0;
 
@@ -3362,7 +3469,10 @@ fn sources(statement: &str, engine: Engine) -> Vec<Source> {
         let database = segments.next().map(str::to_string);
 
         // A single table hint can follow either the name or its alias.
-        let list = |i: usize| statement[ranges[i].end..].trim_start().strip_prefix('(');
+        let list = |i: usize| {
+            let end = ranges[i].end + usize::from(quoted(i));
+            statement[end..].trim_start().strip_prefix('(')
+        };
         let changes_columns = |rest: &str| !engine.spec().sql.bare_table_hint(rest);
         // An INSERT's list names the columns it writes.
         let into = tokens[index].eq_ignore_ascii_case("into");
@@ -3412,6 +3522,7 @@ fn sources(statement: &str, engine: Engine) -> Vec<Source> {
             schema,
             relation,
             alias: alias.map(|alias| (*alias).to_string()),
+            quoted_alias: alias.is_some() && quoted(at),
             unknown_columns,
             doubtful,
         });
@@ -5865,8 +5976,7 @@ mod tests {
         }
     }
 
-    /// What the popup shows and accepting writes, which are one text for an
-    /// unqualified relation, for a caret at `|`.
+    /// What accepting each suggestion at `|` writes.
     fn offered(completions: &SchemaCompletions, sql: &str) -> Vec<String> {
         let offset = sql.find('|').expect("the test must mark the caret");
         let sql = sql.replace('|', "");
@@ -5904,15 +6014,224 @@ mod tests {
     fn a_relation_after_from_is_written_with_its_initials() {
         assert_eq!(first("SELECT * FROM custo|"), "customers c");
         assert_eq!(first("SELECT * FROM order_it|"), "order_items oi");
-        assert_eq!(first("SELECT * FROM OrderI|"), "OrderItems oi");
+        assert_eq!(first("SELECT * FROM OrderI|"), r#""OrderItems" oi"#);
         assert_eq!(first("SELECT * FROM public.custo|"), "customers c");
+    }
+
+    #[test]
+    fn completing_catalog_names_preserves_case_and_existing_quotes() {
+        let mut catalog = schemas();
+        catalog.schemas[1].name = "SalesData".into();
+        catalog.schemas[1].relations = vec![relation("OrderItems")];
+        let mut completions = detached(
+            catalog,
+            &[(
+                "SalesData",
+                "OrderItems",
+                &["UnitPrice", "Net\"USD", "quantity"],
+            )],
+        );
+        for (sql, expected) in [
+            ("SELECT * FROM OrderI|", r#""OrderItems""#),
+            ("SELECT * FROM SalesD|", r#""SalesData""#),
+            (r#"SELECT oi.Uni| FROM "OrderItems" oi"#, r#""UnitPrice""#),
+            (
+                r#"SELECT "OrderItems".| FROM "OrderItems""#,
+                r#""UnitPrice""#,
+            ),
+            (r#"SELECT Net| FROM "OrderItems""#, r#""Net""USD""#),
+            (r#"SELECT "Net|" FROM "OrderItems""#, r#"Net""USD"#),
+            (r#"SELECT qua| FROM "OrderItems""#, "quantity"),
+        ] {
+            assert_eq!(offered(&completions, sql)[0], expected, "{sql}");
+        }
+        completions.qualify = true;
+        assert_eq!(
+            offered(&completions, "SELECT * FROM OrderI|")[0],
+            r#""SalesData"."OrderItems""#
+        );
+        assert_eq!(
+            offered(&completions, r#"SELECT * FROM "SalesData".OrderI|"#)[0],
+            r#""OrderItems""#
+        );
+        assert_eq!(
+            offered(&completions, r#"SELECT * FROM "OrderI|""#)[0],
+            "OrderItems"
+        );
+    }
+
+    #[test]
+    fn identifier_quotes_follow_the_dialect_and_leave_collections_alone() {
+        let mut completions = shop();
+        for engine in [Engine::Postgres, Engine::Oracle, Engine::Snowflake] {
+            completions.engine = engine;
+            assert_eq!(
+                offered(&completions, "SELECT * FROM OrderI|")[0],
+                r#""OrderItems" oi"#,
+                "{engine:?}"
+            );
+        }
+        for engine in [
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Sqlite,
+            Engine::Turso,
+            Engine::DuckDb,
+            Engine::SqlServer,
+            Engine::ClickHouse,
+            Engine::Databricks,
+            Engine::Generic,
+        ] {
+            completions.engine = engine;
+            assert_eq!(
+                offered(&completions, "SELECT * FROM OrderI|")[0],
+                "OrderItems oi",
+                "{engine:?}"
+            );
+        }
+        completions.engine = Engine::MongoDb;
+        assert_eq!(offered(&completions, "db.OrderI|")[0], "OrderItems");
+    }
+
+    #[test]
+    fn a_catalog_keyword_stays_quoted_even_when_case_does_not_matter() {
+        let mut catalog = schemas();
+        catalog.schemas[0].relations = vec![
+            relation("Order"),
+            relation("OrderItems"),
+            relation("Default"),
+        ];
+        let mut completions = detached(catalog, &[]);
+        completions.engine = Engine::Sqlite;
+        completions.alias = true;
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "OrderItems".into()),
+            ColumnState::Loaded(Described {
+                columns: vec!["Default".into(), "Index".into(), "OrderId".into()],
+                foreign_keys: vec![key("OrderId", "Order", "Group")],
+                ..Described::default()
+            }),
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM Ord|")[0],
+            r#""Order" o"#
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM OrderItems oi JOIN Ord|")[0],
+            r#""Order" o ON o."Group" = oi.OrderId"#
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM Def|")[0],
+            r#""Default" d"#
+        );
+        for name in ["Default", "Index"] {
+            let sql = format!("SELECT oi.{}| FROM OrderItems oi", &name[..3]);
+            assert_eq!(offered(&completions, &sql)[0], format!(r#""{name}""#));
+        }
+    }
+
+    #[test]
+    fn existing_delimiters_keep_the_name_inside_and_the_alias_outside() {
+        let mut completions = shop();
+        completions.engine = Engine::Sqlite;
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "OrderItems".into()),
+            ColumnState::Loaded(Described {
+                columns: vec!["Net\"USD".into(), "Line Total".into(), "Tick`Price".into()],
+                ..Described::default()
+            }),
+        );
+        for (marked, expected) in [
+            ("SELECT * FROM [OrderI|]", "SELECT * FROM [OrderItems]"),
+            ("SELECT * FROM [OrderI|", "SELECT * FROM [OrderItems] oi"),
+            (
+                "SELECT * FROM orders JOIN [cust|]",
+                "SELECT * FROM orders JOIN [customers]",
+            ),
+            (
+                r#"SELECT [Net|] FROM OrderItems"#,
+                r#"SELECT [Net"USD] FROM OrderItems"#,
+            ),
+            (
+                r#"SELECT `Net|` FROM OrderItems"#,
+                r#"SELECT `Net"USD` FROM OrderItems"#,
+            ),
+            (
+                "SELECT `Tick|` FROM OrderItems",
+                "SELECT `Tick``Price` FROM OrderItems",
+            ),
+            (
+                "SELECT Line| FROM OrderItems",
+                r#"SELECT "Line Total" FROM OrderItems"#,
+            ),
+        ] {
+            let at = marked.find('|').unwrap();
+            let mut sql = marked.replace('|', "");
+            let (edit, candidate) = completions.items(&sql, at).0.remove(0);
+            sql.replace_range(edit, &candidate.written(completions.engine));
+            assert_eq!(sql, expected, "{marked}");
+        }
+        completions.engine = Engine::MySql;
+        assert_eq!(
+            offered(&completions, "SELECT Line| FROM OrderItems")[0],
+            "`Line Total`"
+        );
+    }
+
+    #[test]
+    fn completing_a_word_only_closes_its_own_opening_quote() {
+        for (sql, expected) in [
+            (r#"SELECT 1 AS "ID "FRO"#, r#"SELECT 1 AS "ID "FROM"#),
+            (
+                r#"SELECT * FROM "OrderI"#,
+                r#"SELECT * FROM "OrderItems" oi"#,
+            ),
+        ] {
+            let (range, candidate) = shop().items(sql, sql.len()).0.remove(0);
+            let mut edited = sql.to_owned();
+            edited.replace_range(range, &candidate.written(Engine::Postgres));
+            assert_eq!(edited, expected);
+        }
+    }
+
+    #[test]
+    fn a_join_quotes_catalog_names_but_keeps_the_statements_alias() {
+        let completions = shop();
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "OrderItems".into()),
+            ColumnState::Loaded(Described {
+                foreign_keys: vec![key("CustomerId", "customers", "PrimaryKey")],
+                ..Described::default()
+            }),
+        );
+        assert_eq!(
+            offered(&completions, r#"SELECT * FROM "OrderItems" JOIN cust|"#)[0],
+            r#"customers c ON c."PrimaryKey" = "OrderItems"."CustomerId""#
+        );
+        for sql in [
+            r#"SELECT * FROM "OrderItems" OI JOIN cust|"#,
+            r#"SELECT * FROM "OrderItems"OI JOIN cust|"#,
+        ] {
+            assert_eq!(
+                offered(&completions, sql)[0],
+                r#"customers c ON c."PrimaryKey" = OI."CustomerId""#,
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            offered(
+                &completions,
+                r#"SELECT * FROM "OrderItems" AS "OI" JOIN cust|"#
+            )[0],
+            r#"customers c ON c."PrimaryKey" = "OI"."CustomerId""#
+        );
     }
 
     #[test]
     fn an_alias_steps_around_the_statements_own_and_around_keywords() {
         assert_eq!(
             first("SELECT * FROM order_items oi JOIN OrderI|"),
-            "OrderItems oi2"
+            r#""OrderItems" oi2"#
         );
         assert_eq!(
             first("SELECT * FROM users o JOIN order_lin|"),
@@ -5927,6 +6246,10 @@ mod tests {
 
     #[test]
     fn no_alias_is_written_where_none_belongs() {
+        assert_eq!(
+            first(r#"SELECT "OrderItems"."UnitPrice" FROM OrderI|"#),
+            r#""OrderItems""#
+        );
         for sql in [
             "UPDATE custo|",
             "INSERT INTO custo|",
