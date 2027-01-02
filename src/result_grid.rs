@@ -2437,10 +2437,16 @@ impl ResultGrid {
     /// `None` for a cell of any other type, and for one with a list of values.
     pub fn text_kind(&self, row: usize, col: usize) -> Option<db::TextKind> {
         let listed = self.choices.iter().any(|(index, _)| *index == col);
-        self.cell_type(row, col)
-            .or_else(|| self.column_type(col))
-            .filter(|_| !listed)
-            .and_then(|data_type| self.engine.text_kind(data_type))
+        if listed || self.holds_binary(row, col) {
+            return None;
+        }
+        // A JSON column can hold ordinary text and a NULL carries no editor type.
+        self.column_type(col)
+            .and_then(|ty| self.engine.text_kind(ty))
+            .or_else(|| {
+                self.cell_type(row, col)
+                    .and_then(|ty| self.engine.text_kind(ty))
+            })
     }
 
     /// What the input open on this cell holds, and what it opened with.
@@ -9406,6 +9412,24 @@ mod tests {
         grid.set_binary_form(1, BinaryForm::Hex);
         assert!(grid.binary_forms.is_empty());
         assert_eq!(grid.shown(0, 1).as_deref(), Some(hello));
+    }
+
+    #[test]
+    fn storage_classes_preserve_declared_text_editors() {
+        for engine in [db::Engine::Sqlite, db::Engine::Turso] {
+            let grid = ResultGrid::new(
+                QueryResult {
+                    columns: vec![typed("payload", "JSON"), typed("label", "TEXT")],
+                    rows: rows(vec![vec![Some("true".into()), None]]),
+                    cell_types: vec![vec!["text", "null"]],
+                    ..QueryResult::default()
+                },
+                Mode::ReadWrite,
+            )
+            .with_engine(engine);
+            assert_eq!(grid.text_kind(0, 0), Some(db::TextKind::Json));
+            assert_eq!(grid.text_kind(0, 1), Some(db::TextKind::Plain));
+        }
     }
 
     /// A table's rows of `id`, a binary `payload` and a text `label`, keyed
