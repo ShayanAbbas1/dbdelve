@@ -235,6 +235,7 @@ impl Workspace {
                 .and_then(|review| review.grants.as_ref())
                 .is_some_and(|run| run.running.is_some())
             || unapplied_edits_of(profile, cx).is_some()
+            || session.has_unsaved_text(None, cx)
     }
 
     /// Close the profile's sessions. Its tabs and buffers stay, and so does

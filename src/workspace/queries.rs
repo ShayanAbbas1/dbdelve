@@ -2156,6 +2156,7 @@ impl Workspace {
                     verdict,
                     dont_ask: false,
                     commit_cell: false,
+                    save_text: false,
                     own_run,
                 });
             }
@@ -3328,6 +3329,8 @@ impl Workspace {
                     // Whether an ordered apply stopped after writing some of the
                     // draft, which is then no longer the draft the review shows.
                     let mut part_way = false;
+                    // Whether the rows that came back were left off the grid.
+                    let mut rows_held = false;
                     // A review closed while this run was out held its grid
                     // against staging until now (`Session::draft_out`).
                     if let Some(profile) =
@@ -3580,6 +3583,13 @@ impl Workspace {
                         let fetched_in = fetched_in.filter(|scope| {
                             board_data::grid_scope(profile).as_ref() == Some(scope)
                         });
+                        // Of a read alone: transaction control keeps the rows
+                        // on screen too, and answers with none.
+                        let rereads =
+                            refreshing_snapshot || keep_rows && matches!(tab, Tab::Object(_));
+                        let typed_over = (profile.session.text_editors.iter())
+                            .filter(|open| rereads && open.tab == tab)
+                            .find_map(|open| open.unsaved_rows(cx));
                         let Some((state, results)) = profile.session.slot_at(tab, lane.as_ref())
                         else {
                             // A role change whose Users tab closed under it
@@ -3768,10 +3778,14 @@ impl Workspace {
                                 }
                                 (true, false, None, Vec::new(), notice, landed)
                             }
+                            // Typed in the text editor, or staged, while the
+                            // read was out.
                             Ok(result)
-                                if refreshing_snapshot
-                                    && results.read(cx).delegate().has_pending() =>
+                                if typed_over == Some((results.clone(), results.read(cx).delegate().rows_id()))
+                                    || refreshing_snapshot
+                                        && results.read(cx).delegate().has_pending() =>
                             {
+                                rows_held = true;
                                 if let Some(previous) = restored {
                                     *state = previous;
                                 }
@@ -4084,6 +4098,12 @@ impl Workspace {
                             profile.session.tab_notice = Some((tab, notice));
                         }
                     }
+                    if rows_held
+                        && let Tab::Object(object) = tab
+                        && let Some(profile) = workspace.issued_to(&id, generation)
+                    {
+                        profile.session.mark_stale(object);
+                    }
                     let in_front_now = workspace.profile().is_some_and(|profile| {
                         profile.id == id && profile.generation == generation
                     });
@@ -4119,7 +4139,7 @@ impl Workspace {
                         // user's act. Those rows are kept and the tab is owed
                         // the read, which its next refresh or visit does.
                         if reread && let Tab::Object(object) = tab {
-                            if in_front_now && !workspace.has_unapplied_edits(tab, cx) {
+                            if in_front_now && !workspace.keeps_rows(tab, cx) {
                                 workspace.refresh_relation(object, cx);
                             } else {
                                 if in_front_now {
@@ -4378,7 +4398,7 @@ impl Workspace {
     }
 
     /// Said after a Row send that left the relation owed a read, over a tab
-    /// that still holds another row's edits.
+    /// that still holds another row's edits, or a text editor's text.
     fn not_read_again() -> &'static str {
         crate::i18n::t("queries.not_read_again")
     }

@@ -2374,6 +2374,50 @@ impl ResultGrid {
             .and_then(|data_type| self.engine.temporal(data_type))
     }
 
+    /// What the text editor opens this cell as, as far as its type says.
+    /// `None` for a cell of any other type, and for one with a list of values.
+    pub fn text_kind(&self, row: usize, col: usize) -> Option<db::TextKind> {
+        let listed = self.choices.iter().any(|(index, _)| *index == col);
+        self.cell_type(row, col)
+            .or_else(|| self.column_type(col))
+            .filter(|_| !listed)
+            .and_then(|data_type| self.engine.text_kind(data_type))
+    }
+
+    /// What the input open on this cell holds, and what it opened with.
+    pub(crate) fn input_text(
+        &self,
+        row: usize,
+        col: usize,
+        cx: &App,
+    ) -> Option<(SharedString, SharedString)> {
+        let editing = self.editing.as_ref()?;
+        let open = editing.input.as_ref()?;
+        ((editing.row, editing.col) == (row, col)).then(|| (open.text(cx), open.seed.clone()))
+    }
+
+    /// Put `text` in the input open on this cell, where one is.
+    pub(crate) fn refill_input(
+        &self,
+        cell: (usize, usize),
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(editing) = &self.editing
+            && (editing.row, editing.col) == cell
+            && let Some(open) = &editing.input
+        {
+            (open.input).update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    /// The open input's focus, where a cell has one open.
+    pub(crate) fn input_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        let open = self.editing.as_ref()?.input.as_ref()?;
+        Some(open.input.focus_handle(cx))
+    }
+
     /// Record which columns are enums and what they hold, by name for the
     /// reason [`ResultGrid::mark_foreign_keys`] is.
     pub fn mark_enums(&mut self, columns: &[db::ColumnDefinition]) {
@@ -3860,6 +3904,11 @@ impl ResultGrid {
         if self.unconfirmed || !self.editable(row, col) {
             return false;
         }
+        // Its line breaks would be gone from the input, and the text left
+        // would be staged as a change. The text editor takes it.
+        if spans_lines(&self.edit_seed(row, col)) {
+            return false;
+        }
         self.editing = Some(Editing {
             row,
             col,
@@ -5197,6 +5246,11 @@ impl ResultGrid {
             None => false,
         }
     }
+}
+
+/// Whether a value holds a line break, which a single-line input drops.
+pub(crate) fn spans_lines(text: &str) -> bool {
+    text.contains(['\n', '\r'])
 }
 
 /// What an enum column shows of its type.
@@ -6647,6 +6701,22 @@ impl ResultGrid {
                             .when(numeric, |input| input.text_right()),
                     ),
                 )
+                .children(self.text_kind(row_ix, col_ix).map(|_| {
+                    icon_button(
+                        "edit-cell-text",
+                        icon::TEXT_EDITOR,
+                        Tone::Quiet,
+                        Control::Inline,
+                        palette,
+                    )
+                    .debug_selector(|| "edit-cell-text".into())
+                    .tab_stop(false)
+                    .tooltip(crate::i18n::t("result_grid.edit_in_a_larger_editor"))
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(crate::actions::EditText), cx);
+                    })
+                }))
                 // The library's row click would reselect the row under the
                 // caret, the same reason the read-only cell stops it.
                 .on_click(|_, _, cx| cx.stop_propagation())

@@ -945,6 +945,8 @@ impl Workspace {
         let mut shown = None;
         if changed {
             let active = session.active;
+            // Its text could not be saved to the rows read in their place.
+            let unsaved_text = session.has_unsaved_text(Some(active), cx);
             for object in &mut session.objects {
                 let ObjectBody::Relation { stale, count, .. } = &mut object.body else {
                     continue;
@@ -952,7 +954,7 @@ impl Workspace {
                 if object.schema != schema || object.name != table {
                     continue;
                 }
-                if in_front && active == Tab::Object(object.id) {
+                if in_front && active == Tab::Object(object.id) && !unsaved_text {
                     shown = Some(object.id);
                 } else {
                     // Read again when it is next looked at, as after a
