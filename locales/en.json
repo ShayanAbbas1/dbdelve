@@ -2679,6 +2679,8 @@
   "settings.row.default_edit_mode.title": "Default edit mode",
   "settings.row.default_sorting.description": "New tabs use this setting. Server reruns the query. Client sorts only the loaded rows. Change sorting per tab in the status bar.",
   "settings.row.default_sorting.title": "Default sorting",
+  "settings.row.default_table_view.description": "Structure skips the row preview when opening tables and views from the sidebar or Go to Object.",
+  "settings.row.default_table_view.title": "Default table view",
   "settings.row.import_from_stable.description": "Replaces DBDelve Nightly's connections, saved passwords, queries and settings with DBDelve's, then restarts. What is here now is kept in a folder beside it.",
   "settings.row.import_from_stable.title": "Import from DBDelve",
   "settings.row.language.description": "Language for menus, settings and workspace controls. System follows your operating system.",

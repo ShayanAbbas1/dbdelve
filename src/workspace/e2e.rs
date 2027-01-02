@@ -3690,6 +3690,94 @@ fn a_schema_folded_without_a_filter_is_saved_and_collapse_all_closes_it(cx: &mut
 }
 
 #[gpui::test]
+fn go_to_object_uses_the_default_table_view(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (name text); insert into birds values ('wren');",
+        );
+        for data in [false, true] {
+            workspace.update(cx, |workspace, cx| workspace.set_auto_load_data(data, cx));
+            cx.simulate_keystrokes("secondary-p");
+            settle(cx);
+            cx.simulate_input("birds");
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            workspace.read_with(cx, |workspace, _| {
+                let session = &workspace.profile().unwrap().session;
+                let tab = session
+                    .active_object()
+                    .expect("Go to Object opened a table");
+                assert_eq!(tab.name, "birds");
+                if data {
+                    assert!(matches!(
+                        tab.body,
+                        ObjectBody::Relation {
+                            query: QueryState::Complete { rows: 1, .. },
+                            ..
+                        }
+                    ));
+                } else {
+                    assert!(matches!(tab.body, ObjectBody::Structure { .. }));
+                    assert!(session.history.is_empty());
+                }
+            });
+        }
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn the_sidebar_can_open_structure_without_loading_rows(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            "create table birds (name text); insert into birds values ('wren');",
+        );
+        workspace.update(cx, |workspace, cx| workspace.set_auto_load_data(false, cx));
+        cx.simulate_keystrokes("secondary-k e");
+        settle(cx);
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(session.history.is_empty());
+            assert_eq!(session.objects.len(), 1);
+            assert!(matches!(
+                session.active_object().unwrap().body,
+                ObjectBody::Structure {
+                    structure: crate::session::StructureState::Loaded(_),
+                    ..
+                }
+            ));
+        });
+        assert_eq!(
+            store::peek_profiles(&[])
+                .unwrap()
+                .settings
+                .unwrap()
+                .auto_load_data,
+            Some(false)
+        );
+
+        cx.simulate_keystrokes("secondary-shift-d");
+        settle(cx);
+        workspace.read_with(cx, |workspace, _| {
+            let session = &workspace.profile().unwrap().session;
+            assert!(matches!(
+                session.active_object().unwrap().body,
+                ObjectBody::Relation {
+                    query: QueryState::Complete { rows: 1, .. },
+                    ..
+                }
+            ));
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
