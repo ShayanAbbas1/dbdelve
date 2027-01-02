@@ -1,0 +1,55 @@
+SELECT current_user, version();
+ current_user |                                                       version                                                       
+--------------+---------------------------------------------------------------------------------------------------------------------
+ tester       | PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+(1 row)
+
+BEGIN;
+BEGIN
+\i migration.sql
+ALTER TABLE "public"."orders" ADD COLUMN "shipped_at" timestamptz;
+ALTER TABLE
+CREATE INDEX "orders_shipped_at_idx" ON "public"."orders" ("shipped_at");
+CREATE INDEX
+ALTER TABLE "public"."orders" ALTER COLUMN "status" SET NOT NULL;
+ALTER TABLE
+ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_pair" UNIQUE ("id", "shipped_at");
+ALTER TABLE
+ALTER TABLE "public"."orders" ADD CONSTRAINT "orders_customer" FOREIGN KEY ("customer_id") REFERENCES "public"."customers" ("id");
+ALTER TABLE
+\d public.orders
+                                       Table "public.orders"
+   Column    |           Type           | Collation | Nullable |              Default               
+-------------+--------------------------+-----------+----------+------------------------------------
+ id          | integer                  |           | not null | nextval('orders_id_seq'::regclass)
+ status      | text                     |           | not null | 
+ customer_id | integer                  |           |          | 
+ old_code    | text                     |           |          | 
+ shipped_at  | timestamp with time zone |           |          | 
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_code_unique" UNIQUE CONSTRAINT, btree (old_code)
+    "orders_pair" UNIQUE CONSTRAINT, btree (id, shipped_at)
+    "orders_shipped_at_idx" btree (shipped_at)
+    "orders_status_idx" btree (status)
+Foreign-key constraints:
+    "orders_customer" FOREIGN KEY (customer_id) REFERENCES customers(id)
+    "orders_old_fk" FOREIGN KEY (customer_id) REFERENCES customers(id)
+
+ROLLBACK;
+ROLLBACK
+\d public.orders
+                               Table "public.orders"
+   Column    |  Type   | Collation | Nullable |              Default               
+-------------+---------+-----------+----------+------------------------------------
+ id          | integer |           | not null | nextval('orders_id_seq'::regclass)
+ status      | text    |           |          | 
+ customer_id | integer |           |          | 
+ old_code    | text    |           |          | 
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_code_unique" UNIQUE CONSTRAINT, btree (old_code)
+    "orders_status_idx" btree (status)
+Foreign-key constraints:
+    "orders_old_fk" FOREIGN KEY (customer_id) REFERENCES customers(id)
+

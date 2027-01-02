@@ -1,0 +1,45 @@
+SELECT current_user, version();
+ current_user |                                                       version                                                       
+--------------+---------------------------------------------------------------------------------------------------------------------
+ tester       | PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+(1 row)
+
+BEGIN;
+BEGIN
+\i column.sql
+ALTER TABLE "public"."orders" ALTER COLUMN "status" TYPE varchar(80);
+ALTER TABLE
+ALTER TABLE "public"."orders" ALTER COLUMN "status" SET DEFAULT 'pending';
+ALTER TABLE
+\d public.orders
+                                      Table "public.orders"
+   Column    |         Type          | Collation | Nullable |              Default               
+-------------+-----------------------+-----------+----------+------------------------------------
+ id          | integer               |           | not null | nextval('orders_id_seq'::regclass)
+ status      | character varying(80) |           |          | 'pending'::character varying
+ customer_id | integer               |           |          | 
+ old_code    | text                  |           |          | 
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_code_unique" UNIQUE CONSTRAINT, btree (old_code)
+    "orders_status_idx" btree (status)
+Foreign-key constraints:
+    "orders_old_fk" FOREIGN KEY (customer_id) REFERENCES customers(id)
+
+ROLLBACK;
+ROLLBACK
+\d public.orders
+                               Table "public.orders"
+   Column    |  Type   | Collation | Nullable |              Default               
+-------------+---------+-----------+----------+------------------------------------
+ id          | integer |           | not null | nextval('orders_id_seq'::regclass)
+ status      | text    |           |          | 
+ customer_id | integer |           |          | 
+ old_code    | text    |           |          | 
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_code_unique" UNIQUE CONSTRAINT, btree (old_code)
+    "orders_status_idx" btree (status)
+Foreign-key constraints:
+    "orders_old_fk" FOREIGN KEY (customer_id) REFERENCES customers(id)
+

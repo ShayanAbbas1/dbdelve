@@ -1,0 +1,7 @@
+PostgreSQL application statements from the isolated reader role, grouped by first SQL token. The separate psql privilege probe is excluded. See reader.log for the full statements.
+
+SELECT  84
+SET  15
+WITH  5
+
+DDL statements  0

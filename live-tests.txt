@@ -1,0 +1,8 @@
+
+running 3 tests
+test db::postgres::tests::live_the_structured_key_does_not_replace_the_rendered_ddl ... ok
+test db::postgres::tests::live_conformance::structure_round_trip ... ok
+test db::postgres::tests::live_structure_round_trip ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 5587 filtered out; finished in 0.32s
+

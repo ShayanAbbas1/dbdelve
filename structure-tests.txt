@@ -1,0 +1,66 @@
+
+running 60 tests
+test db::conformance::clickhouse::live_conformance::structure_round_trip ... ignored, requires the repository development database configured through dbdelve_CLICKHOUSE_URL
+test db::conformance::databricks::live_conformance::structure_round_trip ... ignored, requires an authorized SQL warehouse and dev/databricks/conformance.sql
+test db::conformance::mongo::live_conformance::structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MONGO_URL
+test db::conformance::oracle::live_conformance::structure_round_trip ... ignored, requires dbdelve_ORACLE_URL pointing at the seeded Oracle database
+test db::conformance::redis::live_conformance::structure_round_trip ... ignored, requires the repository development database configured through dbdelve_REDIS_URL
+test db::conformance::snowflake::live_conformance::structure_round_trip ... ignored, requires DBDELVE_SNOWFLAKE_* and dev/snowflake/conformance.sql
+test db::conformance::turso::live_conformance::structure_round_trip ... ignored, requires a Turso database file configured through dbdelve_TURSO_PATH, a copy of the SQLite development database
+test db::duckdb::tests::live_conformance::structure_round_trip ... ignored, builds the DuckDB development seed into a temp file
+test db::external::db2::live_conformance::structure_round_trip ... ignored, needs a Db2 and IBM's driver: set dbdelve_ODBC_DB2, _USER and _PASSWORD
+test db::external::db2::live_db2_structure_reads_a_composite_key_an_index_and_foreign_keys ... ignored, needs a Db2 and IBM's driver: set dbdelve_ODBC_DB2, _USER and _PASSWORD
+test db::external::psqlodbc::live_conformance::structure_round_trip ... ignored, needs a Postgres and psqlODBC: set dbdelve_ODBC_POSTGRES, _USER and _PASSWORD
+test db::duckdb::tests::the_catalog_and_a_tables_structure_read_back ... ok
+test db::mssql::tests::live_a_low_privilege_login_reads_structure_without_a_null_type_or_definition ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_conformance::structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MSSQL_URL
+test db::mssql::tests::structure_sql_quotes_a_name_containing_a_quote ... ok
+test db::mysql::tests::live_a_server_before_5_7_opens_structure ... ignored, requires a MySQL before 5.7.6 configured through dbdelve_MYSQL56_URL
+test db::mysql::tests::live_conformance_on_mariadb::structure_round_trip ... ignored, requires a local MariaDB server configured through dbdelve_MARIADB_URL
+test db::mysql::tests::live_conformance_on_mysql::structure_round_trip ... ignored, requires a local MySQL server configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mariadb::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mariadb::live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form ... ignored, requires the repository development database configured through dbdelve_MARIADB_URL
+test db::mysql::tests::on_mysql::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::on_mysql::live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form ... ignored, requires the repository development database configured through dbdelve_MYSQL_URL
+test db::mysql::tests::structure_sql_quotes_a_name_containing_a_quote ... ok
+test db::oracle::tests::live_structure_names_the_key_the_index_and_the_constraints ... ignored
+test db::postgres::tests::live_conformance::structure_round_trip ... ignored, requires a local Postgres server configured through PG*
+test db::postgres::tests::live_structure_round_trip ... ignored, requires the repository development database configured through PG*
+test db::postgres::tests::live_the_structured_key_does_not_replace_the_rendered_ddl ... ignored, requires the repository development database configured through PG*
+test db::postgres::tests::structure_sql_quotes_a_name_containing_a_quote ... ok
+test db::postgres::tests::structure_sql_reads_alike_whatever_standard_conforming_strings_is ... ok
+test db::sqlite::tests::live_conformance::structure_round_trip ... ignored, requires the SQLite development database configured through dbdelve_SQLITE_PATH
+test db::sqlite::tests::live_structure_round_trip ... ignored, requires the repository development database configured through dbdelve_SQLITE_PATH
+test db::sqlite::tests::live_the_rendered_foreign_key_survives_beside_the_structured_one ... ignored, requires the repository development database configured through dbdelve_SQLITE_PATH
+test db::sqlite::tests::structure_reads_columns_nullability_and_defaults ... ok
+test db::sqlite::tests::structure_reconstructs_what_sqlite_will_not_state ... ok
+test db::structure_sql::tests::a_constraint_owned_index_is_only_dropped_as_a_constraint ... ok
+test db::structure_sql::tests::changes_follow_the_names_established_by_the_previous_statement ... ok
+test db::structure_sql::tests::composite_keys_quote_each_name_and_follow_drops ... ok
+test db::structure_sql::tests::dropping_a_renamed_column_releases_its_dependent_names ... ok
+test db::structure_sql::tests::only_postgres_tables_offer_the_draft ... ok
+test db::structure_sql::tests::unfinished_or_extra_sql_does_not_advance_the_draft ... ok
+test db::tests::structure_reads_nullability_and_treats_a_blank_default_or_comment_as_absent ... ok
+test db::tests::the_rendered_constraints_survive_the_structured_form_arriving ... ok
+test explain::compact::tests::a_planner_cost_or_structure_plan_says_so_in_its_header ... ok
+test result_grid::tests::a_column_from_structure_is_found_by_its_source_name_before_its_header ... ok
+test result_grid::tests::a_fresh_result_follows_nothing_until_the_structure_says_so ... ok
+test result_grid::tests::matching_structure_keeps_repeated_headers_and_the_first_enum_with_choices ... ok
+test store::tests::a_structure_tab_keeps_the_data_tab_it_came_from ... ok
+test structure_grid::tests::an_index_row_reads_as_its_kind_key_and_condition_and_copies_as_written ... ok
+test structure_grid::tests::the_comment_column_shows_only_when_a_column_has_a_comment ... ok
+test workspace::agent_read::tests::a_structure_is_described_in_five_labelled_tables ... ok
+test workspace::e2e::a_structure_call_past_deadline_stops_its_statement_on_the_server ... ok
+test workspace::e2e::a_structure_draft_copies_dependent_changes_and_preserves_the_query ... ok
+test workspace::e2e::a_structure_tab_shows_its_tables_neighbourhood_and_a_double_click_there_opens_a_neighbour ... ok
+test db::external::tests::structure_round_trips_and_its_key_reads_back has been running for over 60 seconds
+test workspace::e2e::boolean::an_open_booleans_keywords_follow_the_structure_landing_late ... ok
+test workspace::e2e::enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard ... ok
+test workspace::exports::round_trip::a_self_reference_exports_as_structure_alone_on_duckdb ... ok
+test workspace::exports::tests::an_export_of_the_structure_alone_counts_no_rows ... ok
+test workspace::objects::tests::a_stored_structure_tab_comes_back_as_a_structure_tab ... ok
+test db::external::tests::structure_round_trips_and_its_key_reads_back ... ok
+
+test result: ok. 32 passed; 0 failed; 28 ignored; 0 measured; 5530 filtered out; finished in 342.13s
+

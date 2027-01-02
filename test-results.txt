@@ -1,0 +1,10 @@
+Structure tests • 32 passed, 0 failed, 28 ignored by default.
+The first run blocked a mock TCP listener. The rerun allowed local sockets.
+Live PostgreSQL structure tests • 3 of those ignored tests passed separately.
+35 distinct tests passed. The full repository suite was not run.
+
+All six new SQL tests and the headless clipboard scenario passed.
+The test binary was built before the final copy-feedback polish.
+Both testers exercised the rebuilt app after that change.
+Clippy checked all targets on the temporary desktop build without warnings.
+Formatting, translation validation and git diff --check passed.
