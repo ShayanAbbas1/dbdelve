@@ -72,17 +72,19 @@ pub struct EngineSpec {
 impl EngineSpec {
     pub fn quote_identifier(&self, identifier: &str) -> String {
         let quote = self.sql.identifier_quote.character();
-        format!("{quote}{}{quote}", self.escape_identifier(identifier))
+        format!(
+            "{quote}{}{quote}",
+            self.escape_identifier(identifier, quote)
+        )
     }
 
-    /// The text between the delimiters, for completion inside an existing pair.
-    pub fn escape_identifier(&self, identifier: &str) -> String {
-        let quote = self.sql.identifier_quote.character();
+    /// A delimiter already in the buffer can differ from the engine's default.
+    pub fn escape_identifier(&self, identifier: &str, close: char) -> String {
         let identifier = match self.sql.identifier_backslash_escapes {
             true => identifier.replace('\\', r"\\"),
             false => identifier.to_string(),
         };
-        identifier.replace(quote, &format!("{quote}{quote}"))
+        identifier.replace(close, &format!("{close}{close}"))
     }
 
     /// The inverse of [`Self::quote_identifier`]; anything that is not a
@@ -505,10 +507,7 @@ pub struct SqlSpec {
     /// Whether a backslash inside a quoted identifier escapes the character
     /// after it, so a literal one has to survive as two.
     pub identifier_backslash_escapes: bool,
-    /// Whether a bare name is read as upper case, as the standard has it,
-    /// rather than lower. A server that folds neither way is treated as
-    /// folding down: quoting a name it would have matched bare costs nothing.
-    pub identifier_folds_upper: bool,
+    pub identifier_fold: IdentifierFold,
     /// How a NUL or a line break in text is written, where a literal has no
     /// escape for it.
     pub break_text: BreakText,
@@ -663,7 +662,7 @@ impl SqlSpec {
         backslash_escapes: false,
         unicode_apostrophe: false,
         identifier_backslash_escapes: false,
-        identifier_folds_upper: false,
+        identifier_fold: IdentifierFold::None,
         break_text: BreakText::Unspelled,
         national_strings: false,
         literal_offsets: true,
@@ -900,6 +899,14 @@ pub(crate) const GRAMMAR_FUNCTIONS: &[&str] = &[
     "last_value",
     "nth_value",
 ];
+
+/// How reading a bare identifier can change the spelling reported by the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentifierFold {
+    None,
+    Lower,
+    Upper,
+}
 
 /// No brackets, not even for SQL Server: the grammar every gate in `sql.rs`
 /// parses with has none, and the pin does not move. The standard quote names
@@ -1371,6 +1378,7 @@ pub(crate) const POSTGRES: EngineSpec = EngineSpec {
         ..Hints::DEFAULT
     },
     sql: SqlSpec {
+        identifier_fold: IdentifierFold::Lower,
         nested_comments: true,
         string_prefix: StringPrefix::Escape,
         null_terms: true,
@@ -2238,7 +2246,7 @@ pub(crate) const SNOWFLAKE: EngineSpec = EngineSpec {
     sql: SqlSpec {
         // Unconditionally.
         backslash_escapes: true,
-        identifier_folds_upper: true,
+        identifier_fold: IdentifierFold::Upper,
         foreign_table: ForeignTable::External,
         parser_dialect: ParserDialect::Snowflake,
         regex: RegexMatch::RegexpCount,
@@ -2878,7 +2886,7 @@ pub(crate) const ORACLE: EngineSpec = EngineSpec {
         string_prefix: StringPrefix::Delimited,
         // Oracle reads a bare name as upper case, so `emp` is `EMP` and a
         // quoted `"emp"` is another table.
-        identifier_folds_upper: true,
+        identifier_fold: IdentifierFold::Upper,
         paging: Paging::OffsetFetchByKey,
         manual_dml: true,
         generated_defaults: &[

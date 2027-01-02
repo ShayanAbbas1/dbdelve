@@ -365,14 +365,21 @@ impl Candidate {
             return self.label.clone();
         }
         let name = match (self.quotes, self.qualified, &self.detail) {
-            (NameQuotes::Paired, _, _) => engine.spec().escape_identifier(&self.label),
-            (NameQuotes::Open, _, _) => engine.quote_identifier(&self.label),
+            (NameQuotes::Paired(close), _, _) => {
+                return engine.spec().escape_identifier(&self.label, close);
+            }
+            (NameQuotes::Open(close), _, _) => {
+                format!(
+                    "{}{close}",
+                    engine.spec().escape_identifier(&self.label, close)
+                )
+            }
             (NameQuotes::Bare, true, Some(schema)) => format!(
                 "{}.{}",
-                engine.quote_identifier_if_needed(schema),
-                engine.quote_identifier_if_needed(&self.label)
+                catalog_identifier(engine, schema),
+                catalog_identifier(engine, &self.label)
             ),
-            _ => engine.quote_identifier_if_needed(&self.label),
+            _ => catalog_identifier(engine, &self.label),
         };
         format!("{name}{}", self.aliasing())
     }
@@ -701,7 +708,7 @@ impl SchemaCompletions {
                                 self.engine.quote_identifier(alias)
                             }
                             Some(alias) => alias.clone(),
-                            None => self.engine.quote_identifier_if_needed(&key.1),
+                            None => catalog_identifier(self.engine, &key.1),
                         },
                         columns,
                     };
@@ -792,13 +799,13 @@ impl SchemaCompletions {
                 let alias = alias(relation.label);
                 let name = alias
                     .clone()
-                    .unwrap_or_else(|| self.engine.quote_identifier_if_needed(relation.label));
+                    .unwrap_or_else(|| catalog_identifier(self.engine, relation.label));
                 let on = join
                     .columns
                     .iter()
                     .map(|(theirs, ours)| {
-                        let theirs = self.engine.quote_identifier_if_needed(theirs);
-                        let ours = self.engine.quote_identifier_if_needed(ours);
+                        let theirs = catalog_identifier(self.engine, theirs);
+                        let ours = catalog_identifier(self.engine, ours);
                         format!("{name}.{theirs} = {}.{ours}", join.onto)
                     })
                     .collect::<Vec<_>>()
@@ -1380,14 +1387,10 @@ impl SchemaCompletions {
         let ranked = ranked
             .into_iter()
             .map(|mut candidate| {
-                let mut edit = word.clone();
                 if candidate.is_identifier() {
                     candidate.quotes = quotes;
-                    if quotes == NameQuotes::Open {
-                        edit.start -= 1;
-                    }
                 }
-                (edit, candidate)
+                (word.clone(), candidate)
             })
             .collect();
         (ranked, wanted)
@@ -2153,8 +2156,10 @@ fn word_before(sql: &str, offset: usize) -> Range<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NameQuotes {
     Bare,
-    Open,
-    Paired,
+    /// The closing delimiter to supply after the name.
+    Open(char),
+    /// The closing delimiter already in the buffer.
+    Paired(char),
 }
 
 /// What a caret inside no code is inside of.
@@ -2206,7 +2211,8 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
             },
             b'[' if spec.bracketed_names() => match bracket_end(sql, index) {
                 Some(end) if end <= at => index = end,
-                _ => return Some(Enclosing::Name(NameQuotes::Paired)),
+                Some(_) => return Some(Enclosing::Name(NameQuotes::Paired(']'))),
+                None => return Some(Enclosing::Name(NameQuotes::Open(']'))),
             },
             b'"' | b'`' => match name_end(sql, index, engine) {
                 Some(end) if end <= at => index = end,
@@ -2217,7 +2223,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                         .iter()
                         .any(|opener| sql[index..at].contains(opener)) =>
                 {
-                    return Some(Enclosing::Name(NameQuotes::Paired));
+                    return Some(Enclosing::Name(NameQuotes::Paired(bytes[index] as char)));
                 }
                 // Only the forward scan can tell an unmatched opener from
                 // the closing delimiter of the preceding name.
@@ -2225,7 +2231,7 @@ fn enclosing(sql: &str, at: usize, engine: Engine) -> Option<Enclosing> {
                     && name_start(&sql[..index]) == index
                     && sql[index + 1..at].bytes().all(is_ident_byte) =>
                 {
-                    return Some(Enclosing::Name(NameQuotes::Open));
+                    return Some(Enclosing::Name(NameQuotes::Open(bytes[index] as char)));
                 }
                 _ => index += 1,
             },
@@ -2690,6 +2696,44 @@ fn opens_clause(word: &str) -> bool {
         .any(|opener| opener.eq_ignore_ascii_case(word))
 }
 
+/// A catalog name like `Order` still needs quoting where `OrderItems` does not.
+fn catalog_identifier(engine: Engine, name: &str) -> String {
+    // SQLite rejects these as bare table or column names even though the
+    // editor doesn't treat them as clause keywords. Keep them out of the
+    // alias and suggestion logic that also uses `is_keyword`.
+    const RESERVED: &[&str] = &[
+        "add",
+        "alter",
+        "autoincrement",
+        "check",
+        "collate",
+        "commit",
+        "constraint",
+        "create",
+        "default",
+        "deferrable",
+        "delete",
+        "drop",
+        "escape",
+        "foreign",
+        "if",
+        "index",
+        "isnull",
+        "nothing",
+        "notnull",
+        "primary",
+        "references",
+        "to",
+        "transaction",
+        "unique",
+    ];
+    if is_keyword(name) || RESERVED.iter().any(|word| word.eq_ignore_ascii_case(name)) {
+        engine.quote_identifier(name)
+    } else {
+        engine.quote_identifier_if_needed(name)
+    }
+}
+
 fn is_keyword(token: &str) -> bool {
     KEYWORDS.iter().any(|keyword| {
         keyword
@@ -2782,7 +2826,7 @@ impl Around<'_> {
         let inside = rest.len() == self.tail.len() && is_ident_byte(first);
         // Nor is it known past a comment, which may sit in front of an alias.
         let comment = rest.starts_with("--") || rest.starts_with("/*");
-        if inside || comment || matches!(first, b'"' | b'`' | b'[' | b'(' | b'.') {
+        if inside || comment || matches!(first, b'"' | b'`' | b'[' | b']' | b'(' | b'.') {
             return Some(Next::Name);
         }
         if !is_ident_byte(first) {
@@ -6019,17 +6063,123 @@ mod tests {
     #[test]
     fn identifier_quotes_follow_the_dialect_and_leave_collections_alone() {
         let mut completions = shop();
-        completions.engine = Engine::MySql;
-        assert_eq!(
-            offered(&completions, "SELECT * FROM OrderI|")[0],
-            "`OrderItems` oi"
-        );
+        for engine in [Engine::Postgres, Engine::Oracle, Engine::Snowflake] {
+            completions.engine = engine;
+            assert_eq!(
+                offered(&completions, "SELECT * FROM OrderI|")[0],
+                r#""OrderItems" oi"#,
+                "{engine:?}"
+            );
+        }
+        for engine in [
+            Engine::MySql,
+            Engine::MariaDb,
+            Engine::Sqlite,
+            Engine::Turso,
+            Engine::DuckDb,
+            Engine::SqlServer,
+            Engine::ClickHouse,
+            Engine::Databricks,
+            Engine::Generic,
+        ] {
+            completions.engine = engine;
+            assert_eq!(
+                offered(&completions, "SELECT * FROM OrderI|")[0],
+                "OrderItems oi",
+                "{engine:?}"
+            );
+        }
         completions.engine = Engine::MongoDb;
         assert_eq!(offered(&completions, "db.OrderI|")[0], "OrderItems");
     }
 
     #[test]
-    fn completing_a_word_only_replaces_its_own_opening_quote() {
+    fn a_catalog_keyword_stays_quoted_even_when_case_does_not_matter() {
+        let mut catalog = schemas();
+        catalog.schemas[0].relations = vec![
+            relation("Order"),
+            relation("OrderItems"),
+            relation("Default"),
+        ];
+        let mut completions = detached(catalog, &[]);
+        completions.engine = Engine::Sqlite;
+        completions.alias = true;
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "OrderItems".into()),
+            ColumnState::Loaded(Described {
+                columns: vec!["Default".into(), "Index".into(), "OrderId".into()],
+                foreign_keys: vec![key("OrderId", "Order", "Group")],
+                ..Described::default()
+            }),
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM Ord|")[0],
+            r#""Order" o"#
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM OrderItems oi JOIN Ord|")[0],
+            r#""Order" o ON o."Group" = oi.OrderId"#
+        );
+        assert_eq!(
+            offered(&completions, "SELECT * FROM Def|")[0],
+            r#""Default" d"#
+        );
+        for name in ["Default", "Index"] {
+            let sql = format!("SELECT oi.{}| FROM OrderItems oi", &name[..3]);
+            assert_eq!(offered(&completions, &sql)[0], format!(r#""{name}""#));
+        }
+    }
+
+    #[test]
+    fn existing_delimiters_keep_the_name_inside_and_the_alias_outside() {
+        let mut completions = shop();
+        completions.engine = Engine::Sqlite;
+        completions.columns.borrow_mut().insert(
+            ("public".into(), "OrderItems".into()),
+            ColumnState::Loaded(Described {
+                columns: vec!["Net\"USD".into(), "Line Total".into(), "Tick`Price".into()],
+                ..Described::default()
+            }),
+        );
+        for (marked, expected) in [
+            ("SELECT * FROM [OrderI|]", "SELECT * FROM [OrderItems]"),
+            ("SELECT * FROM [OrderI|", "SELECT * FROM [OrderItems] oi"),
+            (
+                "SELECT * FROM orders JOIN [cust|]",
+                "SELECT * FROM orders JOIN [customers]",
+            ),
+            (
+                r#"SELECT [Net|] FROM OrderItems"#,
+                r#"SELECT [Net"USD] FROM OrderItems"#,
+            ),
+            (
+                r#"SELECT `Net|` FROM OrderItems"#,
+                r#"SELECT `Net"USD` FROM OrderItems"#,
+            ),
+            (
+                "SELECT `Tick|` FROM OrderItems",
+                "SELECT `Tick``Price` FROM OrderItems",
+            ),
+            (
+                "SELECT Line| FROM OrderItems",
+                r#"SELECT "Line Total" FROM OrderItems"#,
+            ),
+        ] {
+            let at = marked.find('|').unwrap();
+            let mut sql = marked.replace('|', "");
+            let (edit, candidate) = completions.items(&sql, at).0.remove(0);
+            sql.replace_range(edit, &candidate.written(completions.engine));
+            assert_eq!(sql, expected, "{marked}");
+        }
+        completions.engine = Engine::MySql;
+        assert_eq!(
+            offered(&completions, "SELECT Line| FROM OrderItems")[0],
+            "`Line Total`"
+        );
+    }
+
+    #[test]
+    fn completing_a_word_only_closes_its_own_opening_quote() {
         for (sql, expected) in [
             (r#"SELECT 1 AS "ID "FRO"#, r#"SELECT 1 AS "ID "FROM"#),
             (

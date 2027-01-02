@@ -1372,15 +1372,16 @@ impl Engine {
     /// `EVENTS`, and `Audit Log` is two words. For a name dbdelve writes where
     /// the user reads it, where quoting every `users` would be noise.
     pub fn quote_identifier_if_needed(self, identifier: &str) -> String {
-        let folded = |byte: u8| match self.spec().sql.identifier_folds_upper {
-            true => byte.is_ascii_uppercase(),
-            false => byte.is_ascii_lowercase(),
+        let letter = |byte: u8| match self.spec().sql.identifier_fold {
+            spec::IdentifierFold::Lower => byte.is_ascii_lowercase(),
+            spec::IdentifierFold::Upper => byte.is_ascii_uppercase(),
+            spec::IdentifierFold::None => byte.is_ascii_alphabetic(),
         };
         let mut bytes = identifier.bytes();
         let plain = bytes
             .next()
-            .is_some_and(|first| folded(first) || first == b'_')
-            && bytes.all(|byte| folded(byte) || byte.is_ascii_digit() || byte == b'_');
+            .is_some_and(|first| letter(first) || first == b'_')
+            && bytes.all(|byte| letter(byte) || byte.is_ascii_digit() || byte == b'_');
         match plain {
             true => identifier.to_string(),
             false => self.quote_identifier(identifier),

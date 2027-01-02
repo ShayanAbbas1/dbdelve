@@ -3378,15 +3378,17 @@ fn tab_accepts_definition_words_without_rewriting_the_rest_of_the_query(cx: &mut
 }
 
 #[gpui::test]
-fn tab_quotes_mixed_case_table_and_column_names(cx: &mut TestAppContext) {
+fn tab_keeps_mixed_case_names_bare_on_sqlite_and_quotes_spaces(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
-        let (workspace, cx) =
-            launch_on_sqlite_holding(cx, r#"CREATE TABLE "OrderItems" ("UnitPrice" INTEGER)"#);
+        let (workspace, cx) = launch_on_sqlite_holding(
+            cx,
+            r#"CREATE TABLE OrderItems (UnitPrice INTEGER, "Line Total" INTEGER)"#,
+        );
         cx.simulate_input("SELECT * FROM OrderI");
         settle(cx);
         cx.simulate_keystrokes("tab");
         settle(cx);
-        assert_eq!(buffer(&workspace, cx), r#"SELECT * FROM "OrderItems" oi"#);
+        assert_eq!(buffer(&workspace, cx), "SELECT * FROM OrderItems oi");
 
         cx.simulate_input(" WHERE oi.");
         settle(cx);
@@ -3396,7 +3398,15 @@ fn tab_quotes_mixed_case_table_and_column_names(cx: &mut TestAppContext) {
         settle(cx);
         assert_eq!(
             buffer(&workspace, cx),
-            r#"SELECT * FROM "OrderItems" oi WHERE oi."UnitPrice""#
+            "SELECT * FROM OrderItems oi WHERE oi.UnitPrice"
+        );
+        cx.simulate_input(" < oi.Line");
+        settle(cx);
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        assert_eq!(
+            buffer(&workspace, cx),
+            r#"SELECT * FROM OrderItems oi WHERE oi.UnitPrice < oi."Line Total""#
         );
         quit(workspace, cx);
     });
