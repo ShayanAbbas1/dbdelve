@@ -210,6 +210,15 @@ impl Workspace {
             }
             return !typed;
         }
+        // Staging the panel closes the grid's input on the same cell, so two
+        // texts for one cell are the user's to choose between.
+        if self.cell_typed_twice(&grid, cx) {
+            self.note(
+                crate::i18n::t("filters.this_cell_holds_two_edits").into(),
+                cx,
+            );
+            return false;
+        }
         if self.stage_row_inputs(cx).1 {
             return false;
         }
@@ -235,6 +244,27 @@ impl Workspace {
             self.note(crate::i18n::t("filters.press_esc_in_the_cell").into(), cx);
         }
         staged
+    }
+
+    /// Whether the row panel and `grid`'s open input hold different text, both
+    /// typed and neither staged, for one cell.
+    fn cell_typed_twice(
+        &self,
+        grid: &Entity<gpui_component::table::TableState<ResultGrid>>,
+        cx: &App,
+    ) -> bool {
+        let Some(inputs) =
+            (self.row_panel.inputs.as_ref()).filter(|inputs| inputs.name(grid, inputs.row, cx))
+        else {
+            return false;
+        };
+        let cell = grid.read(cx).delegate();
+        inputs.fields.iter().enumerate().any(|(col, field)| {
+            let Some(field) = field else { return false };
+            let panel = date_card::taken(&field.date_card, field.input.read(cx).value(), cx);
+            cell.input_text(inputs.row, col, cx)
+                .is_some_and(|(text, seed)| panel != field.seed && text != seed && panel != text)
+        })
     }
 
     /// [`Self::apply_filter`] after a change to the bars, or the bars put back
@@ -493,6 +523,7 @@ impl Workspace {
         let mut switched = filter_row(self.engine(), id, bar, completions, window, cx);
         switched.applied.clear();
         if let Some(filter) = self.filter_row_mut(id, row) {
+            switched.id = filter.id;
             *filter = switched;
         }
     }

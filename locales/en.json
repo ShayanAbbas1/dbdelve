@@ -1219,6 +1219,7 @@
   "filter_picker.this_filter_changes_what_is_listed_not": "This filter changes what is listed, not what can be reached: a statement can still read a hidden database or schema, though completion and Go to Object offer only what is listed.",
   "filter_picker.this_filter_changes_what_is_listed_not_2": "This filter changes what is listed, not what can be reached: a statement can still read a hidden database, though completion and Go to Object offer only what is listed.",
   "filters.press_esc_in_the_cell": "To filter without saving the cell, press Esc in it and filter again.",
+  "filters.this_cell_holds_two_edits": "This cell holds different text in the grid and the row panel. Press Esc in the grid's cell to use the row panel's text, or correct the text in the row panel, then filter again.",
   "form.access": "Access",
   "form.account": "Account",
   "form.aws_profile": "AWS profile",

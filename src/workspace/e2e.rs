@@ -45980,6 +45980,72 @@ fn a_filter_released_by_a_row_send_never_saves_a_cell_being_typed_in(cx: &mut Te
     });
 }
 
+/// A bar added while a filter waits is not that filter's, and stays when it is
+/// put back.
+#[gpui::test]
+fn a_bar_added_while_a_filter_waits_outlives_it(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, mut bars) = filter_waiting_on_a_row_send(&workspace, cx, true);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx);
+            let added = workspace.filter_rows_mut(id).unwrap()[1].value.clone();
+            added.update(cx, |input, cx| input.set_value("id = 3", window, cx));
+        });
+        bars.extend(bars_of(&workspace, cx, id).pop());
+        // The landing finds another connection in front, which puts it back.
+        let front = workspace.update(cx, |workspace, _| workspace.active.take());
+        settle_through(cx);
+        workspace.update(cx, |workspace, _| workspace.active = front);
+        settle(cx);
+        assert_eq!(relation_view(&workspace, cx, id).0, "", "no filter ran");
+        assert_eq!(bars_of(&workspace, cx, id), bars);
+        assert_eq!(bar_texts(&workspace, cx, id)[1], "id = 3");
+        quit(workspace, cx);
+    });
+}
+
+/// Saving either would drop the other without a word, and in Row mode write it.
+#[gpui::test]
+fn a_filter_stops_over_two_texts_for_one_cell(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, BIRDS);
+        let (id, grid) = open_in_row_mode(&workspace, cx);
+        focus_grid(&grid, cx);
+        ring_on(&grid, cx, 0, 1);
+        cx.simulate_keystrokes("secondary-k r");
+        settle(cx);
+        press(cx, "secondary-shift-e");
+        let field = row_panel_input(&workspace, cx, 1);
+        cx.update(|window, cx| {
+            field.update(cx, |input, cx| input.set_value("older", window, cx));
+        });
+        type_in_a_cell(&grid, cx);
+        let bar = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.push_filter_row(id, window, cx);
+            workspace.filter_rows_mut(id).unwrap()[0].value.clone()
+        });
+        bar.update_in(cx, |bar, window, cx| bar.set_value("id < 2", window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.submit_filter(id, &bar, window, cx)
+        });
+        settle_through(cx);
+        assert_eq!(
+            on_disk("select name from birds where id = 1").as_deref(),
+            Some("wren")
+        );
+        assert_eq!(relation_view(&workspace, cx, id).0, "", "no filter ran");
+        assert!(grid.read_with(cx, |grid, cx| grid.delegate().has_draft(cx)));
+        let field = row_panel_input(&workspace, cx, 1);
+        assert_eq!(field.read_with(cx, |input, _| input.value()), "older");
+        workspace.read_with(cx, |workspace, _| {
+            let notice = workspace.profile().unwrap().session.notice.clone();
+            assert!(notice.unwrap().contains("different text"));
+        });
+        quit(workspace, cx);
+    });
+}
+
 /// The panel's text is the user's own act's, so the filter goes on once it is
 /// saved rather than taking it for something typed since.
 #[gpui::test]

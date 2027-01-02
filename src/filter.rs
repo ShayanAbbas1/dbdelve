@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use gpui::{AppContext, Context, Entity, Window};
+use gpui::{AppContext, Context, Entity, EntityId, Window};
 use gpui_component::input::{CompletionProvider, EditorState, InputEvent};
 use serde::Deserialize;
 
@@ -293,6 +293,9 @@ pub(crate) struct FilterBar {
 /// editor highlights and completes, and a raw bar is SQL being written.
 #[derive(Clone)]
 pub(crate) struct FilterRow {
+    /// Which bar this is: its first box, kept when a change of shape gives it
+    /// another.
+    pub(crate) id: EntityId,
     pub(crate) column: Option<String>,
     pub(crate) operator: Operator,
     pub(crate) conjunction: Conjunction,
@@ -365,6 +368,7 @@ pub(crate) fn filter_row(
         crate::completion::close_past_literal(&input, cx);
     }
     FilterRow {
+        id: input.entity_id(),
         column: bar.column,
         operator: bar.operator,
         conjunction: bar.conjunction,
