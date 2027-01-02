@@ -62,7 +62,9 @@ https://github.com/user-attachments/assets/9e55da56-8577-43e0-812a-c77eb5d0e701
   [Server reports](docs/server-reports.md) show which sessions block others.
 - **Trace relationships.** DBDelve uses foreign keys to [suggest joins](assets/screenshots/completion.png)
   and draw [schema diagrams](assets/screenshots/diagram.png) you can export
-  as Mermaid, SVG or PNG.
+  as Mermaid, SVG or PNG. In a table tab, right-click a foreign key and
+  choose **Preview referenced row** to inspect the record without leaving
+  your filtered results.
 - **Explore spatial data.** Click a shape on a [PostGIS map](assets/screenshots/map.png)
   to see the row behind it.
 

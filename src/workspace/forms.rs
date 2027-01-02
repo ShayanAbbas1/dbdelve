@@ -3272,7 +3272,7 @@ impl Workspace {
                 | "role-form" | "settings",
             )
             | None => 0,
-            Some("show-grants") => 1,
+            Some("show-grants" | "key-preview") => 1,
             // Deny alone: Approve is click-only and never a stop.
             Some("agent-approval") => 1,
             Some("agent-audit") => 1,
@@ -3508,6 +3508,7 @@ impl Workspace {
             // The button is disabled while the batch runs.
             ("apply-review", 0) if !running => self.run_apply_review(cx),
             ("apply-review", 1) => _ = self.close_apply_review(cx),
+            ("key-preview", _) => self.close_key_preview(cx),
             ("show-ddl", 0) => _ = self.close_ddl_view(cx),
             ("show-grants", _) => _ = self.close_grants_view(cx),
             // Apply, which does nothing while the options are not valid.

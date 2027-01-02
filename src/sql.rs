@@ -2051,12 +2051,48 @@ fn sql_assignments(
 ) -> Option<String> {
     columns
         .iter()
-        .map(|(column, value)| {
-            let literal = sql_literal(spec, value, type_of(types, column))?;
-            Some(format!("{} = {literal}", spec.quote_identifier(column)))
-        })
+        .map(|(column, value)| sql_equality(spec, column, value, type_of(types, column)))
         .collect::<Option<Vec<_>>>()
         .map(|terms| terms.join(separator))
+}
+
+/// A column and its literal, shared by assignments and row lookups so a
+/// binary key uses the same bytes as an edit of that cell.
+pub(crate) fn sql_equality(
+    spec: &EngineSpec,
+    column: &str,
+    value: &NewValue,
+    data_type: Option<&str>,
+) -> Option<String> {
+    let literal = sql_literal(spec, value, data_type)?;
+    Some(format!("{} = {literal}", spec.quote_identifier(column)))
+}
+
+/// SQLite compares keys without affinity by storage class. Never splice
+/// numeric-looking text from a grid snapshot into generated SQL.
+pub(crate) fn key_equality(
+    engine: Engine,
+    column: &str,
+    value: &NewValue,
+    data_type: Option<&str>,
+    storage: Option<&str>,
+) -> Option<String> {
+    let spec = engine.spec();
+    if spec.sql.parser_dialect == ParserDialect::Sqlite {
+        // A snapshot from before storage tags cannot distinguish 7 from '7'.
+        let literal = match (storage?, value) {
+            ("integer", NewValue::Value(text)) => text.parse::<i64>().ok()?.to_string(),
+            ("real", NewValue::Value(text)) => {
+                let number = text.parse::<f64>().ok()?;
+                number.is_finite().then(|| format!("{number:?}"))?
+            }
+            ("text", NewValue::Value(text)) => spec.quote_literal(text),
+            ("blob", NewValue::Bytes(bytes)) => spec.binary_literal(bytes)?,
+            _ => return None,
+        };
+        return Some(format!("{} = {literal}", spec.quote_identifier(column)));
+    }
+    sql_equality(spec, column, value, data_type)
 }
 
 fn type_of<'a>(types: &'a [(String, String)], column: &str) -> Option<&'a str> {

@@ -403,10 +403,7 @@ impl Connection {
                 if let Some(feed) = fetch.feed {
                     feed.begin(columns.clone());
                 }
-                // Streamed grid rows are reunited with this metadata at
-                // completion. A bounded export must never retain all its tags.
-                let typed =
-                    !fetch.skip_edit_target && (fetch.feed.is_none() || unmatchable.is_some());
+                let typed = fetch.keeps_storage_classes();
                 let mut cell_types = Vec::new();
                 let mut rows = Vec::new();
                 let mut bytes = 0;

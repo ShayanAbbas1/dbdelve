@@ -230,6 +230,14 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   stays, and its session opens again on its next read. A restored tab of
   another database comes back by name before any connection, and a routine of
   one waits for that database's catalog.
+- **Preview referenced row** runs only on request from a foreign key cell.
+  The grid supplies the whole value including staged edits. A filter bar
+  would trim whitespace and drop an empty string. The lookup uses the grid's
+  equality literals and passes the generated SELECT and Read-only gates.
+  When several column pairs point to the same table, only its incoming
+  constraints tell a composite key from separate keys. Missing or ambiguous
+  metadata stops the lookup. The dialog belongs to one cell of one result,
+  so a replacement result or a changed tab retires it and ignores late replies.
 - **A bound tab makes its connection the one in front.** Running or opening
   one is acting on a row of that connection (`Workspace::new_query_here`
   activates it), because the gate, the mode and the engine a statement meets

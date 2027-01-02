@@ -624,6 +624,7 @@ pub enum Command {
     SelectionAction(SelectionAction),
     CopyRows(FixedCopy),
     FollowForeignKey,
+    PreviewForeignKey,
     /// Add a filter bar and put the cursor in it.
     AddFilter,
     ToggleNextJoin,
@@ -5907,6 +5908,14 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
                     RESULTS,
                 ),
                 id,
+            ));
+        }
+        if grid.can_preview_key(row, col) {
+            items.push(command(
+                crate::i18n::t("key_preview.action"),
+                icon::FOLLOW_KEY,
+                Command::PreviewForeignKey,
+                CELL,
             ));
         }
         if grid.follows_a_key(col) && grid.cell(row, col).is_some() {

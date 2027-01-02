@@ -43,6 +43,7 @@ mod grant_edits;
 mod grants_dialog;
 mod import_dialog;
 mod import_rows;
+mod key_preview;
 mod launch;
 mod modes;
 mod objects;
@@ -476,6 +477,7 @@ pub(crate) struct Workspace {
     pub(crate) window_place: store::window::StoredWindow,
     /// The list a reference arrow opens, and which lookup it is waiting on.
     pub(crate) reference_popup: Option<ReferencePopup>,
+    key_preview: Option<key_preview::KeyPreview>,
     pub(crate) reference_checks: u64,
     pub(crate) row_panel: views::RowPanel,
     /// Whether the plan pane's copy button was just used, so it can show a
@@ -826,6 +828,7 @@ impl Workspace {
             sidebar_last_size: std::cell::Cell::new(px(layout::SIDEBAR_DEFAULT_WIDTH)),
             window_place: window_place(window, cx),
             reference_popup: None,
+            key_preview: None,
             reference_checks: 0,
             row_panel: views::RowPanel {
                 reveal: Default::default(),
@@ -2328,6 +2331,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *theme(cx);
+        self.dismiss_stale_key_preview(cx);
         let slide = self.sidebar_fraction(cx);
         if slide.is_none() {
             self.settle_sidebar(window, cx);
@@ -4021,6 +4025,7 @@ impl Render for Workspace {
                             ("settings", render_settings_panel(self, window, cx)),
                             ("agent-audit", self.render_agent_audit(cx)),
                             ("show-ddl", self.render_show_ddl(cx)),
+                            ("key-preview", self.render_key_preview(cx)),
                             ("filter-picker", self.render_filter_picker(window, cx)),
                             ("show-grants", self.render_show_grants(window, cx)),
                             ("role-form", self.render_role_form(cx)),

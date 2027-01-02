@@ -3524,6 +3524,11 @@ fn render_result_body(
                 .on_action(cx.listener(Workspace::refuse_edit))
                 .on_action(cx.listener(Workspace::step_past_edge))
                 .on_action(cx.listener(Workspace::delete_row))
+                .on_action(cx.listener(
+                    |workspace, _: &crate::actions::PreviewForeignKey, _, cx| {
+                        workspace.preview_foreign_key(cx);
+                    },
+                ))
                 .on_action(cx.listener(Workspace::follow_foreign_key))
                 .on_action(cx.listener(Workspace::open_reference))
                 .on_action(cx.listener(Workspace::show_references))
@@ -4477,7 +4482,7 @@ fn render_row_inspector(
                                                 true => t.accent,
                                                 false => t.text_muted,
                                             })
-                                            .child(field.name),
+                                            .child(field.name.clone()),
                                     )
                                     // Absent rather than guessed: a type
                                     // dbdelve could not learn is not shown as
@@ -4489,18 +4494,21 @@ fn render_row_inspector(
                                             .flex()
                                             .items_center()
                                             .gap(px(layout::SPACE_XS))
-                                            .children(field.data_type.map(|data_type| {
+                                            .children(field.data_type.clone().map(|data_type| {
                                                 div()
                                                     .id(("field-type", ix))
                                                     .text_size(px(layout::chrome(layout::TEXT_XS)))
                                                     .text_color(t.text_faint)
                                                     .child(data_type)
-                                                    .when_some(field.choices, |label, choices| {
-                                                        label.tooltip(move |window, cx| {
-                                                            Tooltip::new(choices.clone())
-                                                                .build(window, cx)
-                                                        })
-                                                    })
+                                                    .when_some(
+                                                        field.choices.clone(),
+                                                        |label, choices| {
+                                                            label.tooltip(move |window, cx| {
+                                                                Tooltip::new(choices.clone())
+                                                                    .build(window, cx)
+                                                            })
+                                                        },
+                                                    )
                                             }))
                                             .children(copy),
                                     ),
@@ -4641,46 +4649,7 @@ fn render_row_inspector(
                                             // Drawn order, so a selection over several fields
                                             // is copied top to bottom.
                                             let order = ix as u64;
-                                            match field.value {
-                                                Some(text) if field.json => {
-                                                    let highlights = json_highlights(
-                                                        &text,
-                                                        &cx.theme().highlight_theme,
-                                                    );
-                                                    value.text_color(t.text).child(
-                                                        SelectableStyledText::new(
-                                                            id, text, highlights,
-                                                        )
-                                                        .document_order(order),
-                                                    )
-                                                }
-                                                Some(text) => value
-                                                    .text_color(if field.unparsed {
-                                                        t.text_muted
-                                                    } else {
-                                                        t.text
-                                                    })
-                                                    .child(
-                                                        SelectableStyledText::value(
-                                                            id,
-                                                            text,
-                                                            t.text_muted.into(),
-                                                        )
-                                                        .document_order(order),
-                                                    ),
-                                                None if field.missing => value,
-                                                // Italic so a NULL cannot be read
-                                                // as the four-letter string.
-                                                None => value
-                                                    .text_color(t.text_faint)
-                                                    .italic()
-                                                    .child(match field.edit {
-                                                        Some(NewValue::Default) => {
-                                                            result_grid::DEFAULT_LABEL
-                                                        }
-                                                        _ => result_grid::NULL_LABEL,
-                                                    }),
-                                            }
+                                            field_value(value, &field, id, order, t, cx)
                                         }),
                                 ),
                             })
@@ -4710,6 +4679,39 @@ fn render_row_inspector(
             )
             .into_any_element(),
     )
+}
+
+pub(crate) fn field_value(
+    value: Div,
+    field: &result_grid::Field,
+    id: SharedString,
+    order: u64,
+    t: Theme,
+    cx: &App,
+) -> Div {
+    match field.value.clone() {
+        Some(text) if field.json => {
+            let highlights = json_highlights(&text, &cx.theme().highlight_theme);
+            value
+                .text_color(t.text)
+                .child(SelectableStyledText::new(id, text, highlights).document_order(order))
+        }
+        Some(text) => value
+            .text_color(if field.unparsed { t.text_muted } else { t.text })
+            .child(
+                SelectableStyledText::value(id, text, t.text_muted.into()).document_order(order),
+            ),
+        None if field.missing => value,
+        // Italic so a NULL cannot be read
+        // as the four-letter string.
+        None => value
+            .text_color(t.text_faint)
+            .italic()
+            .child(match field.edit {
+                Some(NewValue::Default) => result_grid::DEFAULT_LABEL,
+                _ => result_grid::NULL_LABEL,
+            }),
+    }
 }
 
 thread_local! {
