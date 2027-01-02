@@ -1307,21 +1307,30 @@ fn render_control(
         },
         SettingId::Language => {
             let active = settings.language;
-            segmented(t)
-                .children(Language::ALL.map(|language| {
-                    segmented_choice(
-                        ("display-language", language as usize),
-                        language.label(),
-                        language == active,
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(
-                        move |workspace, _: &ClickEvent, window, cx| {
-                            workspace.set_language(language, window, cx);
-                        },
-                    ))
-                }))
+            let workspace = cx.entity().downgrade();
+            picker("display-language", active.label(), t)
+                .debug_selector(|| "display-language".into())
+                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, window, _| {
+                    // PopupMenu reserves a scrollbar even when every language fits.
+                    let limit =
+                        (window.viewport_size().height * 0.5).min(px(layout::MENU_MAX_HEIGHT));
+                    let height =
+                        px(layout::chrome(layout::CONTROL_HEIGHT) * Language::ALL.len() as f32);
+                    let mut menu = menu.scrollable(height > limit).max_h(limit);
+                    for language in Language::ALL {
+                        let workspace = workspace.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(language.label())
+                                .checked(language == active)
+                                .on_click(move |_, window, cx| {
+                                    _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.set_language(language, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
                 .into_any_element()
         }
         SettingId::RowLimit => row_limit_menu(

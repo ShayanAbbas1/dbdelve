@@ -11140,6 +11140,46 @@ fn settings_on_home_keeps_its_search_when_the_palette_closes(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn display_language_upgrade_keeps_the_english_workspace(cx: &mut TestAppContext) {
+    use crate::i18n::Language;
+
+    store::tests::with_home(|| {
+        let path = user_sql_file("report.sql", "SELECT 42;");
+        let tab = format!("[[profiles.open_queries]]\nid = 0\npath = {path:?}");
+        let (workspace, cx) = launch_with_settings(
+            cx,
+            "[settings.custom_keybindings]\nshow_messages = \"secondary-m\"",
+            &sqlite_profile("legacy", "Reports", &tab),
+        );
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.settings.language),
+            Language::En
+        );
+        cx.simulate_keystrokes("secondary-,");
+        settle(cx);
+        click_selector(cx, "display-language");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        assert_eq!(front_dialog(&workspace, cx), Some("settings"));
+        let (workspace, cx) = relaunch_closing(workspace, cx);
+        workspace.read_with(cx, |w, cx| {
+            assert_eq!(w.settings.language, Language::Auto);
+            assert!(!w.settings.check_for_updates);
+            assert_eq!(
+                w.settings.custom_keybindings["show_messages"],
+                "secondary-m"
+            );
+            let profile = w.profile().unwrap();
+            assert_eq!(profile.id, "legacy");
+            let query = &profile.session.queries[0];
+            assert_eq!(query.file.as_ref().unwrap().path, path);
+            assert_eq!(query.editor.read(cx).value().as_str(), "SELECT 42;");
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn display_language_switches_and_persists(cx: &mut TestAppContext) {
     use crate::i18n::{Language, t};
 
@@ -11147,9 +11187,9 @@ fn display_language_switches_and_persists(cx: &mut TestAppContext) {
         let (workspace, cx) = launch_with_settings(cx, r#"language = "zh-CN""#, "");
         assert_eq!(t("menu.file"), "文件");
         for (language, saved, file) in [
-            (Language::En, Some("en"), "File"),
+            (Language::En, None, "File"),
             (Language::ZhCn, Some("zh-CN"), "文件"),
-            (Language::Auto, None, "File"),
+            (Language::Auto, Some("auto"), "File"),
         ] {
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.run_command(crate::palette::Command::SetLanguage(language), window, cx);

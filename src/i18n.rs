@@ -43,8 +43,8 @@ impl Locale {
 /// The user's persisted language preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Language {
-    #[default]
     Auto,
+    #[default]
     En,
     ZhCn,
 }
@@ -62,11 +62,11 @@ impl Language {
 
     pub(crate) fn from_slug(slug: Option<&str>) -> Self {
         match slug.map(str::trim) {
-            Some(s) if s.eq_ignore_ascii_case("en") => Self::En,
+            Some(s) if s.eq_ignore_ascii_case("auto") => Self::Auto,
             Some(s) if s.eq_ignore_ascii_case("zh-cn") || s.eq_ignore_ascii_case("zh_cn") => {
                 Self::ZhCn
             }
-            _ => Self::Auto,
+            _ => Self::default(),
         }
     }
 
@@ -78,7 +78,7 @@ impl Language {
         }
     }
 
-    /// Display label in pickers and segmented controls. Concrete languages
+    /// Display label in the settings picker and command palette. Concrete languages
     /// always wear their own script so a mis-clicked switch stays recoverable.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -303,13 +303,13 @@ mod tests {
     }
 
     #[test]
-    fn language_slug_round_trips_and_falls_back_to_auto() {
-        assert_eq!(Language::from_slug(None), Language::Auto);
+    fn language_slug_round_trips_and_falls_back_to_english() {
+        assert_eq!(Language::from_slug(None), Language::En);
         assert_eq!(Language::from_slug(Some("auto")), Language::Auto);
         assert_eq!(Language::from_slug(Some("en")), Language::En);
         assert_eq!(Language::from_slug(Some("zh-CN")), Language::ZhCn);
         assert_eq!(Language::from_slug(Some("zh-cn")), Language::ZhCn);
-        assert_eq!(Language::from_slug(Some("unknown-lang")), Language::Auto);
+        assert_eq!(Language::from_slug(Some("unknown-lang")), Language::En);
     }
 
     #[test]
