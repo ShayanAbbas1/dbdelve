@@ -3316,6 +3316,7 @@ fn connection_items(workspace: &Workspace) -> Vec<Item> {
             host: match &profile.config {
                 ConnectionConfig::Snowflake(snowflake) => snowflake.host(),
                 ConnectionConfig::Databricks(config) => config.host.clone(),
+                ConnectionConfig::D1(config) => config.account_id.clone(),
                 config => config
                     .server()
                     .map(|server| server.host.clone())

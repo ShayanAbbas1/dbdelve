@@ -3804,6 +3804,728 @@ source: src/sql_snapshots.rs
 [turso] we"ird Between · half range
   (none)
 
+[d1] Name Equals · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Equals · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotEquals · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'ok') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'it''s') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '\\''') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'a\\\\\\''b') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '李小龍 ünï 😀') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '100%_[x]') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '*?[a]\\') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Contains · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'ok') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'it''s') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '\\''') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'a\\\\\\''b') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '李小龍 ünï 😀') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '100%_[x]') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '*?[a]\\') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotContains · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'ok') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'it''s') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '\\''') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", 'a\\\\\\''b') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '李小龍 ünï 😀') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '100%_[x]') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '*?[a]\\') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name StartsWith · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("Name", '') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · plain
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -2) = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · single quote
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -4) = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -2) = '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -6) = 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · unicode
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -9) = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -8) = '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -6) = '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name EndsWith · empty
+  |SELECT * FROM "public"."accounts" WHERE substr("Name", -1) = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" > 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" > 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" > '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" > 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" > '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" > '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" > '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Greater · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" > '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name GreaterOrEqual · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" >= '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" < 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" < 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" < '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" < 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" < '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" < '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" < '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Less · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" < '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · plain
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · single quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · unicode
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name LessOrEqual · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" <= '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name IsNull · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" IS NULL LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name IsNotNull · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" IS NOT NULL LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name IsEmpty · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name IsNotEmpty · empty
+  |SELECT * FROM "public"."accounts" WHERE "Name" <> '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name InList · list
+  |SELECT * FROM "public"."accounts" WHERE "Name" IN ('a', 'it''s', 'b') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name InList · blank list
+  (none)
+
+[d1] Name NotInList · list
+  |SELECT * FROM "public"."accounts" WHERE "Name" NOT IN ('a', 'it''s', 'b') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name NotInList · blank list
+  (none)
+
+[d1] Name Between · range
+  |SELECT * FROM "public"."accounts" WHERE "Name" BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Between · dated range
+  |SELECT * FROM "public"."accounts" WHERE "Name" BETWEEN '2024-01-01' AND '2024-12-31' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] Name Between · half range
+  (none)
+
+[d1] we"ird Equals · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Equals · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotEquals · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'ok') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'it''s') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '\\''') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'a\\\\\\''b') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '李小龍 ünï 😀') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '100%_[x]') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '*?[a]\\') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Contains · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '') > 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'ok') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'it''s') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '\\''') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'a\\\\\\''b') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '李小龍 ünï 😀') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '100%_[x]') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '*?[a]\\') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotContains · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '') = 0 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · plain
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'ok') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · single quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'it''s') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '\\''') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", 'a\\\\\\''b') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · unicode
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '李小龍 ünï 😀') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '100%_[x]') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '*?[a]\\') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird StartsWith · empty
+  |SELECT * FROM "public"."accounts" WHERE instr("we""ird", '') = 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · plain
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -2) = 'ok' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · single quote
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -4) = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -2) = '\\''' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -6) = 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · unicode
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -9) = '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -8) = '100%_[x]' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -6) = '*?[a]\\' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird EndsWith · empty
+  |SELECT * FROM "public"."accounts" WHERE substr("we""ird", -1) = '' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Greater · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" > '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird GreaterOrEqual · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" >= '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Less · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" < '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · plain
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= 'ok' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · single quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= 'it''s' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · backslash before quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= '\\''' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · odd backslashes then quote
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= 'a\\\\\\''b' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · unicode
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= '李小龍 ünï 😀' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · like metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= '100%_[x]' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · glob metacharacters
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= '*?[a]\\' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird LessOrEqual · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <= '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird IsNull · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" IS NULL LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird IsNotNull · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" IS NOT NULL LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird IsEmpty · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" = '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird IsNotEmpty · empty
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" <> '' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird InList · list
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" IN ('a', 'it''s', 'b') LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird InList · blank list
+  (none)
+
+[d1] we"ird NotInList · list
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" NOT IN ('a', 'it''s', 'b') LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird NotInList · blank list
+  (none)
+
+[d1] we"ird Between · range
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" BETWEEN '1' AND '9' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Between · dated range
+  |SELECT * FROM "public"."accounts" WHERE "we""ird" BETWEEN '2024-01-01' AND '2024-12-31' LIMIT 1000|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] we"ird Between · half range
+  (none)
+
 [duckdb] Name Equals · plain
   |SELECT * FROM "public"."accounts" WHERE "Name" = 'ok' LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None

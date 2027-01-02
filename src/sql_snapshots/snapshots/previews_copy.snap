@@ -982,6 +982,202 @@ source: src/sql_snapshots.rs
   |DELETE FROM "back\\slash"."trail\\";|
   = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
 
+[d1] plain · select top
+  |SELECT * FROM "public"."accounts" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] plain · drop Table
+  |DROP TABLE "public"."accounts";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] plain · drop PartitionedTable
+  |DROP TABLE "public"."accounts";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] plain · drop View
+  |DROP VIEW "public"."accounts";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] plain · drop MaterializedView
+  |DROP MATERIALIZED VIEW "public"."accounts";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] plain · drop ForeignTable
+  |DROP FOREIGN TABLE "public"."accounts";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] plain · truncate
+  |DELETE FROM "public"."accounts";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] quotes · select top
+  |SELECT * FROM "my ""odd"" schema"."it's `tick` ""dq""" LIMIT 100|
+  = write_on=false select=false classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] quotes · drop Table
+  |DROP TABLE "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] quotes · drop PartitionedTable
+  |DROP TABLE "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] quotes · drop View
+  |DROP VIEW "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] quotes · drop MaterializedView
+  |DROP MATERIALIZED VIEW "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] quotes · drop ForeignTable
+  |DROP FOREIGN TABLE "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] quotes · truncate
+  |DELETE FROM "my ""odd"" schema"."it's `tick` ""dq""";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] unicode · select top
+  |SELECT * FROM "données"."Ünïcødé 表" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] unicode · drop Table
+  |DROP TABLE "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] unicode · drop PartitionedTable
+  |DROP TABLE "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] unicode · drop View
+  |DROP VIEW "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] unicode · drop MaterializedView
+  |DROP MATERIALIZED VIEW "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] unicode · drop ForeignTable
+  |DROP FOREIGN TABLE "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] unicode · truncate
+  |DELETE FROM "données"."Ünïcødé 表";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] reserved · select top
+  |SELECT * FROM "select"."order" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] reserved · drop Table
+  |DROP TABLE "select"."order";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] reserved · drop PartitionedTable
+  |DROP TABLE "select"."order";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] reserved · drop View
+  |DROP VIEW "select"."order";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] reserved · drop MaterializedView
+  |DROP MATERIALIZED VIEW "select"."order";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] reserved · drop ForeignTable
+  |DROP FOREIGN TABLE "select"."order";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] reserved · truncate
+  |DELETE FROM "select"."order";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] mixed case · select top
+  |SELECT * FROM "Sales"."OrderLines" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] mixed case · drop Table
+  |DROP TABLE "Sales"."OrderLines";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] mixed case · drop PartitionedTable
+  |DROP TABLE "Sales"."OrderLines";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] mixed case · drop View
+  |DROP VIEW "Sales"."OrderLines";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] mixed case · drop MaterializedView
+  |DROP MATERIALIZED VIEW "Sales"."OrderLines";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] mixed case · drop ForeignTable
+  |DROP FOREIGN TABLE "Sales"."OrderLines";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] mixed case · truncate
+  |DELETE FROM "Sales"."OrderLines";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] brackets and dots · select top
+  |SELECT * FROM "[dbo]"."a.b" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] brackets and dots · drop Table
+  |DROP TABLE "[dbo]"."a.b";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] brackets and dots · drop PartitionedTable
+  |DROP TABLE "[dbo]"."a.b";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] brackets and dots · drop View
+  |DROP VIEW "[dbo]"."a.b";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] brackets and dots · drop MaterializedView
+  |DROP MATERIALIZED VIEW "[dbo]"."a.b";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] brackets and dots · drop ForeignTable
+  |DROP FOREIGN TABLE "[dbo]"."a.b";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] brackets and dots · truncate
+  |DELETE FROM "[dbo]"."a.b";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
+[d1] backslash · select top
+  |SELECT * FROM "back\\slash"."trail\\" LIMIT 100|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] backslash · drop Table
+  |DROP TABLE "back\\slash"."trail\\";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] backslash · drop PartitionedTable
+  |DROP TABLE "back\\slash"."trail\\";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] backslash · drop View
+  |DROP VIEW "back\\slash"."trail\\";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] backslash · drop MaterializedView
+  |DROP MATERIALIZED VIEW "back\\slash"."trail\\";|
+  = write_on=false select=false classify=Full [Drop] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(Drop))
+
+[d1] backslash · drop ForeignTable
+  |DROP FOREIGN TABLE "back\\slash"."trail\\";|
+  = write_on=false select=false classify=ReadWrite [Unreadable] gate ro=Some(Upgrade(ReadWrite)) rw=Some(RunOnce) full=Some(RunOnce)
+
+[d1] backslash · truncate
+  |DELETE FROM "back\\slash"."trail\\";|
+  = write_on=false select=false classify=Full [UnfilteredDelete] gate ro=Some(Upgrade(Full)) rw=Some(Upgrade(Full)) full=Some(Confirm(UnfilteredDelete))
+
 [duckdb] plain · select top
   |SELECT * FROM "public"."accounts" LIMIT 100|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None

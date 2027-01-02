@@ -53,6 +53,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 10 at SELECT 2 => |ok|
+[d1] statement 0..8 => |SELECT 1|
+[d1] statement 10..18 => |SELECT 2|
+[d1] queued 0..8 => |SELECT 1|
+[d1] queued 10..18 => |SELECT 2|
+[d1] queued in 0..9 0..8 => |SELECT 1|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 1; SELECT 2|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 10 at SELECT 2 => |ok|
 [duckdb] statement 0..8 => |SELECT 1|
 [duckdb] statement 10..18 => |SELECT 2|
 [duckdb] queued 0..8 => |SELECT 1|
@@ -195,6 +205,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 13 at SELECT 2 => |ok|
+[d1] statement 0..8 => |SELECT 1|
+[d1] statement 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
+[d1] queued 0..8 => |SELECT 1|
+[d1] queued 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
+[d1] queued in 0..9 0..8 => |SELECT 1|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 1;\u{a}GO\u{a}SELECT 2\u{a}GO 2\u{a}|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 13 at SELECT 2 => |ok|
 [duckdb] statement 0..8 => |SELECT 1|
 [duckdb] statement 10..26 => |GO\u{a}SELECT 2\u{a}GO 2|
 [duckdb] queued 0..8 => |SELECT 1|
@@ -340,6 +360,14 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 18 at SELECT 2 => |ok|
+[d1] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[d1] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[d1] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 18 at SELECT 2 => |ok|
 [duckdb] statement 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [duckdb] queued 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
 [duckdb] queued in 0..9 0..26 => |SELECT 'GO'\u{a}-- GO\u{a}SELECT 2|
@@ -460,6 +488,14 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 11 at the end => |ok|
+[d1] statement 0..11 => |SELECT 1\u{a}GO|
+[d1] queued 0..11 => |SELECT 1\u{a}GO|
+[d1] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 1\u{a}GO|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 11 at the end => |ok|
 [duckdb] statement 0..11 => |SELECT 1\u{a}GO|
 [duckdb] queued 0..11 => |SELECT 1\u{a}GO|
 [duckdb] queued in 0..9 0..11 => |SELECT 1\u{a}GO|
@@ -601,6 +637,18 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 46 at the end => |ok|
+[d1] statement 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[d1] statement 28..41 => |DELETE FROM u|
+[d1] statement 43..46 => |END|
+[d1] queued 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[d1] queued 28..41 => |DELETE FROM u|
+[d1] queued 43..46 => |END|
+[d1] queued in 0..9 0..26 => |IF 1=1 BEGIN DELETE FROM t|
+[d1] split_reads => (none)
+[d1] one_batch => |IF 1=1 BEGIN DELETE FROM t; DELETE FROM u; END|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 46 at the end => |ok|
 [duckdb] statement 0..26 => |IF 1=1 BEGIN DELETE FROM t|
 [duckdb] statement 28..41 => |DELETE FROM u|
 [duckdb] statement 43..46 => |END|
@@ -753,6 +801,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 51 at the end => |ok|
+[d1] statement 0..18 => |DECLARE @x int = 1|
+[d1] statement 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[d1] queued 0..18 => |DECLARE @x int = 1|
+[d1] queued 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[d1] queued in 0..9 0..18 => |DECLARE @x int = 1|
+[d1] split_reads => (none)
+[d1] one_batch => |DECLARE @x int = 1;\u{a}SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 51 at the end => |ok|
 [duckdb] statement 0..18 => |DECLARE @x int = 1|
 [duckdb] statement 20..51 => |SELECT @x\u{a}GO\u{a}SELECT * FROM #tmp|
 [duckdb] queued 0..18 => |DECLARE @x int = 1|
@@ -898,6 +956,14 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 20 at the end => |ok|
+[d1] statement => (none)
+[d1] queued => (none)
+[d1] queued in 0..9 => (none)
+[d1] split_reads => (none)
+[d1] one_batch => |/* only a comment */|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 20 at the end => |ok|
 [duckdb] statement => (none)
 [duckdb] queued => (none)
 [duckdb] queued in 0..9 => (none)
@@ -1022,6 +1088,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 19 at SELECT 2 => |ok|
+[d1] statement 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[d1] statement 19..27 => |SELECT 2|
+[d1] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[d1] queued 19..27 => |SELECT 2|
+[d1] queued in 0..9 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO\u{a}SELECT 2|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 19 at SELECT 2 => |ok|
 [duckdb] statement 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
 [duckdb] statement 19..27 => |SELECT 2|
 [duckdb] queued 0..18 => |SELECT 'a\u{a}GO\u{a}b'\u{a}GO|
@@ -1182,6 +1258,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 21 at SELECT 2 => |ok|
+[d1] statement 9..20 => |SELECT 1\u{a}GO|
+[d1] statement 21..29 => |SELECT 2|
+[d1] queued 9..20 => |SELECT 1\u{a}GO|
+[d1] queued 21..29 => |SELECT 2|
+[d1] queued in 0..9 => (none)
+[d1] split_reads => (none)
+[d1] one_batch => |/*\u{a}GO\u{a}*/\u{a}SELECT 1\u{a}GO\u{a}SELECT 2|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 21 at SELECT 2 => |ok|
 [duckdb] statement 9..20 => |SELECT 1\u{a}GO|
 [duckdb] statement 21..29 => |SELECT 2|
 [duckdb] queued 9..20 => |SELECT 1\u{a}GO|
@@ -1335,6 +1421,16 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 36 at the end => |ok|
+[d1] statement 0..8 => |SELECT 1|
+[d1] statement 24..36 => |SELECT 'a;b'|
+[d1] queued 0..8 => |SELECT 1|
+[d1] queued 24..36 => |SELECT 'a;b'|
+[d1] queued in 0..9 0..8 => |SELECT 1|
+[d1] split_reads => (none)
+[d1] one_batch => |SELECT 1 -- trailing\u{a};\u{a}\u{a}SELECT 'a;b'|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 36 at the end => |ok|
 [duckdb] statement 0..8 => |SELECT 1|
 [duckdb] statement 24..36 => |SELECT 'a;b'|
 [duckdb] queued 0..8 => |SELECT 1|
@@ -1471,6 +1567,14 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 27 at the end => |ok|
+[d1] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[d1] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[d1] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
+[d1] split_reads => (none)
+[d1] one_batch => |db.a.find({})\u{a}db.b.find({})|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 27 at the end => |ok|
 [duckdb] statement 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [duckdb] queued 0..27 => |db.a.find({})\u{a}db.b.find({})|
 [duckdb] queued in 0..9 0..27 => |db.a.find({})\u{a}db.b.find({})|
@@ -1589,6 +1693,14 @@ source: src/sql_snapshots.rs
 [turso] batch_counts => |ok|
 [turso] batch_repeats 0 => |ok|
 [turso] batch_repeats 13 at the end => |ok|
+[d1] statement 0..5 => |GET a|
+[d1] queued 0..5 => |GET a|
+[d1] queued in 0..9 0..5 => |GET a|
+[d1] split_reads => (none)
+[d1] one_batch => |GET a\u{a}SET b 1|
+[d1] batch_counts => |ok|
+[d1] batch_repeats 0 => |ok|
+[d1] batch_repeats 13 at the end => |ok|
 [duckdb] statement 0..5 => |GET a|
 [duckdb] queued 0..5 => |GET a|
 [duckdb] queued in 0..9 0..5 => |GET a|

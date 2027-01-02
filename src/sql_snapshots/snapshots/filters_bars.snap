@@ -322,6 +322,70 @@ source: src/sql_snapshots.rs
   |SELECT COUNT(*) FROM "public"."accounts" WHERE "Name" = 'it''s'|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
 
+[d1] no bars · preview
+  |SELECT * FROM "public"."accounts" LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] no bars · count
+  |SELECT COUNT(*) FROM "public"."accounts"|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] one equals · preview
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] one equals · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE "Name" = 'it''s'|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] and · preview
+  |SELECT * FROM "public"."accounts" WHERE ("Name" = 'it''s') AND ("n" > '5') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] and · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE ("Name" = 'it''s') AND ("n" > '5')|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] or · preview
+  |SELECT * FROM "public"."accounts" WHERE ("Name" = 'it''s') OR ("n" > '5') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] or · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE ("Name" = 'it''s') OR ("n" > '5')|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] raw alone · preview
+  |SELECT * FROM "public"."accounts" WHERE n > 1 LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] raw alone · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE n > 1|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] raw or equals · preview
+  |SELECT * FROM "public"."accounts" WHERE (n > 1) OR ("Name" = 'ok') LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] raw or equals · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE (n > 1) OR ("Name" = 'ok')|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] and then or · preview
+  |SELECT * FROM "public"."accounts" WHERE (("Name" = 'it''s') AND ("n" > '5')) OR (instr("Name", 'z') > 0) LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] and then or · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE (("Name" = 'it''s') AND ("n" > '5')) OR (instr("Name", 'z') > 0)|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] skipped bar · preview
+  |SELECT * FROM "public"."accounts" WHERE "Name" = 'it''s' LIMIT 1000|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
+[d1] skipped bar · count
+  |SELECT COUNT(*) FROM "public"."accounts" WHERE "Name" = 'it''s'|
+  = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None
+
 [duckdb] no bars · preview
   |SELECT * FROM "public"."accounts" LIMIT 1000|
   = write_on=false select=true classify=ReadOnly [] gate ro=None rw=None full=None

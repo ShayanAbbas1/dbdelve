@@ -56,6 +56,17 @@ source: src/sql_snapshots.rs
 [turso] only a sql server computed column => |INSERT INTO "public"."accounts" ("total") VALUES (?);|
 [turso] empty => (none)
 [turso] awkward names => |INSERT INTO "public"."accounts" ("we""ird", "back`tick", "with space", "ümlaut", "[x]", "") VALUES (?, ?, ?, ?, ?, ?);|
+[d1] ordinary => |INSERT INTO "public"."accounts" ("id", "Name", "seq", "rid", "it's") VALUES (?, ?, ?, ?, ?);|
+[d1] postgres generated => |INSERT INTO "public"."accounts" ("a", "c") VALUES (?, ?);|
+[d1] mysql generated => |INSERT INTO "public"."accounts" ("a", "c", "d") VALUES (?, ?, ?);|
+[d1] sql server computed => |INSERT INTO "public"."accounts" ("a", "total", "flat", "ident", "dflt") VALUES (?, ?, ?, ?, ?);|
+[d1] look-alikes => |INSERT INTO "public"."accounts" ("a", "b", "c", "d") VALUES (?, ?, ?, ?);|
+[d1] all generated, sql server => |INSERT INTO "public"."accounts" ("total", "ident", "s") VALUES (?, ?, ?);|
+[d1] all dropped, postgres => |INSERT INTO "public"."accounts" ("c") VALUES (?);|
+[d1] all dropped, mysql => |INSERT INTO "public"."accounts" ("c") VALUES (?);|
+[d1] only a sql server computed column => |INSERT INTO "public"."accounts" ("total") VALUES (?);|
+[d1] empty => (none)
+[d1] awkward names => |INSERT INTO "public"."accounts" ("we""ird", "back`tick", "with space", "ümlaut", "[x]", "") VALUES (?, ?, ?, ?, ?, ?);|
 [duckdb] ordinary => |INSERT INTO "public"."accounts" ("id", "Name", "seq", "rid", "it's") VALUES (?, ?, ?, ?, ?);|
 [duckdb] postgres generated => |INSERT INTO "public"."accounts" ("a", "c") VALUES (?, ?);|
 [duckdb] mysql generated => |INSERT INTO "public"."accounts" ("a", "c", "d") VALUES (?, ?, ?);|

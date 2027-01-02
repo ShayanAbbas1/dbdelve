@@ -31,6 +31,12 @@ source: src/sql_snapshots.rs
 [turso] database => |Optional|
 [turso] user => |Required|
 [turso] path => |/path/to/app.sqlite|
+[d1] name => |Named after the database|
+[d1] host => |Account ID|
+[d1] port => ||
+[d1] database => |Database name or UUID|
+[d1] user => |Required|
+[d1] path => |/path/to/app.sqlite|
 [duckdb] name => |DuckDB or the file name|
 [duckdb] host => |localhost|
 [duckdb] port => ||

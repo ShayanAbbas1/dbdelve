@@ -59,6 +59,15 @@ source: src/sql_snapshots.rs
 [turso] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
 [turso] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
 [turso] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
+[d1] (no egress list) => (none)
+[d1] a quoted path: SELECT * FROM 'data.csv' => |ro=run rw=run full=run|
+[d1] a double-quoted path: SELECT * FROM "data.csv" => |ro=run rw=run full=run|
+[d1] a url: SELECT * FROM 'https://example.com/x.parquet' => |ro=run rw=run full=run|
+[d1] a comma join: SELECT * FROM 'a.csv' a, 'b.csv' b => |ro=run rw=run full=run|
+[d1] a join: SELECT * FROM t JOIN 'b.csv' b ON t.id = b.id => |ro=run rw=run full=run|
+[d1] a subquery: SELECT * FROM t WHERE id IN (SELECT id FROM 'b.csv') => |ro=run rw=run full=run|
+[d1] a dotted literal that is no path: SELECT * FROM t WHERE v = '1.2' => |ro=run rw=run full=run|
+[d1] a timestamp literal: SELECT * FROM t WHERE ts = '2024-01-02 03:04:05' => |ro=run rw=run full=run|
 [duckdb] call arrow_scan: SELECT * FROM arrow_scan('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [duckdb] call glob: SELECT * FROM glob('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|
 [duckdb] call parquet_bloom_probe: SELECT * FROM parquet_bloom_probe('x') => |ro=approve(ReadOnly) rw=approve(ReadOnly) full=approve(ReadOnly)|

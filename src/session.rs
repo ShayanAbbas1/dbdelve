@@ -1305,6 +1305,10 @@ impl Profile {
             ConnectionConfig::Databricks(config) => Some(config),
             _ => None,
         };
+        let d1 = match &self.config {
+            ConnectionConfig::D1(config) => Some(config),
+            _ => None,
+        };
         let snowflake = match &self.config {
             ConnectionConfig::Snowflake(account) => Some(account),
             _ => None,
@@ -1361,7 +1365,9 @@ impl Profile {
                 | ConnectionConfig::DuckDb { path, .. } => Some(path.clone()),
                 _ => None,
             },
-            account: snowflake.map(|account| account.account.clone()),
+            account: snowflake
+                .map(|account| account.account.clone())
+                .or_else(|| d1.map(|config| config.account_id.clone())),
             private_key: snowflake.map(|account| account.private_key.clone()),
             warehouse: snowflake
                 .and_then(|account| account.warehouse.clone())

@@ -232,7 +232,7 @@ pub(crate) struct ConnectionForm {
     pub(crate) editing: Option<String>,
     /// A saved bearer token belongs to the workspace that issued it. Neither
     /// Test nor Save may reuse it at another endpoint.
-    saved_workspace: Option<String>,
+    saved_token_scope: Option<crate::db::TokenScope>,
     /// Whether the Keychain holds each secret for the profile being edited,
     /// in [`SecretField::ALL`]'s order, never what it is. None where it has
     /// not said: until it answers, for one not asked after or that failed to
@@ -384,7 +384,7 @@ impl ConnectionForm {
             Fields::Server => self.url.clone(),
             Fields::File if self.driver == Driver::SshFile => self.file_host.clone(),
             Fields::File => self.path.clone(),
-            Fields::Account => self.account.clone(),
+            Fields::Account | Fields::D1 => self.account.clone(),
             Fields::Warehouse => self.host.clone(),
             Fields::ConnectionString => self.connection.clone(),
         }
@@ -409,7 +409,8 @@ impl ConnectionForm {
         // palette hands it back (the lead field). Only a change of field set
         // moves it, to the new set's first field.
         let previous = self.target();
-        if (previous.fields() == Fields::Warehouse) != (target.fields() == Fields::Warehouse) {
+        let is_token = |fields: Fields| matches!(fields, Fields::Warehouse | Fields::D1);
+        if is_token(previous.fields()) != is_token(target.fields()) {
             std::mem::swap(&mut self.password, &mut self.other_password);
         }
         if previous != target {
@@ -486,6 +487,10 @@ impl ConnectionForm {
             Some(ConnectionConfig::Databricks(config)) => Some(config),
             _ => None,
         };
+        let d1_config = match config {
+            Some(ConnectionConfig::D1(config)) => Some(config),
+            _ => None,
+        };
         let account = match config {
             Some(ConnectionConfig::Snowflake(account)) => Some(account),
             _ => None,
@@ -517,6 +522,7 @@ impl ConnectionForm {
                     .map(|server| server.database.as_str())
                     .or_else(|| account.map(|account| account.database.as_str()))
                     .or_else(|| warehouse_config.map(|config| config.catalog.as_str()))
+                    .or_else(|| d1_config.map(|config| config.database.as_str()))
                     .or_else(|| file.map(file_stem)),
             ))
         });
@@ -571,7 +577,8 @@ impl ConnectionForm {
                 server
                     .map(|server| server.database.as_str())
                     .or_else(|| account.map(|account| account.database.as_str()))
-                    .or_else(|| warehouse_config.map(|config| config.catalog.as_str())),
+                    .or_else(|| warehouse_config.map(|config| config.catalog.as_str()))
+                    .or_else(|| d1_config.map(|config| config.database.as_str())),
             ))
         });
         let user = cx.new(|cx| {
@@ -783,7 +790,11 @@ impl ConnectionForm {
         let account_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::t("connection_form.account_identifier"))
-                .default_value(value(account.map(|account| account.account.as_str())))
+                .default_value(value(
+                    account
+                        .map(|account| account.account.as_str())
+                        .or_else(|| d1_config.map(|config| config.account_id.as_str())),
+                ))
         });
         let private_key = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1087,7 +1098,7 @@ impl ConnectionForm {
             test: None,
             notice: None,
             editing: None,
-            saved_workspace: None,
+            saved_token_scope: None,
             saved: [None; 4],
             removing: [false; 4],
             project: None,
@@ -1124,9 +1135,15 @@ impl ConnectionForm {
     ) -> Self {
         let mut form = Self::new(Some(&profile.config), window, cx);
         form.editing = Some(profile.id.clone());
-        if let ConnectionConfig::Databricks(config) = &profile.config {
-            form.saved_workspace = Some(crate::db::databricks_host(&config.host));
-        }
+        form.saved_token_scope = match &profile.config {
+            ConnectionConfig::Databricks(config) => Some(crate::db::TokenScope::Databricks(
+                crate::db::databricks_host(&config.host),
+            )),
+            ConnectionConfig::D1(config) => Some(crate::db::TokenScope::D1(
+                crate::db::d1_account_id(&config.account_id),
+            )),
+            _ => None,
+        };
         form.color = profile.color;
         form.auto_reconnect = profile.behaviour.auto_reconnect;
         form.depth = profile.behaviour.depth;
@@ -1198,16 +1215,27 @@ impl ConnectionForm {
         self.sync_placeholders(window, cx);
     }
 
-    /// A password and a warehouse token have distinct Keychain entries.
+    /// A password and a warehouse/D1 token have distinct Keychain entries.
     fn saved_for_target(&self, field: SecretField, cx: &App) -> Option<bool> {
         if field == SecretField::Password {
-            if self.target().fields() == Fields::Warehouse {
-                let host = crate::db::databricks_host(&self.host.read(cx).value());
-                if self.saved_workspace.as_ref() != Some(&host) {
-                    return Some(false);
+            match self.target().fields() {
+                Fields::Warehouse => {
+                    let host = crate::db::databricks_host(&self.host.read(cx).value());
+                    if self.saved_token_scope != Some(crate::db::TokenScope::Databricks(host)) {
+                        return Some(false);
+                    }
                 }
-            } else if self.saved_workspace.is_some() {
-                return Some(false);
+                Fields::D1 => {
+                    let account_id = crate::db::d1_account_id(&self.account.read(cx).value());
+                    if self.saved_token_scope != Some(crate::db::TokenScope::D1(account_id)) {
+                        return Some(false);
+                    }
+                }
+                _ => {
+                    if self.saved_token_scope.is_some() {
+                        return Some(false);
+                    }
+                }
             }
         }
         self.saved[field as usize]
@@ -1264,6 +1292,9 @@ impl ConnectionForm {
         if let ConnectionConfig::Databricks(warehouse) = &mut config {
             // A copy can be pointed at another workspace.
             warehouse.token.clear();
+        } else if let ConnectionConfig::D1(d1) = &mut config {
+            // A copy can be pointed at another Cloudflare account.
+            d1.token.clear();
         } else if let Some(password) = password
             && let Some(slot) = config.password_mut()
         {
@@ -1417,13 +1448,34 @@ impl ConnectionForm {
                     statement_timeout,
                 };
                 config.validate_target().map_err(|error| error.message)?;
-                if config.token.is_empty() && self.saved_workspace.as_ref() != Some(&config.host) {
+                if config.token.is_empty()
+                    && self.saved_token_scope
+                        != Some(crate::db::TokenScope::Databricks(config.host.clone()))
+                {
                     return Err(crate::i18n::t(
                         "connection_form.enter_an_access_token_for_this_databricks",
                     )
                     .into());
                 }
                 ConnectionConfig::Databricks(config)
+            }
+            Engine::D1 => {
+                let config = crate::db::D1Config {
+                    account_id: crate::db::d1_account_id(&read(&self.account)),
+                    database: read(&self.database),
+                    token: self.password.read(cx).unmask_value().to_string(),
+                    statement_timeout,
+                };
+                config.validate_target().map_err(|error| error.message)?;
+                if config.token.is_empty()
+                    && self.saved_token_scope
+                        != Some(crate::db::TokenScope::D1(config.account_id.clone()))
+                {
+                    return Err(
+                        crate::i18n::t("connection_form.enter_an_api_token_for_this_d1").into(),
+                    );
+                }
+                ConnectionConfig::D1(config)
             }
             Engine::MongoDb => {
                 let mut server = self.server_requiring_username(false, cx)?;
@@ -1793,7 +1845,7 @@ impl ConnectionForm {
                 Some(true) => crate::i18n::t("connection_form.saved"),
                 Some(false)
                     if field == SecretField::Password
-                        && self.target().fields() == Fields::Warehouse =>
+                        && matches!(self.target().fields(), Fields::Warehouse | Fields::D1) =>
                 {
                     crate::i18n::t("connection_form.required")
                 }
@@ -2395,6 +2447,9 @@ pub(crate) fn summary(target: Target, srv: bool, typed: &Typed) -> Option<String
         Fields::Warehouse => {
             (!typed.host.is_empty()).then(|| database(crate::db::databricks_host(typed.host)))
         }
+        Fields::D1 => {
+            (!typed.account.is_empty()).then(|| database(crate::db::d1_account_id(typed.account)))
+        }
         Fields::Account => {
             (!typed.account.is_empty()).then(|| signed_in(database(typed.account.to_string())))
         }
@@ -2770,6 +2825,7 @@ pub(crate) fn default_profile_name(config: &ConnectionConfig) -> String {
         | ConnectionConfig::DuckDb { path, .. } => file_stem(path).to_string(),
         ConnectionConfig::Snowflake(account) => account.database.clone(),
         ConnectionConfig::Databricks(config) => config.catalog.clone(),
+        ConnectionConfig::D1(config) => config.database.clone(),
         // A database there is a number, which names nothing.
         ConnectionConfig::Redis(server) => server
             .kubernetes
@@ -2902,7 +2958,11 @@ mod tests {
             let target = Target::built_in(engine);
             let expected = match engine.fields() {
                 Fields::Server => "localhost",
-                Fields::File | Fields::Account | Fields::Warehouse | Fields::ConnectionString => "",
+                Fields::File
+                | Fields::Account
+                | Fields::Warehouse
+                | Fields::D1
+                | Fields::ConnectionString => "",
             };
             assert_eq!(prefilled_host(target, false, false), expected, "{engine:?}");
             assert_eq!(prefilled_host(target, true, false), "", "{engine:?}");

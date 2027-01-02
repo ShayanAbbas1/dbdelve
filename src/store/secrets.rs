@@ -194,15 +194,17 @@ fn described(error: &keyring::Error) -> String {
 pub(crate) enum Secret {
     Password,
     DatabricksToken,
+    D1Token,
     SshPassphrase,
     SshPassword,
     ProxyPassword,
 }
 
 impl Secret {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Password,
         Self::DatabricksToken,
+        Self::D1Token,
         Self::SshPassphrase,
         Self::SshPassword,
         Self::ProxyPassword,
@@ -212,6 +214,7 @@ impl Secret {
         match self {
             Self::Password => "password",
             Self::DatabricksToken => "Databricks token",
+            Self::D1Token => "Cloudflare D1 token",
             Self::SshPassphrase => "SSH key passphrase",
             Self::SshPassword => "SSH password",
             Self::ProxyPassword => "proxy password",
@@ -225,6 +228,7 @@ impl Secret {
         match self {
             Self::Password => variant.to_string(),
             Self::DatabricksToken => format!("{variant}/databricks-token"),
+            Self::D1Token => format!("{variant}/d1-token"),
             Self::SshPassphrase => passphrase_service(variant),
             Self::SshPassword => ssh_password_service(variant),
             Self::ProxyPassword => proxy_password_service(variant),
@@ -242,7 +246,7 @@ const VAULT_ACCOUNT: &str = "vault";
 
 /// The newest vault this build reads. [`Vault::encode`] writes the oldest
 /// version that holds what the vault does.
-const VAULT_VERSION: u32 = 4;
+const VAULT_VERSION: u32 = 5;
 
 /// Every secret a build keeps, by profile id. Strict, as a vault read as
 /// empty or short would be written back that way at the next save.
@@ -276,6 +280,9 @@ struct Saved {
     /// New in version 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     databricks_token: Option<String>,
+    /// New in version 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    d1_token: Option<String>,
 }
 
 impl Saved {
@@ -283,6 +290,7 @@ impl Saved {
         match kind {
             Secret::Password => &mut self.password,
             Secret::DatabricksToken => &mut self.databricks_token,
+            Secret::D1Token => &mut self.d1_token,
             Secret::SshPassphrase => &mut self.ssh_passphrase,
             Secret::SshPassword => &mut self.ssh_password,
             Secret::ProxyPassword => &mut self.proxy_password,
@@ -296,6 +304,7 @@ impl Vault {
         match kind {
             Secret::Password => saved.password.as_deref(),
             Secret::DatabricksToken => saved.databricks_token.as_deref(),
+            Secret::D1Token => saved.d1_token.as_deref(),
             Secret::SshPassphrase => saved.ssh_passphrase.as_deref(),
             Secret::SshPassword => saved.ssh_password.as_deref(),
             Secret::ProxyPassword => saved.proxy_password.as_deref(),
@@ -341,7 +350,9 @@ impl Vault {
         // below 3 until an SSH password is, and below 4 until a Databricks
         // token is, so a downgrade costs nothing until then.
         let holds = |field: fn(&Saved) -> bool| self.profiles.values().any(field);
-        vault.version = if holds(|saved| saved.databricks_token.is_some()) {
+        vault.version = if holds(|saved| saved.d1_token.is_some()) {
+            5
+        } else if holds(|saved| saved.databricks_token.is_some()) {
             4
         } else if holds(|saved| saved.ssh_password.is_some()) {
             3
@@ -941,7 +952,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Vault::decode(r#"{"version":5,"profiles":{},"more":1}"#).unwrap_err(),
+            Vault::decode(r#"{"version":6,"profiles":{},"more":1}"#).unwrap_err(),
             "the saved item is from a newer DBDelve"
         );
         assert!(

@@ -111,9 +111,10 @@ on a timer or export an offline HTML report.
 
 ## Supported databases
 
-**Native drivers** cover PostgreSQL, MySQL, MariaDB, SQLite, Turso, DuckDB,
-SQL Server, Oracle, MongoDB, [Redis](docs/redis.md), ClickHouse, Snowflake
-and Databricks SQL. The [ODBC bridge](docs/odbc.md) adds BigQuery, Amazon
+**Native drivers** cover PostgreSQL, MySQL, MariaDB, SQLite, Turso,
+[Cloudflare D1](docs/cloudflare-d1.md), DuckDB, SQL Server, Oracle, MongoDB,
+[Redis](docs/redis.md), ClickHouse, Snowflake and Databricks SQL. The
+[ODBC bridge](docs/odbc.md) adds BigQuery, Amazon
 Redshift, IBM Db2, SAP HANA, Microsoft Access and more.
 
 [Open data files](docs/install.md#opening-data-files) such as CSV, Excel,

@@ -46,6 +46,15 @@ source: src/sql_snapshots.rs
 [turso] explain_suffix Plan => ||
 [turso] explain_prefix Analyze => (none)
 [turso] explain_suffix Analyze => ||
+[d1] boolean_literal true => |1|
+[d1] boolean_literal false => |0|
+[d1] count_all => |COUNT(*)|
+[d1] transaction_start => (none)
+[d1] all_or_nothing => error: |Cloudflare D1 runs each request independently, so no transaction can span the chunks.|
+[d1] explain_prefix Plan => |EXPLAIN QUERY PLAN |
+[d1] explain_suffix Plan => ||
+[d1] explain_prefix Analyze => (none)
+[d1] explain_suffix Analyze => ||
 [duckdb] boolean_literal true => |true|
 [duckdb] boolean_literal false => |false|
 [duckdb] count_all => |COUNT(*)|
