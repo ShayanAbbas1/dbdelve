@@ -215,13 +215,20 @@ table with no primary key, by all of the row's values as read, a NULL as
 `IS NULL`, and only when exactly one row matches), from a direct ask, with the statement shown before it runs
 (`sql::delete_row`), or as one `DELETE` per row the user marked in a reviewed
 draft or selected for a reviewed Delete row, each naming that row's key and
-shown with the rest of the batch before it runs. The one exception to both is
-the explorer's
-right-click menu, whose Copy DROP and Copy TRUNCATE (SQLite's spelling is
+shown with the rest of the batch before it runs. Clipboard actions have no execution path.
+The explorer's Copy DROP and Copy TRUNCATE (SQLite's spelling is
 `DELETE FROM`, MongoDB's `drop()` and `deleteMany({})`, Redis's Copy
 TRUNCATE `FLUSHDB`, with no Copy DROP) put the text on the
 clipboard and nothing else: no buffer, no run, no gate, so pasting and
-running it is the user's own statement. And it never writes into
+running it is the user's own statement. Edit structure follows the same rule
+for PostgreSQL column, index, unique constraint and foreign key changes,
+including drops. The draft uses the loaded structure and sends nothing, so
+Read-only connections can use it too. It tracks direct column dependencies
+through renames and drops. The snapshot cannot establish every dependency
+of an expression, predicate, included column or self-reference, so the preview
+makes no promise that PostgreSQL will accept a script.
+
+DBDelve never writes into
 a statement it cannot parse whole: `sql::with_order_by` refuses rather than
 guessing at a clause boundary, because a corrupted statement is worse than
 an unsorted grid.
