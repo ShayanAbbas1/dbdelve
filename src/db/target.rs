@@ -8,8 +8,8 @@ mod table_copy;
 use super::plugin::Plugin;
 use super::spec::{Abilities, SessionTimeZone};
 use super::{
-    DbError, Engine, Fields, Property, RelationKind, SchemaExport, ServerConfig, Syntax,
-    clickhouse, duckdb_info, external, mssql, oracle, postgres, redis, turso,
+    DbError, Engine, Fields, PasswordPreset, Property, RelationKind, SchemaExport, ServerConfig,
+    Syntax, clickhouse, duckdb_info, external, mssql, oracle, postgres, redis, turso,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +229,52 @@ impl Target {
     /// which DBDelve sends only over TLS it can check.
     pub fn takes_cloud_sql_iam_login(self) -> bool {
         self.takes_cloud_sql() && self.engine == Engine::Postgres
+    }
+
+    /// The password commands the form offers to fill in. Through the Cloud SQL
+    /// tunnel the server is never RDS, and only some engines' IAM login works.
+    /// None for a plugin: its host and its TLS are inside a connection string,
+    /// so neither the region nor the certificate check could be vouched for.
+    pub fn password_presets(self, through_cloud_sql: bool) -> Vec<PasswordPreset> {
+        if self.driver != Driver::BuiltIn || !self.takes_password_command() {
+            return Vec::new();
+        }
+        match (self.engine, through_cloud_sql) {
+            (_, true) if self.takes_cloud_sql_iam_login() => vec![PasswordPreset::CloudSqlIam],
+            (_, true) => Vec::new(),
+            (Engine::Postgres | Engine::MySql, false) => {
+                vec![PasswordPreset::CloudSqlIam, PasswordPreset::RdsIam]
+            }
+            (Engine::MariaDb, false) => vec![PasswordPreset::RdsIam],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Who signs in with `preset`'s token, where its cloud spells the user
+    /// after an account of its own rather than a database's.
+    pub fn preset_user(self, preset: PasswordPreset) -> Option<&'static str> {
+        match (preset, self.engine) {
+            (PasswordPreset::CloudSqlIam, Engine::MySql) => {
+                Some(crate::i18n::t("password_preset.google_email_before_the_at"))
+            }
+            (PasswordPreset::CloudSqlIam, _) => {
+                Some(crate::i18n::t("password_preset.google_account_email"))
+            }
+            (PasswordPreset::RdsIam, _) => None,
+        }
+    }
+
+    /// Whether Verify Full can hold through a tunnel or proxy. The MySQL driver
+    /// checks the name against the address it dials, which is then the
+    /// forward's, so a connection asking for it is refused.
+    pub fn checks_names_through_a_tunnel(self) -> bool {
+        !matches!(self.engine, Engine::MySql | Engine::MariaDb)
+    }
+
+    /// Whether a cloud's token is withheld without TLS: MySQL's goes as a
+    /// cleartext password, which DBDelve answers only when encrypted.
+    pub fn sends_tokens_only_over_tls(self) -> bool {
+        matches!(self.engine, Engine::MySql | Engine::MariaDb)
     }
 
     /// The `databaseVersion` prefix of the instances this target connects to.
@@ -1127,6 +1173,27 @@ mod tests {
             driver: Driver::Plugin(odbc()),
         };
         assert!(plugin.takes_password_command());
+    }
+
+    #[test]
+    fn password_presets_are_offered_only_where_the_login_takes_the_token() {
+        use PasswordPreset::{CloudSqlIam, RdsIam};
+        for engine in Engine::ALL {
+            let (direct, tunnelled): (&[_], &[_]) = match engine {
+                Engine::Postgres => (&[CloudSqlIam, RdsIam], &[CloudSqlIam]),
+                Engine::MySql => (&[CloudSqlIam, RdsIam], &[]),
+                Engine::MariaDb => (&[RdsIam], &[]),
+                _ => (&[], &[]),
+            };
+            let target = Target::built_in(engine);
+            assert_eq!(target.password_presets(false), direct, "{engine:?}");
+            assert_eq!(target.password_presets(true), tunnelled, "{engine:?}");
+        }
+        let plugin = Target {
+            engine: Engine::Postgres,
+            driver: Driver::Plugin(odbc()),
+        };
+        assert!(plugin.password_presets(false).is_empty());
     }
 
     #[test]

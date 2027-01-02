@@ -957,6 +957,14 @@ impl Workspace {
             form.auto_name = name.clone();
         }
 
+        // A command beats a password, so a token meant for the last server
+        // would go to this one in place of the URL's own. Only one that
+        // is exactly a preset's goes; any other text is the user's. Asked
+        // before the switch, which can take the tunnel its path came from.
+        let drops_command = config
+            .server()
+            .is_some_and(|server| !server.password.is_empty())
+            && form.holds_unedited_preset(cx);
         // Switch credential slots before taking references to the fields.
         // A pasted server password must never replace a warehouse token.
         form.set_target(config.target());
@@ -1032,7 +1040,13 @@ impl Workspace {
             // identity is not this one's.
             .chain(mongo.map(|mongo| (&form.aws_profile, mongo.aws_profile.clone())))
             .chain(mongo.map(|mongo| (&form.aws_region, mongo.aws_region.clone())))
-            .chain(service);
+            .chain(service)
+            .chain(
+                [&form.password_command, &form.password_expires]
+                    .into_iter()
+                    .filter(|_| drops_command)
+                    .map(|input| (input, String::new())),
+            );
         for (input, value) in filled {
             if input == &form.name && !name_is_automatic {
                 continue;

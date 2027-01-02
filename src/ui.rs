@@ -1248,6 +1248,10 @@ fn inked_label(label: impl Into<gpui::SharedString>, size: Control, ink: Srgb) -
         .whitespace_nowrap()
         // Or the descenders decide where the text sits in the box.
         .line_height(gpui::relative(1.))
+        // A `g` hangs below that line, and the ellipsis needs the clip: the
+        // clip is let out past the line, and the margin takes the room back.
+        .py(px(layout::SPACE_XS))
+        .my(px(-layout::SPACE_XS))
         .text_size(px(size.text_size()))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)

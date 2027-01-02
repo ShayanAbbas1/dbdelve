@@ -51,17 +51,27 @@ before it.
 
 PostgreSQL and MySQL only: Cloud SQL for SQL Server has no IAM database login.
 
-Set **Password command** to `gcloud sql generate-login-token` and **Expires
-after** to `3000`, and leave **Password** blank. The command runs with PATH,
-not the **gcloud path** under Advanced, so give gcloud's full path in it when
-the desktop app does not see it, for example
-`/usr/lib/google-cloud-sdk/bin/gcloud sql generate-login-token`.
+On PostgreSQL, press **Use IAM login** under **IP**. It sets **Password
+command** to `gcloud sql generate-login-token` and **Expires after** to `3000`,
+where you can read and change them. The same command is under **Presets** beside
+**Password command**, also without the tunnel. A **gcloud path** under Advanced
+goes into the command, and follows a later change to the path until you edit
+the command yourself or save the connection; after that, pick the preset again,
+which replaces the command, your own flags included. With no path set the command finds gcloud on PATH, so set one
+when the desktop app does not see it.
 
 The token is for gcloud's active account (`gcloud auth list`). To log in as a
 service account, add `--impersonate-service-account=SA_EMAIL` to the command.
 **User** is that identity: on PostgreSQL the full email, or a service
 account's email without `.gserviceaccount.com`; on MySQL the part of the email
-before the `@`.
+before the `@`. **Impersonate** and **Credentials file** under Advanced sign in
+the proxy only, never this login.
+
+The token is not tied to one instance: whoever receives it can try it on any
+that identity can log in to, until it expires. Without the Cloud SQL tunnel,
+set **Encryption** to `verify-ca` or `verify-full` as described for MySQL
+below, on PostgreSQL too: `prefer` carries on in plain text when the server
+declines TLS, and `require` does not check who answers.
 
 The instance needs IAM database authentication turned on
 (`cloudsql.iam_authentication` on PostgreSQL, `cloudsql_iam_authentication`
@@ -74,7 +84,7 @@ not.
 
 MySQL sends the token as a cleartext password, which DBDelve does only over
 TLS, as Google's own instructions do. For IAM login on MySQL, set **Tunnel**
-to None, connect directly with the same Password command, and check the
+to None, pick **Google Cloud SQL IAM** under **Presets**, and check the
 server so the token goes only to the instance; `require` would send it to
 whatever answers at that address:
 

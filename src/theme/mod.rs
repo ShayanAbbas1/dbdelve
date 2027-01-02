@@ -201,7 +201,7 @@ pub mod layout {
     pub const WELCOME_NARROW: f32 = 420.0;
 
     /// The connection form: one card, its sections set into it as wells.
-    pub const FORM_WIDTH: f32 = 600.0;
+    pub const FORM_WIDTH: f32 = 720.0;
     /// Its distance below the titlebar, and the most it scrolls its body
     /// rather than come closer to the window's bottom edge.
     pub const FORM_TOP: f32 = 44.0;

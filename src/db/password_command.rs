@@ -25,6 +25,184 @@ pub struct PasswordCommand {
     pub expires: u32,
 }
 
+/// A cloud's own command for a login token, which the form fills in on request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordPreset {
+    CloudSqlIam,
+    RdsIam,
+}
+
+impl PasswordPreset {
+    const ALL: [Self; 2] = [Self::CloudSqlIam, Self::RdsIam];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CloudSqlIam => "Google Cloud SQL IAM",
+            Self::RdsIam => "AWS RDS IAM",
+        }
+    }
+
+    /// The part of the command that stays when the user adds a path or flags.
+    fn subcommand(self) -> &'static str {
+        match self {
+            Self::CloudSqlIam => "sql generate-login-token",
+            Self::RdsIam => "rds generate-db-auth-token",
+        }
+    }
+
+    /// The preset `command` came from, edited since or not.
+    pub fn of(command: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| command.contains(preset.subcommand()))
+    }
+
+    /// The command for the login `inputs` describe. The expiry stays short of
+    /// the token's own: an hour at Google, 15 minutes at AWS.
+    pub fn command(self, inputs: &PresetInputs) -> Result<PasswordCommand, String> {
+        let program = |path: &str, tool: &str, field: &str| match path {
+            "" => Ok(tool.to_string()),
+            // Quoted, the shell would leave a `~` as it is.
+            path => shell_word(&crate::store::home_expanded(path).to_string_lossy(), field),
+        };
+        let subcommand = self.subcommand();
+        let (command, expires) = match self {
+            Self::CloudSqlIam => (
+                format!(
+                    "{} {subcommand}",
+                    program(
+                        &inputs.gcloud,
+                        "gcloud",
+                        crate::i18n::t("forms.gcloud_path")
+                    )?
+                ),
+                3000,
+            ),
+            Self::RdsIam => {
+                let mut command = format!(
+                    "{} {subcommand} --hostname %HOSTNAME% --port %PORT% --username %USERNAME%",
+                    program(&inputs.aws, "aws", crate::i18n::t("forms.aws_cli_path"))?
+                );
+                // The database's own region before the one its tunnel is in: a
+                // token signed for any other is refused, and nothing says why.
+                if let Some(region) = rds_region(&inputs.host) {
+                    command.push_str(&format!(" {REGION_FLAG} {region}"));
+                } else if !inputs.aws_region.is_empty() {
+                    let region = shell_word(&inputs.aws_region, crate::i18n::t("form.aws_region"))?;
+                    command.push_str(&format!(" {REGION_FLAG} {region}"));
+                }
+                if !inputs.aws_profile.is_empty() {
+                    let profile =
+                        shell_word(&inputs.aws_profile, crate::i18n::t("form.aws_profile"))?;
+                    command.push_str(&format!(" --profile {profile}"));
+                }
+                (command, 840)
+            }
+        };
+        Ok(PasswordCommand { command, expires })
+    }
+
+    /// What the form should say about the endpoint and region `command` signs
+    /// for, where they are not the ones RDS checks the token against.
+    pub fn signing_note(self, command: &str, host: &str) -> Option<String> {
+        if self != Self::RdsIam {
+            return None;
+        }
+        // A variable's value is the shell's to know.
+        let known = |value: &&str| !value.contains(['$', '%', '`']);
+        // One the user wrote in is what gets signed, whatever Host says.
+        let signed_host = match flag_value(command, "--hostname") {
+            None | Some("%HOSTNAME%") => Some(host),
+            Some(written) => Some(written).filter(known),
+        }
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+        let region = signed_host.and_then(|host| {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            rds_region(&host).map(str::to_string)
+        });
+        if let (Some(host), None) = (signed_host, &region) {
+            return Some(crate::i18n::tf(
+                "password_preset.not_an_rds_endpoint",
+                &[("host", &host)],
+            ));
+        }
+        let Some(signed) = flag_value(command, REGION_FLAG) else {
+            return Some(crate::i18n::t("password_preset.signed_for_the_cli_region").into());
+        };
+        region
+            .filter(|region| region != signed && known(&signed))
+            .map(|region| {
+                crate::i18n::tf(
+                    "password_preset.signed_for_another_region",
+                    &[("signed", &signed), ("region", &region)],
+                )
+            })
+    }
+}
+
+/// What a preset takes from the rest of the form, blank where there is
+/// nothing to take.
+#[derive(Clone, Debug, Default)]
+pub struct PresetInputs {
+    pub host: String,
+    pub gcloud: String,
+    pub aws: String,
+    pub aws_profile: String,
+    pub aws_region: String,
+}
+
+const REGION_FLAG: &str = "--region";
+
+/// The value `flag` has in `command`, as a preset or a person writes one:
+/// after a space or `=`, quoted or not. The last one, as the AWS CLI reads it.
+fn flag_value<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
+    let mut words = command.split_whitespace();
+    let mut found = None;
+    while let Some(word) = words.next() {
+        let value = match word.strip_prefix(flag) {
+            Some("") => words.next()?,
+            Some(rest) if rest.starts_with('=') => &rest[1..],
+            _ => continue,
+        };
+        found = Some(value.trim_matches(['\'', '"']));
+    }
+    found
+}
+
+/// The region an RDS endpoint names: `name.id.<region>.rds.amazonaws.com`, and
+/// in China `name.id.rds.<region>.amazonaws.com.cn`, or the older order there.
+fn rds_region(host: &str) -> Option<&str> {
+    let host = host.trim();
+    let before = match host.strip_suffix(".amazonaws.com.cn") {
+        Some(china) => china,
+        None => host
+            .strip_suffix(".amazonaws.com")
+            .filter(|before| before.ends_with(".rds"))?,
+    };
+    let mut labels = before.rsplit('.');
+    let region = match (labels.next()?, labels.next()?) {
+        ("rds", region) | (region, "rds") => region,
+        _ => return None,
+    };
+    // Without a name before them, the labels are not a database's.
+    labels.next()?;
+    // It goes into the command unquoted.
+    let plain = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-';
+    (region.contains('-') && region.chars().all(plain)).then_some(region)
+}
+
+fn shell_word(value: &str, name: &str) -> Result<String, String> {
+    let quoted = quoted(value).ok_or_else(|| {
+        crate::i18n::tf("password_preset.unsafe_for_the_shell", &[("name", &name)])
+    })?;
+    // A value that spells a placeholder is not one. Closing and reopening the
+    // quotes inside it changes nothing for sh; cmd's quoting refuses any %.
+    Ok(PLACEHOLDERS.iter().fold(quoted, |word, placeholder| {
+        word.replace(placeholder, &format!("%''{}", &placeholder[1..]))
+    }))
+}
+
 /// As long as an ssh tunnel is given to come up, which can wait on a hardware
 /// key's touch too.
 const FINISH_WITHIN: Duration = Duration::from_secs(30);
@@ -515,6 +693,122 @@ mod tests {
             }),
             ..ServerConfig::default()
         }
+    }
+
+    #[test]
+    fn a_preset_is_known_by_its_command_and_fills_in_the_login() {
+        for preset in PasswordPreset::ALL {
+            let filled = preset.command(&PresetInputs::default()).unwrap();
+            assert_eq!(PasswordPreset::of(&filled.command), Some(preset));
+            command_line(&filled.command, &server("reader", "", 0), Engine::Postgres)
+                .expect("its placeholders are where the shell reads them bare");
+        }
+        assert_eq!(PasswordPreset::of("printf token"), None);
+    }
+
+    #[test]
+    fn an_rds_endpoint_names_its_region_and_nothing_else_does() {
+        for (host, region) in [
+            ("db.abc123.eu-west-1.rds.amazonaws.com", Some("eu-west-1")),
+            (
+                "db.abc123.cn-north-1.rds.amazonaws.com.cn",
+                Some("cn-north-1"),
+            ),
+            (
+                "db.abc123.rds.cn-northwest-1.amazonaws.com.cn",
+                Some("cn-northwest-1"),
+            ),
+            ("rds.cn-north-1.amazonaws.com.cn", None),
+            ("db.abc123.rds.eu-west-1.amazonaws.com", None),
+            ("eu-west-1.rds.amazonaws.com", None),
+            ("db.$(id)-1.rds.amazonaws.com", None),
+            ("db.eu-west-1.rds.amazonaws.com.example.test", None),
+            ("", None),
+        ] {
+            assert_eq!(rds_region(host), region, "{host}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_spells_a_placeholder_is_run_as_it_is_written() {
+        let path = "/opt/%USERNAME% it's/%PORT%";
+        let word = shell_word(path, "gcloud path").unwrap();
+        let line = format!("printf %s {word}");
+        let server = server("app", &line, 0);
+        assert_eq!(server.login_password(Engine::Postgres).unwrap(), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rds_preset_signs_as_the_tunnels_profile_for_the_databases_region() {
+        let tunnel = PresetInputs {
+            aws: "/opt/aws".into(),
+            aws_profile: "prod it's".into(),
+            aws_region: "us-east-1".into(),
+            ..Default::default()
+        };
+        let command =
+            |inputs: &PresetInputs| PasswordPreset::RdsIam.command(inputs).unwrap().command;
+        let base = "rds generate-db-auth-token --hostname %HOSTNAME% --port %PORT% \
+                    --username %USERNAME%";
+        assert_eq!(
+            command(&tunnel),
+            format!(r"'/opt/aws' {base} --region 'us-east-1' --profile 'prod it'\''s'")
+        );
+        let named = PresetInputs {
+            host: "db.abc.eu-west-1.rds.amazonaws.com".into(),
+            ..tunnel
+        };
+        assert!(command(&named).contains("--region eu-west-1 "));
+
+        let bare = command(&PresetInputs::default());
+        let note = |command: &str, host| PasswordPreset::RdsIam.signing_note(command, host);
+        assert!(note(&bare, &named.host).unwrap().contains("add --region"));
+        assert_eq!(note(&command(&named), &named.host), None);
+        // A saved command does not follow a host changed later.
+        let moved = "db.abc.us-east-1.rds.amazonaws.com";
+        for stale in [
+            command(&named),
+            format!("{bare} --region=eu-west-1"),
+            format!("{bare} --region 'eu-west-1'"),
+            format!("{bare} --region us-east-1 --region eu-west-1"),
+        ] {
+            let said = note(&stale, moved).expect("the regions differ");
+            assert!(said.contains("eu-west-1") && said.contains("us-east-1"));
+        }
+        assert_eq!(note(&format!("{bare} --region $AWS_REGION"), moved), None);
+        let other_name = note(&command(&named), "db.example.test").unwrap();
+        assert!(other_name.contains("own endpoint name"));
+        // What the command names is signed, not Host.
+        let signs = |name: &str| bare.replace("%HOSTNAME%", name) + " --region eu-west-1";
+        assert_eq!(note(&signs(&named.host), "127.0.0.1"), None);
+        assert_eq!(note(&signs("$DB_HOST"), "127.0.0.1"), None);
+        assert!(note(&signs("db.example.test"), &named.host).is_some());
+        let spelled = "DB.abc.eu-west-1.RDS.amazonaws.com.";
+        assert_eq!(note(&command(&named), spelled), None);
+        // A service may hold the host.
+        assert_eq!(note(&command(&named), ""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_gcloud_with_a_space_in_its_path_is_the_one_that_runs() {
+        let dir = std::env::temp_dir().join(format!("dbdelve gcloud {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gcloud = dir.join("gcloud");
+        // A link rather than a written script, which can still be open for
+        // writing in a child another test forked.
+        std::os::unix::fs::symlink("/bin/echo", &gcloud).unwrap();
+        let filled = PasswordPreset::CloudSqlIam
+            .command(&PresetInputs {
+                gcloud: gcloud.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let printed = run(&filled.command, FINISH_WITHIN);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(printed.unwrap(), "sql generate-login-token");
     }
 
     #[cfg(unix)]

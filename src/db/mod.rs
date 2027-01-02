@@ -95,7 +95,7 @@ pub use graph::{GraphKey, GraphTable};
 pub use include::{Include, Shown, TableFilter};
 pub(crate) use include::{is_pattern, lists_only_itself, same_name};
 pub(crate) use native_tools::NativeTool;
-pub use password_command::{PasswordCommand, loggable_error};
+pub use password_command::{PasswordCommand, PasswordPreset, PresetInputs, loggable_error};
 pub use plugin::Plugin;
 pub use properties::{Properties, Property};
 pub(crate) use server_activity::ServerReport;

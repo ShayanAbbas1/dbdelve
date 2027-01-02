@@ -331,6 +331,25 @@ Decided, and not to be re-litigated:
   ignores it. The key file's permissions are not checked as libpq's are: the
   check refuses a working file without securing it. PEM files only, the key
   unencrypted: libpq's DER keys and `sslpassword` are not read.
+- **A password command preset only fills in the form** (`PasswordPreset`,
+  offered by `Target::password_presets`): the command stays the user's text and
+  is saved as any other, so nothing records which preset wrote it. It never
+  changes Encryption, and the form warns where that leaves the server
+  unchecked, through every tunnel but Cloud SQL's own, which dials the instance
+  itself, and also when the command is kept on an engine that does not offer
+  it. Verify CA does not settle it for RDS, whose CA signs every customer's
+  servers, nor for Cloud SQL, where the form cannot tell a shared CA from the
+  instance's own and says which one is enough. The command takes a tunnel's
+  gcloud path, or AWS CLI path, profile and region, only while that tunnel is
+  picked, and an RDS host's own region before the tunnel's. While the form
+  stays open it follows those fields until the user edits it
+  (`ConnectionForm::auto_password_command`); reopened from a saved profile, it
+  no longer does. A pasted URL that brings a password clears one that is
+  exactly what a preset writes from the fields, as they are now or were when
+  the form opened, or from blank ones, which would otherwise send the last
+  server's token to the new one. One saved after its fields had moved on, such
+  as an RDS command naming an old region, no longer counts and stays, as the
+  user's own text does.
 - **A password command is run at every login, inside `src/db/`**
   (`ServerConfig::login_password`, `password_command.rs`), never once at
   connect: an IAM token lasts minutes, and a side session, MySQL's `KILL QUERY`

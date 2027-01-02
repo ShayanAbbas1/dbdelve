@@ -27,7 +27,7 @@ use crate::connection_form::{
     suggested_dialect,
 };
 use crate::db::proxy::ProxyKind;
-use crate::db::{CloudSqlIp, K8sResourceKind, SslMode};
+use crate::db::{CloudSqlIp, K8sResourceKind, PasswordPreset, SslMode};
 use crate::explorer::{
     ExplorerLeaf, FILES_GROUP, FilesOrder, Landing, Member, PINNED_GROUP, Pin, Shortcut,
     ShortcutDatabase, Shortcuts, is_schema_row, landing, relation_copies, saved_query,
@@ -734,8 +734,25 @@ impl Workspace {
                     mono_field(&form.password_command),
                     t,
                 )
+                .children(self.password_presets_menu(t, cx))
                 .into_any_element(),
             );
+            let notes = form.password_preset_notes(cx);
+            if !notes.is_empty() {
+                connection.push(
+                    div()
+                        .debug_selector(|| "password-preset-notes".into())
+                        .flex()
+                        .flex_col()
+                        .gap(px(layout::SPACE_XS))
+                        .px(px(layout::SPACE_LG))
+                        .py(px(layout::SPACE_SM))
+                        .text_size(px(layout::chrome(layout::TEXT_SM)))
+                        .text_color(t.text_muted)
+                        .children(notes)
+                        .into_any_element(),
+                );
+            }
             connection.push(
                 ui::option_row(
                     crate::i18n::t("form.expires_after"),
@@ -2067,6 +2084,43 @@ impl Workspace {
         )
     }
 
+    /// The clouds' token commands, checked where the field holds one. None
+    /// where the login takes no such token.
+    fn password_presets_menu(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let form = self.form.as_ref().expect("drawn only on the form");
+        let presets = form.password_presets();
+        if presets.is_empty() {
+            return None;
+        }
+        let current = form.current_password_preset(cx);
+        let trigger = button(
+            "password-presets",
+            crate::i18n::t("password_preset.presets"),
+            Tone::Quiet,
+            Control::Compact,
+            t,
+        )
+        .dropdown_caret(true)
+        .border_1()
+        .border_color(t.border)
+        .debug_selector(|| "password-presets".into())
+        .ml(px(layout::SPACE_SM))
+        .tooltip(crate::i18n::t("password_preset.presets_hint"));
+        Some(Self::with_menu(
+            trigger,
+            current,
+            vec![presets.into_iter().map(Some).collect()],
+            |preset| preset.map_or("", PasswordPreset::label).into(),
+            |_| None,
+            |workspace, preset, window, cx| {
+                if let (Some(form), Some(preset)) = (&mut workspace.form, preset) {
+                    form.apply_password_preset(preset, window, cx);
+                }
+            },
+            cx,
+        ))
+    }
+
     pub(crate) fn pick_aws_profile(
         &mut self,
         name: String,
@@ -2535,6 +2589,73 @@ impl Workspace {
             .child(ui::segmented(t).children(ips));
 
         let mut rows = vec![project_row, instance_block, ip_row];
+        if form
+            .password_presets()
+            .contains(&PasswordPreset::CloudSqlIam)
+        {
+            let set = form.current_password_preset(cx) == Some(PasswordPreset::CloudSqlIam);
+            let control = if set {
+                div()
+                    .debug_selector(|| "cloud-sql-iam-set".into())
+                    .text_size(px(layout::chrome(layout::TEXT_SM)))
+                    .text_color(t.text_muted)
+                    .child(crate::i18n::t("password_preset.iam_login_set"))
+            } else {
+                div()
+                    .rounded(px(layout::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        button(
+                            "cloud-sql-iam",
+                            crate::i18n::t("password_preset.use_iam_login"),
+                            Tone::Quiet,
+                            Control::Compact,
+                            t,
+                        )
+                        .debug_selector(|| "cloud-sql-iam".into())
+                        .tooltip(crate::i18n::t("password_preset.use_iam_login_hint"))
+                        .on_click(cx.listener(
+                            |workspace, _, window, cx| {
+                                if let Some(form) = &mut workspace.form {
+                                    form.apply_password_preset(
+                                        PasswordPreset::CloudSqlIam,
+                                        window,
+                                        cx,
+                                    );
+                                    // The fields it filled, and the focus, are
+                                    // above what a short window shows.
+                                    let scope =
+                                        form.editing.clone().unwrap_or_else(|| "new".into());
+                                    crate::scroller::scroll_to(
+                                        "connection-form-scroll",
+                                        scope,
+                                        0,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(layout::SPACE_LG))
+                    .py(px(layout::SPACE_SM))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(layout::FORM_LABEL_WIDTH))
+                            .pl(px(layout::SPACE_MD))
+                            .text_color(t.text_muted)
+                            .child(crate::i18n::t("password_preset.login")),
+                    )
+                    .child(div().min_w_0().child(control)),
+            );
+        }
         rows.push(
             div()
                 .flex()
@@ -2597,15 +2718,9 @@ impl Workspace {
                 &form.cloud_sql_impersonate,
                 mono_field(&form.cloud_sql_impersonate),
             ));
-            let paths = crate::i18n::t("forms.paths_are_optional_leave_blank_to_use_3");
-            rows.push(help(if form.target().takes_cloud_sql_iam_login() {
-                crate::i18n::tf(
-                    "forms.for_iam_login_set_password_command_to",
-                    &[("paths", &paths)],
-                )
-            } else {
-                paths.into()
-            }));
+            rows.push(help(
+                crate::i18n::t("forms.paths_are_optional_leave_blank_to_use_3").into(),
+            ));
         }
         rows.into_iter()
             .enumerate()
