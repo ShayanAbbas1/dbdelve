@@ -368,9 +368,11 @@ jobs:
     if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     env:
+      E2E_TESTS: 'workspace::e2e::'
       DRIVER_FLAGS: ${{ github.event_name == 'pull_request' && needs.plan.outputs.workers == '' && '--no-default-features --features desktop' || '' }}
     steps:
       - *checkout
+      - *install-nextest
       - *rust-cache
       - *duckdb-sources
       - *dependencies-unoptimized
@@ -378,9 +380,15 @@ jobs:
         shell: bash
         run: cargo clippy $DRIVER_FLAGS --all-targets -- -D warnings
       # The storage tests are what exercise the APPDATA paths.
+      # with_home serializes changes to the process environment. Separate
+      # processes let two headless tests use independent homes at once.
+      # Keep the other tests in libtest to avoid thousands of process starts.
       - name: test
         shell: bash
-        run: cargo test $DRIVER_FLAGS
+        run: cargo test $DRIVER_FLAGS -- --skip "$E2E_TESTS"
+      - name: headless workspace tests
+        shell: bash
+        run: cargo nextest run $DRIVER_FLAGS --test-threads 2 --no-fail-fast -E "test($E2E_TESTS)"
       - *plugins
       # The backdrop blur's Direct3D WARP pixel tests live in the vendored
       # DirectX renderer, which isn't a workspace member, so `cargo test` alone
