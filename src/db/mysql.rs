@@ -6922,6 +6922,19 @@ ORDER BY 1, 2
         );
     }
 
+    fn live_the_editor_runs_while_the_initial_catalog_holds_its_session(engine: Engine) {
+        let editor = live(engine);
+        let primary = crate::db::Connection::MySql(editor.clone());
+        let crate::db::Connection::MySql(reader) = primary.initial_catalog_reader().unwrap() else {
+            unreachable!()
+        };
+        reader.catalog(&Shown::everything()).unwrap();
+        let _held = reader.connection.lock().unwrap();
+        assert!(editor.connection.try_lock().is_ok());
+        let answer = editor.query("SELECT 620", Fetch::default()).unwrap();
+        assert_eq!(answer.rows[0].get(0), Some("620"));
+    }
+
     fn live_catalog_round_trip(engine: Engine) {
         let connection = live(engine);
         let mut catalog = connection
@@ -8679,6 +8692,7 @@ ORDER BY 1, 2
         live_a_multi_statement_selection_keeps_one_result_shape,
         live_a_column_is_tagged_with_the_type_the_server_would_name,
         live_catalog_round_trip,
+        live_the_editor_runs_while_the_initial_catalog_holds_its_session,
         live_the_selected_database_is_listed_even_when_the_server_owns_it,
         live_an_empty_database_is_listed,
         live_table_copy_preserves_values_over_generated_looking_defaults,

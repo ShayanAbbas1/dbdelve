@@ -3828,6 +3828,24 @@ impl Connection {
         }
     }
 
+    /// A second login can read the same catalog on these servers without
+    /// taking the editor's session lock. In particular, don't reopen a file
+    /// and lose its attachments or temporary objects.
+    pub(crate) fn reads_catalog_apart(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres(_) | Self::MySql(_) | Self::SqlServer(_)
+        )
+    }
+
+    pub(crate) fn initial_catalog_reader(&self) -> Result<Self, DbError> {
+        if self.reads_catalog_apart() {
+            self.apart()
+        } else {
+            Ok(self.clone())
+        }
+    }
+
     /// The relations of every schema, and no routines.
     ///
     /// Split from [`Connection::routines`] because the two are separate

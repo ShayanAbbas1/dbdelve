@@ -82,6 +82,7 @@ pub(crate) fn front_row_id(profile: &Profile) -> Option<String> {
 struct RowLook {
     color: Option<ConnectionColor>,
     status: Status,
+    cached: bool,
     host: String,
     logo: &'static str,
     syntax: Syntax,
@@ -820,6 +821,7 @@ impl Workspace {
                 // the server said what it holds: listed once, here.
                 let profile = &self.profiles[index];
                 if matches!(profile.catalog, CatalogState::Loaded(..))
+                    && !profile.showing_cached_catalog()
                     && profile.databases.names.is_empty()
                 {
                     let (id, generation) = (profile.id.clone(), profile.generation);
@@ -977,6 +979,7 @@ impl Workspace {
                     RowLook {
                         color: profile.color,
                         status: Status::from(&profile.state),
+                        cached: profile.showing_cached_catalog(),
                         host: if show_host {
                             profile.config.endpoint()
                         } else {
@@ -1140,10 +1143,14 @@ impl Workspace {
             let host = connection
                 .map(|(_, look)| look.host.as_str())
                 .filter(|host| !host.is_empty());
-            let count = counts
-                .get(id)
-                .filter(|_| show_counts)
-                .map(|count| model::count_label(*count, totals.get(id).copied()));
+            let note = if connection.is_some_and(|(_, look)| look.cached) {
+                Some(crate::i18n::t("sidebar.cached").to_string())
+            } else {
+                counts
+                    .get(id)
+                    .filter(|_| show_counts)
+                    .map(|count| model::count_label(*count, totals.get(id).copied()))
+            };
             // The fill sits under the row's own content; `ListItem` draws the
             // selection and the hover over it, so a selected row still reads
             // as selected.
@@ -1246,7 +1253,7 @@ impl Workspace {
                                         None => name,
                                     })
                                 })
-                                .when_some(count, |named, count| {
+                                .when_some(note, |named, note| {
                                     let tag = connection.map(|(profile, _)| profile.to_string());
                                     named.child(
                                         div()
@@ -1259,7 +1266,7 @@ impl Workspace {
                                                     format!("connections-count-{profile}")
                                                 })
                                             })
-                                            .child(count),
+                                            .child(note),
                                     )
                                 }),
                         )

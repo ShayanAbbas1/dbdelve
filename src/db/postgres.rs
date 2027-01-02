@@ -3881,6 +3881,21 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_the_editor_runs_while_the_initial_catalog_holds_its_session() {
+        let editor = Connection::open(&live_config()).unwrap();
+        let primary = crate::db::Connection::Postgres(editor.clone());
+        let crate::db::Connection::Postgres(reader) = primary.initial_catalog_reader().unwrap()
+        else {
+            unreachable!()
+        };
+        reader.catalog().unwrap();
+        let _held = reader.client.lock().unwrap();
+        assert!(editor.client.try_lock().is_ok());
+        assert_eq!(cell(&editor, "SELECT 620").as_deref(), Some("620"));
+    }
+
     /// A counter the script bumps, so a session that ran it twice reads 2.
     const STARTUP_COUNT: &str = "SELECT current_setting('dbdelve.n', true)";
 

@@ -1693,6 +1693,10 @@ fn table_scope(
     let elsewhere = database
         .filter(|database| own.as_deref() != Some(database))
         .map(str::to_string);
+    // Only a live catalog holds the hidden tables the picker can put back.
+    if elsewhere.is_none() && profile.showing_cached_catalog() {
+        return None;
+    }
     let catalog = profile.catalog_of(elsewhere.as_deref())?;
     let schema = match schema {
         Some(schema) => catalog.schemas.iter().find(|found| found.name == schema)?,

@@ -7064,6 +7064,10 @@ impl Workspace {
                 crate::i18n::t("palette.loading_database_objects").to_string(),
                 t.text_muted,
             )),
+            _ if profile.showing_cached_catalog() => Some((
+                crate::i18n::t("sidebar.refreshing_cached_schema").to_string(),
+                t.text_muted,
+            )),
             CatalogState::Failed(message) => Some((message.clone(), t.danger)),
             // Their tables are on the agents' own connection, so without this
             // a connection made to share files looks like it holds nothing.

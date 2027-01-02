@@ -701,6 +701,17 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   relation tabs' rows marked stale, so picking it again opens where it was.
   Editing an idle profile never opens it; the edited config is used when it
   is next picked.
+- **The editor keeps its session during the initial catalog read.** On native
+  SQL Server, Postgres, MySQL and MariaDB, the relations, routines and database
+  list share one short-lived login from the live connection. A clone alone
+  would queue Run behind the catalog's session lock. If the extra login fails,
+  Refresh can still use the open session. The profile's last list of schemas
+  and relations can fill the explorer and completions after login, while the
+  server answers. The list belongs to the same target, resolved filters and
+  startup script. Service profiles can change targets behind a name, so they
+  skip the cache. The file lives with the profile's grid snapshots and holds
+  no comments, routine text or rows. Only a live answer resolves routines or
+  supplies the hidden tables for the filter picker.
 - **Refresh keeps the session; only a dead one is replaced.**
   `RefreshConnection`, from `Cmd+Shift+R`, the palette and the titlebar's button
   alike, runs `Workspace::refresh_schema`: the relations and routines are read
