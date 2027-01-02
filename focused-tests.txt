@@ -1,0 +1,15 @@
+
+running 10 tests
+test keybindings::tests::agent_panel_yields_to_an_existing_shortcut ... ok
+test workspace::e2e::agent_panel_slides_reverses_and_respects_motion_settings ... ok
+test workspace::e2e::chat_composer_enters_once_without_moving_on_input ... ok
+test workspace::e2e::chat_respects_ai_features_and_hands_focus_back_to_the_query ... ok
+test workspace::e2e::hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion ... ok
+test workspace::e2e::narrow_welcome_slides_the_full_agent_panel_and_restores_focus ... ok
+test workspace::e2e::row_panel_slides_only_when_visibility_changes ... ok
+test workspace::e2e::the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out ... ok
+test workspace::panel_slide::tests::reversing_continues_from_the_visible_width_and_stops_early ... ok
+test workspace::e2e::the_sidebar_releases_focus_that_returns_during_exit ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 5601 filtered out; finished in 35.78s
+

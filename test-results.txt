@@ -1,0 +1,189 @@
+Agent panel verification
+
+155 distinct tests passed, including 68 workspace scenarios. No tests in this selection failed or were skipped.
+The Linux desktop test build used shared DuckDB 2.0.0. This was a targeted run across five processes.
+
+
+running 38 tests
+test agent::result::tests::chat_receipts_fit_the_budget_with_only_whole_rows_counted ... ok
+test keybindings::tests::agent_panel_yields_to_an_existing_shortcut ... ok
+test settings_panel::tests::the_sidebar_switches_are_found_by_their_words ... ok
+test sidebar::tests::a_connection_count_drops_its_total_while_the_search_box_has_text ... ok
+test sidebar::tests::a_database_holds_objects_connection_draws_its_one_schema_as_its_database ... ok
+test sidebar::tests::a_database_then_schema_connection_with_no_known_database_lists_its_schemas_directly ... ok
+test sidebar::tests::a_known_database_with_nothing_loaded_in_it_is_a_row_and_its_name_keeps_it ... ok
+test sidebar::tests::a_login_that_may_not_list_accounts_says_so_once_and_is_not_read_again ... ok
+test sidebar::tests::a_schema_counts_the_objects_in_its_kinds_and_a_database_its_schemas ... ok
+test sidebar::tests::a_sequence_offers_copy_name_and_show_ddl ... ok
+test sidebar::tests::an_empty_project_is_listed_with_nothing_under_it ... ok
+test sidebar::tests::connections_are_grouped_no_project_first_then_projects_in_their_order ... ok
+test sidebar::tests::each_node_offers_the_actions_its_target_allows ... ok
+test sidebar::tests::open_rows_of_lists_a_profiles_open_folders_capped ... ok
+test sidebar::tests::ten_folded_connections_of_five_thousand_relations_build_one_row_each ... ok
+test sidebar::tests::the_filtered_empty_line_names_how_many_the_filter_hides ... ok
+test sidebar::tests::the_totals_add_up_to_the_rows_drawn_and_the_rows_left_out ... ok
+test sidebar::tests::users_and_roles_counts_logins_and_roles_once_read_and_is_kept_by_a_role_name ... ok
+test sidebar::tests::with_every_project_listed_only_the_current_group_starts_open ... ok
+test theme::tests::a_tinted_sidebar_row_reads_in_every_theme ... ok
+test workspace::chat_result::tests::receipt_limits_are_per_session_and_retire_the_least_recent_writer ... ok
+test workspace::e2e::a_disconnected_ssh_file_cannot_be_shared_with_chat ... ok
+test workspace::e2e::a_tables_category_carries_its_total_size_to_both_sidebars ... ok
+test workspace::e2e::an_empty_table_opened_from_the_sidebar_keeps_the_keyboard ... ok
+test workspace::e2e::chat_can_inspect_and_revise_just_the_shared_dashboard ... ok
+test workspace::e2e::chat_composer_enters_once_without_moving_on_input ... ok
+test workspace::e2e::chat_data_files_path_to_dashboard ... ok
+test workspace::e2e::chat_data_files_revocation_beats_stale_tab_prompt ... ok
+test workspace::e2e::chat_history_finishes_a_completed_turn_on_immediate_quit ... ok
+test workspace::e2e::chat_history_survives_panel_teardown_only_after_opt_in ... ok
+test workspace::e2e::chat_picker_fits_a_narrow_panel_and_switching_keeps_only_the_draft ... ok
+test workspace::e2e::chat_rechecks_claude_login_and_never_auto_sends_or_chooses_api_billing ... ok
+test workspace::e2e::dashboard_charts_enter_and_respond_to_filters_without_querying_again ... ok
+test workspace::e2e::enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard ... ok
+test workspace::e2e::narrow_welcome_slides_the_full_agent_panel_and_restores_focus ... ok
+test workspace::e2e::the_every_connection_switch_flips_the_sidebar_and_persists ... ok
+test workspace::e2e::the_sidebar_takes_the_keyboard_and_escape_hands_it_back ... ok
+test workspace::sidebar::tests::a_connection_row_opens_an_ordinary_tab_and_a_database_row_a_bound_one ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 5573 filtered out; finished in 140.17s
+
+
+
+running 38 tests
+test agent::server::tests::only_a_delivered_preview_or_chat_read_completes_a_receipt ... ok
+test palette::tests::a_projects_actions_offer_its_sidebar_view_with_its_own_choice_marked ... ok
+test sidebar::tests::a_category_counts_its_top_level_rows_and_not_partitions ... ok
+test sidebar::tests::a_connection_naming_no_database_counts_databases_not_schemas ... ok
+test sidebar::tests::a_database_row_says_how_many_of_its_schemas_it_shows ... ok
+test sidebar::tests::a_failed_connection_holds_one_disabled_row_saying_what_happened ... ok
+test sidebar::tests::a_loaded_connection_with_nothing_in_it_says_so_in_a_row_of_its_own ... ok
+test sidebar::tests::a_mixed_selection_offers_only_what_applies_to_every_row ... ok
+test sidebar::tests::a_schema_row_says_how_many_of_its_relations_the_table_list_shows ... ok
+test sidebar::tests::a_size_is_shown_only_while_sizes_are_on ... ok
+test sidebar::tests::an_idle_connection_is_folded_whatever_its_stored_fold_says ... ok
+test sidebar::tests::counts_are_whole_numbers_whatever_their_size ... ok
+test sidebar::tests::group_rows_count_their_members_and_project_rows_their_connections ... ok
+test sidebar::tests::other_databases_are_listed_folded_until_they_load ... ok
+test sidebar::tests::the_current_scope_lists_only_the_front_group_with_no_group_row ... ok
+test sidebar::tests::the_listing_scope_follows_the_project_in_front ... ok
+test sidebar::tests::the_users_and_roles_rows_offer_the_tabs_actions ... ok
+test sidebar::tests::where_a_database_row_holds_the_objects_it_carries_the_schemas_n_of_m ... ok
+test sidebar::tests::without_projects_connections_are_listed_with_no_group_row ... ok
+test workspace::acp::tests::copilot_declares_interactive_chat_without_auto_approvals ... ok
+test workspace::chat_result::tests::receipts_are_unique_and_bound_to_one_bounded_read ... ok
+test workspace::e2e::a_folder_keeps_the_sidebar_drawn_while_the_catalog_is_away ... ok
+test workspace::e2e::agent_files_a_chat_agent_opens_join_that_chat_only_once_approved ... ok
+test workspace::e2e::chat_attachments_stay_on_the_chosen_result_and_stop_cancels_permission ... ok
+test workspace::e2e::chat_checks_another_windows_ai_switch_before_discovery_or_sign_in ... ok
+test workspace::e2e::chat_custom_acp_tests_an_empty_session_then_sends_only_on_request ... ok
+test workspace::e2e::chat_data_files_picker_cancel_remember_and_remove ... ok
+test workspace::e2e::chat_data_files_unavailable_id_collision_leaves_access_off ... ok
+test workspace::e2e::chat_history_recovers_from_interruption_and_conflicting_appends ... ok
+test workspace::e2e::chat_mentions_attach_only_selected_objects_for_one_turn ... ok
+test workspace::e2e::chat_prefers_native_acp_over_connectors_and_api_billing ... ok
+test workspace::e2e::chat_recovers_only_an_explicit_draft_after_a_hidden_request_disconnects ... ok
+test workspace::e2e::dashboard_tools_validate_reuse_and_render_only_in_their_chat ... ok
+test workspace::e2e::focusing_the_sidebar_reveals_the_front_row_inside_a_folded_subtree ... ok
+test workspace::e2e::row_panel_slides_only_when_visibility_changes ... ok
+test workspace::e2e::the_sidebar_releases_focus_that_returns_during_exit ... ok
+test workspace::e2e::toggle_results_focus_puts_the_keyboard_on_a_diagram_from_the_sidebar ... ok
+test workspace::sidebar::tests::a_schema_row_binds_by_the_levels_of_its_connection_and_by_its_id_not_its_label ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 5573 filtered out; finished in 158.58s
+
+
+
+running 38 tests
+test agent::shim::tests::malformed_chat_origins_cannot_start_a_standalone_shim ... ok
+test session::tests::the_sidebar_opens_on_the_active_schema_or_where_databases_are_schemas_the_database ... ok
+test sidebar::tests::a_category_keeps_its_size_under_its_scoped_row_and_an_object_has_none ... ok
+test sidebar::tests::a_connection_the_filter_emptied_says_so_in_its_notice_row ... ok
+test sidebar::tests::a_database_the_filter_left_out_is_never_a_row_where_databases_hold_objects ... ok
+test sidebar::tests::a_filter_keeps_connections_whose_loaded_rows_or_name_match ... ok
+test sidebar::tests::a_loaded_empty_schema_counts_zero_and_says_so ... ok
+test sidebar::tests::a_nested_project_is_a_row_in_the_one_that_holds_it ... ok
+test sidebar::tests::a_schema_whose_every_relation_the_table_list_hides_still_shows_with_its_empty_row ... ok
+test sidebar::tests::a_stored_open_row_applies_only_once_its_row_exists ... ok
+test sidebar::tests::an_unloaded_connection_is_kept_only_by_its_name_and_stays_folded ... ok
+test sidebar::tests::counts_do_not_depend_on_row_order ... ok
+test sidebar::tests::nothing_is_counted_before_it_loads ... ok
+test sidebar::tests::row_ids_under_a_database_name_the_connection_and_the_database ... ok
+test sidebar::tests::the_filter_counts_the_listed_connections_it_could_not_look_inside ... ok
+test sidebar::tests::the_own_database_is_listed_once_whatever_engine ... ok
+test sidebar::tests::the_view_mode_reads_back_from_its_slug_and_defaults_to_simple ... ok
+test sidebar::tests::where_schemas_are_databases_the_connection_says_how_many_it_shows ... ok
+test store::chats::tests::chat_history_rejects_public_files_and_links ... ok
+test workspace::board_data::tests::a_wide_chat_result_counts_byte_offsets_as_well_as_cell_text ... ok
+test workspace::chat_result::tests::wide_default_preview_keeps_the_largest_fitting_prefix ... ok
+test workspace::e2e::a_projects_menu_checks_the_sidebar_it_has ... ok
+test workspace::e2e::agent_files_close_revokes_chat_receipts_even_with_another_file_shared ... ok
+test workspace::e2e::chat_auto_approval_only_forwards_native_dbdelve_calls ... ok
+test workspace::e2e::chat_checks_the_selected_agent_without_sending_or_losing_a_draft ... ok
+test workspace::e2e::chat_data_files_disambiguate_duplicate_names_without_paths ... ok
+test workspace::e2e::chat_data_files_remove_never_restores_a_deleted_profile ... ok
+test workspace::e2e::chat_database_picker_limits_discovery_and_calls_to_the_chosen_connections ... ok
+test workspace::e2e::chat_history_requires_fresh_billing_and_forgets_expired_conversations ... ok
+test workspace::e2e::chat_mentions_page_through_overloads_and_refuse_a_moved_catalog ... ok
+test workspace::e2e::chat_prefers_signed_in_codex_and_reports_all_local_agents ... ok
+test workspace::e2e::chat_respects_ai_features_and_hands_focus_back_to_the_query ... ok
+test workspace::e2e::database_tools_stay_scoped_to_the_selected_chat_and_provider ... ok
+test workspace::e2e::hiding_the_sidebar_from_its_filter_keeps_shortcuts_live_without_motion ... ok
+test workspace::e2e::split_screen_refused_switch_stops_sidebar_commands ... ok
+test workspace::e2e::the_sidebar_selects_the_row_of_the_tab_in_front ... ok
+test workspace::e2e::transaction_shortcuts_in_chat_leave_the_open_transaction_alone ... ok
+test workspace::tests::a_window_too_narrow_to_hold_the_sidebar_does_not_relabel_the_squeeze ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 5573 filtered out; finished in 157.56s
+
+
+
+running 37 tests
+test db::ssh::tests::what_ssh_said_is_shown_without_escapes_or_chatter ... ok
+test settings_panel::tests::the_sidebar_display_settings_are_found_by_their_words ... ok
+test sidebar::tests::a_connection_count_carries_its_total_only_when_the_filter_left_a_database_out ... ok
+test sidebar::tests::a_count_reads_shown_of_total_from_counts_alone ... ok
+test sidebar::tests::a_database_then_schema_connection_lists_its_shortcuts_ahead_of_its_database ... ok
+test sidebar::tests::a_folded_loaded_row_carries_one_inert_row_and_no_descendants ... ok
+test sidebar::tests::a_loading_connection_follows_its_fold_and_holds_one_disabled_loading_row ... ok
+test sidebar::tests::a_plain_click_selects_one_a_modifier_click_toggles_and_shift_extends ... ok
+test sidebar::tests::a_scoped_row_id_reads_back_whatever_the_names_hold ... ok
+test sidebar::tests::a_typed_filter_builds_every_matching_row_open_whatever_was_folded ... ok
+test sidebar::tests::another_database_of_a_database_holds_objects_connection_holds_its_kinds_directly ... ok
+test sidebar::tests::each_density_has_its_row_height_and_indent ... ok
+test sidebar::tests::open_rows_keep_the_first_match_in_each_group_and_first_nonempty_result ... ok
+test sidebar::tests::rows_under_a_connection_start_folded_and_keep_the_folds_they_are_given ... ok
+test sidebar::tests::the_filter_highlights_the_matched_characters_of_connection_and_database_names ... ok
+test sidebar::tests::the_project_in_front_decides_and_no_project_follows_the_setting ... ok
+test sidebar::tests::two_connections_with_the_same_objects_and_name_never_share_a_row_id ... ok
+test sidebar::tests::while_filtering_counts_are_of_the_rows_kept ... ok
+test store::tests::the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults ... ok
+test workspace::board_data::tests::chat_preflight_matches_saved_board_costs ... ok
+test workspace::e2e::a_chart_and_its_dashboard_never_rerun_the_query ... ok
+test workspace::e2e::a_sidebar_role_row_brings_its_connection_and_tab_forward_and_asks_as_the_tab_does ... ok
+test workspace::e2e::agent_panel_slides_reverses_and_respects_motion_settings ... ok
+test workspace::e2e::chat_browser_sign_in_cancels_and_rechecks_without_sending_the_draft ... ok
+test workspace::e2e::chat_code_is_copyable_only_when_complete_and_never_runs ... ok
+test workspace::e2e::chat_data_files_missing_source_does_not_block_an_unrelated_grant ... ok
+test workspace::e2e::chat_data_files_resume_from_welcome_after_quit ... ok
+test workspace::e2e::chat_finds_a_signed_in_claude_and_respects_an_explicit_provider ... ok
+test workspace::e2e::chat_history_searches_renames_exports_and_restores_without_sending ... ok
+test workspace::e2e::chat_mentions_recheck_catalog_and_clear_when_access_changes ... ok
+test workspace::e2e::chat_proposes_luau_without_opening_a_board_until_clicked ... ok
+test workspace::e2e::chat_sent_prompt_can_be_selected_and_copied ... ok
+test workspace::e2e::ending_chat_withdraws_its_queued_read_and_pending_write ... ok
+test workspace::e2e::hovering_a_table_in_either_sidebar_says_its_comment ... ok
+test workspace::e2e::the_agent_shortcut_opens_a_resizable_panel_and_keeps_sql_shortcuts_out ... ok
+test workspace::e2e::the_sidebar_shows_a_schemas_diagram_and_a_tables_neighbourhood_in_one_tab ... ok
+test workspace::panel_slide::tests::reversing_continues_from_the_visible_width_and_stops_early ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 5574 filtered out; finished in 146.43s
+
+
+
+running 4 tests
+test workspace::e2e::agent_files_require_consent_and_feed_a_dashboard_through_mcp ... ok
+test workspace::e2e::auto_approval_tests_samples_but_never_opens_a_dashboard_without_a_click ... ok
+test workspace::e2e::selecting_a_model_preserves_the_draft_and_rejects_invalid_custom_ids ... ok
+test workspace::e2e::standalone_mcp_can_inspect_and_revise_just_the_shared_dashboard ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 5607 filtered out; finished in 83.43s
+
