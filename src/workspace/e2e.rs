@@ -18370,6 +18370,72 @@ fn aws_iam_is_read_from_the_options_and_hides_the_login_it_replaces(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_snowflake_passphrase_stays_out_of_other_logins_and_the_saved_profile(cx: &mut TestAppContext) {
+    use crate::connection_form::SecretField;
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_with_profiles(
+            cx,
+            &format!(
+                "{}[[profiles]]\nid='snow'\nname='Snow'\nengine='snowflake'\naccount='org-acct'\n\
+                 host=''\ndatabase='sample'\nuser='reader'\nprivate_key='/keys/key.p8'\n",
+                sqlite_profile("orders", "Orders", ""),
+            ),
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.new_connection_in(None, window, cx);
+        });
+        let switch = |cx: &mut VisualTestContext, engine| {
+            update_form(&workspace, cx, |form| {
+                form.set_target(crate::db::Target::built_in(engine))
+            });
+        };
+        switch(cx, Engine::Snowflake);
+        set_form_value(&workspace, cx, |f| &f.key_passphrase, " key secret ");
+        switch(cx, Engine::Postgres);
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        set_form_value(&workspace, cx, |f| &f.password, "server secret");
+        switch(cx, Engine::Databricks);
+        assert_eq!(form_value(&workspace, cx, |f| &f.password), "");
+        switch(cx, Engine::Snowflake);
+        set_form_value(&workspace, cx, |f| &f.account, "org-acct");
+        set_form_value(&workspace, cx, |f| &f.user, "reader");
+        set_form_value(&workspace, cx, |f| &f.database, "sample");
+        set_form_value(&workspace, cx, |f| &f.private_key, "/keys/key.p8");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert!(form.key_passphrase.read(cx).presentation().is_masked());
+            let (_, config) = form.config(cx).unwrap();
+            assert_eq!(
+                crate::connection_form::key_passphrase_to_persist(&config),
+                Some(" key secret ")
+            );
+            assert_eq!(config.password(), None);
+            assert!(!format!("{config:?}").contains("key secret"));
+            let profile = workspace
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == "snow")
+                .unwrap();
+            profile.config = config;
+            let saved = toml::to_string(&profile.stored(cx)).unwrap();
+            assert!(saved.contains("/keys/key.p8"));
+            assert!(!saved.contains("secret"));
+
+            let mut edit = ConnectionForm::editing(profile, window, cx);
+            edit.show_saved([None, None, None, None, Some(true)], window, cx);
+            let key = SecretField::KeyPassphrase;
+            assert!(edit.offers_removal(key, cx));
+            let (_, unchanged) = edit.config(cx).unwrap();
+            assert!(unchanged.snowflake().unwrap().passphrase.is_empty());
+            assert!(!profile.config.needs_reconnect(&unchanged));
+            edit.toggle_removing(key, window, cx);
+            assert_eq!(edit.removed(cx), [key]);
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn databricks_warehouse_credentials_use_the_password_slot_only(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_with_profiles(
@@ -33356,7 +33422,11 @@ fn an_edit_says_which_secrets_are_saved_and_never_holds_them(cx: &mut TestAppCon
             );
             let profile = workspace.profiles.last().unwrap();
             let mut form = ConnectionForm::editing(profile, window, cx);
-            form.show_saved([Some(true), Some(false), Some(true), None], window, cx);
+            form.show_saved(
+                [Some(true), Some(false), Some(true), None, None],
+                window,
+                cx,
+            );
             let shown = |form: &ConnectionForm, field, cx: &App| {
                 let input = form.secret_input(field).read(cx);
                 (

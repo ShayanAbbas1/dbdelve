@@ -158,6 +158,7 @@ pub(crate) struct ConnectionForm {
     /// next.
     pub(crate) account: Entity<InputState>,
     pub(crate) private_key: Entity<InputState>,
+    pub(crate) key_passphrase: Entity<InputState>,
     pub(crate) warehouse: Entity<InputState>,
     pub(crate) role: Entity<InputState>,
     /// Driver options passed through as typed, where `Engine::takes_options`.
@@ -237,9 +238,9 @@ pub(crate) struct ConnectionForm {
     /// in [`SecretField::ALL`]'s order, never what it is. None where it has
     /// not said: until it answers, for one not asked after or that failed to
     /// read, and on a new form.
-    pub(crate) saved: [Option<bool>; 4],
+    pub(crate) saved: [Option<bool>; SecretField::ALL.len()],
     /// The saved secrets marked to be removed on save.
-    pub(crate) removing: [bool; 4],
+    pub(crate) removing: [bool; SecretField::ALL.len()],
     /// The project the connection is saved into, or `None` for No project.
     pub(crate) project: Option<String>,
     /// Whether the project control is the name field for a new project, made
@@ -254,7 +255,13 @@ pub(crate) struct ConnectionForm {
     /// The target the target-dependent placeholders were last written for,
     /// whether a service was typed then, the root certificate's, the secret
     /// fields', and whether the host is an SRV name.
-    pub(crate) placeholders_for: Option<(Target, bool, &'static str, [&'static str; 4], bool)>,
+    pub(crate) placeholders_for: Option<(
+        Target,
+        bool,
+        &'static str,
+        [&'static str; SecretField::ALL.len()],
+        bool,
+    )>,
     /// The URL field as of its last change, to tell a URL pasted whole from
     /// one being typed.
     pub(crate) last_url: SharedString,
@@ -486,10 +493,7 @@ impl ConnectionForm {
             Some(ConnectionConfig::Databricks(config)) => Some(config),
             _ => None,
         };
-        let account = match config {
-            Some(ConnectionConfig::Snowflake(account)) => Some(account),
-            _ => None,
-        };
+        let account = config.and_then(ConnectionConfig::snowflake);
         let file = config.and_then(ConnectionConfig::file);
         let remote = match config {
             Some(ConnectionConfig::SshFile { host, path, .. }) => {
@@ -790,6 +794,12 @@ impl ConnectionForm {
                 .placeholder("/absolute/path/to/key.p8")
                 .default_value(value(account.map(|account| account.private_key.as_str())))
         });
+        // Never seed a new or duplicate form with a key's saved passphrase.
+        let key_passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .masked(true)
+        });
         let warehouse = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::t("connection_form.optional"))
@@ -940,6 +950,7 @@ impl ConnectionForm {
             &cloud_sql_impersonate,
             &account_name,
             &private_key,
+            &key_passphrase,
             &warehouse,
             &role,
             &options,
@@ -1060,6 +1071,7 @@ impl ConnectionForm {
             cloud_sql_instances: None,
             account: account_name,
             private_key,
+            key_passphrase,
             warehouse,
             role,
             options,
@@ -1088,8 +1100,8 @@ impl ConnectionForm {
             notice: None,
             editing: None,
             saved_workspace: None,
-            saved: [None; 4],
-            removing: [false; 4],
+            saved: [None; SecretField::ALL.len()],
+            removing: [false; SecretField::ALL.len()],
             project: None,
             naming_project: false,
             project_name,
@@ -1182,6 +1194,7 @@ impl ConnectionForm {
             SecretField::SshPassphrase => &self.ssh_passphrase,
             SecretField::SshPassword => &self.ssh_password,
             SecretField::ProxyPassword => &self.proxy_password,
+            SecretField::KeyPassphrase => &self.key_passphrase,
         }
     }
 
@@ -1190,7 +1203,7 @@ impl ConnectionForm {
     /// it is, so nothing saved can be revealed from the form.
     pub(crate) fn show_saved(
         &mut self,
-        saved: [Option<bool>; 4],
+        saved: [Option<bool>; SecretField::ALL.len()],
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1838,11 +1851,15 @@ impl ConnectionForm {
         } else {
             crate::i18n::t("connection_form.none")
         };
+        for (field, placeholder) in SecretField::ALL.into_iter().zip(secrets) {
+            self.secret_input(field).update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
         for (input, placeholder) in [
             (&self.root_certificate, SharedString::from(root_certificate)),
             (&self.client_certificate, client.into()),
             (&self.client_key, client.into()),
-            (&self.password, secrets[0].into()),
             (
                 &self.warehouse,
                 if self.target().fields() == Fields::Warehouse {
@@ -1852,9 +1869,6 @@ impl ConnectionForm {
                 }
                 .into(),
             ),
-            (&self.ssh_passphrase, secrets[1].into()),
-            (&self.ssh_password, secrets[2].into()),
-            (&self.proxy_password, secrets[3].into()),
             (&self.name, SharedString::from(blank.name)),
             (&self.host, blank.host.into()),
             (&self.port, blank.port.into()),
@@ -2031,6 +2045,7 @@ impl ConnectionForm {
             host: optional(&self.host).map(|host| crate::db::normalize_host(&host)),
             user,
             private_key,
+            passphrase: self.key_passphrase.read(cx).unmask_value().to_string(),
             database,
             warehouse: optional(&self.warehouse),
             role: optional(&self.role),
@@ -2808,14 +2823,16 @@ pub(crate) enum SecretField {
     SshPassphrase,
     SshPassword,
     ProxyPassword,
+    KeyPassphrase,
 }
 
 impl SecretField {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Password,
         Self::SshPassphrase,
         Self::SshPassword,
         Self::ProxyPassword,
+        Self::KeyPassphrase,
     ];
 }
 
@@ -2827,7 +2844,14 @@ pub(crate) enum Origin {
     Form,
 }
 
-/// The key passphrase that earns a Keychain entry, if any: one typed, since
+pub(crate) fn key_passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
+    config
+        .snowflake()
+        .map(|account| account.passphrase.as_str())
+        .filter(|passphrase| !passphrase.is_empty())
+}
+
+/// The SSH key passphrase that earns a Keychain entry, if any: one typed, since
 /// blank is none.
 pub(crate) fn passphrase_to_persist(config: &ConnectionConfig) -> Option<&str> {
     config
@@ -3587,8 +3611,7 @@ mod tests {
             ),
             None
         );
-        // An account signs in with a key file the profile only points at, so
-        // there is no secret for the Keychain to hold.
+        // An account's key passphrase is never a server password.
         let account = ConnectionConfig::Snowflake(crate::db::SnowflakeConfig {
             database: "ANALYTICS".to_string(),
             private_key: "/Users/dev/.ssh/snowflake.p8".to_string(),

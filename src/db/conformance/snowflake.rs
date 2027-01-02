@@ -4,7 +4,7 @@ use crate::db::{Connection, ConnectionConfig, Engine, SnowflakeConfig, Target};
 const LIVE: &str = "requires a Snowflake account configured through DBDELVE_SNOWFLAKE_*";
 
 /// ACCOUNT, USER, PRIVATE_KEY (an absolute path) and DATABASE are required;
-/// WAREHOUSE, ROLE and HOST are taken when set.
+/// PRIVATE_KEY_PASSPHRASE, WAREHOUSE, ROLE and HOST are taken when set.
 pub(in crate::db) fn live_config() -> SnowflakeConfig {
     let required = |name: &str| {
         std::env::var(format!("DBDELVE_SNOWFLAKE_{name}")).unwrap_or_else(|_| panic!("{LIVE}"))
@@ -15,6 +15,7 @@ pub(in crate::db) fn live_config() -> SnowflakeConfig {
         host: optional("HOST"),
         user: required("USER"),
         private_key: required("PRIVATE_KEY"),
+        passphrase: optional("PRIVATE_KEY_PASSPHRASE").unwrap_or_default(),
         database: required("DATABASE"),
         warehouse: optional("WAREHOUSE"),
         role: optional("ROLE"),

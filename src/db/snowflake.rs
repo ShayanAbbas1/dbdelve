@@ -13,7 +13,10 @@
 //! it: names are qualified, or resolve against the profile's database and
 //! active schema, which ride on every request as fields instead.
 
-use super::Engine;
+use super::{DbError, Engine, plain_error};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use pkcs8::EncryptedPrivateKeyInfoRef;
 
 #[cfg(feature = "native-snowflake")]
 mod native;
@@ -30,7 +33,7 @@ pub(crate) mod mock;
 /// Its own struct rather than a `ServerConfig`: there is no port, no password
 /// and no `sslmode` -- the API is HTTPS and always verified, so there is
 /// nothing to weaken (hard rule 6, satisfied by having no field to set).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SnowflakeConfig {
     /// The account identifier, which the token names regardless of which host
     /// the request is sent to.
@@ -39,12 +42,11 @@ pub struct SnowflakeConfig {
     /// or a proxy is what fills it in.
     pub host: Option<String>,
     pub user: String,
-    /// Absolute path to an unencrypted private key. A path and not a secret,
-    /// so it lives in the profile like `root_certificate` does and the
-    /// Keychain holds nothing for this engine. Absolute because a relative one
-    /// resolves against wherever the app was launched from, which for an app
-    /// opened from Finder is `/`.
+    /// Absolute because a relative path depends on where the app was launched.
     pub private_key: String,
+    /// Sent to the driver over its private pipe. Only the path goes in the profile.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub passphrase: String,
     /// One database per profile, as with Postgres. Every request carries it,
     /// which is why generated names stay two-part.
     pub database: String,
@@ -57,6 +59,44 @@ pub struct SnowflakeConfig {
     /// The schema unqualified names in the user's statements resolve in, as
     /// the catalog stores its name. None leaves the server to pick.
     pub schema: Option<String>,
+}
+
+// Keep the passphrase out of debug output, including ConnectionConfig's.
+impl std::fmt::Debug for SnowflakeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnowflakeConfig")
+            .field("account", &self.account)
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("private_key", &self.private_key)
+            .field("database", &self.database)
+            .field("warehouse", &self.warehouse)
+            .field("role", &self.role)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+/// The DER inside a key file however the key was written to it: as PEM, as
+/// its base64 body alone, or as the whole PEM base64-encoded once more, which
+/// is how a key comes out of an environment variable or a secrets store.
+///
+/// A PEM reader would refuse two of those three, and all three are the same
+/// bytes. So the armour lines are dropped, what is left is decoded, and a
+/// result that turns out to be PEM itself goes round once more.
+fn key_der(text: &str) -> Option<Vec<u8>> {
+    let body: String = text
+        .split("-----")
+        .filter(|part| !part.contains("PRIVATE KEY"))
+        .flat_map(str::chars)
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let decoded = STANDARD.decode(body).ok()?;
+    match std::str::from_utf8(&decoded) {
+        Ok(inner) if inner.contains("-----BEGIN") => key_der(inner),
+        _ => Some(decoded),
+    }
 }
 
 /// Whether `name` can be written without quotes, which the server then folds
@@ -122,6 +162,38 @@ pub fn normalize_host(input: &str) -> String {
 }
 
 impl SnowflakeConfig {
+    fn read_key(&self) -> Result<Vec<u8>, DbError> {
+        let path = &self.private_key;
+        let text = std::fs::read_to_string(crate::store::home_expanded(path)).map_err(|error| {
+            plain_error(format!("The private key at {path} was not read: {error}."))
+        })?;
+        if text.contains("Proc-Type: 4,ENCRYPTED") {
+            return Err(plain_error(format!(
+                "The private key at {path} is encrypted in traditional PEM format. Convert it to encrypted PKCS#8."
+            )));
+        }
+        let der = key_der(&text).ok_or_else(|| {
+            plain_error(format!("The private key at {path} is not a private key."))
+        })?;
+        if text.contains("ENCRYPTED PRIVATE KEY")
+            && EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).is_err()
+        {
+            return Err(plain_error(format!(
+                "The private key at {path} is damaged or uses unsupported PKCS#8 encryption."
+            )));
+        }
+        Ok(der)
+    }
+
+    /// Check on the host before asking the Keychain. Plain keys must still
+    /// work with a locked or unavailable keyring, including with a worker.
+    pub(crate) fn needs_passphrase(&self) -> bool {
+        self.passphrase.is_empty()
+            && self
+                .read_key()
+                .is_ok_and(|der| EncryptedPrivateKeyInfoRef::try_from(der.as_slice()).is_ok())
+    }
+
     /// The database as the server stores its name, which is what a quoted
     /// identifier and a `SHOW` row both have to match.
     ///

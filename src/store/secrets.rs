@@ -194,15 +194,17 @@ fn described(error: &keyring::Error) -> String {
 pub(crate) enum Secret {
     Password,
     DatabricksToken,
+    SnowflakePassphrase,
     SshPassphrase,
     SshPassword,
     ProxyPassword,
 }
 
 impl Secret {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Password,
         Self::DatabricksToken,
+        Self::SnowflakePassphrase,
         Self::SshPassphrase,
         Self::SshPassword,
         Self::ProxyPassword,
@@ -212,6 +214,7 @@ impl Secret {
         match self {
             Self::Password => "password",
             Self::DatabricksToken => "Databricks token",
+            Self::SnowflakePassphrase => "Snowflake key passphrase",
             Self::SshPassphrase => "SSH key passphrase",
             Self::SshPassword => "SSH password",
             Self::ProxyPassword => "proxy password",
@@ -225,6 +228,7 @@ impl Secret {
         match self {
             Self::Password => variant.to_string(),
             Self::DatabricksToken => format!("{variant}/databricks-token"),
+            Self::SnowflakePassphrase => format!("{variant}/snowflake-passphrase"),
             Self::SshPassphrase => passphrase_service(variant),
             Self::SshPassword => ssh_password_service(variant),
             Self::ProxyPassword => proxy_password_service(variant),
@@ -242,7 +246,7 @@ const VAULT_ACCOUNT: &str = "vault";
 
 /// The newest vault this build reads. [`Vault::encode`] writes the oldest
 /// version that holds what the vault does.
-const VAULT_VERSION: u32 = 4;
+const VAULT_VERSION: u32 = 5;
 
 /// Every secret a build keeps, by profile id. Strict, as a vault read as
 /// empty or short would be written back that way at the next save.
@@ -276,6 +280,9 @@ struct Saved {
     /// New in version 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     databricks_token: Option<String>,
+    /// New in version 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snowflake_passphrase: Option<String>,
 }
 
 impl Saved {
@@ -283,6 +290,7 @@ impl Saved {
         match kind {
             Secret::Password => &mut self.password,
             Secret::DatabricksToken => &mut self.databricks_token,
+            Secret::SnowflakePassphrase => &mut self.snowflake_passphrase,
             Secret::SshPassphrase => &mut self.ssh_passphrase,
             Secret::SshPassword => &mut self.ssh_password,
             Secret::ProxyPassword => &mut self.proxy_password,
@@ -296,6 +304,7 @@ impl Vault {
         match kind {
             Secret::Password => saved.password.as_deref(),
             Secret::DatabricksToken => saved.databricks_token.as_deref(),
+            Secret::SnowflakePassphrase => saved.snowflake_passphrase.as_deref(),
             Secret::SshPassphrase => saved.ssh_passphrase.as_deref(),
             Secret::SshPassword => saved.ssh_password.as_deref(),
             Secret::ProxyPassword => saved.proxy_password.as_deref(),
@@ -337,11 +346,12 @@ impl Vault {
     fn encode(&self) -> String {
         let mut vault = self.clone();
         // An older reader refuses a field it does not know, and with it every
-        // password in the vault. Kept at 1 until a proxy password is saved,
-        // below 3 until an SSH password is, and below 4 until a Databricks
-        // token is, so a downgrade costs nothing until then.
+        // password in the vault. Keep downgrades possible until a secret
+        // actually needs a newer version.
         let holds = |field: fn(&Saved) -> bool| self.profiles.values().any(field);
-        vault.version = if holds(|saved| saved.databricks_token.is_some()) {
+        vault.version = if holds(|saved| saved.snowflake_passphrase.is_some()) {
+            5
+        } else if holds(|saved| saved.databricks_token.is_some()) {
             4
         } else if holds(|saved| saved.ssh_password.is_some()) {
             3
@@ -918,7 +928,7 @@ mod tests {
     fn a_vault_that_doesnt_parse_or_is_newer_is_never_written_over() {
         for text in [
             "not json",
-            r#"{"version":5,"profiles":{},"more":1}"#,
+            r#"{"version":6,"profiles":{},"more":1}"#,
             r#"{"version":1}"#,
             r#"{"version":1,"profile":{"a":{"password":"pw-a"}}}"#,
             r#"{"version":1,"profiles":{"a":{"pasword":"pw-a"}}}"#,
@@ -941,7 +951,7 @@ mod tests {
             );
         }
         assert_eq!(
-            Vault::decode(r#"{"version":5,"profiles":{},"more":1}"#).unwrap_err(),
+            Vault::decode(r#"{"version":6,"profiles":{},"more":1}"#).unwrap_err(),
             "the saved item is from a newer DBDelve"
         );
         assert!(
@@ -974,6 +984,25 @@ mod tests {
         );
         vaults.forget(&keychain, VARIANT, "a");
         assert_eq!(version(), 1);
+    }
+
+    #[test]
+    fn a_snowflake_key_passphrase_never_becomes_a_login_password() {
+        let keychain = FakeKeychain::default();
+        let vaults = Vaults::scratch();
+        let key = Secret::SnowflakePassphrase;
+        for other in Secret::ALL.into_iter().filter(|kind| *kind != key) {
+            assert_ne!(key.item_service(VARIANT), other.item_service(VARIANT));
+        }
+        vaults
+            .write(&keychain, VARIANT, key, "a", " secret ")
+            .unwrap();
+        let vault = vault_of(&keychain);
+        assert_eq!(vault.version, 5);
+        assert_eq!(vault.get("a", key), Some(" secret "));
+        assert_eq!(vault.get("a", Secret::Password), None);
+        vaults.delete(&keychain, VARIANT, key, "a").unwrap();
+        assert_eq!(vault_of(&keychain).version, 1);
     }
 
     #[test]
