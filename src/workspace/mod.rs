@@ -176,6 +176,7 @@ pub(crate) struct Settings {
     pub(crate) show_sizes: bool,
     /// Whether the connections tree's rows show how many items they hold.
     pub(crate) show_counts: bool,
+    pub(crate) auto_load_data: bool,
     pub(crate) use_animations: bool,
     /// Whether the results grid's headers show each column's type.
     pub(crate) show_column_types: bool,
@@ -234,6 +235,7 @@ impl Default for Settings {
             show_host: true,
             show_sizes: true,
             show_counts: true,
+            auto_load_data: true,
             use_animations: true,
             show_column_types: true,
             files_order: crate::explorer::FilesOrder::default(),
@@ -1059,6 +1061,7 @@ impl Workspace {
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
                 workspace.settings.show_counts =
                     stored_settings.sidebar_show_counts.unwrap_or(true);
+                workspace.settings.auto_load_data = stored_settings.auto_load_data.unwrap_or(true);
                 workspace.settings.use_animations = stored_settings.use_animations.unwrap_or(true);
                 cx.set_animations_enabled(workspace.settings.use_animations);
                 workspace.settings.show_column_types =

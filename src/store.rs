@@ -1000,6 +1000,8 @@ pub struct StoredSettings {
     /// Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_counts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_load_data: Option<bool>,
     #[serde(
         default,
         alias = "sidebar_animation",
@@ -6945,6 +6947,7 @@ open_objects = []
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
                 sidebar_show_counts: Some(false),
+                auto_load_data: Some(false),
                 use_animations: Some(false),
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),

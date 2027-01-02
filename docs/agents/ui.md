@@ -127,6 +127,13 @@ counts the listed connections that have not loaded, which it could not search.
 
 Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
 
+Settings > General > Sidebar > Default table view
+(`auto_load_data`, Data by default) chooses the initial view for both trees,
+including pinned tables, Go to Object and editor links. Choosing Structure
+skips the preview. Data and explicit context menu actions still open
+the requested view. Restoring tabs and following a foreign key keep their
+own view and filters.
+
 Settings > General > Sidebar carries four tree display settings. The tree settings are stored in
 `[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,
 `sidebar_show_counts`, each absent when never set, which reads as on). Density (Compact, Standard, Comfortable: row height and
