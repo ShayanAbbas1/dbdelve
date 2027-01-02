@@ -1,0 +1,48 @@
+DBDelve 955e6e6 • Linux x86_64 • SQLite
+Test: workspace::e2e::the_sidebar_can_open_structure_without_loading_rows
+GDB breakpoints: sqlite3_prepare_v2, sqlite3_prepare_v3, Workspace::toggle_structure
+The fixture creates and populates birds, then opens it from the sidebar in Structure.
+The toggle marker is the keyboard request to switch to Data.
+SQL whitespace normalized. Debugger startup and thread messages omitted.
+
+SQL: create table birds (name text); insert into birds values ('wren');
+SQL: SELECT*FROM"main".sqlite_master ORDER BY rowid
+SQL: SELECT*FROM"main".sqlite_master WHERE tbl_name='birds' AND type!='trigger' ORDER BY rowid
+SQL: insert into birds values ('wren');
+SQL: SELECT name AS schema_name FROM pragma_database_list ORDER BY seq
+SQL: SELECT*FROM"main".sqlite_master ORDER BY rowid
+SQL: PRAGMA database_list
+SQL: SELECT 'main' AS schema_name, name AS relation_name, CASE type WHEN 'table' THEN 'table' WHEN 'view' THEN 'view' END AS relation_kind FROM "main".sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY schema_name, relation_name
+SQL: SELECT name AS column_name, type AS data_type, CASE WHEN "notnull" THEN 'no' -- An `INTEGER PRIMARY KEY` is the rowid under another -- name and cannot hold a null, but the pragma does not -- say so. Every other kind of primary key column in -- SQLite genuinely can, which is the quirk the rest of -- this expression is careful to preserve. WHEN pk = 1 AND upper(type) = 'INTEGER' AND ( SELECT count(*) FROM pragma_table_info('birds', 'main') WHERE pk > 0 ) = 1 -- `PRIMARY KEY DESC` is no alias: it keeps an index. AND NOT EXISTS ( SELECT 1 FROM pragma_index_list('birds', 'main') WHERE origin = 'pk' ) THEN 'no' ELSE 'yes' END AS nullable, CASE hidden WHEN 2 THEN 'GENERATED ALWAYS VIRTUAL' WHEN 3 THEN 'GENERATED ALWAYS STORED' ELSE COALESCE(dflt_value, '') END AS column_default FROM pragma_table_xinfo('birds', 'main') -- A virtual table's hidden columns, which `SELECT *` leaves out -- too. 2 and 3 are generated columns. WHERE hidden <> 1 ORDER BY cid
+SQL: PRAGMA 'main'.table_xinfo='birds'
+SQL: SELECT index_list.name AS object_name, index_list."unique" AS is_unique, index_list.origin AS origin, index_list.partial AS partial, COALESCE(sqlite_master.sql, '') AS definition, key_column.name AS column_name, key_column."desc" AS descending FROM pragma_index_list('birds', 'main') AS index_list JOIN pragma_index_xinfo(index_list.name, 'main') AS key_column LEFT JOIN "main".sqlite_master ON sqlite_master.type = 'index' AND sqlite_master.name = index_list.name WHERE key_column.key = 1 ORDER BY index_list.name, key_column.seqno
+SQL: PRAGMA 'main'.index_list='birds'
+SQL: SELECT name AS column_name FROM pragma_table_info('birds', 'main') WHERE pk > 0 ORDER BY pk
+SQL: PRAGMA 'main'.table_info='birds'
+SQL: SELECT id AS constraint_id, "table" AS target_relation, "from" AS source_column, COALESCE("to", '') AS target_column FROM pragma_foreign_key_list('birds', 'main') ORDER BY id, seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+SQL: SELECT id AS constraint_id, "table" AS target_relation, "from" AS source_column, COALESCE("to", '') AS target_column FROM pragma_foreign_key_list('birds', 'main') ORDER BY id, seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+SQL: SELECT 'main' AS source_schema, tables.name AS source_table, keys."from" AS column_name, COALESCE(keys."to", '') AS referenced_column, keys.id AS constraint_name FROM "main".sqlite_master AS tables, pragma_foreign_key_list(tables.name, 'main') AS keys WHERE tables.type = 'table' AND keys."table" = 'birds' COLLATE NOCASE ORDER BY tables.name, keys.id, keys.seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+Switch between Structure and Data requested
+SQL: SELECT * FROM "main"."birds" LIMIT 1000
+SQL: SELECT name AS column_name FROM pragma_table_info('birds', 'main') WHERE pk > 0 ORDER BY pk
+SQL: PRAGMA 'main'.table_info='birds'
+SQL: SELECT info.name AS column_name, info.type AS column_type, info.hidden AS column_hidden FROM pragma_table_xinfo('birds', 'main') AS info WHERE info.hidden IN (0, 2, 3) AND EXISTS (SELECT 1 FROM pragma_table_list AS listed WHERE listed.name = 'birds' AND listed.schema = 'main' AND listed.type = 'table') ORDER BY info.cid
+SQL: PRAGMA 'main'.table_xinfo='birds'
+SQL: PRAGMA table_list
+SQL: SELECT name AS column_name, type AS data_type, CASE WHEN "notnull" THEN 'no' -- An `INTEGER PRIMARY KEY` is the rowid under another -- name and cannot hold a null, but the pragma does not -- say so. Every other kind of primary key column in -- SQLite genuinely can, which is the quirk the rest of -- this expression is careful to preserve. WHEN pk = 1 AND upper(type) = 'INTEGER' AND ( SELECT count(*) FROM pragma_table_info('birds', 'main') WHERE pk > 0 ) = 1 -- `PRIMARY KEY DESC` is no alias: it keeps an index. AND NOT EXISTS ( SELECT 1 FROM pragma_index_list('birds', 'main') WHERE origin = 'pk' ) THEN 'no' ELSE 'yes' END AS nullable, CASE hidden WHEN 2 THEN 'GENERATED ALWAYS VIRTUAL' WHEN 3 THEN 'GENERATED ALWAYS STORED' ELSE COALESCE(dflt_value, '') END AS column_default FROM pragma_table_xinfo('birds', 'main') -- A virtual table's hidden columns, which `SELECT *` leaves out -- too. 2 and 3 are generated columns. WHERE hidden <> 1 ORDER BY cid
+SQL: PRAGMA 'main'.table_xinfo='birds'
+SQL: SELECT index_list.name AS object_name, index_list."unique" AS is_unique, index_list.origin AS origin, index_list.partial AS partial, COALESCE(sqlite_master.sql, '') AS definition, key_column.name AS column_name, key_column."desc" AS descending FROM pragma_index_list('birds', 'main') AS index_list JOIN pragma_index_xinfo(index_list.name, 'main') AS key_column LEFT JOIN "main".sqlite_master ON sqlite_master.type = 'index' AND sqlite_master.name = index_list.name WHERE key_column.key = 1 ORDER BY index_list.name, key_column.seqno
+SQL: PRAGMA 'main'.index_list='birds'
+SQL: SELECT name AS column_name FROM pragma_table_info('birds', 'main') WHERE pk > 0 ORDER BY pk
+SQL: PRAGMA 'main'.table_info='birds'
+SQL: SELECT id AS constraint_id, "table" AS target_relation, "from" AS source_column, COALESCE("to", '') AS target_column FROM pragma_foreign_key_list('birds', 'main') ORDER BY id, seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+SQL: SELECT id AS constraint_id, "table" AS target_relation, "from" AS source_column, COALESCE("to", '') AS target_column FROM pragma_foreign_key_list('birds', 'main') ORDER BY id, seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+SQL: SELECT 'main' AS source_schema, tables.name AS source_table, keys."from" AS column_name, COALESCE(keys."to", '') AS referenced_column, keys.id AS constraint_name FROM "main".sqlite_master AS tables, pragma_foreign_key_list(tables.name, 'main') AS keys WHERE tables.type = 'table' AND keys."table" = 'birds' COLLATE NOCASE ORDER BY tables.name, keys.id, keys.seq
+SQL: PRAGMA 'main'.foreign_key_list='birds'
+test workspace::e2e::the_sidebar_can_open_structure_without_loading_rows ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6155 filtered out; finished in 5.32s
