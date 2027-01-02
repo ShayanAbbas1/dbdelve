@@ -50,6 +50,7 @@ mod sql_file;
 #[cfg(test)]
 mod sql_snapshots;
 mod store;
+mod structure_editor;
 mod structure_grid;
 mod tab_drag;
 mod views;

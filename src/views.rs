@@ -1847,6 +1847,13 @@ fn render_object(
                     .border_b_1()
                     .border_color(t.border)
                     .child(div().flex_1())
+                    .children(crate::structure_editor::edit_button(
+                        &profile.id,
+                        tab,
+                        target,
+                        structure,
+                        cx,
+                    ))
                     .children(diagram_button(tab, draws_diagrams, cx))
                     .child(relation_controls(true, false, None, cx)),
             )

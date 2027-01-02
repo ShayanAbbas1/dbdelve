@@ -65,6 +65,7 @@ mod snowflake;
 mod spec;
 #[cfg(test)]
 mod ssh_file_tests;
+pub(crate) mod structure_sql;
 pub(crate) use spec::POSTGRES_BUILTIN_SINCE;
 mod sqlite;
 mod ssh;

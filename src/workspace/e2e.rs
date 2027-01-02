@@ -3778,6 +3778,49 @@ fn the_sidebar_can_open_structure_without_loading_rows(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_structure_draft_copies_dependent_changes_and_preserves_the_query(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite(cx);
+        cx.simulate_input("select 1");
+        cx.update(|window, cx| {
+            crate::structure_editor::open(
+                crate::db::structure_sql::Table::new("public", "orders", &Default::default()),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(!editor_has_keyboard(&workspace, cx));
+        click_selector(cx, "add-change");
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        click_selector(cx, "structure-name-0");
+        cx.simulate_input("shipped_at");
+        click_selector(cx, "structure-value-0");
+        cx.simulate_input("timestamptz");
+        click_selector(cx, "add-change");
+        cx.simulate_keystrokes("down down down down down down down down down enter");
+        settle(cx);
+        click_selector(cx, "structure-name-1");
+        cx.simulate_input("shipped_idx");
+        click_selector(cx, "structure-value-1");
+        cx.simulate_input("shipped_at");
+        settle(cx);
+        click_selector(cx, "copy-structure");
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            r#"ALTER TABLE "public"."orders" ADD COLUMN "shipped_at" timestamptz;
+CREATE INDEX "shipped_idx" ON "public"."orders" ("shipped_at");"#
+        );
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(editor_has_keyboard(&workspace, cx));
+        assert_eq!(buffer(&workspace, cx), "select 1");
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn enter_opens_a_sidebar_row_and_its_structure_takes_the_keyboard(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(
