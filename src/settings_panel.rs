@@ -138,6 +138,7 @@ enum SettingId {
     SidebarShowHost,
     SidebarShowSizes,
     SidebarShowCounts,
+    DefaultTableView,
     UseAnimations,
     Font(FontSlot),
     /// A [`KeybindingSpec::id`].
@@ -344,6 +345,14 @@ fn build_rows() -> Vec<SettingRow> {
             i18n::t("settings.row.sidebar_show_counts.title"),
             crate::i18n::t("settings_panel.rows_in_the_connections_tree_show_how"),
             &["sidebar", "tree", "number", "total", "filter"],
+        ),
+        row(
+            SettingId::DefaultTableView,
+            SettingsTab::General,
+            i18n::t("settings.group.sidebar"),
+            i18n::t("settings.row.default_table_view.title"),
+            i18n::t("settings.row.default_table_view.description"),
+            &["sidebar", "table", "preview", "rows", "fetch", "structure"],
         ),
         row(
             SettingId::CheckForUpdates,
@@ -1541,6 +1550,31 @@ fn render_control(
                 workspace.set_show_counts(show, cx);
             }))
             .into_any_element(),
+        SettingId::DefaultTableView => {
+            let auto_load_data = settings.auto_load_data;
+            segmented(t)
+                .children(
+                    [
+                        (true, i18n::t("toolbar.data")),
+                        (false, i18n::t("toolbar.structure")),
+                    ]
+                    .map(|(data, label)| {
+                        segmented_choice(
+                            ("default-table-view", data as usize),
+                            label,
+                            data == auto_load_data,
+                            true,
+                            t,
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _: &ClickEvent, _, cx| {
+                                workspace.set_auto_load_data(data, cx);
+                            },
+                        ))
+                    }),
+                )
+                .into_any_element()
+        }
         SettingId::MatchSystemAppearance => switch(
             "match-system-appearance",
             settings.match_system_appearance,
@@ -2392,6 +2426,7 @@ mod tests {
         assert!(found("host").contains(&SettingId::SidebarShowHost));
         assert!(found("sizes").contains(&SettingId::SidebarShowSizes));
         assert!(found("counts").contains(&SettingId::SidebarShowCounts));
+        assert!(found("preview").contains(&SettingId::DefaultTableView));
     }
 
     #[test]

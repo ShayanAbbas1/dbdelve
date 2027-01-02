@@ -412,8 +412,7 @@ impl Workspace {
                 }
             }
             // No encryption row: the transport is HTTPS and always verified,
-            // so there is no choice to show. No password either; the key
-            // file is the credential.
+            // so there is no choice to show.
             Fields::Account => {
                 for (id, label, input, monospace) in [
                     (
@@ -458,6 +457,18 @@ impl Workspace {
                             })
                             .into_any_element(),
                     );
+                    if id == "private-key" {
+                        connection.push(
+                            field_row(
+                                "key-passphrase",
+                                "Key passphrase",
+                                &form.key_passphrase,
+                                secret_field(form, SecretField::KeyPassphrase, t, cx),
+                                t,
+                            )
+                            .into_any_element(),
+                        );
+                    }
                     if id == "database" {
                         connection.extend(self.only_database_row(form, t, cx));
                     }
@@ -8731,6 +8742,7 @@ fn secret_field(
     }
     let id = match field {
         SecretField::Password => "remove-password",
+        SecretField::KeyPassphrase => "remove-key-passphrase",
         SecretField::SshPassphrase => "remove-ssh-passphrase",
         SecretField::SshPassword => "remove-ssh-password",
         SecretField::ProxyPassword => "remove-proxy-password",

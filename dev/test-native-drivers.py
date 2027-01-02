@@ -301,7 +301,7 @@ def check(path):
                     remote_file(worker, Path(tmp), engine)
             else:
                 # Hold the port without listening. ClickHouse can't reach an
-                # existing server. Mongo and Snowflake fail before dialing.
+                # existing server. Mongo fails before dialing.
                 with socket.socket() as unused:
                     unused.bind(("127.0.0.1", 0))
                     config = server(unused.getsockname()[1])
@@ -320,8 +320,18 @@ def check(path):
                     else:
                         assert driver == "snowflake"
                         snow = dict(account="test", user="test", database="test", statement_timeout=5,
-                                    host="127.0.0.1", private_key=str(Path(tmp) / "missing.pem"))
+                                    host="127.0.0.1:%d" % unused.getsockname()[1],
+                                    private_key=str(Path(tmp) / "missing.pem"))
                         refused = worker.call("open", snow, error=True)
+                        key = Path(__file__).resolve().parent / "snowflake" / "test-key-encrypted.p8"
+                        snow.update(private_key=str(key))
+                        missing = worker.call("open", snow, error=True)["message"]
+                        assert missing.startswith("The private key") and "Enter its passphrase" in missing
+                        snow.update(passphrase="wrong")
+                        wrong = worker.call("open", snow, error=True)["message"]
+                        assert wrong.startswith("The private key") and "could not be decrypted" in wrong
+                        snow.update(passphrase=" snowflake test ")
+                        assert "was not reached" in worker.call("open", snow, error=True)["message"]
                     assert refused != invalid, "failed to deserialize a valid configuration"
             process.stdin.close()
             assert process.wait(timeout=10) == 0

@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::channel::Channel;
 use crate::db::{
-    DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
-    Stopped, odbc_string,
+    ConnectionConfig, DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind,
+    Row, SshTunnel, Stopped, odbc_string,
 };
 pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
@@ -1000,6 +1000,8 @@ pub struct StoredSettings {
     /// Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_counts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_load_data: Option<bool>,
     #[serde(
         default,
         alias = "sidebar_animation",
@@ -1983,6 +1985,39 @@ pub fn set_password(profile_id: &str, workspace: Option<&str>, password: &str) -
         ),
         None => set_secret(Secret::Password, profile_id, password),
     }
+}
+
+/// Fill a blank login on the blocking thread that will open it. The key
+/// passphrase is local to Snowflake and must never reach a server password
+/// field, even if the profile changes engines.
+pub(crate) fn fill_login(profile_id: &str, config: &mut ConnectionConfig) -> Result<(), String> {
+    if let ConnectionConfig::Snowflake(account) = config {
+        if account.needs_passphrase()
+            && let Some(saved) = snowflake_passphrase(profile_id)?
+        {
+            account.passphrase = saved;
+        }
+    } else if config.password_command().is_none()
+        && !config.signs_with_aws()
+        && config.password().is_some_and(str::is_empty)
+        && let Some(saved) = password(profile_id, config.databricks_workspace())?
+        && let Some(slot) = config.password_mut()
+    {
+        *slot = saved;
+    }
+    Ok(())
+}
+
+pub(crate) fn snowflake_passphrase(profile_id: &str) -> Result<Option<String>, String> {
+    secret(Secret::SnowflakePassphrase, profile_id)
+}
+
+pub(crate) fn set_snowflake_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
+    set_secret(Secret::SnowflakePassphrase, profile_id, passphrase)
+}
+
+pub(crate) fn delete_snowflake_passphrase(profile_id: &str) -> Pending<()> {
+    delete_secret(Secret::SnowflakePassphrase, profile_id)
 }
 
 /// The passphrase of the key a profile's SSH tunnel logs in with, read as
@@ -6945,6 +6980,7 @@ open_objects = []
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
                 sidebar_show_counts: Some(false),
+                auto_load_data: Some(false),
                 use_animations: Some(false),
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),

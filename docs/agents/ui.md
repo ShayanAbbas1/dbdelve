@@ -49,19 +49,24 @@ The library binds `escape` scoped to the input; DBDelve's `show_editor` binding
 is unscoped, and an unscoped binding wins at every depth (see "GPUI hazards" in `AGENTS.md`).
 `show_editor` must therefore `cx.propagate()` on the paths where DBDelve has
 nothing stacked to close, or the completion popup cannot be dismissed, and
-first of all while a `PopupMenu` holds the keyboard, or `escape` in a
-dropdown takes down the dialog or form under it. Its two
-last stops are focus moves, not dismissals: from the sidebar's tree it hands
-the keyboard to the surface in front, and from a query tab's grid (the table
-itself, never a cell's open input, which is its descendant) to the buffer
-above it, keeping the selection. Both run before the propagate, so on a query
+first of all while a `PopupMenu` or Choose Columns (`ColumnPicker`) holds
+the keyboard, or `escape` in a dropdown or that popover takes down the
+dialog or form under it. Choose Columns draws its options in a
+`uniform_list`, so a wheel scroll can unmount the focused row; the
+picker then puts the keyboard back in Find columns, or Escape has no
+`ColumnPicker` path and closes the form under it. Other popovers, the
+breadcrumb picker among them, still close in `show_editor` so Escape
+returns to the surface in front. Its two last stops are focus moves, not dismissals: from the
+sidebar's tree it hands the keyboard to the surface in front, and from a
+query tab's grid (the table itself, never a cell's open input, which is
+its descendant) to the buffer above it, keeping the selection. Both run before the propagate, so on a query
 tab the table's own `escape`, which clears its selection, never sees it; on an
 object tab's grid, with no buffer to go to, it still does.
 
 It does **not** provide a fuzzy matcher, and its `command` palette filters by
 substring in a fixed layout. Both are ours: `src/fuzzy.rs` is the one matcher
 (`nucleo-matcher`) every list that narrows as it is typed into goes through --
-the palette and its pickers (the connection form's engine among them), completions, the explorer's filter, the connections filter over the complex sidebar (`explorer::Builder`, over every loaded subtree and the connection, database and project names; it never connects or loads anything, and a connection that has not loaded is kept only by its own name) and the settings search -- so a query that finds something in one finds it in the others, and
+the palette and its pickers (the connection form's engine among them), completions, the explorer's filter, the connections filter over the complex sidebar (`explorer::Builder`, over every loaded subtree and the connection, database and project names; it never connects or loads anything, and a connection that has not loaded is kept only by its own name), the settings search and Choose Columns -- so a query that finds something in one finds it in the others, and
 each draws the matched characters with `ui::highlighted`. The connections tree's `Loading…` row is static text, not a spinner: nothing new moves. A palette row carries a `Command`; `Workspace::run_command` routes every one into
 the method its button or keystroke already calls, so the palette is never a
 second implementation of anything. What a sidebar node offers is one list, `sidebar::node_actions` (New Query Here, Copy Name, Show DDL, Refresh, Filter Databases on a connection whose target is not `Flat`, and Filter Tables on the row that directly holds the relation categories -- a schema row on every shape, and on a target whose database is its one schema the database row -- as its kind and target allow; the gates sit with the callers, `Workspace::table_scope_of`, so a row whose catalog is not loaded or has no relations offers none): both trees' menus and the Commands scope's rows for the selected node read it, as `explorer::relation_copies` is the one list of a relation's copies. A node row carries the node it was built for, and `run_node_action` brings that connection forward before it acts. Show DDL is a read-only dialog, never a buffer, and no node action sends a statement dbdelve writes. The connections tree (complex mode only; simple mode keeps one selected row) also keeps a selection of several rows: a Cmd-click (Ctrl elsewhere) adds or removes a row and a Shift-click selects every showing row from the last one clicked, while a plain click is the one row again. The set is DBDelve's (`ConnectionsSidebar.selection`, by row id, kept across rebuilds and dropping rows that no longer exist): `TreeState` selects one row, which is the anchor. With several selected, the menu and the Commands scope offer what `sidebar::selection_actions` says applies to every row (Open All, Copy Names, Copy DDL, Show DDL, Pin, Refresh), under `N tables selected`; Show DDL lists each definition in the one dialog and no selection action sends a statement dbdelve writes. `cmd+p` (`FuzzyOpen`, "Go to Object")
@@ -126,6 +131,13 @@ takes from them instead. While the filter has text, a line under the tree
 counts the listed connections that have not loaded, which it could not search.
 
 Every row of the connections tree that counts what it holds (connection, database, schema, category, folder, project group, the Pinned group, Users and roles and its groups) draws the count right after its name, in parentheses, faint and small, as a note on the name (`sidebar::count_label`): `(286)`, or `(3 of 10)` only when the profile's filter left something out and the sidebar search box is empty. The right-hand column is the sizes' alone (and the connection's dot), so a header's total lines up with its rows' sizes. The count comes before the host because it describes the name, and the host gives way first; the count never shortens, so on a narrow sidebar the name ellipsizes with its count still after it. The palette's Filter databases… and Filter tables… hints read the same count bare (`sidebar::count_text`), and only while the tree draws it. `a_tinted_sidebar_row_reads_in_every_theme` is run over a row carrying a total.
+
+Settings > General > Sidebar > Default table view
+(`auto_load_data`, Data by default) chooses the initial view for both trees,
+including pinned tables, Go to Object and editor links. Choosing Structure
+skips the preview. Data and explicit context menu actions still open
+the requested view. Restoring tabs and following a foreign key keep their
+own view and filters.
 
 Settings > General > Sidebar carries four tree display settings. The tree settings are stored in
 `[settings]` (`sidebar_density`, `sidebar_show_host`, `sidebar_show_sizes`,

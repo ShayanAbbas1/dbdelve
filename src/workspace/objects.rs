@@ -41,7 +41,7 @@ impl Workspace {
             return;
         };
 
-        if let Some(opened) = opened_from(catalog, target)
+        if let Some(opened) = opened_from(catalog, target, !self.settings.auto_load_data)
             && let Some(id) = self.open_object(opened, None, window, cx)
         {
             self.activate_tab(Tab::Object(id), window, cx);
@@ -59,17 +59,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opened = OpenedObject::Relation {
-            schema: object.schema.clone(),
-            name: object.name.clone(),
+        self.open_relation_view(
+            None,
+            object.schema.clone(),
+            object.name.clone(),
             kind,
-            filter: String::new(),
-            filters: Vec::new(),
-        };
-        if let Some(id) = self.open_object(opened, None, window, cx) {
-            self.activate_tab(Tab::Object(id), window, cx);
-            self.remember_profiles(cx);
-        }
+            !self.settings.auto_load_data,
+            window,
+            cx,
+        );
     }
 
     /// A bound query must never preview a namesake in the connection's
@@ -149,7 +147,7 @@ impl Workspace {
         let Some(CatalogState::Loaded(catalog, _)) = found.database_catalogs.get(&database) else {
             return;
         };
-        if let Some(opened) = opened_from(catalog, target)
+        if let Some(opened) = opened_from(catalog, target, !self.settings.auto_load_data)
             && let Some(id) = self.open_object(opened, Some(database), window, cx)
         {
             self.activate_tab(Tab::Object(id), window, cx);
@@ -2959,21 +2957,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         let database = self.elsewhere(database);
-        let opened = match structure {
-            true => OpenedObject::Structure {
-                schema,
-                name,
-                kind,
-                origin: None,
-            },
-            false => OpenedObject::Relation {
-                schema,
-                name,
-                kind,
-                filter: String::new(),
-                filters: Vec::new(),
-            },
-        };
+        let opened = relation_view(schema, name, kind, structure);
         let id = self.open_object(opened, database, window, cx)?;
         self.activate_tab(Tab::Object(id), window, cx);
         self.remember_profiles(cx);
@@ -3755,8 +3739,31 @@ pub(crate) fn catalog_in<'a>(profile: &'a Profile, database: Option<&str>) -> Op
     }
 }
 
+fn relation_view(
+    schema: String,
+    name: String,
+    kind: RelationKind,
+    structure: bool,
+) -> OpenedObject {
+    match structure {
+        true => OpenedObject::Structure {
+            schema,
+            name,
+            kind,
+            origin: None,
+        },
+        false => OpenedObject::Relation {
+            schema,
+            name,
+            kind,
+            filter: String::new(),
+            filters: Vec::new(),
+        },
+    }
+}
+
 /// The object `target` names in `catalog`, ready to open.
-fn opened_from(catalog: &Catalog, target: ExplorerTarget) -> Option<OpenedObject> {
+fn opened_from(catalog: &Catalog, target: ExplorerTarget, structure: bool) -> Option<OpenedObject> {
     match target {
         ExplorerTarget::Relation {
             schema_index,
@@ -3764,14 +3771,12 @@ fn opened_from(catalog: &Catalog, target: ExplorerTarget) -> Option<OpenedObject
         } => {
             let schema = catalog.schemas.get(schema_index)?;
             let relation = schema.relations.get(relation_index)?;
-            Some(OpenedObject::Relation {
-                schema: schema.name.clone(),
-                name: relation.name.clone(),
-                kind: relation.kind,
-                // A click in the explorer opens the whole relation.
-                filter: String::new(),
-                filters: Vec::new(),
-            })
+            Some(relation_view(
+                schema.name.clone(),
+                relation.name.clone(),
+                relation.kind,
+                structure,
+            ))
         }
         ExplorerTarget::Routine {
             schema_index,
