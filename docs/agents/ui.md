@@ -793,6 +793,12 @@ DBDelve has no shared throttled clock for repeating animations.
   Run `cargo test benchmark_row_panel -- --ignored --nocapture` for explicit
   GPUI draws sampled at 60 Hz, excluding action dispatch and its initial draw.
 
+- **Agent panel** uses the same slide from the right at the split's saved
+  width, or the whole window on a narrow welcome screen. The chat loses
+  focus on hide. Switching to or from snapshots keeps the split open, and
+  turning off AI Features removes the chat immediately. Sample the composer
+  entrance on the workspace so restoring the split does not replay it.
+
 - **Query progress** in the results pane and status bar uses the same elapsed
   clock and Cancel button (`views::render_running`). The clock updates once a
   second while the statement runs. An idle preview shows static text, since it

@@ -307,6 +307,10 @@ impl Workspace {
             return;
         }
         self.chat_open = !self.chat_open;
+        // Replacing the dashboard leaves the right split open at its current width.
+        if self.dashboard.is_none() {
+            self.chat_slide = panel_slide::PanelSlide::toggle(self.chat_slide, !self.chat_open, cx);
+        }
         if self.chat_open {
             self.dashboard = None;
             // Confirming the palette row queued a return to the editor.
@@ -387,13 +391,7 @@ impl Workspace {
             } else if chat.turns.is_empty() && chat.error.is_none() && chat.probe.is_none() {
                 chat.probe_agent(Probe::Selected, cx);
             }
-            if let Some(editor) = &chat.custom_editor {
-                editor.focus(window, cx);
-            } else if let Some(list) = &chat.history.list {
-                list.focus(window, cx);
-            } else {
-                chat.input.focus_handle(cx).focus(window, cx);
-            }
+            chat.focus(window, cx);
         } else {
             self.refocus_front();
         }
@@ -401,6 +399,7 @@ impl Workspace {
     }
 
     pub(super) fn end_chat(&mut self) {
+        self.chat_slide = None;
         self.chat = None;
         if std::mem::take(&mut self.chat_open) && !self.settings_open {
             self.refocus_front();
@@ -1058,14 +1057,19 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         listening
     }
 
-    pub(super) fn render_chat(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        if !self.chat_open || !self.settings.ai_features {
+    pub(super) fn render_chat(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if (!self.chat_open && self.chat_slide.is_none()) || !self.settings.ai_features {
             return None;
         }
         let chat = self.chat.as_ref()?;
         let t = *theme(cx);
         let panel = div()
             .id("agent-panel")
+            .track_focus(&self.chat_focus)
             .debug_selector(|| "agent-panel".into())
             .on_action(|_: &RunQuery, _, _| {})
             .on_action(|_: &ExplainQuery, _, _| {})
@@ -1227,16 +1231,27 @@ Use bar, line, area or scatter. Use distinct exact names or zero-based indexes f
         if let Some(error) = chat.error {
             panel = panel.child(chat.recovery(error, t, cx));
         }
+        let composer = chat.composer(grid, self, &profiles, valid, window, cx);
         Some(
             panel
                 .children(chat.history.status(chat.installed(), t, cx))
-                .child(chat.composer(grid, self, &profiles, valid, window, cx))
+                .child(composer::enter(composer, window, cx))
                 .into_any_element(),
         )
     }
 }
 
 impl Chat {
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(editor) = &self.custom_editor {
+            editor.focus(window, cx);
+        } else if let Some(list) = &self.history.list {
+            list.focus(window, cx);
+        } else {
+            self.input.focus_handle(cx).focus(window, cx);
+        }
+    }
+
     pub(super) fn listen(&mut self, connection: acp::Connection, cx: &mut Context<Workspace>) {
         let acp::Connection {
             prompts,

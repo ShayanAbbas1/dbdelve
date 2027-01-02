@@ -1,5 +1,5 @@
 //! The split remembers a drag, so only the temporary layout sees intermediate widths.
-use gpui::{Div, Pixels, div, prelude::*};
+use gpui::{App, Div, Pixels, div, prelude::*};
 use std::time::Instant;
 
 pub(crate) fn clipped_panel(panel: Div, width: Pixels, fraction: f32, closing: bool) -> Div {
@@ -27,6 +27,22 @@ pub(crate) struct PanelSlide {
 }
 
 impl PanelSlide {
+    pub(super) fn toggle(previous: Option<Self>, hidden: bool, cx: &App) -> Option<Self> {
+        cx.animations_enabled()
+            .then(|| Self::begin(previous, hidden, cx.background_executor().now()))
+    }
+
+    // Recheck the preference during exit so switching motion off settles immediately.
+    pub(super) fn fraction(active: &mut Option<Self>, cx: &App) -> Option<f32> {
+        let slide = active.take()?;
+        if !cx.animations_enabled() {
+            return None;
+        }
+        let fraction = slide.sample(cx.background_executor().now())?;
+        *active = Some(slide);
+        Some(fraction)
+    }
+
     pub(crate) fn begin(previous: Option<Self>, hidden: bool, now: Instant) -> Self {
         let to = if hidden { 0. } else { 1. };
         let from = previous

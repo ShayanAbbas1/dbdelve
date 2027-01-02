@@ -1015,6 +1015,7 @@ impl Workspace {
         match result {
             Ok(board) => {
                 self.close_settings(window, cx);
+                self.chat_slide = None;
                 if self.chat_open {
                     self.chat_open = false;
                     self.refocus_front();
